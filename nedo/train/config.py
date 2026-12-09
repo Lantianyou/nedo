@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass, field, replace
+import math
 from pathlib import Path
 
 import yaml
@@ -35,6 +36,11 @@ class TrainConfig:
     dt_subdivisions: list[int] = field(default_factory=lambda: [10])
     iteration_budgets: list[int] | None = field(default_factory=lambda: [10, 20, 30])
     init_weights: str | None = None
+    grad_norm_mode: str = "l2"
+    grad_asinh_scale: float = 1.0
+    dat_ste_mode: str = "ste"
+    dat_waste_weight: float = 0.0
+    dat_unproj_weight: float = 0.0
     optimizer: str = "muon"
     weight_decay: float = 1e-6
     lr_schedule: list = field(default_factory=lambda: [
@@ -54,6 +60,18 @@ class TrainConfig:
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100
     save_every: int = 10000
+
+    def __post_init__(self):
+        if self.grad_norm_mode not in ("l2", "asinh"):
+            raise ValueError(f"Unknown grad_norm_mode: {self.grad_norm_mode!r}")
+        if not (math.isfinite(self.grad_asinh_scale) and self.grad_asinh_scale > 0.0):
+            raise ValueError(f"grad_asinh_scale must be finite and > 0, got {self.grad_asinh_scale!r}")
+        if self.dat_ste_mode not in ("ste", "tangent"):
+            raise ValueError(f"Unknown dat_ste_mode: {self.dat_ste_mode!r}")
+        if not (math.isfinite(self.dat_waste_weight) and self.dat_waste_weight >= 0.0):
+            raise ValueError(f"dat_waste_weight must be finite and >= 0, got {self.dat_waste_weight!r}")
+        if not (math.isfinite(self.dat_unproj_weight) and 0.0 <= self.dat_unproj_weight <= 1.0):
+            raise ValueError(f"dat_unproj_weight must be finite and lie in [0, 1], got {self.dat_unproj_weight!r}")
 
 
 @dataclass(frozen=True)

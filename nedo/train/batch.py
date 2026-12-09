@@ -81,6 +81,86 @@ class _TotalEnergy(torch.autograd.Function):
         return grad_output[node_ids, None] * summed_gradient, None, None, None
 
 
+def _robust_compress_grad(
+    summed_gradient: torch.Tensor,
+    node_ids: torch.Tensor,
+    sizes: tuple[int, ...],
+    asinh_scale: float,
+    pinned: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Direction-preserving radial asinh compression using per-mesh robust median gradient norm."""
+    if pinned is not None:
+        summed_gradient = summed_gradient.masked_fill(pinned[:, None], 0.0)
+    gnorm = summed_gradient.norm(dim=-1)
+    scales = []
+    offset = 0
+    for sz in sizes:
+        g_slice = gnorm[offset:offset + sz]
+        if pinned is not None:
+            p_slice = pinned[offset:offset + sz]
+            nz = g_slice[(~p_slice) & (g_slice > 0.0)]
+        else:
+            nz = g_slice[g_slice > 0.0]
+        offset += sz
+        med = torch.median(nz) if nz.numel() > 0 else g_slice.new_ones(())
+        scales.append(med)
+    mesh_scale = (torch.stack(scales) * float(asinh_scale)).clamp_min(1e-12)[node_ids]
+    ratio = gnorm / mesh_scale
+    factor = torch.where(
+        gnorm > 1e-30,
+        (mesh_scale * torch.asinh(ratio)) / gnorm.clamp_min(1e-30),
+        torch.ones_like(gnorm),
+    )
+    return summed_gradient * factor[:, None]
+
+
+class _TotalEnergyNormalized(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        candidate,
+        total,
+        summed_gradient,
+        node_ids,
+        lengths,
+        sizes,
+        grad_norm_mode: str = "l2",
+        grad_asinh_scale: float = 1.0,
+        waste_grad=None,
+        wall_dir=None,
+        pinned=None,
+    ):
+        ctx.save_for_backward(summed_gradient, node_ids, lengths, waste_grad, wall_dir, pinned)
+        ctx.sizes = sizes
+        ctx.grad_norm_mode = grad_norm_mode
+        ctx.grad_asinh_scale = grad_asinh_scale
+        return total
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        summed_gradient, node_ids, lengths, waste_grad, wall_dir, pinned = ctx.saved_tensors
+        grad = summed_gradient
+        if pinned is not None:
+            grad = grad.masked_fill(pinned[:, None], 0.0)
+        if ctx.grad_norm_mode == "asinh":
+            grad = _robust_compress_grad(grad, node_ids, ctx.sizes, ctx.grad_asinh_scale, pinned=pinned)
+        peak = torch.segment_reduce(grad.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+        scaled = grad / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+        norm = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True).sqrt()
+        unit_grad = scaled / torch.where(norm > 0, norm, 1.0)[node_ids, None]
+        if wall_dir is not None:
+            # Tangent-projected STE: strip inward-pushing component along truncated wall_dir
+            # while keeping tangential sliding and outward separation intact.
+            inward = (unit_grad * wall_dir).sum(dim=-1, keepdim=True).clamp_max(0.0)
+            unit_grad = unit_grad - inward * wall_dir
+        if waste_grad is not None:
+            unit_grad = unit_grad + waste_grad
+        if pinned is not None:
+            unit_grad = unit_grad.masked_fill(pinned[:, None], 0.0)
+        return grad_output[node_ids, None] * unit_grad, None, None, None, None, None, None, None, None, None, None
+
+
 class _TrajectoryBatchBuffer:
     """Ring buffer of pinned host + device EnergyTrajectory arrays to avoid per-step alloc/ctypes churn."""
 
@@ -203,7 +283,7 @@ def detect_batch(detectors, positions, radius):
 
 
 class BatchedEnergy:
-    def __init__(self, episodes, body_stiffness, cloth_stiffness):
+    def __init__(self, episodes, body_stiffness, cloth_stiffness, *, cloth_pairs=None):
         self.episodes = episodes
         self.sizes = [len(e.solver.model.rest) for e in episodes]
         self.bins = max(e.solver.energy.bins for e in episodes)
@@ -211,16 +291,24 @@ class BatchedEnergy:
         self.cloth_stiffness = float(cloth_stiffness)
         self.ctypes = []
         self.counts = []
-        for episode in episodes:
+        self._keepalive = []
+        for row, episode in enumerate(episodes):
+            override_pairs = None if cloth_pairs is None else cloth_pairs[row]
             cache = getattr(episode, "_cache", None)
-            ct = None if cache is None else cache.trajectory_ct
+            ct = None if (cache is None or override_pairs is not None) else cache.trajectory_ct
             if ct is None:
+                pairs = episode.state.collision_snapshot.contacts if override_pairs is None else override_pairs
                 trajectory = episode.solver.energy.build_trajectory(
-                    episode.state.body_contact, episode.state.collision_snapshot.contacts,
+                    episode.state.body_contact, pairs,
                     self.body_stiffness, self.cloth_stiffness if episode.cloth_contact else 0.0)
+                inertial_t = episode.state.inertial.contiguous()
+                current_t = episode.state.positions.contiguous()
+                trajectory.inertial = from_torch(inertial_t, dtype=wp.vec3)
+                trajectory.current = from_torch(current_t, dtype=wp.vec3)
                 ct = trajectory.__ctype__()
                 bins = episode.solver.energy.bins
                 pair_count = len(trajectory.vertices) + len(trajectory.first_edges)
+                self._keepalive.append((trajectory, pairs, inertial_t, current_t))
             else:
                 bins = cache.bins
                 pair_count = cache.pair_count
@@ -281,8 +369,27 @@ class BatchedEnergy:
             wp.launch(_physical_total_energy_batch, (len(active), max_count), inputs=[dev_arr])
         return values.sum(-1), grad
 
-    def total_energy(self, candidate, node_ids, inertial=None, current=None):
+    def total_energy(
+        self,
+        candidate,
+        node_ids,
+        inertial=None,
+        current=None,
+        *,
+        lengths=None,
+        normalize_grad: bool = False,
+        grad_norm_mode: str = "l2",
+        grad_asinh_scale: float = 1.0,
+        waste_grad=None,
+        wall_dir=None,
+        pinned=None,
+    ):
         total, grad = self.total_and_gradient(candidate, inertial, current)
+        if normalize_grad or grad_norm_mode != "l2" or waste_grad is not None or wall_dir is not None:
+            return _TotalEnergyNormalized.apply(
+                candidate, total, grad, node_ids, lengths, tuple(self.sizes),
+                grad_norm_mode, grad_asinh_scale, waste_grad, wall_dir, pinned,
+            ), grad
         return _TotalEnergy.apply(candidate, total, grad, node_ids), grad
 
     @torch.no_grad()
@@ -511,9 +618,39 @@ class _StaticGraphBucket:
 
 
 class TrainingBatch:
-    def __init__(self, network):
+    def __init__(
+        self,
+        network,
+        *,
+        grad_norm_mode: str = "l2",
+        grad_asinh_scale: float = 1.0,
+        dat_ste_mode: str = "ste",
+        dat_waste_weight: float = 0.0,
+        dat_unproj_weight: float = 0.0,
+    ):
         self.network = network
+        if grad_norm_mode not in ("l2", "asinh"):
+            raise ValueError(f"Unknown grad_norm_mode: {grad_norm_mode!r}")
+        if not (math.isfinite(grad_asinh_scale) and grad_asinh_scale > 0.0):
+            raise ValueError(f"grad_asinh_scale must be finite and > 0, got {grad_asinh_scale!r}")
+        if dat_ste_mode not in ("ste", "tangent"):
+            raise ValueError(f"Unknown dat_ste_mode: {dat_ste_mode!r}")
+        if not (math.isfinite(dat_waste_weight) and dat_waste_weight >= 0.0):
+            raise ValueError(f"dat_waste_weight must be finite and >= 0, got {dat_waste_weight!r}")
+        if not (math.isfinite(dat_unproj_weight) and 0.0 <= dat_unproj_weight <= 1.0):
+            raise ValueError(f"dat_unproj_weight must be finite and lie in [0, 1], got {dat_unproj_weight!r}")
+        self.grad_norm_mode = grad_norm_mode
+        self.grad_asinh_scale = float(grad_asinh_scale)
+        self.dat_ste_mode = dat_ste_mode
+        self.dat_waste_weight = float(dat_waste_weight)
+        self.dat_unproj_weight = float(dat_unproj_weight)
         self.last_dat_stats: dict[str, float] = {}
+        self._use_static_bucket = (
+            self.grad_norm_mode == "l2"
+            and self.dat_ste_mode == "ste"
+            and self.dat_waste_weight == 0.0
+            and self.dat_unproj_weight == 0.0
+        )
         self.features = torch.compile(packed_node_features, dynamic=True)
         self.forward = torch.compile(lambda *args: forward_packed(network, *args), dynamic=True)
         self._compiled_combined = None
@@ -598,7 +735,8 @@ class TrainingBatch:
         device = group[0].state.positions.device
 
         has_dat = any(e.solver.dat is not None for e in group)
-        bucket = None if has_dat else self._get_bucket(len(selected), n_verts, n_edges, device)
+        bucket = None if (has_dat or not self._use_static_bucket) else self._get_bucket(
+            len(selected), n_verts, n_edges, device)
         if bucket is None:
             static_grads = self._ensure_static_grads() if (device.type == "cuda" and self.network.training) else None
             return self._dynamic_iterate_and_backward(
@@ -678,6 +816,8 @@ class TrainingBatch:
             proposed = candidate + updates_free
 
         saved_snapshots = [e.state.collision_snapshot for e in group] if has_dat else None
+        waste_grad = None
+        wall_dir = None
         if has_dat:
             with torch.no_grad():
                 prop_det = proposed.detach()
@@ -723,6 +863,17 @@ class TrainingBatch:
                 free_cnt = free_mask.sum().clamp_min(1).to(candidate.dtype)
                 dat_trunc = float(trunc_mask.sum().to(candidate.dtype) / free_cnt)
                 dat_eff = float(u_proj_free.norm() / u_prop_det.norm().clamp_min(1e-12))
+                if self.dat_ste_mode == "tangent":
+                    wall_dir = torch.where(
+                        trunc_mask[:, None],
+                        waste / waste_norm_v.clamp_min(1e-12)[:, None],
+                        torch.zeros_like(waste),
+                    )
+                if self.dat_waste_weight > 0.0:
+                    mesh_u_norm = torch.segment_reduce(
+                        u_prop_det.square().sum(-1), "sum", lengths=lengths, unsafe=True,
+                    ).sqrt().clamp_min(1e-12)[node_ids, None]
+                    waste_grad = (self.dat_waste_weight * waste) / mesh_u_norm
 
             # Preserve exact DAT-projected forward values (zero cancellation) with identity STE gradient.
             proposal = projected + (updates_free - updates_free.detach())
@@ -731,8 +882,94 @@ class TrainingBatch:
             proposal = proposed
             actual_step = (proposal.detach() - candidate) if pins is not None else updates_free.detach()
 
-        after, proposal_grad = energy.total_energy(proposal, node_ids, inertial, current)
+        pinned_arg = pinned if pins is not None else None
+        after, proposal_grad = energy.total_energy(
+            proposal,
+            node_ids,
+            inertial,
+            current,
+            lengths=lengths,
+            normalize_grad=(self.dat_unproj_weight > 0.0 and has_dat),
+            grad_norm_mode=self.grad_norm_mode,
+            grad_asinh_scale=self.grad_asinh_scale,
+            waste_grad=waste_grad,
+            wall_dir=wall_dir,
+            pinned=pinned_arg,
+        )
         episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & _valid_scales(log_scales)
+
+        loss_per_ep = after
+        if has_dat and self.dat_unproj_weight > 0.0:
+            # Evaluate unprojected physical energy with fresh cloth contact pairs whenever
+            # `proposed` moves outside the snapshot's safe detection envelope
+            # (2 * max_disp + cloth_contact_radius > query_radius), without mutating state snapshots.
+            # Tunneling past a thin sheet where endpoint distance > cloth_contact_radius is bounded
+            # by the explicit DAT truncation waste penalty (`dat_waste_weight`).
+            unproj_energy = energy
+            if cloth_stiffness != 0.0:
+                with torch.no_grad():
+                    prop_det = proposed.detach()
+                    need_checks = []
+                    check_rows = []
+                    offset = 0
+                    for row, (episode, sz) in enumerate(zip(group, sizes)):
+                        prop_r = prop_det[offset:offset + sz]
+                        offset += sz
+                        if not episode.cloth_contact:
+                            continue
+                        ref_r = episode.state.collision_snapshot.reference
+                        safe_disp = 0.49 * (
+                            episode.solver.config.query_radius - episode.solver.model.config.cloth_contact_radius
+                        )
+                        finite_r = torch.isfinite(prop_r).all()
+                        if safe_disp > 0.0:
+                            disp_sq = (prop_r - ref_r).square().sum(dim=-1)
+                            exceeds = finite_r & (disp_sq.max() > safe_disp * safe_disp)
+                        else:
+                            exceeds = finite_r
+                        need_checks.append(exceeds)
+                        check_rows.append((row, prop_r))
+                    if need_checks:
+                        det_flags = torch.stack(need_checks).cpu().tolist()
+                        redetect = [(row, prop_r) for (row, prop_r), flag in zip(check_rows, det_flags) if flag]
+                        if redetect:
+                            unproj_pairs = [None] * len(group)
+                            radii = [
+                                max(group[row].solver.config.query_radius,
+                                    group[row].solver.model.config.cloth_contact_radius)
+                                for row, _ in redetect
+                            ]
+                            if len(set(radii)) == 1:
+                                new_pairs = detect_batch(
+                                    [group[row].solver.detector for row, _ in redetect],
+                                    [prop_r for _, prop_r in redetect],
+                                    radii[0],
+                                )
+                                for (row, _), pair_set in zip(redetect, new_pairs):
+                                    unproj_pairs[row] = pair_set
+                            else:
+                                for (row, prop_r), rad in zip(redetect, radii):
+                                    unproj_pairs[row] = group[row].solver.detector.detect(
+                                        prop_r, rad, capture=False,
+                                    )
+                            unproj_energy = BatchedEnergy(
+                                group, body_stiffness, cloth_stiffness, cloth_pairs=unproj_pairs,
+                            )
+
+            unproj_after, _ = unproj_energy.total_energy(
+                proposed,
+                node_ids,
+                inertial,
+                current,
+                lengths=lengths,
+                normalize_grad=True,
+                grad_norm_mode=self.grad_norm_mode,
+                grad_asinh_scale=self.grad_asinh_scale,
+                pinned=pinned_arg,
+            )
+            episode_ok = episode_ok & torch.isfinite(unproj_after)
+            loss_per_ep = (1.0 - self.dat_unproj_weight) * after + self.dat_unproj_weight * unproj_after
+
         flags = episode_ok.cpu().tolist()
         if not all(flags):
             if saved_snapshots is not None:
@@ -755,7 +992,7 @@ class TrainingBatch:
 
         return _finalize_results(
             selected, group, sizes, keys, proposal.detach(), raw_gradient, actual_step,
-            log_scales.detach(), after, proposal_grad)
+            log_scales.detach(), loss_per_ep, proposal_grad)
 
 
 @torch.no_grad()

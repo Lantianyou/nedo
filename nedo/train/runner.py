@@ -147,7 +147,14 @@ def train(config, output, *, resume=None, steps=None):
     optim = GraphedOptimizers(optimizers, network, device, config.train.batch_size)
 
     pool = EpisodePool(config, network, device, generator, saved=saved, step=start)
-    batch = TrainingBatch(network)
+    batch = TrainingBatch(
+        network,
+        grad_norm_mode=config.train.grad_norm_mode,
+        grad_asinh_scale=config.train.grad_asinh_scale,
+        dat_ste_mode=config.train.dat_ste_mode,
+        dat_waste_weight=config.train.dat_waste_weight,
+        dat_unproj_weight=config.train.dat_unproj_weight,
+    )
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()

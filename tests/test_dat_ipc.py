@@ -16,7 +16,13 @@ from nedo.nn.network import LearnedOptimizer
 from nedo.solver.joint_body import JointBody
 from nedo.solver.solver import Solver
 from nedo.state import BodyContact, ContactPairs, Control, History, State
-from nedo.train.batch import EpisodeCache, TrainingBatch, prepare_batch
+from nedo.train.batch import (
+    EpisodeCache,
+    TrainingBatch,
+    _TotalEnergyNormalized,
+    _robust_compress_grad,
+    prepare_batch,
+)
 from nedo.train.config import TrainConfig, load_train_config
 from nedo.train.dataset import Sequence
 from nedo.train.pool import Episode, EpisodePool
@@ -971,6 +977,307 @@ class TestDATTraining(unittest.TestCase):
                     torch.allclose(st_graph.history.log_scale, st_eager.history.log_scale, atol=1e-2, rtol=1e-2),
                     tag,
                 )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "NeDO requires a CUDA GPU")
+class TestDATStabilization(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.device = torch.device("cuda:0")
+        wp.init()
+
+    def test_robust_asinh_and_tangent_projection(self):
+        torch.manual_seed(7)
+        n1, n2 = 200, 150
+        n = n1 + n2
+        g = torch.randn(n, 3, device=self.device)
+        g[0] = torch.tensor([1e5, -2e5, 5e4], device=self.device)
+        lengths = torch.tensor([n1, n2], dtype=torch.int64, device=self.device)
+        node_ids = torch.repeat_interleave(torch.arange(2, device=self.device), lengths)
+
+        compressed = _robust_compress_grad(g, node_ids, (n1, n2), 1.0)
+        cos = (g * compressed).sum(-1) / (g.norm(dim=-1) * compressed.norm(dim=-1)).clamp_min(1e-12)
+        self.assertGreater(float(cos.min()), 1.0 - 1e-5)
+
+        cand = torch.zeros(n, 3, device=self.device, requires_grad=True)
+        tot = torch.zeros(2, device=self.device)
+        out_l2 = _TotalEnergyNormalized.apply(cand, tot, g, node_ids, lengths, (n1, n2), "l2", 1.0, None, None)
+        out_l2.sum().backward()
+        self.assertLess(float(cand.grad[1:n1].norm()), 1e-3)
+
+        wall_dir = torch.zeros(n, 3, device=self.device)
+        wall_dir[1, 2] = 1.0
+        wall_dir[2, 2] = 1.0
+        g_test = g.clone()
+        g_test[1] = torch.tensor([1.0, 0.0, -5.0], device=self.device)
+        g_test[2] = torch.tensor([1.0, 0.0, 5.0], device=self.device)
+
+        cand2 = torch.zeros(n, 3, device=self.device, requires_grad=True)
+        out_tan = _TotalEnergyNormalized.apply(cand2, tot, g_test, node_ids, lengths, (n1, n2), "asinh", 1.0, None, wall_dir)
+        out_tan.sum().backward()
+        self.assertGreater(float(cand2.grad[1:n1].norm()), 0.5)
+        self.assertAlmostEqual(float(cand2.grad[1, 2]), 0.0, places=6)
+        self.assertGreater(float(cand2.grad[2, 2]), 0.0)
+
+        pinned = torch.zeros(n, dtype=torch.bool, device=self.device)
+        pinned[0] = True
+        pinned[n1] = True
+        g_small_pin = g.clone()
+        g_small_pin[pinned] = 1.0
+        g_huge_pin = g.clone()
+        g_huge_pin[pinned] = 1e8
+
+        for mode in ("l2", "asinh"):
+            c_small = torch.zeros(n, 3, device=self.device, requires_grad=True)
+            c_huge = torch.zeros(n, 3, device=self.device, requires_grad=True)
+            _TotalEnergyNormalized.apply(
+                c_small, tot, g_small_pin, node_ids, lengths, (n1, n2), mode, 1.0, None, None, pinned,
+            ).sum().backward()
+            _TotalEnergyNormalized.apply(
+                c_huge, tot, g_huge_pin, node_ids, lengths, (n1, n2), mode, 1.0, None, None, pinned,
+            ).sum().backward()
+            self.assertTrue(torch.equal(c_small.grad[pinned], torch.zeros_like(c_small.grad[pinned])))
+            self.assertTrue(torch.equal(c_huge.grad[pinned], torch.zeros_like(c_huge.grad[pinned])))
+            self.assertTrue(torch.allclose(c_small.grad[~pinned], c_huge.grad[~pinned], atol=1e-6, rtol=1e-6))
+            self.assertAlmostEqual(float(c_huge.grad[1:n1].norm()), 1.0, places=5)
+            self.assertAlmostEqual(float(c_huge.grad[n1 + 1:].norm()), 1.0, places=5)
+
+    def test_stabilization_parameter_validation_and_defaults(self):
+        train_cfg = load_train_config(_REPO_ROOT / "train.yaml")
+        self.assertEqual(train_cfg.train.grad_norm_mode, "l2")
+        self.assertEqual(train_cfg.train.dat_ste_mode, "ste")
+        self.assertEqual(train_cfg.train.dat_waste_weight, 0.0)
+        self.assertEqual(train_cfg.train.dat_unproj_weight, 0.0)
+
+        net = LearnedOptimizer().to(self.device)
+        self.assertTrue(TrainingBatch(net)._use_static_bucket)
+
+        for bad_scale in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                TrainConfig(grad_asinh_scale=bad_scale)
+            with self.assertRaises(ValueError):
+                TrainingBatch(net, grad_asinh_scale=bad_scale)
+
+        for bad_waste in (-0.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                TrainConfig(dat_waste_weight=bad_waste)
+            with self.assertRaises(ValueError):
+                TrainingBatch(net, dat_waste_weight=bad_waste)
+
+        for bad_unproj in (-0.01, 1.01, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                TrainConfig(dat_unproj_weight=bad_unproj)
+            with self.assertRaises(ValueError):
+                TrainingBatch(net, dat_unproj_weight=bad_unproj)
+
+        with self.assertRaises(ValueError):
+            TrainConfig(grad_norm_mode="bad")
+        with self.assertRaises(ValueError):
+            TrainConfig(dat_ste_mode="bad")
+
+    def test_dat_in_the_loop_tangent_ste_and_anchor(self):
+        rest, faces, pinned = _two_sheet_mesh(5, gap=0.0014, device=self.device)
+        torch.manual_seed(3)
+        net = LearnedOptimizer().to(self.device).train()
+        with torch.no_grad():
+            net.direction_head[-1].weight.normal_(std=0.2)
+            net.direction_head[-1].bias.copy_(torch.tensor([0.0, 0.0, -1.0], device=self.device))
+            net.scale_head[-1].weight.normal_(std=0.05)
+
+        for contact_model in ("cubic", "ipc_cloth", "ipc"):
+            for ste_mode in ("ste", "tangent"):
+                physics = PhysicsConfig(
+                    dt=1.0 / 60.0,
+                    contact_model=contact_model,
+                    barrier_eps=1e-3,
+                    cloth_contact_radius=0.002,
+                    cloth_contact_stiffness=1000.0,
+                )
+                model = ModelBuilder(rest, faces, pinned=pinned).build(Material(), physics)
+                solver_cfg = SolverConfig(
+                    iterations=12,
+                    dat=True,
+                    cuda_graph=False,
+                    query_radius=0.01,
+                    dat_gamma=0.85,
+                    initialization="inertial",
+                )
+                episodes = []
+                for _ in range(2):
+                    solver = Solver(model, net, torch.empty((0, 3), dtype=torch.int32, device=self.device), config=solver_cfg)
+                    pos = rest.clone()
+                    vel = torch.zeros_like(pos)
+                    vel[len(pos) // 2:, 2] = -0.3
+                    state = State(pos, vel)
+                    ctrl = Control(
+                        torch.empty((0, 3), device=self.device),
+                        torch.empty((0, 3), device=self.device),
+                        pos[solver.pin_indices].clone(),
+                    )
+                    episodes.append(_DummyEpisode(solver=solver, state=state, control=ctrl, cloth_contact=True))
+
+                prepare_batch(episodes)
+                initial_refs = [ep.state.collision_snapshot.reference.clone() for ep in episodes]
+                for ep in episodes:
+                    ep.state.history.log_scale.fill_(math.log(0.05))
+
+                batch = TrainingBatch(
+                    net,
+                    grad_norm_mode="asinh",
+                    grad_asinh_scale=1.0,
+                    dat_ste_mode=ste_mode,
+                    dat_waste_weight=0.25,
+                    dat_unproj_weight=0.35 if ste_mode == "tangent" else 0.0,
+                )
+                completed, losses, finite = batch.iterate_and_backward(
+                    episodes, [0, 1], body_stiffness=1000.0, cloth_stiffness=1000.0,
+                )
+                self.assertTrue(finite)
+                self.assertEqual(len(completed), 2)
+                self.assertTrue(torch.isfinite(losses).all())
+                self.assertGreater(batch.last_dat_stats["dat_trunc"], 0.0)
+                self.assertGreaterEqual(batch.last_dat_stats["dat_eff"], 0.0)
+                self.assertLess(batch.last_dat_stats["dat_eff"], 0.99)
+                self.assertGreater(batch.last_dat_stats["dat_refreshes"], 0.0)
+                for ep, init_ref in zip(episodes, initial_refs):
+                    self.assertFalse(torch.equal(ep.state.collision_snapshot.reference, init_ref))
+                for head in (net.direction_head[-1], net.scale_head[-1]):
+                    self.assertIsNotNone(head.weight.grad)
+                    self.assertTrue(torch.isfinite(head.weight.grad).all())
+                    self.assertGreater(float(head.weight.grad.abs().sum()), 0.0)
+
+    def test_unprojected_anchor_detects_new_collision_pairs(self):
+        n_side = 4
+        nv = n_side * n_side
+        rest, faces, _ = _two_sheet_mesh(n_side, gap=0.015, device=self.device)
+        pinned = torch.zeros(2 * nv, dtype=torch.bool, device=self.device)
+        pinned[:nv] = True
+
+        dt = 1.0 / 60.0
+        physics = PhysicsConfig(
+            dt=dt,
+            gravity=0.0,
+            contact_model="ipc_cloth",
+            cloth_contact_radius=0.002,
+            cloth_contact_stiffness=5000.0,
+        )
+        model = ModelBuilder(rest, faces, pinned=pinned).build(Material(friction=0.0), physics)
+        solver_cfg = SolverConfig(
+            dat=True,
+            dat_clamp_log_scale=False,
+            cuda_graph=False,
+            query_radius=0.01,
+            dat_gamma=0.85,
+            initialization="inertial",
+        )
+        net = LearnedOptimizer().to(self.device).train()
+        with torch.no_grad():
+            net.direction_head[-1].weight.zero_()
+            net.direction_head[-1].bias.copy_(torch.tensor([0.0, 0.0, -5.0], device=self.device))
+            net.scale_head[-1].weight.zero_()
+            net.scale_head[-1].bias.fill_(math.log(3.0))
+
+        def make_episode():
+            solver = Solver(model, net, torch.empty((0, 3), dtype=torch.int32, device=self.device), config=solver_cfg)
+            vel = torch.zeros_like(rest)
+            vel[nv:, 2] = -0.014 / dt
+            state = State(rest.clone(), vel)
+            ctrl = Control(
+                torch.empty((0, 3), device=self.device),
+                torch.empty((0, 3), device=self.device),
+                rest[solver.pin_indices].clone(),
+            )
+            ep = _DummyEpisode(solver=solver, state=state, control=ctrl, cloth_contact=True)
+            prepare_batch([ep])
+            state.history.log_scale.fill_(math.log(0.00975))
+            return ep
+
+        ep_with_contact = make_episode()
+        ep_no_contact = make_episode()
+        self.assertEqual(len(ep_with_contact.state.collision_snapshot.contacts.vertex_ids), 0)
+        self.assertEqual(len(ep_with_contact.state.collision_snapshot.contacts.edge_a), 0)
+
+        batch_anchor = TrainingBatch(
+            net,
+            grad_norm_mode="asinh",
+            dat_ste_mode="tangent",
+            dat_waste_weight=0.0,
+            dat_unproj_weight=1.0,
+        )
+        completed_c, loss_with_contact, finite_c = batch_anchor.iterate_and_backward(
+            [ep_with_contact], [0], body_stiffness=0.0, cloth_stiffness=5000.0,
+        )
+        grad_bias_z_with_contact = float(net.direction_head[-1].bias.grad[2])
+
+        _, loss_no_contact, finite_0 = batch_anchor.iterate_and_backward(
+            [ep_no_contact], [0], body_stiffness=0.0, cloth_stiffness=0.0,
+        )
+        grad_bias_z_no_contact = float(net.direction_head[-1].bias.grad[2])
+
+        self.assertTrue(finite_c and finite_0)
+        self.assertAlmostEqual(float(loss_no_contact[0]), 0.0, places=5)
+        self.assertGreater(float(loss_with_contact[0]), 1e-4)
+        self.assertLess(grad_bias_z_with_contact, -1e-4)
+        self.assertGreater(grad_bias_z_no_contact, 1e-4)
+        self.assertGreater(float(ep_with_contact.state.collision_snapshot.reference[nv:, 2].min()), 0.006)
+        self.assertGreater(float(completed_c[0][1].positions[nv:, 2].min()), 0.006)
+
+    def test_optimizer_graph_captured_once_with_stabilization(self):
+        rest, faces, pinned = _two_sheet_mesh(4, gap=0.002, device=self.device)
+        physics = PhysicsConfig(
+            dt=1.0 / 60.0,
+            contact_model="ipc_cloth",
+            cloth_contact_radius=0.002,
+            cloth_contact_stiffness=1000.0,
+        )
+        model = ModelBuilder(rest, faces, pinned=pinned).build(Material(), physics)
+        solver_cfg = SolverConfig(iterations=10, dat=True, cuda_graph=False, query_radius=0.02, initialization="inertial")
+
+        torch.manual_seed(37)
+        net = LearnedOptimizer().to(self.device).train()
+        with torch.no_grad():
+            net.direction_head[-1].weight.normal_(std=0.05)
+            net.scale_head[-1].weight.normal_(std=0.05)
+
+        empty_body = torch.empty((0, 3), dtype=torch.int32, device=self.device)
+        episodes = []
+        for _ in range(2):
+            solver = Solver(model, net, empty_body, config=solver_cfg)
+            ctrl = Control(
+                torch.empty((0, 3), device=self.device),
+                torch.empty((0, 3), device=self.device),
+                rest[solver.pin_indices].clone(),
+            )
+            episodes.append(_DummyEpisode(solver=solver, state=State(rest.clone(), torch.zeros_like(rest)), control=ctrl))
+        prepare_batch(episodes)
+
+        optimizers = build_optimizers(net, TrainConfig(batch_size=2, optimizer="muon"))
+        optim = GraphedOptimizers(optimizers, net, self.device, batch_size=2)
+        batch = TrainingBatch(
+            net,
+            grad_norm_mode="asinh",
+            grad_asinh_scale=1.0,
+            dat_ste_mode="tangent",
+            dat_waste_weight=0.5,
+            dat_unproj_weight=0.25,
+        )
+
+        captured_graph = None
+        for step in range(5):
+            completed, losses, finite = batch.iterate_and_backward(
+                episodes, [0, 1], body_stiffness=1000.0, cloth_stiffness=1000.0,
+            )
+            self.assertTrue(finite)
+            self.assertTrue(torch.isfinite(losses).all())
+            grads = [p.grad for p in net.parameters() if p.grad is not None]
+            optim.step(grads, 2)
+            if step == 2:
+                self.assertIsNotNone(optim._graph)
+                captured_graph = optim._graph
+            elif step > 2:
+                self.assertIs(optim._graph, captured_graph)
+            for idx, res in completed:
+                episodes[idx].solver.accept(episodes[idx].state, res)
 
 
 if __name__ == "__main__":
