@@ -3,7 +3,6 @@
 Single-step training for the default LearnedOptimizer remains untouched in ``batch.py``.
 """
 import torch
-from torch.autograd.function import once_differentiable
 
 from ..nn.multigrid import (
     MultigridMeshGraph,
@@ -24,36 +23,15 @@ from ..state import History
 from .batch import (
     BatchedEnergy,
     _compute_gradients,
+    _dat_project_step,
     _finite_proposals,
     _grads_finite_tensor,
     _pack_episode_inputs,
+    _unproj_energy_for_anchor,
     _valid_scales,
+    _validate_dat_options,
+    cache_episode_trajectory,
 )
-
-
-class _TotalEnergyNormalized(torch.autograd.Function):
-    """Per-mesh unit-normalized energy gradient over free vertices for m-step BPTT.
-
-    Normalizing each step's physical gradient prevents early high-energy steps from
-    drowning out later steps, while masking pinned vertices ensures reaction forces on
-    constrained vertices do not skew the free-vertex norm.
-    """
-
-    @staticmethod
-    def forward(ctx, candidate, total, summed_gradient, node_ids, lengths, pinned):
-        ctx.save_for_backward(summed_gradient, node_ids, lengths, pinned)
-        return total
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_output):
-        summed_gradient, node_ids, lengths, pinned = ctx.saved_tensors
-        grad = summed_gradient.masked_fill(pinned[:, None], 0.0) if pinned is not None else summed_gradient
-        peak = torch.segment_reduce(grad.abs().amax(-1), "max", lengths=lengths, unsafe=True)
-        scaled = grad / torch.where(peak > 0, peak, 1.0)[node_ids, None]
-        norm = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True).sqrt()
-        unit_grad = scaled / torch.where(norm > 0, norm, 1.0)[node_ids, None]
-        return grad_output[node_ids, None] * unit_grad, None, None, None, None, None
 
 
 def _unroll_weights(k_steps: int, mode: str) -> list[float]:
@@ -99,10 +77,28 @@ def _finalize_unrolled_results(
 class UnrolledTrainingBatch:
     """Drop-in short-unroll (m-step BPTT) training batch for MultigridOptimizer and multi-step runs."""
 
-    def __init__(self, network, *, unroll_steps: int = 1, unroll_weight_mode: str = "linear"):
+    def __init__(
+        self,
+        network,
+        *,
+        unroll_steps: int = 1,
+        unroll_weight_mode: str = "linear",
+        grad_norm_mode: str = "l2",
+        grad_asinh_scale: float = 1.0,
+        dat_ste_mode: str = "ste",
+        dat_waste_weight: float = 0.0,
+        dat_unproj_weight: float = 0.0,
+    ):
+        _validate_dat_options(grad_norm_mode, grad_asinh_scale, dat_ste_mode, dat_waste_weight, dat_unproj_weight)
         self.network = network
         self.unroll_steps = max(1, int(unroll_steps))
         self.unroll_weight_mode = unroll_weight_mode
+        self.grad_norm_mode = grad_norm_mode
+        self.grad_asinh_scale = float(grad_asinh_scale)
+        self.dat_ste_mode = dat_ste_mode
+        self.dat_waste_weight = float(dat_waste_weight)
+        self.dat_unproj_weight = float(dat_unproj_weight)
+        self.last_dat_stats: dict[str, float] = {}
         self._compiled_steps = {}
         self._static_grads = None
 
@@ -211,7 +207,7 @@ class UnrolledTrainingBatch:
 
         group = [episodes[i] for i in selected]
         sizes = [len(e.state.positions) for e in group]
-        states, candidate, inertial, current, pins, _ = _pack_episode_inputs(group, sizes)
+        states, candidate, inertial, current, pins, targets = _pack_episode_inputs(group, sizes)
         pinned = torch.cat([e.solver.model.pinned for e in group])
 
         energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
@@ -226,6 +222,13 @@ class UnrolledTrainingBatch:
 
         is_multigrid = isinstance(self.network, MultigridOptimizer)
         has_coarse = is_multigrid and getattr(graph, "coarse", None) is not None
+        has_dat = any(e.solver.dat is not None for e in group)
+        log_scale_cap = (
+            min(caps)
+            if has_dat and (caps := [e.solver.max_log_scale for e in group if e.solver.max_log_scale is not None])
+            else None
+        )
+        saved_snapshots = [e.state.collision_snapshot for e in group] if has_dat else None
 
         last_grad = torch.cat([s.history.last_gradient[0] for s in states]).detach()
         last_upd = torch.cat([s.history.last_update[0] for s in states]).detach()
@@ -255,11 +258,14 @@ class UnrolledTrainingBatch:
         proposal = cand
         proposal_grad = grad
         raw_grad = last_grad
-        updates_free = last_upd
+        actual_step = last_upd
         next_log_scale = log_scale
         next_latent = latent
         pin_mask = pinned[:, None] if pins is not None else None
         pin_for_norm = pinned if pins is not None else None
+        trunc_sum = 0.0
+        eff_sum = 0.0
+        refresh_sum = 0
 
         for k in range(k_steps):
             w_k = weights[k]
@@ -281,21 +287,70 @@ class UnrolledTrainingBatch:
                 r_row_ptr,
                 weight_tensors[k],
             )
+            if log_scale_cap is not None:
+                next_log_scale = next_log_scale.clamp_max(log_scale_cap)
+
             updates_free = updates.masked_fill(pin_mask, 0.0) if pin_mask is not None else updates
-            proposal = cand + updates_free
-            if k_steps > 1:
-                total, proposal_grad = energy.total_and_gradient(proposal, inertial, current)
-                after = _TotalEnergyNormalized.apply(
-                    proposal, total, proposal_grad, node_ids, lengths, pin_for_norm,
-                )
+            if pins is not None:
+                pin_base = cand.clone()
+                pin_base[pins] = targets
+                proposed = pin_base + updates_free
             else:
-                after, proposal_grad = energy.total_energy(proposal, node_ids, inertial, current)
+                proposed = cand + updates_free
+
+            wall_dir = None
+            waste_grad = None
+            if has_dat:
+                proposal, actual_step, energy, wall_dir, waste_grad, dt_k, de_k, dr_k = _dat_project_step(
+                    group, sizes, cand, proposed, updates_free, pinned, pin_mask, lengths, node_ids,
+                    energy, body_stiffness, cloth_stiffness,
+                    dat_ste_mode=self.dat_ste_mode, dat_waste_weight=self.dat_waste_weight,
+                )
+                trunc_sum += dt_k
+                eff_sum += de_k
+                refresh_sum += dr_k
+            else:
+                proposal = proposed
+                actual_step = (proposal.detach() - cand) if pins is not None else updates_free.detach()
+
+            after, proposal_grad = energy.total_energy(
+                proposal,
+                node_ids,
+                inertial,
+                current,
+                lengths=lengths,
+                normalize_grad=(k_steps > 1) or (self.dat_unproj_weight > 0.0 and has_dat),
+                grad_norm_mode=self.grad_norm_mode,
+                grad_asinh_scale=self.grad_asinh_scale,
+                waste_grad=waste_grad,
+                wall_dir=wall_dir,
+                pinned=pin_for_norm,
+            )
             step_ok = (
                 torch.isfinite(after)
                 & _finite_proposals(proposal, lengths)
                 & _finite_proposals(proposal_grad, lengths)
                 & _valid_scales(next_log_scale)
             )
+            step_loss = after
+            if has_dat and self.dat_unproj_weight > 0.0:
+                unproj_energy = _unproj_energy_for_anchor(
+                    group, sizes, proposed, energy, body_stiffness, cloth_stiffness,
+                )
+                unproj_after, _ = unproj_energy.total_energy(
+                    proposed,
+                    node_ids,
+                    inertial,
+                    current,
+                    lengths=lengths,
+                    normalize_grad=True,
+                    grad_norm_mode=self.grad_norm_mode,
+                    grad_asinh_scale=self.grad_asinh_scale,
+                    pinned=pin_for_norm,
+                )
+                step_ok = step_ok & torch.isfinite(unproj_after)
+                step_loss = (1.0 - self.dat_unproj_weight) * after + self.dat_unproj_weight * unproj_after
+
             if is_multigrid and next_latent is not None:
                 lat_ok = torch.segment_reduce(
                     torch.isfinite(next_latent).all(-1).float(), "min", lengths=lengths, unsafe=True,
@@ -303,13 +358,13 @@ class UnrolledTrainingBatch:
                 step_ok = step_ok & lat_ok
             episode_ok = episode_ok & step_ok
 
-            weighted = after.sum() * w_k if k_steps > 1 else after.sum()
+            weighted = step_loss.sum() * w_k if k_steps > 1 else step_loss.sum()
             total_loss = weighted if total_loss is None else (total_loss + weighted)
 
             if k + 1 < k_steps:
                 cand = proposal.detach()
                 last_grad = raw_grad.detach()
-                last_upd = updates_free.detach()
+                last_upd = actual_step.detach()
                 log_scale = next_log_scale
                 if is_multigrid:
                     lat_arg = next_latent
@@ -317,11 +372,23 @@ class UnrolledTrainingBatch:
 
         flags = episode_ok.cpu().tolist()
         if not all(flags):
+            if saved_snapshots is not None:
+                for episode, snap in zip(group, saved_snapshots):
+                    episode.state.collision_snapshot = snap
+                    cache_episode_trajectory(episode)
             valid_selected = [index for index, ok in zip(selected, flags) if ok]
             return self._iterate_unrolled(
                 episodes, valid_selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
             )
 
+        self.last_dat_stats = (
+            {
+                "dat_trunc": trunc_sum / k_steps,
+                "dat_eff": eff_sum / k_steps,
+                "dat_refreshes": refresh_sum / max(1, len(group)),
+            }
+            if has_dat else {}
+        )
         completed = _finalize_unrolled_results(
             selected,
             group,
@@ -329,7 +396,7 @@ class UnrolledTrainingBatch:
             keys,
             proposal.detach(),
             raw_grad.detach(),
-            updates_free.detach(),
+            actual_step.detach(),
             next_log_scale.detach(),
             after.detach(),
             proposal_grad,

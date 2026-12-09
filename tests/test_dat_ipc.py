@@ -11,6 +11,7 @@ from nedo.collision.joint import JointBodyConfig
 from nedo.config import Material, PhysicsConfig, SolverConfig, load_checkpoint, load_config
 from nedo.energy.contact import contact_potential, cross_contact, ipc_contact_potential
 from nedo.model import ModelBuilder
+from nedo.nn import build_optimizer, fused_backend
 from nedo.nn.fused import FusedOptimizer
 from nedo.nn.network import LearnedOptimizer
 from nedo.solver.joint_body import JointBody
@@ -27,6 +28,7 @@ from nedo.train.config import TrainConfig, load_train_config
 from nedo.train.dataset import Sequence
 from nedo.train.pool import Episode, EpisodePool
 from nedo.train.runner import GraphedOptimizers, build_optimizers
+from nedo.train.unroll import UnrolledTrainingBatch
 from nedo.warp_utils import from_torch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -834,7 +836,10 @@ class TestDATTraining(unittest.TestCase):
                 for name, value in rec["state"].items()
             }
             if st_dict["history"] is not None:
-                st_dict["history"] = History(**{k: v.to(self.device) for k, v in st_dict["history"].items()})
+                st_dict["history"] = History(**{
+                    k: (v.to(self.device) if isinstance(v, torch.Tensor) else v)
+                    for k, v in st_dict["history"].items()
+                })
             return pool_stub.build_episode(
                 restored_seq, Material(**rec["material"]), rec["cloth_contact"], State(**st_dict),
                 iterations=rec["iterations"], collision_reference=rec.get("collision_reference"),
@@ -878,7 +883,7 @@ class TestDATTraining(unittest.TestCase):
 
         # Verify existing pretrained checkpoint loads cleanly and uses FusedOptimizer unchanged.
         ckpt = load_checkpoint(_REPO_ROOT / "checkpoints" / "2026-12-05.pt")
-        infer_net = LearnedOptimizer(**asdict(cfg.network)).to(self.device).eval()
+        infer_net = build_optimizer(**asdict(cfg.network)).to(self.device).eval()
         infer_net.load_state_dict(ckpt["network"])
         self.assertTrue(FusedOptimizer.supports(infer_net))
 
@@ -1290,7 +1295,7 @@ class TestDATStabilization(unittest.TestCase):
 
         cfg = load_config(_REPO_ROOT / "config.yaml")
         ckpt = load_checkpoint(_REPO_ROOT / "checkpoints" / "2026-12-09-dat-ipc.pt")
-        net = LearnedOptimizer(**asdict(cfg.network)).to(self.device).eval()
+        net = build_optimizer(**asdict(cfg.network)).to(self.device).eval()
         net.load_state_dict(ckpt["network"])
         self.assertTrue(FusedOptimizer.supports(net))
 
@@ -1303,6 +1308,76 @@ class TestDATStabilization(unittest.TestCase):
         ctrl = Control(body_verts.clone(), body_verts.clone(), rest[solver.pin_indices].clone())
         terms = solver.step(state, ctrl, compute_energy=True)
         self.assertTrue(torch.isfinite(state.positions).all())
+        self.assertTrue(all(math.isfinite(v) for v in terms.values()))
+
+    def test_multigrid_short_unroll_composes_with_dat_ipc(self):
+        rest, faces, pinned = _two_sheet_mesh(5, gap=0.0018, device=self.device)
+        body_verts, body_faces = _plane_collider(z=-0.004, device=self.device)
+        physics = PhysicsConfig(
+            dt=1.0 / 60.0,
+            contact_model="ipc_cloth",
+            barrier_eps=1e-3,
+            cloth_contact_radius=0.002,
+            cloth_contact_stiffness=1000.0,
+        )
+        model = ModelBuilder(rest, faces, pinned=pinned).build(Material(), physics)
+        solver_cfg = SolverConfig(iterations=10, dat=True, cuda_graph=False, query_radius=0.02, initialization="inertial")
+
+        torch.manual_seed(43)
+        net = build_optimizer(width=48, depth=1, initial_scale=1e-4, multigrid=True).to(self.device).train()
+        with torch.no_grad():
+            net.direction_head[-1].weight.normal_(std=0.05)
+            net.scale_head[-1].weight.normal_(std=0.05)
+
+        episodes = []
+        for _ in range(2):
+            solver = Solver(model, net, body_faces, config=solver_cfg)
+            ctrl = Control(body_verts.clone(), body_verts.clone(), rest[solver.pin_indices].clone())
+            episodes.append(_DummyEpisode(solver=solver, state=State(rest.clone(), torch.zeros_like(rest)), control=ctrl))
+        prepare_batch(episodes)
+
+        optimizers = build_optimizers(net, TrainConfig(batch_size=2, optimizer="muon"))
+        optim = GraphedOptimizers(optimizers, net, self.device, batch_size=2)
+        batch = UnrolledTrainingBatch(
+            net,
+            unroll_steps=2,
+            unroll_weight_mode="linear",
+            grad_norm_mode="asinh",
+            grad_asinh_scale=1.0,
+            dat_ste_mode="tangent",
+            dat_waste_weight=0.5,
+            dat_unproj_weight=0.25,
+        )
+
+        captured_graph = None
+        for step in range(4):
+            completed, losses, finite = batch.iterate_and_backward(
+                episodes, [0, 1], body_stiffness=1000.0, cloth_stiffness=1000.0,
+            )
+            self.assertTrue(finite)
+            self.assertEqual(len(completed), 2)
+            self.assertTrue(torch.isfinite(losses).all())
+            self.assertIn("dat_eff", batch.last_dat_stats)
+            grads = [p.grad for p in net.parameters() if p.grad is not None]
+            optim.step(grads, 2)
+            if step == 2:
+                self.assertIsNotNone(optim._graph)
+                captured_graph = optim._graph
+            elif step > 2:
+                self.assertIs(optim._graph, captured_graph)
+            for idx, res in completed:
+                episodes[idx].solver.accept(episodes[idx].state, res)
+
+        # Pretrained 2-level Multigrid checkpoint runs fused CUDA Graph inference under ipc_cloth + DAT.
+        mg_ckpt = load_checkpoint(_REPO_ROOT / "checkpoints" / "2026-12-09-multigrid.pt")
+        mg_net = build_optimizer(**mg_ckpt["config"]["network"]).to(self.device).eval()
+        mg_net.load_state_dict(mg_ckpt["network"])
+        mg_solver = Solver(model, mg_net, body_faces, config=SolverConfig(iterations=5, dat=True, cuda_graph=True))
+        self.assertIsNotNone(fused_backend(mg_net, mg_solver.graph))
+        st = State(rest.clone(), torch.zeros_like(rest))
+        ctrl = Control(body_verts.clone(), body_verts.clone(), rest[mg_solver.pin_indices].clone())
+        terms = mg_solver.step(st, ctrl, compute_energy=True)
+        self.assertTrue(torch.isfinite(st.positions).all())
         self.assertTrue(all(math.isfinite(v) for v in terms.values()))
 
 

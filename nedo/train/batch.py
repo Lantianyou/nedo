@@ -617,6 +617,104 @@ class _StaticGraphBucket:
         self.bwd_graph.replay()
 
 
+def _validate_dat_options(grad_norm_mode, grad_asinh_scale, dat_ste_mode, dat_waste_weight, dat_unproj_weight):
+    if grad_norm_mode not in ("l2", "asinh"):
+        raise ValueError(f"Unknown grad_norm_mode: {grad_norm_mode!r}")
+    if not (math.isfinite(grad_asinh_scale) and grad_asinh_scale > 0.0):
+        raise ValueError(f"grad_asinh_scale must be finite and > 0, got {grad_asinh_scale!r}")
+    if dat_ste_mode not in ("ste", "tangent"):
+        raise ValueError(f"Unknown dat_ste_mode: {dat_ste_mode!r}")
+    if not (math.isfinite(dat_waste_weight) and dat_waste_weight >= 0.0):
+        raise ValueError(f"dat_waste_weight must be finite and >= 0, got {dat_waste_weight!r}")
+    if not (math.isfinite(dat_unproj_weight) and 0.0 <= dat_unproj_weight <= 1.0):
+        raise ValueError(f"dat_unproj_weight must be finite and lie in [0, 1], got {dat_unproj_weight!r}")
+
+
+def _dat_project_step(
+    group, sizes, candidate, proposed, updates_free, pinned, pin_mask, lengths, node_ids,
+    energy, body_stiffness, cloth_stiffness, *, dat_ste_mode: str, dat_waste_weight: float,
+):
+    wall_dir = None
+    waste_grad = None
+    with torch.no_grad():
+        proj_slices, refresh_tensors, dat_rows = [], [], []
+        for row, (episode, prop_r, cand_r) in enumerate(zip(group, proposed.detach().split(sizes), candidate.split(sizes))):
+            if episode.solver.dat is not None:
+                projection = episode.solver.dat.project(episode.state.collision_snapshot, prop_r, cand_r)
+                proj_slices.append(projection.positions.detach())
+                refresh_tensors.append(projection.needs_refresh[:1])
+                dat_rows.append(row)
+            else:
+                proj_slices.append(prop_r)
+        dat_refreshes = 0
+        if refresh_tensors:
+            for row, need_ref in zip(dat_rows, torch.cat(refresh_tensors, dim=0).cpu().tolist()):
+                if need_ref:
+                    episode = group[row]
+                    episode.state.collision_snapshot = episode.solver.detect(proj_slices[row])
+                    cache_episode_trajectory(episode)
+                    dat_refreshes += 1
+        projected = torch.cat(proj_slices, dim=0)
+        if dat_refreshes:
+            energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
+
+        u_prop_det = updates_free.detach()
+        u_proj_full = projected - candidate
+        u_proj_free = u_proj_full.masked_fill(pin_mask, 0.0) if pin_mask is not None else u_proj_full
+        waste = u_prop_det - u_proj_free
+        waste_norm_v = waste.norm(dim=-1)
+        free_mask = ~pinned
+        trunc_mask = (waste_norm_v > 1e-7) & free_mask
+        dat_trunc = float(trunc_mask.sum().to(candidate.dtype) / free_mask.sum().clamp_min(1).to(candidate.dtype))
+        dat_eff = float(u_proj_free.norm() / u_prop_det.norm().clamp_min(1e-12))
+        if dat_ste_mode == "tangent":
+            wall_dir = torch.where(
+                trunc_mask[:, None],
+                waste / waste_norm_v.clamp_min(1e-12)[:, None],
+                torch.zeros_like(waste),
+            )
+        if dat_waste_weight > 0.0:
+            mesh_u_norm = torch.segment_reduce(
+                u_prop_det.square().sum(-1), "sum", lengths=lengths, unsafe=True,
+            ).sqrt().clamp_min(1e-12)[node_ids, None]
+            waste_grad = (dat_waste_weight * waste) / mesh_u_norm
+
+    # Preserve exact DAT-projected forward values (zero cancellation) with identity STE gradient.
+    proposal = projected + (updates_free - updates_free.detach())
+    return proposal, u_proj_full, energy, wall_dir, waste_grad, dat_trunc, dat_eff, dat_refreshes
+
+
+def _unproj_energy_for_anchor(group, sizes, proposed, energy, body_stiffness, cloth_stiffness):
+    if cloth_stiffness == 0.0:
+        return energy
+    with torch.no_grad():
+        need_checks, check_rows = [], []
+        for row, (episode, prop_r) in enumerate(zip(group, proposed.detach().split(sizes))):
+            if not episode.cloth_contact:
+                continue
+            ref_r = episode.state.collision_snapshot.reference
+            safe_disp = 0.49 * (episode.solver.config.query_radius - episode.solver.model.config.cloth_contact_radius)
+            finite_r = torch.isfinite(prop_r).all()
+            exceeds = (finite_r & ((prop_r - ref_r).square().sum(dim=-1).max() > safe_disp * safe_disp)) if safe_disp > 0.0 else finite_r
+            need_checks.append(exceeds)
+            check_rows.append((row, prop_r))
+        if not need_checks:
+            return energy
+        redetect = [(row, prop_r) for (row, prop_r), flag in zip(check_rows, torch.stack(need_checks).cpu().tolist()) if flag]
+        if not redetect:
+            return energy
+        unproj_pairs = [None] * len(group)
+        radii = [max(group[row].solver.config.query_radius, group[row].solver.model.config.cloth_contact_radius) for row, _ in redetect]
+        if len(set(radii)) == 1:
+            new_pairs = detect_batch([group[row].solver.detector for row, _ in redetect], [prop_r for _, prop_r in redetect], radii[0])
+            for (row, _), pair_set in zip(redetect, new_pairs):
+                unproj_pairs[row] = pair_set
+        else:
+            for (row, prop_r), rad in zip(redetect, radii):
+                unproj_pairs[row] = group[row].solver.detector.detect(prop_r, rad, capture=False)
+        return BatchedEnergy(group, body_stiffness, cloth_stiffness, cloth_pairs=unproj_pairs)
+
+
 class TrainingBatch:
     def __init__(
         self,
@@ -629,16 +727,7 @@ class TrainingBatch:
         dat_unproj_weight: float = 0.0,
     ):
         self.network = network
-        if grad_norm_mode not in ("l2", "asinh"):
-            raise ValueError(f"Unknown grad_norm_mode: {grad_norm_mode!r}")
-        if not (math.isfinite(grad_asinh_scale) and grad_asinh_scale > 0.0):
-            raise ValueError(f"grad_asinh_scale must be finite and > 0, got {grad_asinh_scale!r}")
-        if dat_ste_mode not in ("ste", "tangent"):
-            raise ValueError(f"Unknown dat_ste_mode: {dat_ste_mode!r}")
-        if not (math.isfinite(dat_waste_weight) and dat_waste_weight >= 0.0):
-            raise ValueError(f"dat_waste_weight must be finite and >= 0, got {dat_waste_weight!r}")
-        if not (math.isfinite(dat_unproj_weight) and 0.0 <= dat_unproj_weight <= 1.0):
-            raise ValueError(f"dat_unproj_weight must be finite and lie in [0, 1], got {dat_unproj_weight!r}")
+        _validate_dat_options(grad_norm_mode, grad_asinh_scale, dat_ste_mode, dat_waste_weight, dat_unproj_weight)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.dat_ste_mode = dat_ste_mode
@@ -819,65 +908,11 @@ class TrainingBatch:
         waste_grad = None
         wall_dir = None
         if has_dat:
-            with torch.no_grad():
-                prop_det = proposed.detach()
-                proj_slices = []
-                refresh_tensors = []
-                dat_rows = []
-                offset = 0
-                for row, (episode, sz) in enumerate(zip(group, sizes)):
-                    prop_r = prop_det[offset:offset + sz]
-                    cand_r = candidate[offset:offset + sz]
-                    offset += sz
-                    if episode.solver.dat is not None:
-                        projection = episode.solver.dat.project(
-                            episode.state.collision_snapshot, prop_r, cand_r,
-                        )
-                        proj_slices.append(projection.positions.detach())
-                        refresh_tensors.append(projection.needs_refresh[:1])
-                        dat_rows.append(row)
-                    else:
-                        proj_slices.append(prop_r)
-                refreshed_any = False
-                dat_refreshes = 0
-                if refresh_tensors:
-                    refresh_flags = torch.cat(refresh_tensors, dim=0).cpu().tolist()
-                    for row, need_ref in zip(dat_rows, refresh_flags):
-                        if need_ref:
-                            episode = group[row]
-                            episode.state.collision_snapshot = episode.solver.detect(proj_slices[row])
-                            cache_episode_trajectory(episode)
-                            refreshed_any = True
-                            dat_refreshes += 1
-                projected = torch.cat(proj_slices, dim=0)
-                if refreshed_any:
-                    energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
-
-                u_prop_det = updates_free.detach()
-                u_proj_full = projected - candidate
-                u_proj_free = u_proj_full.masked_fill(pin_mask, 0.0) if pin_mask is not None else u_proj_full
-                waste = u_prop_det - u_proj_free
-                waste_norm_v = waste.norm(dim=-1)
-                free_mask = ~pinned
-                trunc_mask = (waste_norm_v > 1e-7) & free_mask
-                free_cnt = free_mask.sum().clamp_min(1).to(candidate.dtype)
-                dat_trunc = float(trunc_mask.sum().to(candidate.dtype) / free_cnt)
-                dat_eff = float(u_proj_free.norm() / u_prop_det.norm().clamp_min(1e-12))
-                if self.dat_ste_mode == "tangent":
-                    wall_dir = torch.where(
-                        trunc_mask[:, None],
-                        waste / waste_norm_v.clamp_min(1e-12)[:, None],
-                        torch.zeros_like(waste),
-                    )
-                if self.dat_waste_weight > 0.0:
-                    mesh_u_norm = torch.segment_reduce(
-                        u_prop_det.square().sum(-1), "sum", lengths=lengths, unsafe=True,
-                    ).sqrt().clamp_min(1e-12)[node_ids, None]
-                    waste_grad = (self.dat_waste_weight * waste) / mesh_u_norm
-
-            # Preserve exact DAT-projected forward values (zero cancellation) with identity STE gradient.
-            proposal = projected + (updates_free - updates_free.detach())
-            actual_step = u_proj_full
+            proposal, actual_step, energy, wall_dir, waste_grad, dat_trunc, dat_eff, dat_refreshes = _dat_project_step(
+                group, sizes, candidate, proposed, updates_free, pinned, pin_mask, lengths, node_ids,
+                energy, body_stiffness, cloth_stiffness,
+                dat_ste_mode=self.dat_ste_mode, dat_waste_weight=self.dat_waste_weight,
+            )
         else:
             proposal = proposed
             actual_step = (proposal.detach() - candidate) if pins is not None else updates_free.detach()
@@ -900,62 +935,9 @@ class TrainingBatch:
 
         loss_per_ep = after
         if has_dat and self.dat_unproj_weight > 0.0:
-            # Evaluate unprojected physical energy with fresh cloth contact pairs whenever
-            # `proposed` moves outside the snapshot's safe detection envelope
-            # (2 * max_disp + cloth_contact_radius > query_radius), without mutating state snapshots.
-            # Tunneling past a thin sheet where endpoint distance > cloth_contact_radius is bounded
-            # by the explicit DAT truncation waste penalty (`dat_waste_weight`).
-            unproj_energy = energy
-            if cloth_stiffness != 0.0:
-                with torch.no_grad():
-                    prop_det = proposed.detach()
-                    need_checks = []
-                    check_rows = []
-                    offset = 0
-                    for row, (episode, sz) in enumerate(zip(group, sizes)):
-                        prop_r = prop_det[offset:offset + sz]
-                        offset += sz
-                        if not episode.cloth_contact:
-                            continue
-                        ref_r = episode.state.collision_snapshot.reference
-                        safe_disp = 0.49 * (
-                            episode.solver.config.query_radius - episode.solver.model.config.cloth_contact_radius
-                        )
-                        finite_r = torch.isfinite(prop_r).all()
-                        if safe_disp > 0.0:
-                            disp_sq = (prop_r - ref_r).square().sum(dim=-1)
-                            exceeds = finite_r & (disp_sq.max() > safe_disp * safe_disp)
-                        else:
-                            exceeds = finite_r
-                        need_checks.append(exceeds)
-                        check_rows.append((row, prop_r))
-                    if need_checks:
-                        det_flags = torch.stack(need_checks).cpu().tolist()
-                        redetect = [(row, prop_r) for (row, prop_r), flag in zip(check_rows, det_flags) if flag]
-                        if redetect:
-                            unproj_pairs = [None] * len(group)
-                            radii = [
-                                max(group[row].solver.config.query_radius,
-                                    group[row].solver.model.config.cloth_contact_radius)
-                                for row, _ in redetect
-                            ]
-                            if len(set(radii)) == 1:
-                                new_pairs = detect_batch(
-                                    [group[row].solver.detector for row, _ in redetect],
-                                    [prop_r for _, prop_r in redetect],
-                                    radii[0],
-                                )
-                                for (row, _), pair_set in zip(redetect, new_pairs):
-                                    unproj_pairs[row] = pair_set
-                            else:
-                                for (row, prop_r), rad in zip(redetect, radii):
-                                    unproj_pairs[row] = group[row].solver.detector.detect(
-                                        prop_r, rad, capture=False,
-                                    )
-                            unproj_energy = BatchedEnergy(
-                                group, body_stiffness, cloth_stiffness, cloth_pairs=unproj_pairs,
-                            )
-
+            unproj_energy = _unproj_energy_for_anchor(
+                group, sizes, proposed, energy, body_stiffness, cloth_stiffness,
+            )
             unproj_after, _ = unproj_energy.total_energy(
                 proposed,
                 node_ids,

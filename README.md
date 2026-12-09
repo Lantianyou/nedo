@@ -154,16 +154,27 @@ python train.py --config train.yaml --output outputs/train
 python train.py --config train.yaml --output outputs/train --resume outputs/train/checkpoint.pt
 ```
 
-### DAT-in-the-Loop & IPC Log-Barrier Training
+### Extensions in This Fork
 
-NeDO also supports optional $C^2$ IPC log-barrier contact (`physics.contact_model: ipc_cloth | ipc`) and DAT-in-the-loop training (`solver.dat: true`) with Tangent-Projected STE (`train.dat_ste_mode: tangent`), an unprojected energy anchor (`train.dat_unproj_weight`), and direction-preserving `asinh` gradient normalization (`train.grad_norm_mode: asinh`):
+This fork extends upstream NeDO with two composable training/architecture upgrades (both strictly opt-in, preserving default `config.yaml`, `train.yaml`, and upstream checkpoints):
+
+1. **2-Level Multigrid Architecture, Fused Triton Inference, & Short-Unroll Training** (`network.multigrid: true`, `train.unroll_steps: 2`):
+   - Pretrained weights: `checkpoints/2026-12-09-multigrid.pt` (232k params, runs on `FusedMultigridOptimizer` + CUDA Graphs).
+   - Training config: `train_multigrid.yaml`.
+2. **$C^2$ IPC Log-Barrier Contact & DAT-in-the-Loop Training** (`physics.contact_model: ipc_cloth | ipc`, `solver.dat: true`, `train.dat_ste_mode: tangent`, `train.dat_unproj_weight`, `train.grad_norm_mode: asinh`):
+   - Pretrained weights: `checkpoints/2026-12-09-dat-ipc.pt` (110k params, runs directly on `FusedOptimizer` with zero inference overhead).
+   - Training config: `train_dat_ipc.yaml`.
+   - Composes directly with `MultigridOptimizer` and `UnrolledTrainingBatch`.
 
 ```bash
-# Fine-tune with DAT-in-the-loop + cloth IPC log-barrier (produces checkpoints/2026-12-09-dat-ipc.pt)
+# Train 2-level Multigrid with short-unroll multi-dt BPTT
+python train.py --config train_multigrid.yaml --output outputs/train_multigrid
+
+# Fine-tune with DAT-in-the-loop + cloth IPC log-barrier
 python train.py --config train_dat_ipc.yaml --output outputs/train_dat_ipc
 
-# Run GPU unit tests for IPC barrier, asinh grad norm, and DAT-in-the-loop training
-python -m unittest tests/test_dat_ipc.py -v
+# Run all GPU unit and regression tests
+python -m unittest discover -s tests -v
 ```
 
 ## Repository Structure

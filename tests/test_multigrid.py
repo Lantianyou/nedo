@@ -28,9 +28,9 @@ from nedo.nn.multigrid import (
 from nedo.nn.network import LearnedOptimizer, MeshGraph, NormalizePackedBackward
 from nedo.solver.solver import Solver
 from nedo.state import Control, History, State
-from nedo.train.batch import EpisodeCache, TrainingBatch, cache_episode_trajectory
+from nedo.train.batch import EpisodeCache, TrainingBatch, _TotalEnergyNormalized, cache_episode_trajectory
 from nedo.train.config import TrainConfig, load_train_config
-from nedo.train.unroll import UnrolledTrainingBatch, _TotalEnergyNormalized
+from nedo.train.unroll import UnrolledTrainingBatch
 
 _ROOT = Path(__file__).resolve().parent.parent
 
@@ -347,7 +347,9 @@ class TestShortUnrollTraining(unittest.TestCase):
         cand = torch.zeros(n, 3, device=self.device, requires_grad=True)
         grad = torch.randn(n, 3, device=self.device)
         grad[pinned] = 1e8
-        _TotalEnergyNormalized.apply(cand, torch.ones(1, device=self.device), grad, node_ids, lengths, pinned).sum().backward()
+        _TotalEnergyNormalized.apply(
+            cand, torch.ones(1, device=self.device), grad, node_ids, lengths, (len(cand),), "l2", 1.0, None, None, pinned,
+        ).sum().backward()
         self.assertEqual(cand.grad[pinned].abs().max().item(), 0.0)
         self.assertAlmostEqual(cand.grad[~pinned].norm().item(), 1.0, places=5)
 
