@@ -4,6 +4,7 @@ import warp as wp
 
 from ..config import SolverConfig
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
+from .contact import CONTACT_MODEL_IDS
 from .kernels import (
     EnergyTrajectory,
     build_primitive_spheres,
@@ -143,6 +144,8 @@ class Energy:
         traj.summed_gradient = self._empty_grad_1d
         traj.dt = config.dt
         traj.epsilon = config.friction_eps * config.dt
+        traj.contact_mode = CONTACT_MODEL_IDS[config.contact_model]
+        traj.barrier_eps = config.barrier_eps
         traj.gravity = config.gravity
         traj.mu = material.tri_ke
         traj.bulk, traj.slope = _stretching_coefficients(material)
@@ -209,6 +212,8 @@ class Energy:
                 (body_contact.collision_normals, wp.vec3),
             ]
         epsilon = config.friction_eps * config.dt
+        contact_mode = CONTACT_MODEL_IDS[config.contact_model]
+        barrier_eps = config.barrier_eps
         bulk, slope = _stretching_coefficients(material)
 
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
@@ -217,7 +222,8 @@ class Energy:
                 len(candidate),
                 inputs=[
                     x, inertia, previous, mass, config.dt, config.gravity,
-                    *body, config.body_contact_radius, body_k, material.friction, epsilon, grad_arg,
+                    *body, config.body_contact_radius, body_k, material.friction, epsilon,
+                    contact_mode, barrier_eps, grad_arg,
                 ],
             )
             elastic_count = max(len(model.faces), len(model.bending_indices)) if self.has_cloth_elasticity else 0
@@ -246,7 +252,8 @@ class Energy:
                         inputs=[
                             x, previous, faces, fs_wp,
                             cloth_pairs.vertex_ids, cloth_pairs.face_ids,
-                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon, counts, stride, grad_arg,
+                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
+                            contact_mode, barrier_eps, counts, stride, grad_arg,
                         ],
                     )
                 if ee_cap:
@@ -258,7 +265,7 @@ class Energy:
                             x, previous, edges, es_wp,
                             cloth_pairs.edge_a, cloth_pairs.edge_b,
                             config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            self.solver_config.edge_eps, counts, stride, grad_arg,
+                            self.solver_config.edge_eps, contact_mode, barrier_eps, counts, stride, grad_arg,
                         ],
                     )
         return gradient

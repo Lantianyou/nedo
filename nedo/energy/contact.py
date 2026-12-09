@@ -7,11 +7,50 @@ from ..warp_utils import warp_stream
 wp.set_module_options({"enable_backward": False})
 
 
+CONTACT_MODEL_IDS = {"cubic": 0, "ipc": 1, "ipc_cloth": 2}
+
+
 @wp.func
 def contact_potential(distance: float, radius: float, stiffness: float):
     penetration = wp.max(radius - distance, 0.0)
     load = stiffness * (penetration / radius) * penetration
     return load * penetration / 3.0, load
+
+
+@wp.func
+def ipc_contact_potential(distance: float, radius: float, stiffness: float, barrier_eps: float):
+    """C^2 IPC log-barrier scaled to match cubic contact_potential at onset, with C^2 continuation below barrier_eps * radius."""
+    if distance >= radius or stiffness <= 0.0:
+        return float(0.0), float(0.0)
+    d_min = barrier_eps * radius
+    coeff = stiffness / 3.0
+    if distance >= d_min:
+        pen = radius - distance
+        neg_log = -wp.log(distance / radius)
+        value = coeff * pen * pen * neg_log
+        load = coeff * (2.0 * pen * neg_log + (pen * pen) / distance)
+        return value, load
+    pen_m = radius - d_min
+    neg_log_m = -wp.log(barrier_eps)
+    v0 = coeff * pen_m * pen_m * neg_log_m
+    l0 = coeff * (2.0 * pen_m * neg_log_m + (pen_m * pen_m) / d_min)
+    k0 = coeff * (2.0 * neg_log_m + 4.0 * pen_m / d_min + (pen_m * pen_m) / (d_min * d_min))
+    delta = d_min - distance
+    return v0 + l0 * delta + 0.5 * k0 * delta * delta, l0 + k0 * delta
+
+
+@wp.func
+def contact_potential_mode(distance: float, radius: float, stiffness: float, mode: int, barrier_eps: float):
+    if mode == 1:
+        return ipc_contact_potential(distance, radius, stiffness, barrier_eps)
+    return contact_potential(distance, radius, stiffness)
+
+
+@wp.func
+def cloth_contact_potential_mode(distance: float, radius: float, stiffness: float, mode: int, barrier_eps: float):
+    if mode == 1 or mode == 2:
+        return ipc_contact_potential(distance, radius, stiffness, barrier_eps)
+    return contact_potential(distance, radius, stiffness)
 
 
 @wp.func
@@ -47,6 +86,8 @@ def _cross_contact_pair(
     friction: float,
     smoothing: float,
     edge_epsilon: float,
+    contact_mode: int,
+    barrier_eps: float,
 ):
     zero3 = wp.vec3(0.0)
     ids = wp.vec4i(0)
@@ -93,7 +134,7 @@ def _cross_contact_pair(
     if distance <= 1.0e-9 or distance >= radius:
         return False, ids, weights, float(0.0), zero3
     normal = separation / distance
-    value, load = contact_potential(distance, radius, stiffness)
+    value, load = cloth_contact_potential_mode(distance, radius, stiffness, contact_mode, barrier_eps)
     slip = zero3
     for corner in range(4):
         slip += weights[corner] * (current[ids[corner]] - previous[ids[corner]])
@@ -117,11 +158,14 @@ def _cross_contact_gradient(
     friction: float,
     smoothing: float,
     edge_epsilon: float,
+    contact_mode: int,
+    barrier_eps: float,
     output: wp.array[wp.vec3],
 ):
     active, ids, weights, _, force = _cross_contact_pair(
         wp.tid(), current, previous, faces, edges, vertices, face_ids,
-        first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon)
+        first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon,
+        contact_mode, barrier_eps)
     if active:
         for corner in range(4):
             if ids[corner] < cloth_vertices:
@@ -144,12 +188,15 @@ def _cross_contact_value(
     friction: float,
     smoothing: float,
     edge_epsilon: float,
+    contact_mode: int,
+    barrier_eps: float,
     output: wp.array[wp.float32],
 ):
     pair = wp.tid()
     active, _ids, _weights, total, _force = _cross_contact_pair(
         pair, current, previous, faces, edges, vertices, face_ids,
-        first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon)
+        first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon,
+        contact_mode, barrier_eps)
     if active:
         output[pair] = total
 
@@ -194,6 +241,8 @@ def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
         friction,
         model.config.friction_eps * model.config.dt,
         joint.solver_config.edge_eps,
+        CONTACT_MODEL_IDS[model.config.contact_model],
+        model.config.barrier_eps,
         output_arg,
     ]
     with wp.ScopedStream(warp_stream(cloth.device), sync_enter=False, sync_exit=False):
