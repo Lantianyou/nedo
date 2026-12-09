@@ -45,6 +45,7 @@ class StepResult:
     history: History
     energy: torch.Tensor | None
     terms: dict[str, torch.Tensor] | None = None
+    steps: int = 1
 
 
 class Solver:
@@ -272,7 +273,7 @@ class Solver:
     def accept(self, state: State, result: StepResult):
         state.candidate = result.positions.detach()
         state.history = result.history.detach()
-        state.iteration += 1
+        state.iteration += result.steps
 
     @torch.no_grad()
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):

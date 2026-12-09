@@ -34,6 +34,8 @@ class TrainConfig:
     batch_size: int = 8
     dt_subdivisions: list[int] = field(default_factory=lambda: [10])
     iteration_budgets: list[int] | None = field(default_factory=lambda: [10, 20, 30])
+    unroll_steps: int = 1
+    unroll_weight_mode: str = "linear"
     optimizer: str = "muon"
     weight_decay: float = 1e-6
     lr_schedule: list = field(default_factory=lambda: [
@@ -53,6 +55,12 @@ class TrainConfig:
     max_bad_edge_fraction: float = 0.05
     log_every: int = 100
     save_every: int = 10000
+
+    def __post_init__(self):
+        if self.unroll_steps < 1:
+            raise ValueError(f"unroll_steps must be >= 1, got {self.unroll_steps}")
+        if self.unroll_weight_mode not in ("linear", "uniform"):
+            raise ValueError(f"Unknown unroll_weight_mode: {self.unroll_weight_mode!r}")
 
 
 @dataclass(frozen=True)

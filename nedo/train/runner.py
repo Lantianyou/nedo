@@ -7,7 +7,7 @@ import time
 import torch
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
-from ..nn.network import LearnedOptimizer
+from ..nn import build_optimizer
 from .batch import TrainingBatch
 from .pool import EpisodePool
 
@@ -34,8 +34,10 @@ def build_optimizers(network, config):
     rate = learning_rate(config, 0)
     matrix = []
     other = []
-    output_ids = {id(p) for head in (network.direction_head, network.scale_head)
-                  for p in head[-1].parameters()}
+    output_heads = [network.direction_head[-1], network.scale_head[-1]]
+    if getattr(network, "latent_head", None) is not None:
+        output_heads.append(network.latent_head)
+    output_ids = {id(p) for head in output_heads for p in head.parameters()}
     for parameter in network.parameters():
         if config.optimizer == "muon" and parameter.ndim == 2 and id(parameter) not in output_ids:
             matrix.append(parameter)
@@ -127,7 +129,7 @@ def train(config, output, *, resume=None, steps=None):
         raise ValueError("training steps must be a positive integer")
     torch.manual_seed(config.seed)
     generator = torch.Generator().manual_seed(config.seed)
-    network = LearnedOptimizer(**asdict(config.network)).to(device).train()
+    network = build_optimizer(**asdict(config.network)).to(device).train()
     optimizers = build_optimizers(network, config.train)
 
     start = 0
@@ -146,7 +148,16 @@ def train(config, output, *, resume=None, steps=None):
     optim = GraphedOptimizers(optimizers, network, device, config.train.batch_size)
 
     pool = EpisodePool(config, network, device, generator, saved=saved, step=start)
-    batch = TrainingBatch(network)
+    if config.train.unroll_steps > 1 or getattr(network, "multigrid", False):
+        from .unroll import UnrolledTrainingBatch
+
+        batch = UnrolledTrainingBatch(
+            network,
+            unroll_steps=config.train.unroll_steps,
+            unroll_weight_mode=config.train.unroll_weight_mode,
+        )
+    else:
+        batch = TrainingBatch(network)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
