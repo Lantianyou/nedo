@@ -375,6 +375,9 @@ class IterationGraph:
             state.candidate,
             state.inertial,
         ]
+        if self.state.history.latent is not None:
+            targets.append(self.state.history.latent)
+            sources.append(state.history.latent)
         if self.body is not None:
             contact = state.body_contact
             targets.extend((self.body.collision_points, self.body.collision_displacement, self.body.collision_normals))
@@ -505,6 +508,8 @@ class IterationGraph:
             len(current),
             inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
         )
+        if self.state.history.latent is not None and history.latent is not None:
+            self.state.history.latent.copy_(history.latent)
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 

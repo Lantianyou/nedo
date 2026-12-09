@@ -95,6 +95,7 @@ class JointBody:
                 history.last_gradient,
                 (state.candidate - candidate)[None],
                 solver.clamp_log_scale(history.log_scale),
+                history.latent,
             )
             state.iteration += 1
 

@@ -81,7 +81,10 @@ class EpisodePool:
                 state = {name: value.to(device) if isinstance(value, torch.Tensor) else value
                          for name, value in record["state"].items()}
                 if state["history"] is not None:
-                    state["history"] = History(**{k: v.to(device) for k, v in state["history"].items()})
+                    state["history"] = History(**{
+                        k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+                        for k, v in state["history"].items()
+                    })
                 self.episodes.append(self.build_episode(sequence, Material(**record["material"]),
                                                         record["cloth_contact"], State(**state),
                                                         iterations=record["iterations"]))
@@ -172,13 +175,13 @@ class EpisodePool:
         self.resets += 1
 
     @torch.no_grad()
-    def accept_many(self, completed, step):
+    def accept_many(self, completed, step, *, steps: int = 1):
         ready = []
         groups = {}
         for index, result in completed:
             episode = self.episodes[index]
-            episode.solver.accept(episode.state, result)
-            if episode.state.iteration == episode.solver.config.iterations:
+            episode.solver.accept(episode.state, result, steps=steps)
+            if episode.state.iteration >= episode.solver.config.iterations:
                 episode._cache.clear_gradient()
                 ready.append(index)
                 groups.setdefault(episode.sequence.garment, []).append(index)

@@ -34,8 +34,10 @@ def build_optimizers(network, config):
     rate = learning_rate(config, 0)
     matrix = []
     other = []
-    output_ids = {id(p) for head in (network.direction_head, network.scale_head)
-                  for p in head[-1].parameters()}
+    output_heads = [network.direction_head[-1], network.scale_head[-1]]
+    if getattr(network, "latent_head", None) is not None:
+        output_heads.append(network.latent_head)
+    output_ids = {id(p) for head in output_heads for p in head.parameters()}
     for parameter in network.parameters():
         if config.optimizer == "muon" and parameter.ndim == 2 and id(parameter) not in output_ids:
             matrix.append(parameter)
@@ -146,7 +148,11 @@ def train(config, output, *, resume=None, steps=None):
     optim = GraphedOptimizers(optimizers, network, device, config.train.batch_size)
 
     pool = EpisodePool(config, network, device, generator, saved=saved, step=start)
-    batch = TrainingBatch(network)
+    batch = TrainingBatch(
+        network,
+        unroll_steps=config.train.unroll_steps,
+        unroll_weight_mode=config.train.unroll_weight_mode,
+    )
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -166,7 +172,7 @@ def train(config, output, *, resume=None, steps=None):
         optim.set_lr(rate)
 
         selected = torch.randperm(len(pool.episodes), generator=generator)[:config.train.batch_size].tolist()
-        completed, losses, finite = batch.iterate_and_backward(
+        completed, losses, finite, steps_taken = batch.iterate_and_backward(
             pool.episodes, selected,
             body_stiffness=config.physics.body_contact_stiffness * scale,
             cloth_stiffness=config.physics.cloth_contact_stiffness * scale)
@@ -180,7 +186,7 @@ def train(config, output, *, resume=None, steps=None):
             # Average after backward because NormalizeBackward cancels loss scaling.
             # Rejected samples contribute zero to this mean.
             optim.step(gradients, len(selected))
-            pool.accept_many(completed, step)
+            pool.accept_many(completed, step, steps=steps_taken)
         elif not finite:
             for index, _ in completed:
                 pool.reset(index, step)

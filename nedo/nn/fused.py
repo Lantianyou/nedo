@@ -205,17 +205,43 @@ def _pack_bias(linear, device, *, size=None, norm=None):
     return out.float()
 
 
+def _build_soa_table(members: torch.Tensor, row_ptr: torch.Tensor, n_rows: int, block: int, sentinel: int):
+    device = row_ptr.device
+    padded = triton.cdiv(n_rows, block) * block
+    counts = row_ptr[1:] - row_ptr[:-1]
+    degree = max(int(counts.max()), 1) if n_rows > 0 else 1
+    table = torch.full((degree, padded), sentinel, dtype=torch.int32, device=device)
+    if len(members) > 0:
+        rows = torch.repeat_interleave(torch.arange(n_rows, device=device), counts)
+        slots = torch.arange(len(rows), device=device) - row_ptr[rows]
+        table[slots, rows] = members.to(torch.int32)
+    padded_counts = torch.zeros(padded, dtype=torch.int32, device=device)
+    padded_counts[:n_rows] = counts.to(torch.int32)
+    block_degree = padded_counts.view(-1, block).amax(dim=1).clamp_min(1).contiguous()
+    inv_degree = torch.ones(padded, device=device)
+    inv_degree[:n_rows] = 1.0 / counts.clamp_min(1)
+    return table, block_degree, inv_degree, padded
+
+
 class FusedOptimizer:
     """Fused FP16 Triton inference kernel for LearnedOptimizer(width=96, depth=1)."""
 
     @staticmethod
     def supports(network) -> bool:
-        return network.width == WIDTH and network.depth == 1
+        return (
+            network.width == WIDTH
+            and network.depth == 1
+            and not getattr(network, "multigrid", False)
+            and not getattr(network, "per_vertex_scale", False)
+            and not getattr(network, "local_features", False)
+            and getattr(network, "latent_dim", 0) == 0
+            and getattr(network, "max_log_scale", None) is None
+        )
 
     def __init__(self, network, graph, vertices):
         device = graph.row_ptr.device
         if not self.supports(network):
-            raise ValueError("fused inference requires width=96 and depth=1")
+            raise ValueError("FusedOptimizer only supports the default single-scale width=96, depth=1 network")
         block, warps = (32, 2) if vertices < 12000 else (64, 4)
         self.vertices = vertices
         self.block = block
@@ -253,19 +279,10 @@ class FusedOptimizer:
         self.s2 = _pack_weight(scale[2], device, columns=4, rows=128, out_dtype=torch.float32)
         self.bs2 = _pack_bias(scale[2], device, size=4)
 
-        self.padded = padded
-        counts = graph.row_ptr[1:] - graph.row_ptr[:-1]
-        degree = max(int(counts.max()), 1)
         # Coalesced SoA neighbor table (degree, padded) + per-block max degree to skip padded slots.
-        self.neighbors = torch.full((degree, padded), padded, dtype=torch.int32, device=device)
-        rows = torch.repeat_interleave(torch.arange(vertices, device=device), counts)
-        slots = torch.arange(len(rows), device=device) - graph.row_ptr[rows]
-        self.neighbors[slots, rows] = graph.neighbors.to(torch.int32)
-        padded_counts = torch.zeros(padded, dtype=torch.int32, device=device)
-        padded_counts[:vertices] = counts.to(torch.int32)
-        self.block_degree = padded_counts.view(-1, block).amax(dim=1).clamp_min(1).contiguous()
-        self.inverse_degree = torch.ones(padded, device=device)
-        self.inverse_degree[:vertices] = 1 / counts.clamp_min(1)
+        self.neighbors, self.block_degree, self.inverse_degree, self.padded = _build_soa_table(
+            graph.neighbors, graph.row_ptr, vertices, block, sentinel=padded,
+        )
 
         self.stat_rows = max(64, triton.next_power_of_2(triton.cdiv(vertices, 256)))
         self.parts = triton.cdiv(vertices, self.stat_rows)

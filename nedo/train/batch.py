@@ -80,6 +80,25 @@ class _TotalEnergy(torch.autograd.Function):
         return grad_output[node_ids, None] * summed_gradient, None, None, None
 
 
+class _TotalEnergyNormalized(torch.autograd.Function):
+    """Per-mesh unit-normalized energy gradient for m-step BPTT so early high-energy steps do not drown later steps."""
+
+    @staticmethod
+    def forward(ctx, candidate, total, summed_gradient, node_ids, lengths):
+        ctx.save_for_backward(summed_gradient, node_ids, lengths)
+        return total
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        summed_gradient, node_ids, lengths = ctx.saved_tensors
+        peak = torch.segment_reduce(summed_gradient.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+        scaled = summed_gradient / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+        norm = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True).sqrt()
+        unit_grad = scaled / torch.where(norm > 0, norm, 1.0)[node_ids, None]
+        return grad_output[node_ids, None] * unit_grad, None, None, None, None
+
+
 class _TrajectoryBatchBuffer:
     """Ring buffer of pinned host + device EnergyTrajectory arrays to avoid per-step alloc/ctypes churn."""
 
@@ -280,8 +299,10 @@ class BatchedEnergy:
             wp.launch(_physical_total_energy_batch, (len(active), max_count), inputs=[dev_arr])
         return values.sum(-1), grad
 
-    def total_energy(self, candidate, node_ids, inertial=None, current=None):
+    def total_energy(self, candidate, node_ids, inertial=None, current=None, *, lengths=None, normalize_grad=False):
         total, grad = self.total_and_gradient(candidate, inertial, current)
+        if normalize_grad:
+            return _TotalEnergyNormalized.apply(candidate, total, grad, node_ids, lengths), grad
         return _TotalEnergy.apply(candidate, total, grad, node_ids), grad
 
     @torch.no_grad()
@@ -314,18 +335,54 @@ def join_graphs(graphs):
     rows = []
     vertices = 0
     edge_count = 0
+    has_coarse = graphs[0].coarse is not None
+    coarse_graphs = [] if has_coarse else None
+    f2c_list = [] if has_coarse else None
+    r_members = [] if has_coarse else None
+    r_rows = [] if has_coarse else None
+    coarse_vertices = 0
     for graph in graphs:
+        nv = len(graph.row_ptr) - 1
+        ne = len(graph.neighbors)
         neighbors.append(graph.neighbors + vertices)
         rows.append(graph.row_ptr[:-1] + edge_count)
-        vertices += len(graph.row_ptr) - 1
-        edge_count += len(graph.neighbors)
+        if has_coarse:
+            nc = len(graph.coarse.row_ptr) - 1
+            coarse_graphs.append(graph.coarse)
+            f2c_list.append(graph.fine_to_coarse + coarse_vertices)
+            r_members.append(graph.restrict_members + vertices)
+            r_rows.append(graph.restrict_row_ptr[:-1] + vertices)
+            coarse_vertices += nc
+        vertices += nv
+        edge_count += ne
     rows.append(graphs[-1].row_ptr.new_full((1,), edge_count))
-    return MeshGraph(torch.cat(neighbors), torch.cat(rows))
+    if not has_coarse:
+        return MeshGraph(torch.cat(neighbors), torch.cat(rows))
+    r_rows.append(graphs[-1].restrict_row_ptr.new_full((1,), vertices))
+    return MeshGraph(
+        torch.cat(neighbors),
+        torch.cat(rows),
+        coarse=join_graphs(coarse_graphs),
+        fine_to_coarse=torch.cat(f2c_list),
+        restrict_members=torch.cat(r_members),
+        restrict_row_ptr=torch.cat(r_rows),
+    )
 
 
 def _valid_scales(log_scales: torch.Tensor) -> torch.Tensor:
     scales = log_scales.detach().exp()
     return (torch.isfinite(scales) & (scales >= torch.finfo(scales.dtype).tiny)).all(dim=(1, 2))
+
+
+def _unroll_weights(k_steps: int, mode: str) -> list[float]:
+    if k_steps <= 1:
+        return [1.0]
+    if mode == "uniform":
+        return [1.0 / k_steps] * k_steps
+    if mode == "linear":
+        denom = k_steps * (k_steps + 1) / 2.0
+        return [(k + 1) / denom for k in range(k_steps)]
+    raise ValueError(f"Unknown unroll_weight_mode: {mode!r}")
 
 
 def _finite_proposals(proposal: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
@@ -387,18 +444,27 @@ def _compute_gradients(group, sizes, energy, candidate, inertial, current, *, ou
 
 
 def _finalize_results(selected, group, sizes, keys, proposal, raw_gradients, updates,
-                      log_scales, after, proposal_grad):
+                      log_scales, after, proposal_grad, *, latents=None):
     positions = proposal.split(sizes)
     grad_slices = raw_gradients.split(sizes)
     update_slices = updates.split(sizes)
     next_grads = proposal_grad.split(sizes)
+    latent_slices = None if latents is None else latents.split(sizes)
     for row, (episode, key) in enumerate(zip(group, keys)):
         cache = getattr(episode, "_cache", None)
         if cache is not None:
             cache.pending_grad = (key, next_grads[row])
     return [
-        (index, StepResult(positions[row], History(grad_slices[row][None], update_slices[row][None],
-                                                   log_scales[row:row + 1]), after[row]))
+        (index, StepResult(
+            positions[row],
+            History(
+                grad_slices[row][None],
+                update_slices[row][None],
+                log_scales[row:row + 1],
+                None if latent_slices is None else latent_slices[row][None],
+            ),
+            after[row],
+        ))
         for row, index in enumerate(selected)
     ]
 
@@ -512,14 +578,70 @@ class _StaticGraphBucket:
 
 
 class TrainingBatch:
-    def __init__(self, network):
+    def __init__(self, network, *, unroll_steps: int = 1, unroll_weight_mode: str = "linear"):
         self.network = network
-        self.features = torch.compile(packed_node_features, dynamic=True)
-        self.forward = torch.compile(lambda *args: forward_packed(network, *args), dynamic=True)
+        self.unroll_steps = max(1, int(unroll_steps))
+        self.unroll_weight_mode = unroll_weight_mode
+        self._use_static_bucket = (
+            self.unroll_steps == 1
+            and not getattr(network, "multigrid", False)
+            and not getattr(network, "per_vertex_scale", False)
+            and not getattr(network, "local_features", False)
+            and getattr(network, "latent_dim", 0) == 0
+            and getattr(network, "max_log_scale", None) is None
+        )
         self._compiled_combined = None
+        self._compiled_step = None
         self._buckets = {}
         self._capture_stream = None
         self._static_grads = None
+
+    def _get_compiled_step(self):
+        if self._compiled_step is not None:
+            return self._compiled_step
+        network = self.network
+        local_features = getattr(network, "local_features", False)
+        has_multigrid = getattr(network, "multigrid", False)
+        has_latent = getattr(network, "latent_dim", 0) > 0
+
+        def _step_impl(
+            gradient, last_gradient, last_update, log_scale, latent,
+            pinned, lengths, node_ids,
+            neighbors, row_ptr,
+            c_neighbors, c_row_ptr, f2c, r_members, r_row_ptr,
+            grad_scale,
+        ):
+            if has_multigrid:
+                coarse = MeshGraph(c_neighbors, c_row_ptr)
+                graph = MeshGraph(neighbors, row_ptr, coarse, f2c, r_members, r_row_ptr)
+            else:
+                graph = MeshGraph(neighbors, row_ptr)
+            lat = latent if has_latent else None
+            history = History(last_gradient, last_update, log_scale, lat)
+            features, raw_grad = packed_node_features(
+                gradient=gradient,
+                history=history,
+                pinned=pinned,
+                lengths=lengths,
+                node_ids=node_ids,
+                graph=graph,
+                local_features=local_features,
+            )
+            updates, next_log_scale, next_latent = forward_packed(
+                network,
+                features,
+                graph,
+                log_scale,
+                lengths,
+                node_ids,
+                previous_latent=lat,
+                pinned=pinned,
+                grad_scale=grad_scale,
+            )
+            return updates, next_log_scale, next_latent, raw_grad
+
+        self._compiled_step = torch.compile(_step_impl, mode="default", dynamic=True)
+        return self._compiled_step
 
     def _ensure_static_grads(self):
         if self._static_grads is None:
@@ -537,7 +659,7 @@ class TrainingBatch:
         return self._static_grads
 
     def _get_bucket(self, batch_size: int, n_verts: int, n_edges: int, device: torch.device):
-        if device.type != "cuda" or not self.network.training:
+        if not self._use_static_bucket or device.type != "cuda" or not self.network.training:
             return None
         # Ensure n_cap > n_verts strictly (>= 64 dummy vertices) and tie e_cap to 8 * n_cap.
         n_cap = max(4096, ((n_verts + 64 + 4095) // 4096) * 4096)
@@ -556,7 +678,7 @@ class TrainingBatch:
                 history = History(last_gradient, last_update, log_scale)
                 features, raw_grad = packed_node_features(
                     gradient=gradient, history=history, pinned=pinned, lengths=lengths, node_ids=node_ids)
-                updates, next_log_scale = forward_packed(
+                updates, next_log_scale, _ = forward_packed(
                     network, features, MeshGraph(neighbors, row_ptr), log_scale, lengths, node_ids)
                 return updates, next_log_scale, raw_grad
 
@@ -569,25 +691,21 @@ class TrainingBatch:
 
     def _dynamic_iterate_and_backward(self, episodes, selected, *, body_stiffness, cloth_stiffness,
                                       static_grads=None):
-        if static_grads is not None:
-            torch._foreach_zero_(static_grads)
-        else:
-            self.network.zero_grad(set_to_none=True)
-        completed = self.iterate(episodes, selected,
-                                 body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
-        losses = torch.stack([r.energy for _, r in completed]) if completed else None
-        if losses is not None:
-            losses.sum().backward()
-        grads = static_grads if static_grads is not None else [
-            p.grad for p in self.network.parameters() if p.grad is not None
-        ]
-        finite = not grads or bool(_grads_finite_tensor(grads))
-        return completed, (losses.detach() if losses is not None else None), finite
+        if static_grads is None:
+            static_grads = self._ensure_static_grads()
+        torch._foreach_zero_(static_grads)
+        completed, losses, total_loss, steps_taken = self._iterate_unrolled(
+            episodes, selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
+        )
+        if total_loss is not None:
+            total_loss.backward()
+        finite = not static_grads or bool(_grads_finite_tensor(static_grads))
+        return completed, (losses.detach() if losses is not None else None), finite, steps_taken
 
     def iterate_and_backward(self, episodes, selected, *, body_stiffness, cloth_stiffness):
         """Fused forward + energy + optimistic backward with bucketed CUDA Graphs and single D2H sync."""
         if not selected:
-            return [], None, True
+            return [], None, True, 0
 
         group = [episodes[i] for i in selected]
         sizes = [len(e.state.positions) for e in group]
@@ -630,47 +748,139 @@ class TrainingBatch:
         completed = _finalize_results(
             selected, group, sizes, keys, proposal, bucket.raw_gradient[:n_verts].clone(),
             updates_out, log_scales_slice.clone(), after, proposal_grad)
-        return completed, after.detach(), bool(checks[-1])
+        return completed, after.detach(), bool(checks[-1]), 1
 
-    def iterate(self, episodes, selected, *, body_stiffness, cloth_stiffness):
+    def _iterate_unrolled(self, episodes, selected, *, body_stiffness, cloth_stiffness):
         if not selected:
-            return []
+            return [], None, None, 0
 
         group = [episodes[i] for i in selected]
         sizes = [len(e.state.positions) for e in group]
-        states, candidate, inertial, current, pins, targets = _pack_episode_inputs(group, sizes)
+        states, candidate, inertial, current, pins, _ = _pack_episode_inputs(group, sizes)
         pinned = torch.cat([e.solver.model.pinned for e in group])
 
         energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
-        gradient, keys = _compute_gradients(group, sizes, energy, candidate, inertial, current)
+        grad, keys = _compute_gradients(group, sizes, energy, candidate, inertial, current)
         graph = join_graphs([e.solver.graph for e in group])
-        lengths = torch.tensor(sizes).to(candidate.device, non_blocking=True)
+        lengths = torch.tensor(sizes, dtype=torch.int64).to(candidate.device, non_blocking=True)
         node_ids = torch.repeat_interleave(
-            torch.arange(len(sizes), device=candidate.device), lengths, output_size=len(candidate))
-        history = History(torch.cat([s.history.last_gradient[0] for s in states]),
-                          torch.cat([s.history.last_update[0] for s in states]),
-                          torch.cat([s.history.log_scale for s in states]))
+            torch.arange(len(sizes), device=candidate.device, dtype=torch.int64),
+            lengths,
+            output_size=len(candidate),
+        )
 
-        features, raw_gradient = self.features(
-            gradient=gradient, history=history, pinned=pinned,
-            lengths=lengths, node_ids=node_ids)
-        updates, log_scales = self.forward(features, graph, history.log_scale, lengths, node_ids)
-        proposal = candidate + updates
-        if pins is not None:
-            proposal[pins] = targets
+        net = self.network
+        has_latent = getattr(net, "latent_dim", 0) > 0
+        has_multigrid = getattr(net, "multigrid", False) and graph.coarse is not None
 
-        after, proposal_grad = energy.total_energy(proposal, node_ids, inertial, current)
-        episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & _valid_scales(log_scales)
+        last_grad = torch.cat([s.history.last_gradient[0] for s in states]).detach()
+        last_upd = torch.cat([s.history.last_update[0] for s in states]).detach()
+        log_scale = torch.cat([s.history.log_scale for s in states]).detach()
+        latent = torch.cat([s.history.latent[0] for s in states]).detach() if has_latent else None
+
+        k_steps = min(
+            self.unroll_steps,
+            min(max(1, e.solver.config.iterations - e.state.iteration) for e in group),
+        )
+        weights = _unroll_weights(k_steps, self.unroll_weight_mode)
+        weight_tensors = [candidate.new_tensor(w) for w in weights]
+        step_fn = self._get_compiled_step()
+
+        dummy = pinned[:0]
+        c_neighbors = graph.coarse.neighbors if has_multigrid else dummy
+        c_row_ptr = graph.coarse.row_ptr if has_multigrid else dummy
+        f2c = graph.fine_to_coarse if has_multigrid else dummy
+        r_members = graph.restrict_members if has_multigrid else dummy
+        r_row_ptr = graph.restrict_row_ptr if has_multigrid else dummy
+        lat_arg = latent if has_latent else dummy
+
+        cand = candidate.detach()
+        episode_ok = torch.ones(len(selected), dtype=torch.bool, device=candidate.device)
+        total_loss = None
+        after = None
+        proposal = cand
+        proposal_grad = grad
+        raw_grad = last_grad
+        updates_free = last_upd
+        next_log_scale = log_scale
+        next_latent = latent
+        pin_mask = pinned[:, None] if pins is not None else None
+
+        for k in range(k_steps):
+            w_k = weights[k]
+            updates, next_log_scale, next_latent, raw_grad = step_fn(
+                grad,
+                last_grad,
+                last_upd,
+                log_scale,
+                lat_arg,
+                pinned,
+                lengths,
+                node_ids,
+                graph.neighbors,
+                graph.row_ptr,
+                c_neighbors,
+                c_row_ptr,
+                f2c,
+                r_members,
+                r_row_ptr,
+                weight_tensors[k],
+            )
+            updates_free = updates.masked_fill(pin_mask, 0.0) if pin_mask is not None else updates
+            proposal = cand + updates_free
+            after, proposal_grad = energy.total_energy(
+                proposal,
+                node_ids,
+                inertial,
+                current,
+                lengths=lengths,
+                normalize_grad=(k_steps > 1),
+            )
+            step_ok = (
+                torch.isfinite(after)
+                & _finite_proposals(proposal, lengths)
+                & _valid_scales(next_log_scale)
+            )
+            if has_latent and next_latent is not None:
+                lat_ok = torch.segment_reduce(
+                    torch.isfinite(next_latent).all(-1).float(), "min", lengths=lengths, unsafe=True,
+                ).bool()
+                step_ok = step_ok & lat_ok
+            episode_ok = episode_ok & step_ok
+
+            weighted = after.sum() * w_k if k_steps > 1 else after.sum()
+            total_loss = weighted if total_loss is None else (total_loss + weighted)
+
+            if k + 1 < k_steps:
+                cand = proposal.detach()
+                last_grad = raw_grad.detach()
+                last_upd = updates_free.detach()
+                log_scale = next_log_scale
+                if has_latent:
+                    lat_arg = next_latent
+                grad = proposal_grad
+
         flags = episode_ok.cpu().tolist()
         if not all(flags):
-            # Re-run only the finite subset as a clean batch; zeroing weights does not isolate NaN grads.
             valid_selected = [index for index, ok in zip(selected, flags) if ok]
-            return self.iterate(episodes, valid_selected,
-                                body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
+            return self._iterate_unrolled(
+                episodes, valid_selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
+            )
 
-        return _finalize_results(
-            selected, group, sizes, keys, proposal, raw_gradient, proposal - candidate,
-            log_scales, after, proposal_grad)
+        completed = _finalize_results(
+            selected,
+            group,
+            sizes,
+            keys,
+            proposal.detach(),
+            raw_grad.detach(),
+            updates_free.detach(),
+            next_log_scale.detach(),
+            after.detach(),
+            proposal_grad,
+            latents=None if not has_latent or next_latent is None else next_latent.detach(),
+        )
+        return completed, after, total_loss, k_steps
 
 
 @torch.no_grad()

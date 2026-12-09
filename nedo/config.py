@@ -11,6 +11,14 @@ class NetworkConfig:
     width: int = 96
     depth: int = 1
     initial_scale: float = 1e-4
+    multigrid: bool = False
+    coarse_depth: int = 2
+    coarse_levels: int = 2
+    post_smooth: bool = True
+    per_vertex_scale: bool = False
+    local_features: bool = False
+    latent_dim: int = 0
+    max_log_scale: float | None = None
 
 
 @dataclass(frozen=True)

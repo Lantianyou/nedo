@@ -34,6 +34,8 @@ class TrainConfig:
     batch_size: int = 8
     dt_subdivisions: list[int] = field(default_factory=lambda: [10])
     iteration_budgets: list[int] | None = field(default_factory=lambda: [10, 20, 30])
+    unroll_steps: int = 1
+    unroll_weight_mode: str = "linear"
     optimizer: str = "muon"
     weight_decay: float = 1e-6
     lr_schedule: list = field(default_factory=lambda: [
