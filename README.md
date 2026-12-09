@@ -150,6 +150,9 @@ In our test, training takes 48 minutes on a single NVIDIA RTX 4090, using ~9-10 
 ```bash
 python train.py --config train.yaml --output outputs/train
 
+# Multigrid + 4-step short-unroll multi-dt training (~70 min on one RTX 4090)
+python train.py --config train_multigrid.yaml --output outputs/train-multigrid
+
 # Resume
 python train.py --config train.yaml --output outputs/train --resume outputs/train/checkpoint.pt
 ```
@@ -168,10 +171,12 @@ nedo/
 │   └── train/          # Self-supervised training loop, dataset, and SMPL helpers
 ├── config.yaml         # Default configuration
 ├── train.yaml          # Training configuration
+├── train_multigrid.yaml # Multigrid + short-unroll multi-dt training configuration
 ├── prepare_data.py     # Training data preparation entrypoint
 ├── train.py            # Training entrypoint
 ├── infer.py            # Inference entrypoint
-└── render.py           # Rollout renderer
+├── render.py           # Rollout renderer
+└── tests/              # Unit tests
 ```
 
 ## Citation
