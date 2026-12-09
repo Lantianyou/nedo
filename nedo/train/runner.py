@@ -118,8 +118,6 @@ class GraphedOptimizers:
 
 
 def train(config, output, *, resume=None, steps=None):
-    if config.solver.dat:
-        raise ValueError("DAT is only supported for inference")
     if not 1 <= config.train.batch_size <= config.train.pool_size:
         raise ValueError(f"batch_size ({config.train.batch_size}) must lie in [1, pool_size={config.train.pool_size}]")
 
@@ -142,12 +140,22 @@ def train(config, output, *, resume=None, steps=None):
         start = checkpoint["step"]
         saved = checkpoint["pool"]
         generator.set_state(checkpoint["sampler_rng"])
+    elif config.train.init_weights is not None:
+        init_ckpt = load_checkpoint(config.train.init_weights)
+        network.load_state_dict(init_ckpt["network"])
     if start >= total_steps:
         raise ValueError(f"requested total steps ({total_steps}) must exceed checkpoint step ({start})")
 
     optim = GraphedOptimizers(optimizers, network, device, config.train.batch_size)
 
     pool = EpisodePool(config, network, device, generator, saved=saved, step=start)
+    dat_kwargs = dict(
+        grad_norm_mode=config.train.grad_norm_mode,
+        grad_asinh_scale=config.train.grad_asinh_scale,
+        dat_ste_mode=config.train.dat_ste_mode,
+        dat_waste_weight=config.train.dat_waste_weight,
+        dat_unproj_weight=config.train.dat_unproj_weight,
+    )
     if config.train.unroll_steps > 1 or getattr(network, "multigrid", False):
         from .unroll import UnrolledTrainingBatch
 
@@ -155,9 +163,10 @@ def train(config, output, *, resume=None, steps=None):
             network,
             unroll_steps=config.train.unroll_steps,
             unroll_weight_mode=config.train.unroll_weight_mode,
+            **dat_kwargs,
         )
     else:
-        batch = TrainingBatch(network)
+        batch = TrainingBatch(network, **dat_kwargs)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -207,6 +216,7 @@ def train(config, output, *, resume=None, steps=None):
                 "contact_scale": scale,
                 "resets": pool.resets,
                 "seconds": time.monotonic() - started,
+                **batch.last_dat_stats,
             }
             line = json.dumps(record)
             print(line, flush=True)

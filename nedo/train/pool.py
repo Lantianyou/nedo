@@ -47,13 +47,16 @@ class Episode:
     _cache: EpisodeCache = field(default_factory=EpisodeCache, repr=False)
 
     def checkpoint(self):
-        return {
+        record = {
             "sequence": cpu_fields(self.sequence),
             "state": cpu_fields(self.state, omit=("body_contact", "collision_snapshot")),
             "material": asdict(self.solver.model.material),
             "cloth_contact": self.cloth_contact,
             "iterations": self.solver.config.iterations,
         }
+        if self.solver.dat is not None and self.state.collision_snapshot is not None:
+            record["collision_reference"] = self.state.collision_snapshot.reference.detach().cpu()
+        return record
 
 
 class EpisodePool:
@@ -85,9 +88,12 @@ class EpisodePool:
                         k: (v.to(device) if isinstance(v, torch.Tensor) else v)
                         for k, v in state["history"].items()
                     })
-                self.episodes.append(self.build_episode(sequence, Material(**record["material"]),
-                                                        record["cloth_contact"], State(**state),
-                                                        iterations=record["iterations"]))
+                self.episodes.append(self.build_episode(
+                    sequence, Material(**record["material"]),
+                    record["cloth_contact"], State(**state),
+                    iterations=record["iterations"],
+                    collision_reference=record.get("collision_reference"),
+                ))
 
         self.prepare_pending()
 
@@ -95,7 +101,8 @@ class EpisodePool:
         prepare_batch(self._pending)
         self._pending.clear()
 
-    def build_episode(self, sequence, material, cloth_contact, state=None, *, iterations=None, replacing=None):
+    def build_episode(self, sequence, material, cloth_contact, state=None, *,
+                      iterations=None, replacing=None, collision_reference=None):
         key = (sequence.garment, sequence.pin_frames is not None)
         builder = self._builder_cache.get(key)
         if builder is None:
@@ -134,10 +141,19 @@ class EpisodePool:
         control = control_at(sequence, state.frame, self.device)
         episode = Episode(sequence, solver, state, control, cloth_contact)
         if state.candidate is None:
+            if collision_reference is not None and solver.dat is not None and solver.config.reuse_contacts:
+                state.collision_snapshot = solver.detect(collision_reference.to(self.device))
             self._pending.append(episode)
         else:
-            state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current)
-            state.collision_snapshot = solver.detect(state.inertial)
+            if solver.body_query is not None:
+                state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current)
+            if collision_reference is not None and solver.dat is not None:
+                detect_ref = collision_reference.to(self.device)
+            elif solver.dat is not None:
+                detect_ref = state.candidate
+            else:
+                detect_ref = state.inertial
+            state.collision_snapshot = solver.detect(detect_ref)
             cache_episode_trajectory(episode)
         return episode
 

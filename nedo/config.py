@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 
@@ -51,6 +52,14 @@ class PhysicsConfig:
     cloth_contact_radius: float = 0.002
     cloth_contact_stiffness: float = 1000.0
     friction_eps: float = 0.01
+    contact_model: str = "cubic"
+    barrier_eps: float = 1e-3
+
+    def __post_init__(self):
+        if self.contact_model not in ("cubic", "ipc", "ipc_cloth"):
+            raise ValueError(f"Unknown contact_model: {self.contact_model!r}")
+        if not (math.isfinite(self.barrier_eps) and 0.0 < self.barrier_eps < 1.0):
+            raise ValueError(f"barrier_eps must be finite and lie in (0, 1), got {self.barrier_eps!r}")
 
 
 @dataclass(frozen=True)
@@ -59,6 +68,7 @@ class SolverConfig:
     cuda_graph: bool = True
     reuse_contacts: bool = False
     dat: bool = False
+    dat_clamp_log_scale: bool = True
     query_radius: float = 0.02
     dat_gamma: float = 0.85
     initialization: str = "adaptive"

@@ -2,7 +2,7 @@ import warp as wp
 
 from ..collision.body import triangle_closest_point
 from ..collision.separators import separation_eps
-from .contact import contact_potential, friction_work
+from .contact import cloth_contact_potential_mode, contact_potential_mode, friction_work
 
 wp.set_module_options({"enable_backward": False})
 
@@ -94,6 +94,7 @@ def _body_contact_terms(
     i: int, x_i: wp.vec3, current_i: wp.vec3,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float,
+    contact_mode: int, barrier_eps: float,
 ):
     energy = float(0.0)
     work = float(0.0)
@@ -102,7 +103,7 @@ def _body_contact_terms(
     for shape in range(points.shape[1]):
         normal = normals[i, shape]
         gap = wp.dot(x_i - points[i, shape], normal)
-        value, load = contact_potential(gap, body_radius, body_stiffness)
+        value, load = contact_potential_mode(gap, body_radius, body_stiffness, contact_mode, barrier_eps)
         if load > 0.0:
             energy += value
             contact_gradient -= load * normal
@@ -120,6 +121,7 @@ def vertex_energy(
     mass: wp.array[float], dt: float, gravity: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float,
+    contact_mode: int, barrier_eps: float,
     values: wp.array2d[float], gradients: wp.array2d[wp.vec3],
     compute_gradients: bool,
 ):
@@ -132,7 +134,7 @@ def vertex_energy(
     if points.shape[0] > 0:
         energy, work, contact_grad, slip_grad = _body_contact_terms(
             i, x[i], current[i], points, body_displacement, normals,
-            body_radius, body_stiffness, friction, epsilon)
+            body_radius, body_stiffness, friction, epsilon, contact_mode, barrier_eps)
         values[_BODY_CONTACT, i] = energy
         values[_BODY_FRICTION, i] = work
         if compute_gradients:
@@ -229,13 +231,14 @@ def _cloth_contact_terms(
     separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
     x: wp.array[wp.vec3], current: wp.array[wp.vec3],
     radius: float, stiffness: float, friction: float, epsilon: float,
+    contact_mode: int, barrier_eps: float,
 ):
     distance = wp.length(separation)
     if not wp.isfinite(distance):
         return False, distance, float(0.0), wp.vec3(0.0), wp.vec3(0.0)
     if distance >= radius:
         return False, float(0.0), float(0.0), wp.vec3(0.0), wp.vec3(0.0)
-    value, load = contact_potential(distance, radius, stiffness)
+    value, load = cloth_contact_potential_mode(distance, radius, stiffness, contact_mode, barrier_eps)
     normal = wp.vec3(0.0)
     if distance > 0.0:
         normal = separation / distance
@@ -275,6 +278,7 @@ def cloth_energy(
     vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
     first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
+    contact_mode: int, barrier_eps: float,
     values: wp.array2d[float], gradients: wp.array2d[wp.vec3],
     compute_gradients: bool,
 ):
@@ -283,7 +287,7 @@ def cloth_energy(
     if not hit:
         return
     active, value, work, contact_force, slip_gradient = _cloth_contact_terms(
-        separation, ids, weights, x, current, radius, stiffness, friction, epsilon)
+        separation, ids, weights, x, current, radius, stiffness, friction, epsilon, contact_mode, barrier_eps)
     if not active:
         if not wp.isfinite(value):
             wp.atomic_add(values, _CLOTH_CONTACT, pair % values.shape[1], value)
@@ -302,6 +306,7 @@ def vertex_gradient(
     mass: wp.array[float], dt: float, gravity: float,
     points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
     body_radius: float, body_stiffness: float, friction: float, epsilon: float,
+    contact_mode: int, barrier_eps: float,
     gradient: wp.array[wp.vec3],
 ):
     i = wp.tid()
@@ -310,7 +315,7 @@ def vertex_gradient(
     if points.shape[0] > 0:
         _, _, contact_grad, slip_grad = _body_contact_terms(
             i, x[i], current[i], points, body_displacement, normals,
-            body_radius, body_stiffness, friction, epsilon)
+            body_radius, body_stiffness, friction, epsilon, contact_mode, barrier_eps)
         total += contact_grad + slip_grad
     gradient[i] = total
 
@@ -367,10 +372,11 @@ def _scatter_contact_gradient(
     separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
     x: wp.array[wp.vec3], current: wp.array[wp.vec3],
     radius: float, stiffness: float, friction: float, epsilon: float,
+    contact_mode: int, barrier_eps: float,
     gradient: wp.array[wp.vec3],
 ):
     active, _, _, contact_force, slip_gradient = _cloth_contact_terms(
-        separation, ids, weights, x, current, radius, stiffness, friction, epsilon)
+        separation, ids, weights, x, current, radius, stiffness, friction, epsilon, contact_mode, barrier_eps)
     if active:
         force = contact_force + slip_gradient
         for corner in range(4):
@@ -383,6 +389,7 @@ def cloth_vt_gradient(
     face_spheres: wp.array[wp.vec4],
     vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float,
+    contact_mode: int, barrier_eps: float,
     pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
 ):
     vertex_count = vertices.shape[0]
@@ -403,7 +410,7 @@ def cloth_vt_gradient(
                 weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
                 _scatter_contact_gradient(
                     separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
+                    radius, stiffness, friction, epsilon, contact_mode, barrier_eps, gradient)
         pair += stride
 
 
@@ -413,6 +420,7 @@ def cloth_ee_gradient(
     edge_spheres: wp.array[wp.vec4],
     first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
+    contact_mode: int, barrier_eps: float,
     pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
 ):
     edge_count = first_edges.shape[0]
@@ -433,7 +441,7 @@ def cloth_ee_gradient(
                 weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
                 _scatter_contact_gradient(
                     separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
+                    radius, stiffness, friction, epsilon, contact_mode, barrier_eps, gradient)
         row += stride
 
 
@@ -446,6 +454,8 @@ class EnergyTrajectory:
     edge_epsilon: float
     dt: float
     epsilon: float
+    contact_mode: int
+    barrier_eps: float
     x: wp.array[wp.vec3]
     inertial: wp.array[wp.vec3]
     current: wp.array[wp.vec3]
@@ -480,7 +490,8 @@ def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
     if index < t.x.shape[0]:
         vertex_energy(index, t.x, t.inertial, t.current, t.mass, t.dt, t.gravity,
                       t.points, t.body_displacement, t.normals, t.body_radius, t.body_k,
-                      t.body_friction, t.epsilon, t.values, t.gradients, gradients)
+                      t.body_friction, t.epsilon, t.contact_mode, t.barrier_eps,
+                      t.values, t.gradients, gradients)
     if index < t.faces.shape[0]:
         stretching_energy(index, t.x, t.faces, t.dm, t.area, t.mu, t.bulk,
                           t.slope, t.values, t.gradients, gradients)
@@ -489,7 +500,8 @@ def trajectory_energy(index: int, t: EnergyTrajectory, gradients: bool):
     if t.cloth_k != 0.0 and index < t.vertices.shape[0] + t.first_edges.shape[0]:
         cloth_energy(index, t.vertices.shape[0], t.x, t.current, t.faces, t.edges, t.vertices,
                      t.face_ids, t.first_edges, t.second_edges, t.cloth_radius, t.cloth_k,
-                     t.cloth_friction, t.epsilon, t.edge_epsilon, t.values, t.gradients, gradients)
+                     t.cloth_friction, t.epsilon, t.edge_epsilon, t.contact_mode, t.barrier_eps,
+                     t.values, t.gradients, gradients)
 
 
 @wp.func
@@ -500,7 +512,7 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
         if t.points.shape[0] > 0:
             _, _, contact_grad, slip_grad = _body_contact_terms(
                 index, t.x[index], t.current[index], t.points, t.body_displacement, t.normals,
-                t.body_radius, t.body_k, t.body_friction, t.epsilon)
+                t.body_radius, t.body_k, t.body_friction, t.epsilon, t.contact_mode, t.barrier_eps)
             total += contact_grad + slip_grad
         wp.atomic_add(t.summed_gradient, index, total)
     if index < t.faces.shape[0]:
@@ -525,7 +537,8 @@ def trajectory_gradient(index: int, t: EnergyTrajectory):
         if hit:
             _scatter_contact_gradient(
                 separation, ids, weights, t.x, t.current,
-                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon, t.summed_gradient)
+                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon,
+                t.contact_mode, t.barrier_eps, t.summed_gradient)
 
 
 @wp.func
@@ -542,7 +555,7 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
         if t.points.shape[0] > 0:
             energy, work, contact_grad, slip_grad = _body_contact_terms(
                 index, t.x[index], t.current[index], t.points, t.body_displacement, t.normals,
-                t.body_radius, t.body_k, t.body_friction, t.epsilon)
+                t.body_radius, t.body_k, t.body_friction, t.epsilon, t.contact_mode, t.barrier_eps)
             e_sum += energy + work
             total += contact_grad + slip_grad
         wp.atomic_add(t.summed_gradient, index, total)
@@ -570,7 +583,7 @@ def trajectory_total_energy(index: int, t: EnergyTrajectory):
         if hit:
             active, value, work, contact_force, slip_gradient = _cloth_contact_terms(
                 separation, ids, weights, t.x, t.current,
-                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon)
+                t.cloth_radius, t.cloth_k, t.cloth_friction, t.epsilon, t.contact_mode, t.barrier_eps)
             if active:
                 e_sum += value + work
                 force = contact_force + slip_gradient

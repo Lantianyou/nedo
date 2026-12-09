@@ -154,6 +154,18 @@ python train.py --config train.yaml --output outputs/train
 python train.py --config train.yaml --output outputs/train --resume outputs/train/checkpoint.pt
 ```
 
+### DAT-in-the-Loop & IPC Log-Barrier Training
+
+NeDO also supports optional $C^2$ IPC log-barrier contact (`physics.contact_model: ipc_cloth | ipc`) and DAT-in-the-loop training (`solver.dat: true`) with Tangent-Projected STE (`train.dat_ste_mode: tangent`), an unprojected energy anchor (`train.dat_unproj_weight`), and direction-preserving `asinh` gradient normalization (`train.grad_norm_mode: asinh`):
+
+```bash
+# Fine-tune with DAT-in-the-loop + cloth IPC log-barrier (produces checkpoints/2026-12-09-dat-ipc.pt)
+python train.py --config train_dat_ipc.yaml --output outputs/train_dat_ipc
+
+# Run GPU unit tests for IPC barrier, asinh grad norm, and DAT-in-the-loop training
+python -m unittest tests/test_dat_ipc.py -v
+```
+
 ## Repository Structure
 
 ```text

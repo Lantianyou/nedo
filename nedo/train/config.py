@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass, field, replace
+import math
 from pathlib import Path
 
 import yaml
@@ -36,6 +37,12 @@ class TrainConfig:
     iteration_budgets: list[int] | None = field(default_factory=lambda: [10, 20, 30])
     unroll_steps: int = 1
     unroll_weight_mode: str = "linear"
+    init_weights: str | None = None
+    grad_norm_mode: str = "l2"
+    grad_asinh_scale: float = 1.0
+    dat_ste_mode: str = "ste"
+    dat_waste_weight: float = 0.0
+    dat_unproj_weight: float = 0.0
     optimizer: str = "muon"
     weight_decay: float = 1e-6
     lr_schedule: list = field(default_factory=lambda: [
@@ -61,6 +68,16 @@ class TrainConfig:
             raise ValueError(f"unroll_steps must be >= 1, got {self.unroll_steps}")
         if self.unroll_weight_mode not in ("linear", "uniform"):
             raise ValueError(f"Unknown unroll_weight_mode: {self.unroll_weight_mode!r}")
+        if self.grad_norm_mode not in ("l2", "asinh"):
+            raise ValueError(f"Unknown grad_norm_mode: {self.grad_norm_mode!r}")
+        if not (math.isfinite(self.grad_asinh_scale) and self.grad_asinh_scale > 0.0):
+            raise ValueError(f"grad_asinh_scale must be finite and > 0, got {self.grad_asinh_scale!r}")
+        if self.dat_ste_mode not in ("ste", "tangent"):
+            raise ValueError(f"Unknown dat_ste_mode: {self.dat_ste_mode!r}")
+        if not (math.isfinite(self.dat_waste_weight) and self.dat_waste_weight >= 0.0):
+            raise ValueError(f"dat_waste_weight must be finite and >= 0, got {self.dat_waste_weight!r}")
+        if not (math.isfinite(self.dat_unproj_weight) and 0.0 <= self.dat_unproj_weight <= 1.0):
+            raise ValueError(f"dat_unproj_weight must be finite and lie in [0, 1], got {self.dat_unproj_weight!r}")
 
 
 @dataclass(frozen=True)
@@ -109,6 +126,10 @@ def load_train_config(path: str | Path) -> TrainingConfig:
     if not is_train_parent:
         data = replace(data, **{key: str((root / getattr(data, key)).resolve()) for key in _DATA_PATH_FIELDS})
 
+    raw_train = dict(raw.get("train") or {})
+    if raw_train.get("init_weights"):
+        raw_train["init_weights"] = str((root / raw_train["init_weights"]).resolve())
+
     return TrainingConfig(
         seed=raw.get("seed", parent.seed),
         data=data,
@@ -116,5 +137,5 @@ def load_train_config(path: str | Path) -> TrainingConfig:
         material=replace(parent.material, **(raw.get("material") or {})),
         physics=replace(parent.physics, **(raw.get("physics") or {})),
         solver=replace(parent.solver, **(raw.get("solver") or {})),
-        train=replace(parent.train, **(raw.get("train") or {})),
+        train=replace(parent.train, **raw_train),
     )
