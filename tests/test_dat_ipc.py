@@ -1279,6 +1279,32 @@ class TestDATStabilization(unittest.TestCase):
             for idx, res in completed:
                 episodes[idx].solver.accept(episodes[idx].state, res)
 
+    def test_pretrained_dat_ipc_weights_and_config(self):
+        train_cfg = load_train_config(_REPO_ROOT / "train_dat_ipc.yaml")
+        self.assertEqual(train_cfg.physics.contact_model, "ipc_cloth")
+        self.assertTrue(train_cfg.solver.dat)
+        self.assertIsNone(train_cfg.solver.vt_buffer_size)
+        self.assertIsNone(train_cfg.solver.ee_buffer_size)
+        self.assertEqual(train_cfg.train.grad_norm_mode, "asinh")
+        self.assertEqual(train_cfg.train.dat_ste_mode, "tangent")
+
+        cfg = load_config(_REPO_ROOT / "config.yaml")
+        ckpt = load_checkpoint(_REPO_ROOT / "checkpoints" / "2026-12-09-dat-ipc.pt")
+        net = LearnedOptimizer(**asdict(cfg.network)).to(self.device).eval()
+        net.load_state_dict(ckpt["network"])
+        self.assertTrue(FusedOptimizer.supports(net))
+
+        rest, faces, pinned = _two_sheet_mesh(4, gap=0.0018, device=self.device)
+        body_verts, body_faces = _plane_collider(z=-0.004, device=self.device)
+        physics = PhysicsConfig(dt=1.0 / 60.0, contact_model="ipc_cloth", cloth_contact_stiffness=5000.0)
+        model = ModelBuilder(rest, faces, pinned=pinned).build(Material(), physics)
+        solver = Solver(model, net, body_faces, config=SolverConfig(iterations=5, dat=True, cuda_graph=True))
+        state = State(rest.clone(), torch.zeros_like(rest))
+        ctrl = Control(body_verts.clone(), body_verts.clone(), rest[solver.pin_indices].clone())
+        terms = solver.step(state, ctrl, compute_energy=True)
+        self.assertTrue(torch.isfinite(state.positions).all())
+        self.assertTrue(all(math.isfinite(v) for v in terms.values()))
+
 
 if __name__ == "__main__":
     unittest.main()
