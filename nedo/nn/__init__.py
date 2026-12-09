@@ -13,7 +13,14 @@ def build_optimizer(
 
 
 def fused_backend(network, graph=None):
-    return FusedOptimizer if FusedOptimizer.supports(network) else None
+    if FusedOptimizer.supports(network):
+        return FusedOptimizer
+    if getattr(network, "multigrid", False):
+        from .fused_multigrid import FusedMultigridOptimizer
+
+        if FusedMultigridOptimizer.supports(network, graph):
+            return FusedMultigridOptimizer
+    return None
 
 
 __all__ = ["FusedOptimizer", "LearnedOptimizer", "MeshGraph", "build_optimizer", "fused_backend"]
