@@ -8,6 +8,7 @@ from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.fused import FusedOptimizer
+from ..nn.fused_multigrid import FusedMultigridOptimizer
 from ..nn.network import MeshGraph
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
@@ -85,7 +86,12 @@ class Solver:
             loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
             graph_edges = model.edges if model.graph_edges is None else model.graph_edges
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-            self.graph = MeshGraph.build(edges, len(model.rest))
+            self.graph = MeshGraph.build(
+                edges,
+                len(model.rest),
+                multigrid=getattr(network, "multigrid", False),
+                coarse_levels=getattr(network, "coarse_levels", 2),
+            )
 
         if not network.training:
             self.inference_network()
@@ -128,11 +134,15 @@ class Solver:
         return projected
 
     def inference_network(self):
-        if not FusedOptimizer.supports(self.network):
+        if FusedOptimizer.supports(self.network):
+            fused_cls = FusedOptimizer
+        elif FusedMultigridOptimizer.supports(self.network, self.graph):
+            fused_cls = FusedMultigridOptimizer
+        else:
             return self.network
         version = (id(self.network), tuple(p._version for p in self.network.parameters()))
         if self._fused_cache is None or self._fused_cache[0] != version:
-            self._fused_cache = (version, FusedOptimizer(self.network, self.graph, len(self.model.rest)))
+            self._fused_cache = (version, fused_cls(self.network, self.graph, len(self.model.rest)))
             self.iteration_graph = None
         return self._fused_cache[1]
 
@@ -241,6 +251,7 @@ class Solver:
             history.last_gradient,
             (proposal - current)[None],
             self.clamp_log_scale(history.log_scale),
+            history.latent,
         )
         return StepResult(proposal, next_history, energy, terms)
 
@@ -268,10 +279,10 @@ class Solver:
         )
 
     @torch.no_grad()
-    def accept(self, state: State, result: StepResult):
+    def accept(self, state: State, result: StepResult, *, steps: int = 1):
         state.candidate = result.positions.detach()
         state.history = result.history.detach()
-        state.iteration += 1
+        state.iteration += steps
 
     @torch.no_grad()
     def finish(self, state: State, *, velocity: torch.Tensor | None = None):
