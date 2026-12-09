@@ -67,6 +67,7 @@ class SolverConfig:
     cuda_graph: bool = True
     reuse_contacts: bool = False
     dat: bool = False
+    dat_clamp_log_scale: bool = True
     query_radius: float = 0.02
     dat_gamma: float = 0.85
     initialization: str = "adaptive"

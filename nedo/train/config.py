@@ -34,6 +34,7 @@ class TrainConfig:
     batch_size: int = 8
     dt_subdivisions: list[int] = field(default_factory=lambda: [10])
     iteration_budgets: list[int] | None = field(default_factory=lambda: [10, 20, 30])
+    init_weights: str | None = None
     optimizer: str = "muon"
     weight_decay: float = 1e-6
     lr_schedule: list = field(default_factory=lambda: [
@@ -101,6 +102,10 @@ def load_train_config(path: str | Path) -> TrainingConfig:
     if not is_train_parent:
         data = replace(data, **{key: str((root / getattr(data, key)).resolve()) for key in _DATA_PATH_FIELDS})
 
+    raw_train = dict(raw.get("train") or {})
+    if raw_train.get("init_weights"):
+        raw_train["init_weights"] = str((root / raw_train["init_weights"]).resolve())
+
     return TrainingConfig(
         seed=raw.get("seed", parent.seed),
         data=data,
@@ -108,5 +113,5 @@ def load_train_config(path: str | Path) -> TrainingConfig:
         material=replace(parent.material, **(raw.get("material") or {})),
         physics=replace(parent.physics, **(raw.get("physics") or {})),
         solver=replace(parent.solver, **(raw.get("solver") or {})),
-        train=replace(parent.train, **(raw.get("train") or {})),
+        train=replace(parent.train, **raw_train),
     )

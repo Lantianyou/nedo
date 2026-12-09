@@ -8,6 +8,7 @@ import warp as wp
 from ..collision.body import BodyShape, allocate_contact_outputs, contact_point, query_components
 from ..energy.kernels import EnergyTrajectory, trajectory_energy, trajectory_gradient, trajectory_total_energy
 from ..energy.physical import EnergyTerms, set_trajectory_state
+from ..energy.stitch import StitchEnergy
 from ..nn.network import MeshGraph, forward_packed, packed_node_features
 from ..solver.solver import StepResult
 from ..state import BodyContact, ContactSnapshot, History
@@ -357,8 +358,6 @@ def _pack_episode_inputs(group, sizes):
         offset += size
     pins = torch.cat(pin_indices) if pin_indices else None
     targets = torch.cat(pin_targets) if pin_targets else None
-    if pins is not None:
-        candidate[pins] = targets
     return states, candidate, inertial, current, pins, targets
 
 
@@ -514,6 +513,7 @@ class _StaticGraphBucket:
 class TrainingBatch:
     def __init__(self, network):
         self.network = network
+        self.last_dat_stats: dict[str, float] = {}
         self.features = torch.compile(packed_node_features, dynamic=True)
         self.forward = torch.compile(lambda *args: forward_packed(network, *args), dynamic=True)
         self._compiled_combined = None
@@ -570,7 +570,8 @@ class TrainingBatch:
     def _dynamic_iterate_and_backward(self, episodes, selected, *, body_stiffness, cloth_stiffness,
                                       static_grads=None):
         if static_grads is not None:
-            torch._foreach_zero_(static_grads)
+            if static_grads:
+                torch._foreach_zero_(static_grads)
         else:
             self.network.zero_grad(set_to_none=True)
         completed = self.iterate(episodes, selected,
@@ -596,10 +597,13 @@ class TrainingBatch:
         n_edges = sum(len(g.neighbors) for g in graphs)
         device = group[0].state.positions.device
 
-        bucket = self._get_bucket(len(selected), n_verts, n_edges, device)
+        has_dat = any(e.solver.dat is not None for e in group)
+        bucket = None if has_dat else self._get_bucket(len(selected), n_verts, n_edges, device)
         if bucket is None:
+            static_grads = self._ensure_static_grads() if (device.type == "cuda" and self.network.training) else None
             return self._dynamic_iterate_and_backward(
-                episodes, selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
+                episodes, selected, body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness,
+                static_grads=static_grads)
 
         static_grads = self._ensure_static_grads()
         states, candidate, inertial, current, pins, targets = _pack_episode_inputs(group, sizes)
@@ -655,36 +659,137 @@ class TrainingBatch:
             gradient=gradient, history=history, pinned=pinned,
             lengths=lengths, node_ids=node_ids)
         updates, log_scales = self.forward(features, graph, history.log_scale, lengths, node_ids)
-        proposal = candidate + updates
+
+        has_dat = any(e.solver.dat is not None for e in group)
+        if has_dat:
+            caps = [e.solver.max_log_scale for e in group if e.solver.max_log_scale is not None]
+            if caps:
+                log_scales = log_scales.clamp_max(min(caps))
+
+        pin_mask = pinned[:, None] if pins is not None else None
+        updates_free = updates.masked_fill(pin_mask, 0.0) if pin_mask is not None else updates
+        # Keep `candidate` as the true previous position; apply pin targets only in `proposed`
+        # so moving pins go through DAT identically to Solver.evaluate_update().
         if pins is not None:
-            proposal[pins] = targets
+            pin_base = candidate.clone()
+            pin_base[pins] = targets
+            proposed = pin_base + updates_free
+        else:
+            proposed = candidate + updates_free
+
+        saved_snapshots = [e.state.collision_snapshot for e in group] if has_dat else None
+        if has_dat:
+            with torch.no_grad():
+                prop_det = proposed.detach()
+                proj_slices = []
+                refresh_tensors = []
+                dat_rows = []
+                offset = 0
+                for row, (episode, sz) in enumerate(zip(group, sizes)):
+                    prop_r = prop_det[offset:offset + sz]
+                    cand_r = candidate[offset:offset + sz]
+                    offset += sz
+                    if episode.solver.dat is not None:
+                        projection = episode.solver.dat.project(
+                            episode.state.collision_snapshot, prop_r, cand_r,
+                        )
+                        proj_slices.append(projection.positions.detach())
+                        refresh_tensors.append(projection.needs_refresh[:1])
+                        dat_rows.append(row)
+                    else:
+                        proj_slices.append(prop_r)
+                refreshed_any = False
+                dat_refreshes = 0
+                if refresh_tensors:
+                    refresh_flags = torch.cat(refresh_tensors, dim=0).cpu().tolist()
+                    for row, need_ref in zip(dat_rows, refresh_flags):
+                        if need_ref:
+                            episode = group[row]
+                            episode.state.collision_snapshot = episode.solver.detect(proj_slices[row])
+                            cache_episode_trajectory(episode)
+                            refreshed_any = True
+                            dat_refreshes += 1
+                projected = torch.cat(proj_slices, dim=0)
+                if refreshed_any:
+                    energy = BatchedEnergy(group, body_stiffness, cloth_stiffness)
+
+                u_prop_det = updates_free.detach()
+                u_proj_full = projected - candidate
+                u_proj_free = u_proj_full.masked_fill(pin_mask, 0.0) if pin_mask is not None else u_proj_full
+                waste = u_prop_det - u_proj_free
+                waste_norm_v = waste.norm(dim=-1)
+                free_mask = ~pinned
+                trunc_mask = (waste_norm_v > 1e-7) & free_mask
+                free_cnt = free_mask.sum().clamp_min(1).to(candidate.dtype)
+                dat_trunc = float(trunc_mask.sum().to(candidate.dtype) / free_cnt)
+                dat_eff = float(u_proj_free.norm() / u_prop_det.norm().clamp_min(1e-12))
+
+            # Preserve exact DAT-projected forward values (zero cancellation) with identity STE gradient.
+            proposal = projected + (updates_free - updates_free.detach())
+            actual_step = u_proj_full
+        else:
+            proposal = proposed
+            actual_step = (proposal.detach() - candidate) if pins is not None else updates_free.detach()
 
         after, proposal_grad = energy.total_energy(proposal, node_ids, inertial, current)
         episode_ok = torch.isfinite(after) & _finite_proposals(proposal, lengths) & _valid_scales(log_scales)
         flags = episode_ok.cpu().tolist()
         if not all(flags):
+            if saved_snapshots is not None:
+                for episode, snap in zip(group, saved_snapshots):
+                    episode.state.collision_snapshot = snap
+                    cache_episode_trajectory(episode)
             # Re-run only the finite subset as a clean batch; zeroing weights does not isolate NaN grads.
             valid_selected = [index for index, ok in zip(selected, flags) if ok]
             return self.iterate(episodes, valid_selected,
                                 body_stiffness=body_stiffness, cloth_stiffness=cloth_stiffness)
 
+        if has_dat:
+            self.last_dat_stats = {
+                "dat_trunc": dat_trunc,
+                "dat_eff": dat_eff,
+                "dat_refreshes": dat_refreshes / max(1, len(group)),
+            }
+        else:
+            self.last_dat_stats = {}
+
         return _finalize_results(
-            selected, group, sizes, keys, proposal, raw_gradient, proposal - candidate,
-            log_scales, after, proposal_grad)
+            selected, group, sizes, keys, proposal.detach(), raw_gradient, actual_step,
+            log_scales.detach(), after, proposal_grad)
 
 
 @torch.no_grad()
 def prepare_batch(episodes):
     groups = {}
     for episode in episodes:
-        groups.setdefault((episode.sequence.garment, episode.solver.has_pins), []).append(episode)
+        seq = getattr(episode, "sequence", None)
+        garment_key = seq.garment if seq is not None else id(episode.solver.model)
+        group_key = (
+            garment_key,
+            episode.solver.has_pins,
+            episode.solver.dat is not None,
+            episode.solver.config.initialization,
+            episode.solver.config.query_radius,
+            episode.solver.body_query is not None,
+        )
+        groups.setdefault(group_key, []).append(episode)
     for group in groups.values():
         solver = group[0].solver
+        for episode in group:
+            if episode.control.attachment_targets is not None and isinstance(episode.solver.energy, StitchEnergy):
+                episode.solver.energy.targets = episode.control.attachment_targets
+            if episode.solver.prescribe_pins and episode.solver.has_pins:
+                episode.state.positions = episode.solver.constrain(episode.state.positions, episode.control)
+            if episode.state.previous_velocity is None:
+                episode.state.previous_velocity = episode.state.velocity.clone()
         positions = torch.stack([e.state.positions for e in group])
         velocity = torch.stack([e.state.velocity for e in group])
-        contacts = query_body_batch([e.solver.body_query for e in group], positions,
-                                    torch.stack([e.control.body_next for e in group]),
-                                    torch.stack([e.control.body_current for e in group]))
+        if solver.body_query is not None:
+            contacts = query_body_batch([e.solver.body_query for e in group], positions,
+                                        torch.stack([e.control.body_next for e in group]),
+                                        torch.stack([e.control.body_current for e in group]))
+        else:
+            contacts = [None] * len(group)
         timesteps = positions.new_tensor([e.solver.model.config.dt for e in group])[:, None, None]
         damping = positions.new_tensor([
             math.exp(-e.solver.model.config.damping_rate * e.solver.model.config.dt)
@@ -702,10 +807,7 @@ def prepare_batch(episodes):
             target = inertial.clone()
             target[..., 1] -= gravity_step
         else:
-            prev_vel = torch.stack([
-                e.state.velocity if e.state.previous_velocity is None else e.state.previous_velocity
-                for e in group
-            ])
+            prev_vel = torch.stack([e.state.previous_velocity for e in group])
             dy = torch.minimum(((prev_vel[..., 1] - velocity[..., 1]) * timesteps[..., 0]).clamp_min(0.0), gravity_step)
             target = inertial.clone()
             target[..., 1] -= dy
@@ -715,15 +817,54 @@ def prepare_batch(episodes):
             if target is not inertial:
                 target[:, solver.pin_indices] = pin_targets
 
-        reference = target.clone()
-        pairs = detect_batch([e.solver.detector for e in group], reference, solver.config.query_radius)
-        for row, episode in enumerate(group):
-            state = episode.state
-            state.body_contact = contacts[row]
-            state.inertial = inertial[row]
-            state.candidate = target[row]
-            state.collision_snapshot = ContactSnapshot(reference[row], pairs[row])
-            state.iteration = 0
-            if state.history is None:
-                state.history = solver.network.initial_history(state.positions[None])
-            cache_episode_trajectory(episode)
+        if solver.dat is not None:
+            need_detect = [
+                row for row, episode in enumerate(group)
+                if not episode.solver.config.reuse_contacts or episode.state.collision_snapshot is None
+            ]
+            detected_pairs = {}
+            if need_detect:
+                pairs = detect_batch(
+                    [group[row].solver.detector for row in need_detect],
+                    [positions[row] for row in need_detect],
+                    solver.config.query_radius,
+                )
+                detected_pairs = dict(zip(need_detect, pairs))
+            for row, episode in enumerate(group):
+                state = episode.state
+                state.body_contact = contacts[row]
+                state.inertial = inertial[row]
+                snap = (
+                    ContactSnapshot(positions[row].detach().clone(), detected_pairs[row])
+                    if row in detected_pairs else None
+                )
+                episode.solver.init_dat_candidate(state, target[row], initial_snapshot=snap)
+                state.iteration = 0
+                if state.history is None:
+                    state.history = solver.network.initial_history(state.positions[None])
+                cache_episode_trajectory(episode)
+        else:
+            reference = target.clone()
+            need_detect = [
+                row for row, episode in enumerate(group)
+                if episode.solver.model.config.cloth_contact_stiffness != 0.0
+            ]
+            detected_pairs = {}
+            if need_detect:
+                pairs = detect_batch(
+                    [group[row].solver.detector for row in need_detect],
+                    [reference[row] for row in need_detect],
+                    solver.config.query_radius,
+                )
+                detected_pairs = dict(zip(need_detect, pairs))
+            for row, episode in enumerate(group):
+                state = episode.state
+                state.body_contact = contacts[row]
+                state.inertial = inertial[row]
+                state.candidate = target[row]
+                pair_set = detected_pairs.get(row, episode.solver._empty_pairs)
+                state.collision_snapshot = ContactSnapshot(reference[row], pair_set)
+                state.iteration = 0
+                if state.history is None:
+                    state.history = solver.network.initial_history(state.positions[None])
+                cache_episode_trajectory(episode)

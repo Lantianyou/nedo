@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
@@ -65,12 +65,16 @@ class Solver:
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
+        detector_config = (
+            replace(self.config, vt_buffer_size=None, ee_buffer_size=None)
+            if self.config.dat else self.config
+        )
         if detector is not None:
             detector.model = model
-            detector.config = self.config
+            detector.config = detector_config
             self.detector = detector
         else:
-            self.detector = SurfaceDetector(model, self.config) if volumetric else Detector(model, self.config)
+            self.detector = SurfaceDetector(model, detector_config) if volumetric else Detector(model, detector_config)
         if body_query is not None:
             self.body_query = body_query
         else:
@@ -92,7 +96,10 @@ class Solver:
         if self.config.dat:
             self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
             # Cap learned log_scale to DAT's single-step displacement radius to prevent runaway scale feedback.
-            self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
+            if self.config.dat_clamp_log_scale:
+                self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
+            else:
+                self.max_log_scale = None
         else:
             self.dat = None
             self.max_log_scale = None
@@ -169,6 +176,24 @@ class Solver:
         return inertial_out, target_out
 
     @torch.no_grad()
+    def init_dat_candidate(self, state: State, target: torch.Tensor, *,
+                           initial_snapshot: ContactSnapshot | None = None) -> None:
+        """Project initial candidate with DAT, shared by Solver.prepare and prepare_batch."""
+        if initial_snapshot is not None:
+            state.collision_snapshot = initial_snapshot
+        elif not self.config.reuse_contacts or state.collision_snapshot is None:
+            state.collision_snapshot = self.detect(state.positions)
+        multi_step = self.config.initialization != "inertial" and self.model.config.gravity != 0.0
+        max_steps = 8 if multi_step else 1
+        state.candidate = state.positions.detach()
+        for _ in range(max_steps):
+            projection = self.dat.project(state.collision_snapshot, target, state.candidate)
+            state.candidate = projection.positions.detach()
+            if not bool(projection.needs_refresh[0]):
+                break
+            state.collision_snapshot = self.detect(state.candidate)
+
+    @torch.no_grad()
     def prepare(self, state: State, control: Control):
         if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
             self.energy.targets = control.attachment_targets
@@ -188,18 +213,7 @@ class Solver:
                 state.collision_snapshot = self.detect(target)
             state.candidate = target.detach()
         else:
-            if not self.config.reuse_contacts or state.collision_snapshot is None:
-                state.collision_snapshot = self.detect(state.positions)
-            if target is not state.inertial:
-                state.candidate = state.positions.detach()
-                for _ in range(8):
-                    projection = self.dat.project(state.collision_snapshot, target, state.candidate)
-                    state.candidate = projection.positions.detach()
-                    if not projection.needs_refresh[0]:
-                        break
-                    state.collision_snapshot = self.detect(state.candidate)
-            else:
-                state.candidate = self._truncate(state, state.inertial).detach()
+            self.init_dat_candidate(state, target)
         state.iteration = 0
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])

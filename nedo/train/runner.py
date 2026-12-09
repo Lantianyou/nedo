@@ -116,8 +116,6 @@ class GraphedOptimizers:
 
 
 def train(config, output, *, resume=None, steps=None):
-    if config.solver.dat:
-        raise ValueError("DAT is only supported for inference")
     if not 1 <= config.train.batch_size <= config.train.pool_size:
         raise ValueError(f"batch_size ({config.train.batch_size}) must lie in [1, pool_size={config.train.pool_size}]")
 
@@ -140,6 +138,9 @@ def train(config, output, *, resume=None, steps=None):
         start = checkpoint["step"]
         saved = checkpoint["pool"]
         generator.set_state(checkpoint["sampler_rng"])
+    elif config.train.init_weights is not None:
+        init_ckpt = load_checkpoint(config.train.init_weights)
+        network.load_state_dict(init_ckpt["network"])
     if start >= total_steps:
         raise ValueError(f"requested total steps ({total_steps}) must exceed checkpoint step ({start})")
 
@@ -196,6 +197,7 @@ def train(config, output, *, resume=None, steps=None):
                 "contact_scale": scale,
                 "resets": pool.resets,
                 "seconds": time.monotonic() - started,
+                **batch.last_dat_stats,
             }
             line = json.dumps(record)
             print(line, flush=True)
