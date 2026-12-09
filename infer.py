@@ -15,7 +15,7 @@ from nedo.collision.topology import morton_mesh_permutation
 from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config, resolve_device
 from nedo.energy import StitchEnergy
 from nedo.model import ModelBuilder, TetModelBuilder
-from nedo.nn.network import LearnedOptimizer
+from nedo.nn import build_optimizer
 from nedo.scene import Scene
 from nedo.solver.joint_body import JointBody
 from nedo.solver.solver import Solver
@@ -171,7 +171,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     plan, config, scene = load_plan_and_scene(path, device)
 
     weights = inference_weights(load_checkpoint(checkpoint_path))
-    network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
+    network = build_optimizer(**weights["config"]["network"]).to(device).eval()
     network.load_state_dict(weights["network"])
 
     orig_faces = scene.faces

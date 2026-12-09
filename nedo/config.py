@@ -11,6 +11,7 @@ class NetworkConfig:
     width: int = 96
     depth: int = 1
     initial_scale: float = 1e-4
+    multigrid: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,10 @@ def resolve_device() -> torch.device:
 
 def inference_weights(checkpoint):
     network = {key: value.detach().cpu() for key, value in checkpoint["network"].items()}
-    return {"network": network, "config": {"network": checkpoint["config"]["network"]}}
+    net_config = dict(checkpoint["config"]["network"])
+    if not net_config.get("multigrid", False):
+        net_config.pop("multigrid", None)
+    return {"network": network, "config": {"network": net_config}}
 
 
 def save_checkpoint(path, payload):

@@ -69,19 +69,21 @@ class History:
     last_gradient: torch.Tensor
     last_update: torch.Tensor
     log_scale: torch.Tensor
+    latent: torch.Tensor | None = None
 
     @classmethod
-    def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4) -> "History":
+    def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4, *, latent_dim: int = 0) -> "History":
+        latent = like.new_zeros((*like.shape[:-1], latent_dim)) if latent_dim > 0 else None
         return cls(torch.zeros_like(like), torch.zeros_like(like),
-                   like.new_full((*like.shape[:-2], 1, 3), math.log(initial_scale)))
+                   like.new_full((*like.shape[:-2], 1, 3), math.log(initial_scale)), latent)
 
     def detach(self) -> "History":
         return History(self.last_gradient.detach(), self.last_update.detach(),
-                       self.log_scale.detach())
+                       self.log_scale.detach(), None if self.latent is None else self.latent.detach())
 
     def clone(self) -> "History":
         return History(self.last_gradient.clone(), self.last_update.clone(),
-                       self.log_scale.clone())
+                       self.log_scale.clone(), None if self.latent is None else self.latent.clone())
 
 
 @dataclass(frozen=True)

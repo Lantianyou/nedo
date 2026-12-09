@@ -13,6 +13,7 @@ import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
 from ..state import History
+from .network import LearnedOptimizer
 
 WIDTH = 96
 TINY = tl.constexpr(1.1754943508222875e-38)
@@ -210,7 +211,7 @@ class FusedOptimizer:
 
     @staticmethod
     def supports(network) -> bool:
-        return network.width == WIDTH and network.depth == 1
+        return type(network) is LearnedOptimizer and network.width == WIDTH and network.depth == 1
 
     def __init__(self, network, graph, vertices):
         device = graph.row_ptr.device

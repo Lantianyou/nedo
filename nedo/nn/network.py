@@ -41,16 +41,21 @@ def node_features(
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
-def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
-    mask = pinned[:, None]
-    raw_gradient = gradient.detach().masked_fill(mask, 0)
+def _packed_gradient_rms(raw_gradient, pinned, lengths, node_ids):
     tiny = torch.finfo(raw_gradient.dtype).tiny
     peak = torch.segment_reduce(raw_gradient.abs().amax(-1), "max", lengths=lengths, unsafe=True)
     scaled = raw_gradient / torch.where(peak > 0, peak, 1.0)[node_ids, None]
     free_count = torch.segment_reduce((~pinned).to(raw_gradient.dtype), "sum", lengths=lengths, unsafe=True)
     count = (free_count * 3).clamp_min(1)
     mean_square = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True) / count
-    gradient_rms = (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
+    return (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
+
+
+def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
+    mask = pinned[:, None]
+    raw_gradient = gradient.detach().masked_fill(mask, 0)
+    tiny = torch.finfo(raw_gradient.dtype).tiny
+    gradient_rms = _packed_gradient_rms(raw_gradient, pinned, lengths, node_ids)
     update_scale = history.log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
@@ -105,12 +110,14 @@ class NormalizePackedBackward(torch.autograd.Function):
 
 
 class MeanGraphBlock(nn.Module):
-    def __init__(self, width: int):
+    def __init__(self, width: int, mlp_ratio: int = 4):
         super().__init__()
         self.norm1 = nn.LayerNorm(width)
         self.projection = nn.Linear(width, width)
         self.norm2 = nn.LayerNorm(width)
-        self.mlp = nn.Sequential(nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
+        self.mlp = nn.Sequential(
+            nn.Linear(width, mlp_ratio * width), nn.GELU(), nn.Linear(mlp_ratio * width, width),
+        )
 
     def forward(self, x: torch.Tensor, graph: MeshGraph) -> torch.Tensor:
         mean = graph.neighbor_mean(self.norm1(x))
@@ -166,6 +173,9 @@ class LearnedOptimizer(nn.Module):
             hidden = block(hidden, graph)
         normalized = self.output_norm(hidden)
         return normalized, torch.tanh(self.direction_head(normalized))
+
+    def build_graph(self, edges: torch.Tensor, vertices: int) -> MeshGraph:
+        return MeshGraph.build(edges, vertices)
 
     def initial_history(self, positions):
         return History.zeros(positions, self.initial_scale)
