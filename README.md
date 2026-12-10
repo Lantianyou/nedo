@@ -156,7 +156,7 @@ python train.py --config train.yaml --output outputs/train --resume outputs/trai
 
 ### Extensions in This Fork
 
-This fork extends upstream NeDO with two composable training/architecture upgrades (both strictly opt-in, preserving default `config.yaml`, `train.yaml`, and upstream checkpoints):
+This fork extends upstream NeDO with three composable training/architecture upgrades (all strictly opt-in, preserving default `config.yaml`, `train.yaml`, and upstream checkpoints):
 
 1. **2-Level Multigrid Architecture, Fused Triton Inference, & Short-Unroll Training** (`network.multigrid: true`, `train.unroll_steps: 2`):
    - Pretrained weights: `checkpoints/2026-12-09-multigrid.pt` (232k params, runs on `FusedMultigridOptimizer` + CUDA Graphs).
@@ -165,13 +165,30 @@ This fork extends upstream NeDO with two composable training/architecture upgrad
    - Pretrained weights: `checkpoints/2026-12-09-dat-ipc.pt` (110k params, runs directly on `FusedOptimizer` with zero inference overhead).
    - Training config: `train_dat_ipc.yaml`.
    - Composes directly with `MultigridOptimizer` and `UnrolledTrainingBatch`.
+3. **General Dynamics Foundation Optimizer (`Foundation V2`)** (`network.hessian_features: diag3x3`, `network.coarsen_mode: stiffness_amg`, `network.coarse_depth: 4`, `network.coarse_skip: true`, `network.offset_min: -9.0`, `network.offset_max: 2.0`):
+   - Unified physics-preconditioned optimizer solving **Cloth (cubic + IPC + DAT)**, **3D Volumetric Tets** ($\nu \le 0.499$, 10,000:1 heterogeneity), **Articulated Affine Body Dynamics (ABD + rigid-soft coupling)**, and **1D Rods/Cables/Nets** ($10^5:1$ stretch/bend) with **0/30 explosions**, **net positive cross-family transfer (`0.94×–1.20×` of 4 single-family specialists)**, and **`0.181 ms/iter` (`K=15` in `2.71 ms` @ 10k verts on RTX 4090)** via `FusedMultigridOptimizerV2`.
+   - Pretrained weights:
+     - `checkpoints/2026-12-10-foundation-v2-w128.pt` (410k params / 1.6 MB — recommended all-around DAT/IPC-ready champion).
+     - `checkpoints/2026-12-10-foundation-v2-w128-smooth.pt` (410k params / 1.6 MB — net positive-transfer `GM_r = 0.94` smooth-elasticity & rod champion).
+     - `checkpoints/2026-12-10-foundation-v2-w192.pt` (909k params / 3.5 MB — high-capacity cloth & rigid-soft coupling champion).
+   - Full report and benchmark tables: [`docs/general_dynamics_foundation.md`](docs/general_dynamics_foundation.md) and [`docs/benchmarks/`](docs/benchmarks/).
 
 ```bash
+# Run inference with Foundation V2 (auto-dispatches FusedMultigridOptimizerV2)
+python infer.py --config examples/configs/two-layers.yaml \
+  --weights checkpoints/2026-12-10-foundation-v2-w128.pt \
+  --output outputs/foundation_v2_two_layers
+
 # Train 2-level Multigrid with short-unroll multi-dt BPTT
 python train.py --config train_multigrid.yaml --output outputs/train_multigrid
 
 # Fine-tune with DAT-in-the-loop + cloth IPC log-barrier
 python train.py --config train_dat_ipc.yaml --output outputs/train_dat_ipc
+
+# Evaluate Foundation V2 on the unified 30-scene 4-family benchmark suite
+python -m experiments.foundation.eval_foundation_suite \
+  --ckpt checkpoints/2026-12-10-foundation-v2-w128.pt \
+  --name foundation_v2_w128 --use-fused-v2 --out outputs/eval_foundation
 
 # Run all GPU unit and regression tests
 python -m unittest discover -s tests -v
@@ -181,14 +198,18 @@ python -m unittest discover -s tests -v
 
 ```text
 nedo/
-├── checkpoints/        # Pretrained weights
+├── checkpoints/        # Pretrained weights (upstream, Multigrid, DAT-IPC, Foundation V2)
+├── docs/               # Foundation V2 report and benchmark CSV tables
 ├── examples/           # Scene configs and builders
+├── experiments/        # Multi-physics Foundation V2 training & evaluation suites
 ├── nedo/               # Core library
 │   ├── collision/      # Broad-phase, body BVH, and DAT
-│   ├── energy/         # Elasticity, contact, and stitches
-│   ├── nn/             # Neural network
+│   ├── energy/         # Elasticity, contact, stitches, and 3x3 block Hessians
+│   ├── nn/             # LearnedOptimizer, Multigrid/Foundation V2, and Fused Triton kernels
+│   ├── physics/        # Affine Body Dynamics (ABD + joints) and 1D Discrete Rods
 │   ├── solver/         # Solver and CUDA Graph
-│   └── train/          # Self-supervised training loop, dataset, and SMPL helpers
+│   └── train/          # Self-supervised training loop, procedural generators, and SMPL helpers
+├── tests/              # GPU unit and regression tests
 ├── config.yaml         # Default configuration
 ├── train.yaml          # Training configuration
 ├── prepare_data.py     # Training data preparation entrypoint
