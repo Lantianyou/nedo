@@ -29,6 +29,7 @@ from ..physics.abd import ABDSystem, BallJoint, RevoluteJoint, abd_graph_edges, 
 from ..physics.rod import RodSystem, rod_metrics
 from ..solver import Solver
 from ..state import Control, State
+from .cloth_suite import _build_scene_and_model
 from .coupled_benchmarks import build_coupled_crucibles, evaluate_coupled_crucibles
 
 
@@ -262,9 +263,15 @@ def evaluate_rollout_300f(
     *,
     frames: int = 300,
     K: int = 15,
+    examples_dir: Path | None = None,
+    configs_dir: Path | None = None,
+    require_official_assets: bool = False,
 ) -> tuple[list[dict], dict]:
-    """Run 300-frame closed-loop survival tests across Cloth, Tet, ABD, Rod, and Coupled scenes."""
+    """Run 300-frame closed-loop survival tests across Cloth, Tet (incl. official squishy_ball_dt60), ABD, Rod, and Coupled."""
     rows: list[dict] = []
+    repo_root = Path(__file__).resolve().parents[3]
+    cfg_root = configs_dir if configs_dir is not None else (repo_root / "examples" / "configs")
+    ex_root = examples_dir if examples_dir is not None else (repo_root.parent / "nedo-examples")
     ground_v = torch.tensor([[-3.0, 0.0, -3.0], [3.0, 0.0, -3.0], [3.0, 0.0, 3.0], [-3.0, 0.0, 3.0]], dtype=torch.float32, device=device)
     ground_f = torch.tensor([[0, 2, 1], [0, 3, 2]], dtype=torch.long, device=device)
     empty_v = torch.empty((0, 3), dtype=torch.float32, device=device)
@@ -310,6 +317,25 @@ def evaluate_rollout_300f(
         x_drop, torch.zeros_like(x_drop), None,
         K=K, frames=frames, dat=True, device=device,
     ))
+
+    # 3b. Official 76k-vert squishy_ball_dt60 (examples/configs/squishy-ball.yaml)
+    sq_cfg = cfg_root / "squishy-ball.yaml"
+    sq_mesh = ex_root / "squishy-ball" / "ball_e10.npz"
+    if sq_cfg.exists() and sq_mesh.exists():
+        sq_scene, sq_model, _, _ = _build_scene_and_model(
+            sq_cfg, ex_root, device,
+            dt_override=1.0 / 60.0, contact_model="cubic", dat_override=False, iters_override=K,
+        )
+        rows.append(_run_solver_rollout(
+            "squishy_ball_dt60_300f", "tet", sq_model, network,
+            sq_scene.body_at(0.0), sq_scene.body_faces,
+            sq_scene.positions, sq_scene.velocity, None,
+            K=K, frames=frames, dat=False, device=device,
+        ))
+    elif require_official_assets:
+        raise FileNotFoundError(
+            f"Official squishy_ball_dt60 assets required but missing: cfg={sq_cfg} mesh={sq_mesh}"
+        )
 
     # 4. Near-incompressible nu=0.495 cantilever & 1000x heterogeneous cantilever (300 frames)
     for tag, mat_pat, nu, sr in (
@@ -567,6 +593,7 @@ def evaluate_rollout_300f(
         })
 
     survived_scenes = sum(1 for r in rows if not r["exploded"] and r["survived_frames"] == frames)
+    sq_row = next((r for r in rows if r["scene"] == "squishy_ball_dt60_300f"), None)
     summary = {
         "model": model_name,
         "frames": frames,
@@ -574,6 +601,11 @@ def evaluate_rollout_300f(
         "rollout_300f_survived_scenes": survived_scenes,
         "rollout_300f_total_scenes": len(rows),
         "rollout_300f_mean_survival_frac": sum(r["survival_rate"] for r in rows) / max(1, len(rows)),
+        "squishy_ball_dt60_survived": (
+            float(not sq_row["exploded"] and sq_row["survived_frames"] == frames)
+            if sq_row is not None
+            else -1.0
+        ),
     }
     return rows, summary
 
@@ -590,6 +622,9 @@ def run_phase0_gate(
     skip_e2e: bool = False,
     skip_coupled: bool = False,
     skip_rollout: bool = False,
+    examples_dir: Path | None = None,
+    configs_dir: Path | None = None,
+    require_official_assets: bool = False,
 ) -> dict:
     """Run all three locked Phase 0 gates and persist structured JSONL/CSV logs."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -616,7 +651,11 @@ def run_phase0_gate(
         c_sum: dict = {"coupled_ood_gm": -1.0, "coupled_exploded": 0, "coupled_total": 0, "by_combination_gm": {}}
 
     if not skip_rollout:
-        r_rows, r_sum = evaluate_rollout_300f(model_name, network, device, frames=rollout_frames, K=K)
+        r_rows, r_sum = evaluate_rollout_300f(
+            model_name, network, device, frames=rollout_frames, K=K,
+            examples_dir=examples_dir, configs_dir=configs_dir,
+            require_official_assets=require_official_assets,
+        )
         r_stem = out_dir / f"rollout_{rollout_frames}f_{model_name}"
         with r_stem.with_suffix(".jsonl").open("w", encoding="utf-8") as fh:
             for r in r_rows:
@@ -648,6 +687,7 @@ def run_phase0_gate(
         "coupled_total": int(c_sum.get("coupled_total", 0)),
         "rollout_300f_survived": int(r_sum.get("rollout_300f_survived_scenes", 0)),
         "rollout_300f_total": int(r_sum.get("rollout_300f_total_scenes", 0)),
+        "squishy_ball_dt60_survived": float(r_sum.get("squishy_ball_dt60_survived", -1.0)),
     }
     for combo, val in c_sum.get("by_combination_gm", {}).items():
         gate_record[f"coupled_gm_{combo}"] = float(val)
@@ -676,6 +716,9 @@ def main() -> None:
     p.add_argument("--skip-e2e", action="store_true")
     p.add_argument("--skip-coupled", action="store_true")
     p.add_argument("--skip-rollout", action="store_true")
+    p.add_argument("--examples-dir", type=str, default=None)
+    p.add_argument("--configs-dir", type=str, default=None)
+    p.add_argument("--require-official-assets", action="store_true")
     p.add_argument("--device", type=str, default="cuda")
     args = p.parse_args()
 
@@ -691,6 +734,9 @@ def main() -> None:
         skip_e2e=args.skip_e2e,
         skip_coupled=args.skip_coupled,
         skip_rollout=args.skip_rollout,
+        examples_dir=Path(args.examples_dir) if args.examples_dir else None,
+        configs_dir=Path(args.configs_dir) if args.configs_dir else None,
+        require_official_assets=args.require_official_assets,
     )
     print(json.dumps(rec, indent=2), flush=True)
 
