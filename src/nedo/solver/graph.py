@@ -86,6 +86,22 @@ def _accept(previous: wp.array[wp.vec3], proposed: wp.array[wp.vec3], gradient: 
         condition[0] = wp.int32(status[ITER_INDEX] < status[_LIMIT] and status[_REFRESH] == 0)
 
 
+@wp.kernel(enable_backward=False)
+def _set_flag(flag: wp.array[int], value: int):
+    flag[0] = value
+
+
+@wp.kernel(enable_backward=False)
+def _update_hess_due(status: wp.array[int], interval: int, hess_due: wp.array[int]):
+    """Lagged Hessian schedule, evaluated on device right after ``_accept`` incremented the iteration counter.
+
+    ``status[ITER_INDEX]`` already holds the *next* iteration index, so ``% interval == 0`` matches the eager
+    ``state.iteration % interval == 0`` test; a pending DAT contact refresh (``status[_REFRESH]``) always
+    forces a recompute so contact curvature is never stale after new pairs are packed.
+    """
+    hess_due[0] = wp.int32(status[ITER_INDEX] % interval == 0 or status[_REFRESH] != 0)
+
+
 @wp.kernel
 def _check_capacity(summary: wp.array[wp.int64], vertex_capacity: int, edge_capacity: int,
                     vertex_rows: int, edge_rows: int, vertex_unbounded: bool, edge_unbounded: bool,
@@ -141,9 +157,15 @@ class IterationGraph:
         self.use_hess = getattr(solver.network, "hessian_features", "none") != "none"
         self.resident = None
         self.last_status = [0] * _STATUS_SIZE
+        # hessian_interval == 1 keeps the exact single-iteration captured loop (zero extra nodes);
+        # > 1 wraps the Warp Hessian kernels in a device-conditional node so they are genuinely
+        # skipped on intermediate iterations and the static hess6/inertia_diag buffers are reused.
+        self.hessian_interval = int(solver.config.hessian_interval)
+        self.lag_hessian = self.use_hess and self.hessian_interval > 1
 
         self._init_state(solver, state, control)
         self._init_contact_buffers(solver, state)
+        self._init_hessian_buffers(solver, state)
         self._capture_graph(state, control)
 
     def _init_state(self, solver, state, control):
@@ -248,6 +270,37 @@ class IterationGraph:
         self.no_cloth_contact = solver.dat is None and solver.model.config.cloth_contact_stiffness == 0.0
         self.prepare_in_graph = (self.query is not None and solver.config.reuse_contacts) or self.no_cloth_contact
 
+    def _init_hessian_buffers(self, solver, state):
+        """Static lagged-Hessian buffers + the device flag gating the conditional Hessian node."""
+        if not self.lag_hessian:
+            self.hess6 = None
+            self.inertia_diag = None
+            self.hess_due = None
+            self.hess_due_wp = None
+            return
+        device = state.positions.device
+        nv = len(state.positions)
+        self.hess6 = torch.empty((nv, 6), dtype=torch.float32, device=device)
+        if solver.model.tets is not None:
+            # Tet inertia_diag is configuration-independent (vertex_mass / dt^2); alias it directly.
+            self.inertia_diag = (solver.model.vertex_mass / (float(solver.model.config.dt) ** 2)).contiguous()
+        else:
+            self.inertia_diag = torch.empty((nv,), dtype=torch.float32, device=device)
+        self.hess_due = torch.ones(1, dtype=torch.int32, device=device)
+        self.hess_due_wp = wp.from_torch(self.hess_due)
+
+    def _compute_hessian(self):
+        """Callback body of the conditional Hessian node: writes into the static graph buffers."""
+        self.solver._compute_block_hessian(
+            self.state.candidate,
+            body_contact=self.body,
+            cloth_pairs=self.pairs,
+            pair_counts=self.pair_counts,
+            body_stiffness=self.body_stiffness,
+            cloth_stiffness=self.cloth_stiffness,
+            out=(self.hess6, self.inertia_diag),
+        )
+
     def _capture_graph(self, state, control):
         device = state.positions.device
         self.load(state, control)
@@ -339,6 +392,9 @@ class IterationGraph:
         self.status[_VT_COUNT].fill_(len(contacts.vertex_ids))
         self.status[_EE_COUNT].fill_(len(contacts.edge_a))
         self.snapshot_source = snapshot
+        # Freshly loaded contacts -> contact curvature must be recomputed before the next iteration.
+        if self.lag_hessian:
+            self.hess_due.fill_(1)
 
     def load_controls(self, control):
         targets = [self.control.body_current, self.control.body_next]
@@ -389,6 +445,8 @@ class IterationGraph:
         self.status[_UPDATED].zero_()
         self.prepare_pending.zero_()
         self.finish_flag.zero_()
+        if self.lag_hessian:
+            self.hess_due.fill_(1)
         self.load_snapshot(state.collision_snapshot)
 
     def refit_body(self):
@@ -428,6 +486,8 @@ class IterationGraph:
         )
         state.candidate.copy_(projection.positions)
         wp.capture_if(wp.from_torch(projection.needs_refresh), self.refresh)
+        if self.lag_hessian:
+            self.hess_due.fill_(1)
         if self.pred_target is not None:
             wp.launch(
                 _predictor_init,
@@ -482,16 +542,23 @@ class IterationGraph:
             "graph": solver.graph,
         }
         if self.use_hess:
-            hess6, inertia_diag = solver._compute_block_hessian(
-                current,
-                body_contact=self.body,
-                cloth_pairs=self.pairs,
-                pair_counts=self.pair_counts,
-                body_stiffness=self.body_stiffness,
-                cloth_stiffness=self.cloth_stiffness,
-            )
-            net_kwargs["hessian6"] = hess6
-            net_kwargs["inertia_diag"] = inertia_diag
+            if self.lag_hessian:
+                # Device-conditional node: the Warp Hessian kernels are genuinely not launched on
+                # iterations where hess_due == 0, so wall-clock time actually drops by ~1/M.
+                net_kwargs["hessian6"] = self.hess6
+                net_kwargs["inertia_diag"] = self.inertia_diag
+                wp.capture_if(self.hess_due_wp, self._compute_hessian)
+            else:
+                hess6, inertia_diag = solver._compute_block_hessian(
+                    current,
+                    body_contact=self.body,
+                    cloth_pairs=self.pairs,
+                    pair_counts=self.pair_counts,
+                    body_stiffness=self.body_stiffness,
+                    cloth_stiffness=self.cloth_stiffness,
+                )
+                net_kwargs["hessian6"] = hess6
+                net_kwargs["inertia_diag"] = inertia_diag
         update, history = self.network(**net_kwargs)
         proposal = solver.constrain(current + update[0], control)
         refresh = self.no_refresh
@@ -521,12 +588,21 @@ class IterationGraph:
             len(current),
             inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
         )
+        if self.lag_hessian:
+            wp.launch(
+                _update_hess_due,
+                1,
+                inputs=[self.status_wp, int(self.hessian_interval), self.hess_due_wp],
+            )
         if self.state.history.latent is not None and history.latent is not None:
             self.state.history.latent.copy_(history.latent)
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 
     def refresh(self):
+        if self.lag_hessian:
+            # Contact set just changed: the cached contact Hessian is stale for the next iteration.
+            wp.launch(_set_flag, 1, inputs=[self.hess_due_wp, 1])
         if self.surface_ids is not None:
             torch.index_select(self.state.candidate, 0, self.surface_ids, out=self.query.positions)
         else:
@@ -575,6 +651,9 @@ class IterationGraph:
     def run(self):
         self.status[_LIMIT].fill_(self.solver.config.iterations)
         self.condition.fill_(1)
+        if self.lag_hessian:
+            # Host-side round trip (graph entry or post-refresh reload) always starts with fresh curvature.
+            self.hess_due.fill_(1)
         self.graph.replay()
         self.last_status = self.status.tolist()
         self._sync_detector_buffers()
@@ -600,6 +679,8 @@ class IterationGraph:
                         int(idx == 0),
                     ],
                 )
+            if self.lag_hessian:
+                self.hess_due.fill_(1)
             self.graph.replay()
         self.last_status = self.status.tolist()
         self._sync_detector_buffers()

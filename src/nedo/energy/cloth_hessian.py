@@ -599,6 +599,7 @@ def _evaluate(
     edge_epsilon: float,
     geometric: bool,
     pair_counts: torch.Tensor | None = None,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if contact_model not in CONTACT_MODEL_IDS:
         raise ValueError(f"Unknown contact_model: {contact_model!r}")
@@ -606,8 +607,16 @@ def _evaluate(
     if len(x) != topology.vertex_count:
         raise ValueError(f"x has {len(x)} vertices but the topology has {topology.vertex_count}")
     count = topology.vertex_count
-    hess6 = x.new_empty((count, 6))
-    inertia_diag = x.new_empty((count,))
+    if out is None:
+        hess6 = x.new_empty((count, 6))
+        inertia_diag = x.new_empty((count,))
+    else:
+        # Static buffers (CUDA Graph / lagged Hessian): write in place, never reallocate.
+        hess6, inertia_diag = out
+        if tuple(hess6.shape) != (count, 6) or tuple(inertia_diag.shape) != (count,):
+            raise ValueError(
+                f"out buffers must be ({count}, 6) and ({count},), got {tuple(hess6.shape)} and {tuple(inertia_diag.shape)}"
+            )
     if points is None or len(points) == 0 or points.shape[1] == 0:
         planes = [topology.empty_planes, topology.empty_planes]
     else:
@@ -703,15 +712,20 @@ def add_contact_hessian6(
     return hess6
 
 
-def _finish(hess6: torch.Tensor, geometric: bool, spd_floor: float) -> torch.Tensor:
+def _finish(hess6: torch.Tensor, geometric: bool, spd_floor: float, *, inplace: bool = False) -> torch.Tensor:
     if geometric and spd_floor > 0.0:
-        return spd_floor_sym6(hess6, spd_floor)
+        floored = spd_floor_sym6(hess6, spd_floor)
+        if inplace:
+            hess6.copy_(floored)
+            return hess6
+        return floored
     if spd_floor > 0.0:
         # Tiny relative diagonal shift prevents float32 cancellation from turning
         # stiff rank-1 contact blocks (e.g. IPC k_eff ~ 1e8) slightly negative.
         trace = hess6[:, 0] + hess6[:, 1] + hess6[:, 2]
         shift = (trace * 1e-6).clamp_min(spd_floor)
-        hess6 = hess6.clone()
+        if not inplace:
+            hess6 = hess6.clone()
         hess6[:, 0] = hess6[:, 0] + shift
         hess6[:, 1] = hess6[:, 1] + shift
         hess6[:, 2] = hess6[:, 2] + shift
@@ -732,6 +746,7 @@ def cloth_block_hessian6(
     spd_floor: float = 1e-6,
     edge_epsilon: float = 1e-5,
     pair_counts: torch.Tensor | None = None,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SPD 3x3 vertex block-diagonal Hessian ``(hess6, inertia_diag)`` of the cloth incremental potential.
 
@@ -749,6 +764,8 @@ def cloth_block_hessian6(
             rest) and floor the eigenvalues to ``spd_floor * lambda_max`` so the blocks stay strictly SPD.
         spd_floor: relative eigenvalue floor used with ``geometric=True`` (``<= 0`` disables the floor).
         edge_epsilon: closest-point regularization for edge-edge pairs (``SolverConfig.edge_eps``).
+        out: optional static ``(hess6, inertia_diag)`` buffers to write into in-place (CUDA Graph capture /
+            lagged Hessian reuse); when given, both returned tensors are exactly these buffers.
     """
     config, material = model.config, model.material
     contact_model = config.contact_model if contact_model is None else contact_model
@@ -767,8 +784,9 @@ def cloth_block_hessian6(
         dt=config.dt, mu=mu, bulk=bulk, body_radius=config.body_contact_radius, body_stiffness=body_k,
         cloth_radius=config.cloth_contact_radius, cloth_stiffness=cloth_k, contact_model=contact_model,
         barrier_eps=barrier_eps, edge_epsilon=edge_epsilon, geometric=geometric, pair_counts=pair_counts,
+        out=out,
     )
-    return _finish(hess6, geometric, spd_floor), inertia_diag
+    return _finish(hess6, geometric, spd_floor, inplace=out is not None), inertia_diag
 
 
 def cloth_block_hessian6_packed(

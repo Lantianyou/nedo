@@ -65,6 +65,12 @@ class Solver:
         self._tet_hess_cache = None
         self.iteration_graph = None
         self._launcher = KernelLauncher()
+        # Lagged Hessian (config.hessian_interval > 1): cached (hess6, inertia_diag) buffers plus the
+        # contact inputs they were evaluated with, so a contact refresh always forces a recompute.
+        self.hessian_calls = 0
+        self._hess_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._hess_snapshot = None
+        self._hess_body = None
         volumetric = model.tets is not None
         base_energy = Energy(model, self.config)
         self.energy = TetEnergy(base_energy) if volumetric else base_energy
@@ -116,6 +122,25 @@ class Solver:
     def clamp_log_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         return log_scale if self.max_log_scale is None else log_scale.clamp_max(self.max_log_scale)
 
+    @property
+    def hessian_interval(self) -> int:
+        return int(self.config.hessian_interval)
+
+    def invalidate_hessian(self) -> None:
+        """Drop the lagged-Hessian validity marker (buffers stay allocated for reuse)."""
+        self._hess_snapshot = None
+        self._hess_body = None
+
+    def hessian_due(self, state: State) -> bool:
+        """Whether the 3x3 block Hessian must be recomputed for ``state.iteration``."""
+        interval = self.hessian_interval
+        if interval == 1 or self._hess_cache is None:
+            return True
+        if state.iteration % interval == 0:
+            return True
+        # A contact refresh (DAT truncation re-detect, or a new frame) must always get fresh curvature.
+        return state.collision_snapshot is not self._hess_snapshot or state.body_contact is not self._hess_body
+
     @torch.no_grad()
     def detect(self, reference) -> ContactSnapshot:
         reference = reference.detach().contiguous().clone()
@@ -141,6 +166,7 @@ class Solver:
         projected = projection.positions
         if projection.needs_refresh[0]:
             state.collision_snapshot = self.detect(projected)
+            self.invalidate_hessian()
         return projected
 
     def inference_network(self):
@@ -232,6 +258,7 @@ class Solver:
         else:
             self.init_dat_candidate(state, target)
         state.iteration = 0
+        self.invalidate_hessian()
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
 
@@ -245,8 +272,15 @@ class Solver:
         pair_counts=None,
         body_stiffness=None,
         cloth_stiffness=None,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """3x3 vertex block-diagonal Hessian ``(hess6, inertia_diag)``.
+
+        ``out`` optionally supplies static ``(hess6, inertia_diag)`` buffers to write into in-place so a
+        captured CUDA Graph / lagged-Hessian reuse never reallocates (both returned tensors are then ``out``).
+        """
         m = self.model
+        self.hessian_calls += 1
         if m.tets is not None:
             if self._tet_hess_cache is None:
                 tm = m.tet_material
@@ -272,6 +306,7 @@ class Solver:
                 candidate, candidate, candidate, m.vertex_mass, dt_v, grav_v, has_g_v, gy_v,
                 tets_i32, m.tet_dm_inverse, m.tet_volume, mu, lam, v_lens, t_lens,
                 need_energy=False, need_grad=False, need_hess=True,
+                hess6_out=None if out is None else out[0],
             )
             add_contact_hessian6(
                 m, candidate, hess6,
@@ -293,6 +328,7 @@ class Solver:
             body_stiffness=body_stiffness,
             cloth_stiffness=cloth_stiffness,
             edge_epsilon=self.config.edge_eps,
+            out=out,
         )
         if isinstance(self.energy, StitchEnergy):
             self.energy.add_block_hessian6(hess6)
@@ -315,13 +351,29 @@ class Solver:
             "graph": self.graph,
         }
         if getattr(self.network, "hessian_features", "none") != "none":
-            hess6, inertia_diag = self._compute_block_hessian(
-                candidate,
-                body_contact=state.body_contact,
-                cloth_pairs=state.collision_snapshot.contacts,
-                body_stiffness=body_stiffness,
-                cloth_stiffness=cloth_stiffness,
-            )
+            lagged = self.hessian_interval > 1
+            if not lagged:
+                hess6, inertia_diag = self._compute_block_hessian(
+                    candidate,
+                    body_contact=state.body_contact,
+                    cloth_pairs=state.collision_snapshot.contacts,
+                    body_stiffness=body_stiffness,
+                    cloth_stiffness=cloth_stiffness,
+                )
+            elif self.hessian_due(state):
+                hess6, inertia_diag = self._compute_block_hessian(
+                    candidate,
+                    body_contact=state.body_contact,
+                    cloth_pairs=state.collision_snapshot.contacts,
+                    body_stiffness=body_stiffness,
+                    cloth_stiffness=cloth_stiffness,
+                    out=self._hess_cache,
+                )
+                self._hess_cache = (hess6, inertia_diag)
+                self._hess_snapshot = state.collision_snapshot
+                self._hess_body = state.body_contact
+            else:
+                hess6, inertia_diag = self._hess_cache
             out["hessian6"] = hess6
             out["inertia_diag"] = inertia_diag
         return out
@@ -392,6 +444,7 @@ class Solver:
             state.collision_snapshot = None
         state.body_contact = None
         state.iteration = 0
+        self.invalidate_hessian()
         state.frame += 1
 
     @torch.no_grad()

@@ -48,8 +48,11 @@ def benchmark_e2e_10k(
     timed_frames: int = 20,
     contact_model: str = "ipc_cloth",
     dat: bool = True,
+    hessian_interval: int = 1,
 ) -> dict[str, float]:
     """Measure true end-to-end 10k-vert Cloth + DAT/IPC + Hessian + NN frame time and component breakdown."""
+    if hessian_interval < 1:
+        raise ValueError(f"hessian_interval must be >= 1, got {hessian_interval!r}")
     nx, ny = 100, 100  # 10,000 vertices
     xs = torch.linspace(-0.5, 0.5, nx, device=device, dtype=torch.float32)
     zs = torch.linspace(-0.5, 0.5, ny, device=device, dtype=torch.float32)
@@ -82,7 +85,9 @@ def benchmark_e2e_10k(
     amg_build_ms = (time.perf_counter() - t_amg0) * 1000.0
 
     # 2. Full captured IterationGraph E2E timing
-    cfg_graph = SolverConfig(iterations=K, cuda_graph=True, dat=dat, reuse_contacts=True)
+    cfg_graph = SolverConfig(
+        iterations=K, cuda_graph=True, dat=dat, reuse_contacts=True, hessian_interval=hessian_interval,
+    )
     solver_g = Solver(model, network, body_f, config=cfg_graph, graph=graph)
     state_g = State(rest.clone(), torch.zeros_like(rest))
     for _ in range(warmup_frames):
@@ -94,7 +99,9 @@ def benchmark_e2e_10k(
     e2e_graph_ms = (time.perf_counter() - t0) * 1000.0 / timed_frames
 
     # 3. Eager E2E timing (reference)
-    cfg_eager = SolverConfig(iterations=K, cuda_graph=False, dat=dat, reuse_contacts=True)
+    cfg_eager = SolverConfig(
+        iterations=K, cuda_graph=False, dat=dat, reuse_contacts=True, hessian_interval=hessian_interval,
+    )
     solver_e = Solver(model, network, body_f, config=cfg_eager, graph=graph)
     state_e = State(rest.clone(), torch.zeros_like(rest))
     for _ in range(2):
@@ -123,13 +130,14 @@ def benchmark_e2e_10k(
     _sync(device)
     warp_grad_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
 
-    # 4b. Warp 3x3 Hessian x K
+    # 4b. Warp 3x3 Hessian x ceil(K / hessian_interval)  (lagged Hessian recomputes only every M iterations)
     hess6 = None
     inertia_diag = None
+    hess_evals = math.ceil(K / hessian_interval)
     if use_hess:
         _sync(device)
         t0 = time.perf_counter()
-        for _ in range(K * 5):
+        for _ in range(hess_evals * 5):
             hess6, inertia_diag = solver_e._compute_block_hessian(cand, body_contact=state_e.body_contact, cloth_pairs=pairs)
         _sync(device)
         warp_hess_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
@@ -169,6 +177,8 @@ def benchmark_e2e_10k(
 
     return {
         "K": float(K),
+        "hessian_interval": float(hessian_interval),
+        "hessian_evals_per_frame": float(hess_evals if use_hess else 0),
         "vertices": float(len(model.rest)),
         "coarse_nodes": float(0 if graph.coarse is None else len(graph.coarse.row_ptr) - 1),
         "graph_captured": float(solver_g.iteration_graph is not None),
@@ -619,6 +629,7 @@ def run_phase0_gate(
     K: int = 15,
     rollout_frames: int = 300,
     coupled_frames: int | None = None,
+    hessian_interval: int = 1,
     skip_e2e: bool = False,
     skip_coupled: bool = False,
     skip_rollout: bool = False,
@@ -631,7 +642,7 @@ def run_phase0_gate(
     network = load_optimizer(ckpt_path, device)
     n_params = sum(p.numel() for p in network.parameters())
 
-    e2e = benchmark_e2e_10k(network, device, K=K) if not skip_e2e else {"e2e_frame_ms_10k": -1.0}
+    e2e = benchmark_e2e_10k(network, device, K=K, hessian_interval=hessian_interval) if not skip_e2e else {"e2e_frame_ms_10k": -1.0}
     if not skip_e2e:
         (out_dir / f"e2e_10k_{model_name}.json").write_text(json.dumps(e2e, indent=2) + "\n")
 
@@ -672,6 +683,7 @@ def run_phase0_gate(
         "ckpt": str(ckpt_path),
         "params": n_params,
         "K": K,
+        "hessian_interval": int(hessian_interval),
         # Mandatory three scaling-plan gate columns:
         "e2e_frame_ms_10k": float(e2e.get("e2e_frame_ms_10k", -1.0)),
         "coupled_ood_gm": float(c_sum.get("coupled_ood_gm", -1.0)),
@@ -712,6 +724,8 @@ def main() -> None:
     p.add_argument("--out", type=str, required=True)
     p.add_argument("--k", type=int, default=15)
     p.add_argument("--rollout-frames", type=int, default=300)
+    p.add_argument("--hessian-interval", type=int, default=1,
+                   help="Lagged Hessian: recompute the 3x3 block Hessian every N iterations (default 1 = exact).")
     p.add_argument("--coupled-frames", type=int, default=None)
     p.add_argument("--skip-e2e", action="store_true")
     p.add_argument("--skip-coupled", action="store_true")
@@ -731,6 +745,7 @@ def main() -> None:
         K=args.k,
         rollout_frames=args.rollout_frames,
         coupled_frames=args.coupled_frames,
+        hessian_interval=args.hessian_interval,
         skip_e2e=args.skip_e2e,
         skip_coupled=args.skip_coupled,
         skip_rollout=args.skip_rollout,

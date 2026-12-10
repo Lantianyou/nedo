@@ -81,6 +81,9 @@ class SolverConfig:
     iterations: int = 30
     cuda_graph: bool = True
     reuse_contacts: bool = False
+    # Lagged Hessian: recompute the 3x3 block Hessian only every ``hessian_interval`` iterations
+    # (1 = exact, every iteration).  A contact refresh (DAT / new frame) always forces a recompute.
+    hessian_interval: int = 1
     dat: bool = False
     dat_clamp_log_scale: bool = True
     query_radius: float = 0.02
@@ -97,6 +100,10 @@ class SolverConfig:
     def __post_init__(self):
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
+        if isinstance(self.hessian_interval, bool) or not isinstance(self.hessian_interval, int):
+            raise ValueError(f"hessian_interval must be an int, got {self.hessian_interval!r}")
+        if self.hessian_interval < 1:
+            raise ValueError(f"hessian_interval must be >= 1, got {self.hessian_interval!r}")
         if self.grid_row_reserve is not None:
             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
         if self.graph_pair_reserve is not None:

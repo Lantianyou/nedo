@@ -272,8 +272,13 @@ def eval_batched_tet_packed(
     need_energy: bool = True,
     need_grad: bool = True,
     need_hess: bool = False,
+    hess6_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Single-launch batched evaluation for B concatenated heterogeneous tet meshes."""
+    """Single-launch batched evaluation for B concatenated heterogeneous tet meshes.
+
+    ``hess6_out`` optionally supplies a static ``(nv, 6)`` buffer to accumulate into in-place (CUDA Graph
+    capture / lagged Hessian reuse); otherwise a fresh tensor is allocated when ``need_hess``.
+    """
     wp.init()
     device = x.device
     nv = len(x)
@@ -281,7 +286,13 @@ def eval_batched_tet_packed(
     v_e = x.new_empty(nv) if need_energy else x.new_empty(0)
     t_e = x.new_empty(nt) if need_energy else x.new_empty(0)
     grad = x.new_empty((nv, 3)) if need_grad else x.new_empty((0, 3))
-    hess6 = x.new_empty((nv, 6)) if need_hess else x.new_empty((0, 6))
+    if hess6_out is not None:
+        if tuple(hess6_out.shape) != (nv, 6):
+            raise ValueError(f"hess6_out must have shape ({nv}, 6), got {tuple(hess6_out.shape)}")
+        hess6 = hess6_out
+        need_hess = True
+    else:
+        hess6 = x.new_empty((nv, 6)) if need_hess else x.new_empty((0, 6))
 
     with wp.ScopedStream(warp_stream(device), sync_enter=False, sync_exit=False):
         wp.launch(
