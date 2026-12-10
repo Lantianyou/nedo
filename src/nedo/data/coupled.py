@@ -16,7 +16,7 @@ import torch
 from ..config import Material, PhysicsConfig
 from ..energy.tet_hessian import HeterogeneousTetSystem
 from ..model import Model, ModelBuilder
-from ..physics.abd import ABDSystem, BallJoint
+from ..physics.abd import ABDSystem, BallJoint, RevoluteJoint
 from ..physics.coupled import BodyVertexCoupling, CoupledSystem, VertexSpringCoupling
 from ..physics.rod import RodSystem
 from ..scenes import _cuboid_tets
@@ -99,8 +99,11 @@ class _ABDPart:
     masses: torch.Tensor
     extents: torch.Tensor
     kappa: torch.Tensor
-    rotation: torch.Tensor
-    rest: torch.Tensor
+    rotations: torch.Tensor   # (B, 3, 3)
+    rest: torch.Tensor        # (4*B, 3)
+    joints: tuple[BallJoint | RevoluteJoint, ...]
+    attach_body: int
+    mode: str                 # "offcenter_hinge" | "two_link" | "free_drop" | "free_zerog"
 
 
 class CoupledCurriculumSampler:
@@ -141,7 +144,7 @@ class CoupledCurriculumSampler:
         self.ground_probability = float(ground_probability)
         self._counter = 0
 
-    def _cloth(self, rng: np.random.Generator, device: torch.device, dt: float) -> _ClothPart:
+    def _cloth(self, rng: np.random.Generator, device: torch.device, dt: float, *, gravity: float = 9.81) -> _ClothPart:
         nx = int(rng.choice(_TRAINING_GRID_RESOLUTIONS))
         ny = int(rng.choice(_TRAINING_GRID_RESOLUTIONS))
         width = float(rng.uniform(0.16, 0.58))
@@ -170,7 +173,7 @@ class CoupledCurriculumSampler:
             edge_ke=_log_uniform(rng, 1e-5, 2e-2),
             friction=float(rng.uniform(0.05, 0.8)),
         )
-        physics = PhysicsConfig(dt=dt, gravity=9.81, cloth_contact_stiffness=0.0, body_contact_stiffness=0.0)
+        physics = PhysicsConfig(dt=dt, gravity=gravity, cloth_contact_stiffness=0.0, body_contact_stiffness=0.0)
         model = ModelBuilder(
             _tensor(rest, device), _tensor(faces_np, device, torch.int64), pinned=pinned,
         ).build(material, physics)
@@ -265,36 +268,184 @@ class CoupledCurriculumSampler:
         anchor: torch.Tensor,
         mass_ratio: float,
     ) -> _ABDPart:
-        length = float(rng.uniform(0.035, 0.14))
-        width = float(rng.uniform(0.025, 0.09))
-        rotation = _tensor(_rotation(rng), device)
-        offset = _tensor(rng.normal(0.0, 0.025, size=3), device)
-        center = anchor + offset
-        lengths = torch.tensor([length], dtype=torch.float32, device=device)
-        extents = torch.tensor([[2.0 * length, width, width]], dtype=torch.float32, device=device)
-        masses = torch.tensor(
-            [_log_uniform(rng, 0.05, 2.0) * math.sqrt(mass_ratio)], dtype=torch.float32, device=device,
+        mode = str(rng.choice(
+            ["offcenter_hinge", "two_link", "free_drop", "free_zerog"],
+            p=[0.40, 0.30, 0.15, 0.15],
+        ))
+        n_bodies = 2 if mode == "two_link" else 1
+        rot0 = _tensor(_rotation(rng), device)
+        l0 = float(rng.uniform(0.06, 0.22))
+        w0 = float(rng.uniform(0.03, 0.09))
+        offset = _tensor(rng.normal(0.0, 0.02, size=3), device)
+        c0 = anchor + offset
+        axis_unit = torch.eye(3, dtype=torch.float32, device=device)
+
+        if n_bodies == 1:
+            lengths = torch.tensor([l0], dtype=torch.float32, device=device)
+            extents = torch.tensor([[2.0 * l0, w0, w0]], dtype=torch.float32, device=device)
+            masses = torch.tensor(
+                [_log_uniform(rng, 0.2, 4.0) * math.sqrt(mass_ratio)], dtype=torch.float32, device=device,
+            )
+            kappa = torch.tensor([_log_uniform(rng, 1e5, 1e7)], dtype=torch.float32, device=device)
+            centers = c0.reshape(1, 3)
+            rotations = rot0.unsqueeze(0)
+            axis_nodes = torch.cat((torch.zeros((1, 3), device=device), l0 * axis_unit), dim=0)
+            rest = (c0 + axis_nodes @ rot0.T).contiguous()
+            joints: list[BallJoint | RevoluteJoint] = []
+            if mode == "offcenter_hinge":
+                # Off-center hinge along body x-axis so gravity generates real 6-DOF rotational torque.
+                lever = float(rng.uniform(0.5, 1.0)) * l0
+                local_a = torch.tensor([[-lever, 0.0, 0.0]], dtype=torch.float32, device=device)
+                world_b = (c0 + local_a @ rot0.T).contiguous()
+                k_j = self._coupling_k(rng, 1, dev=device).clamp_min(1e4)
+                if rng.random() < 0.5:
+                    ax_loc = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float32, device=device)
+                    ax_w = (ax_loc @ rot0.T).contiguous()
+                    joints.append(RevoluteJoint(
+                        body_a=torch.tensor([0], dtype=torch.int64, device=device),
+                        local_a=local_a,
+                        axis_a=ax_loc,
+                        stiffness=k_j,
+                        stiffness_axis=k_j,
+                        world_b=world_b,
+                        world_axis_b=ax_w,
+                        dtype=torch.float32,
+                        device=device,
+                    ))
+                else:
+                    joints.append(BallJoint(
+                        body_a=torch.tensor([0], dtype=torch.int64, device=device),
+                        local_a=local_a,
+                        stiffness=k_j,
+                        world_b=world_b,
+                        dtype=torch.float32,
+                        device=device,
+                    ))
+            return _ABDPart(
+                centers=centers, lengths=lengths, masses=masses, extents=extents,
+                kappa=kappa, rotations=rotations, rest=rest,
+                joints=tuple(joints), attach_body=0, mode=mode,
+            )
+
+        # Two-link articulated chain: body 0 hinged to world, body 1 hinged to body 0's tip (payload on body 1).
+        l1 = float(rng.uniform(0.06, 0.20))
+        w1 = float(rng.uniform(0.03, 0.08))
+        rot1 = rot0
+        tip0_world = c0 + torch.tensor([l0, 0.0, 0.0], dtype=torch.float32, device=device) @ rot0.T
+        c1 = tip0_world + torch.tensor([l1, 0.0, 0.0], dtype=torch.float32, device=device) @ rot1.T
+        lengths = torch.tensor([l0, l1], dtype=torch.float32, device=device)
+        extents = torch.tensor([[2.0 * l0, w0, w0], [2.0 * l1, w1, w1]], dtype=torch.float32, device=device)
+        m_base = _log_uniform(rng, 0.2, 3.0) * math.sqrt(mass_ratio)
+        masses = torch.tensor([m_base, m_base * float(rng.uniform(0.5, 2.0))], dtype=torch.float32, device=device)
+        k_val = _log_uniform(rng, 2e5, 1e7)
+        kappa = torch.tensor([k_val, k_val], dtype=torch.float32, device=device)
+        centers = torch.stack((c0, c1), dim=0)
+        rotations = torch.stack((rot0, rot1), dim=0)
+        n0 = c0 + torch.cat((torch.zeros((1, 3), device=device), l0 * axis_unit), dim=0) @ rot0.T
+        n1 = c1 + torch.cat((torch.zeros((1, 3), device=device), l1 * axis_unit), dim=0) @ rot1.T
+        rest = torch.cat((n0, n1), dim=0).contiguous()
+        k_j = self._coupling_k(rng, 1, dev=device).clamp_min(5e4)
+        local_w = torch.tensor([[-l0, 0.0, 0.0]], dtype=torch.float32, device=device)
+        world_pivot = (c0 + local_w @ rot0.T).contiguous()
+        ax_loc = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float32, device=device)
+        ax_w = (ax_loc @ rot0.T).contiguous()
+        j_world: BallJoint | RevoluteJoint
+        if rng.random() < 0.6:
+            j_world = RevoluteJoint(
+                body_a=torch.tensor([0], dtype=torch.int64, device=device),
+                local_a=local_w,
+                axis_a=ax_loc,
+                stiffness=k_j,
+                stiffness_axis=k_j,
+                world_b=world_pivot,
+                world_axis_b=ax_w,
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            j_world = BallJoint(
+                body_a=torch.tensor([0], dtype=torch.int64, device=device),
+                local_a=local_w,
+                stiffness=k_j,
+                world_b=world_pivot,
+                dtype=torch.float32,
+                device=device,
+            )
+        j_link = BallJoint(
+            body_a=torch.tensor([1], dtype=torch.int64, device=device),
+            local_a=torch.tensor([[-l1, 0.0, 0.0]], dtype=torch.float32, device=device),
+            stiffness=k_j,
+            body_b=torch.tensor([0], dtype=torch.int64, device=device),
+            local_b=torch.tensor([[l0, 0.0, 0.0]], dtype=torch.float32, device=device),
+            dtype=torch.float32,
+            device=device,
         )
-        kappa = torch.tensor([_log_uniform(rng, 1e4, 1e7)], dtype=torch.float32, device=device)
-        centers = center.reshape(1, 3)
-        # Construct an axis-aligned affine body, then rotate its three offset nodes.
-        axis_nodes = torch.cat((
-            torch.zeros((1, 3), device=device),
-            length * torch.eye(3, dtype=torch.float32, device=device),
-        ), dim=0)
-        rest = (center + axis_nodes @ rotation.T).contiguous()
         return _ABDPart(
             centers=centers, lengths=lengths, masses=masses, extents=extents,
-            kappa=kappa, rotation=rotation, rest=rest,
+            kappa=kappa, rotations=rotations, rest=rest,
+            joints=(j_world, j_link), attach_body=1, mode=mode,
         )
 
-    def _coupling_k(self, rng: np.random.Generator, count: int, device: torch.device) -> torch.Tensor:
+    def _multi_strand_rod(
+        self,
+        rng: np.random.Generator,
+        device: torch.device,
+        targets: torch.Tensor,
+        stiffness_span: float,
+        mass_ratio: float,
+    ) -> tuple[_RodPart, torch.Tensor]:
+        """Odd-resolution multi-strand stiff rod suspension (OOD-isolated parachute/sling regime)."""
+        n_per = int(rng.choice((5, 7, 9)))
+        height = float(rng.uniform(0.22, 0.55))
+        apex_spread = float(rng.uniform(0.04, 0.16))
+        top_center = targets.mean(dim=0) + torch.tensor([0.0, height, 0.0], dtype=torch.float32, device=device)
+        rest_parts, edge_parts, hinge_parts, pin_parts = [], [], [], []
+        end_ids = []
+        off = 0
+        for idx_s in range(len(targets)):
+            end_p = targets[idx_s]
+            dir_xz = end_p - targets.mean(dim=0)
+            start_p = top_center + apex_spread * dir_xz / dir_xz.norm().clamp_min(1e-3)
+            t = torch.linspace(0.0, 1.0, n_per, device=device, dtype=torch.float32).unsqueeze(-1)
+            pts = start_p + t * (end_p - start_p)
+            idx = torch.arange(n_per, device=device, dtype=torch.long) + off
+            rest_parts.append(pts)
+            edge_parts.append(torch.stack((idx[:-1], idx[1:]), dim=1))
+            hinge_parts.append(torch.stack((idx[:-2], idx[1:-1], idx[2:]), dim=1))
+            pin = torch.zeros(n_per, dtype=torch.bool, device=device)
+            pin[0] = True
+            pin_parts.append(pin)
+            end_ids.append(off + n_per - 1)
+            off += n_per
+        rest = torch.cat(rest_parts, dim=0)
+        edges = torch.cat(edge_parts, dim=0)
+        hinges = torch.cat(hinge_parts, dim=0)
+        pinned = torch.cat(pin_parts, dim=0)
+        seg_len = (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1)
+        linear_density = _log_uniform(rng, 0.02, 0.4) * math.sqrt(mass_ratio)
+        mass = torch.zeros(len(rest), dtype=torch.float32, device=device)
+        lumped = 0.5 * linear_density * seg_len
+        mass.index_add_(0, edges[:, 0], lumped)
+        mass.index_add_(0, edges[:, 1], lumped)
+        bend_base = _log_uniform(rng, 5e-2, 4.0)
+        part = _RodPart(
+            rest=rest,
+            edges=edges,
+            hinges=hinges,
+            stretch=torch.full((len(edges),), bend_base * stiffness_span, dtype=torch.float32, device=device),
+            bend=torch.full((len(hinges),), bend_base, dtype=torch.float32, device=device),
+            mass=mass,
+            pinned=pinned,
+        )
+        return part, torch.tensor(end_ids, dtype=torch.int64, device=device)
+
+    def _coupling_k(self, rng: np.random.Generator, count: int, dev: torch.device) -> torch.Tensor:
         values = np.exp(rng.uniform(
             math.log(self.coupling_stiffness_range[0]),
             math.log(self.coupling_stiffness_range[1]),
             size=count,
         ))
-        return _tensor(values, device)
+        return _tensor(values, dev)
 
     def sample(
         self,
@@ -320,10 +471,24 @@ class CoupledCurriculumSampler:
 
         cloth = self._cloth(rng, dev, dt) if combination in ("abd+cloth", "rod+cloth", "4way") else None
         tet = self._tet(rng, dev, span) if combination in ("abd+tet", "4way") else None
-        rod = self._rod(
-            rng, dev, span, mass_ratio,
-            pin_start=(combination in ("rod+cloth", "rod+abd") or bool(rng.random() < 0.2)),
-        ) if combination in ("rod+cloth", "rod+abd", "4way") else None
+        multi_rod_ends: torch.Tensor | None = None
+        multi_rod_cloth_ids: torch.Tensor | None = None
+        if combination == "rod+cloth" and rng.random() < 0.45:
+            assert cloth is not None
+            cloth.model.pinned.zero_()
+            corners = torch.stack((
+                cloth.ids[0, 0], cloth.ids[-1, 0], cloth.ids[0, -1], cloth.ids[-1, -1],
+            ))
+            n_strands = int(rng.choice((2, 3, 4)))
+            multi_rod_cloth_ids = corners[:n_strands]
+            rod, multi_rod_ends = self._multi_strand_rod(
+                rng, dev, cloth.model.rest[multi_rod_cloth_ids], span, mass_ratio,
+            )
+        else:
+            rod = self._rod(
+                rng, dev, span, mass_ratio,
+                pin_start=(combination in ("rod+cloth", "rod+abd") or bool(rng.random() < 0.2)),
+            ) if combination in ("rod+cloth", "rod+abd", "4way") else None
 
         abd_anchor: torch.Tensor
         if combination == "abd+cloth":
@@ -337,31 +502,40 @@ class CoupledCurriculumSampler:
             abd_anchor = rod.rest[0 if combination == "4way" else -1]
         abd = self._abd(rng, dev, abd_anchor, mass_ratio) if combination != "rod+cloth" else None
 
+        is_zerog = (abd is not None and abd.mode == "free_zerog")
+        gravity = 0.0 if is_zerog else 9.81
+        if is_zerog:
+            # Ensure free-floating composite has zero world pins so linear & angular momentum are conserved.
+            if cloth is not None:
+                cloth.model.pinned.zero_()
+                cloth.model.config = PhysicsConfig(
+                    dt=dt, gravity=0.0, cloth_contact_stiffness=0.0, body_contact_stiffness=0.0,
+                )
+            if tet is not None:
+                tet.pinned.zero_()
+            if rod is not None:
+                rod.pinned.zero_()
+
         rest_parts = [abd.rest] if abd is not None else []
         rest_parts += [part.rest for part in (tet, rod) if part is not None]
         if cloth is not None:
             rest_parts.append(cloth.model.rest)
-        has_ground = bool(rng.random() < self.ground_probability)
-        ground_y = min(float(part[:, 1].min().item()) for part in rest_parts) - float(rng.uniform(0.03, 0.18))
-        ground_k = _log_uniform(rng, 1e3, 1e5) if has_ground else 0.0
+        force_ground = (abd is not None and abd.mode == "free_drop")
+        has_ground = False if is_zerog else (True if force_ground else bool(rng.random() < self.ground_probability))
+        clearance = float(rng.uniform(0.015, 0.065)) if force_ground else float(rng.uniform(0.03, 0.18))
+        ground_y = min(float(part[:, 1].min().item()) for part in rest_parts) - clearance
+        ground_k = _log_uniform(rng, 5e3, 2e5) if force_ground else (_log_uniform(rng, 1e3, 1e5) if has_ground else 0.0)
 
         abd_system = None
         if abd is not None:
-            world_joint = BallJoint(
-                body_a=torch.tensor([0], dtype=torch.int64, device=dev),
-                local_a=torch.zeros((1, 3), dtype=torch.float32, device=dev),
-                stiffness=self._coupling_k(rng, 1, dev),
-                world_b=abd.centers,
-                dtype=torch.float32,
-                device=dev,
-            )
             abd_system = ABDSystem(
                 lengths=abd.lengths,
                 masses=abd.masses,
                 extents=abd.extents,
                 kappa=abd.kappa,
                 dt=dt,
-                joints=(world_joint,),
+                gravity=gravity,
+                joints=abd.joints,
                 ground_y=ground_y,
                 ground_k=ground_k,
                 ground_radius=0.001,
@@ -378,6 +552,7 @@ class CoupledCurriculumSampler:
                 tet_density=tet.density,
                 pinned=tet.pinned,
                 dt=dt,
+                gravity=gravity,
                 has_ground=has_ground,
                 ground_y=ground_y,
                 ground_k=ground_k,
@@ -393,13 +568,14 @@ class CoupledCurriculumSampler:
                 mass=rod.mass,
                 pinned=rod.pinned,
                 dt=dt,
+                gravity=gravity,
                 has_ground=has_ground,
                 ground_y=ground_y,
                 ground_radius=0.001,
                 ground_k=ground_k,
             )
 
-        n_abd = 0 if abd is None else 4
+        n_abd = 0 if abd is None else len(abd.rest)
         n_tet = 0 if tet is None else len(tet.rest)
         n_cloth = 0 if cloth is None else len(cloth.model.rest)
         tet_off = n_abd
@@ -425,9 +601,10 @@ class CoupledCurriculumSampler:
                 rod_id = torch.tensor([0 if combination == "4way" else len(rod.rest) - 1], device=dev)
                 targets = rod.rest[rod_id]
                 vertex_idx = rod_off + rod_id
-            local_a = (targets - abd.centers) @ abd.rotation
+            b_idx = abd.attach_body
+            local_a = (targets - abd.centers[b_idx : b_idx + 1]) @ abd.rotations[b_idx]
             body_couplings.append(BodyVertexCoupling(
-                body_idx=torch.zeros(len(targets), dtype=torch.int64, device=dev),
+                body_idx=torch.full((len(targets),), b_idx, dtype=torch.int64, device=dev),
                 local_a=local_a,
                 vertex_idx=vertex_idx,
                 stiffness=self._coupling_k(rng, len(targets), dev),
@@ -435,17 +612,26 @@ class CoupledCurriculumSampler:
 
         if combination == "rod+cloth":
             assert cloth is not None and rod is not None
-            count = min(len(cloth.ids), len(rod.rest))
-            cloth_ids = cloth.ids[:, 0]
-            c_sel = cloth_ids[torch.linspace(0, len(cloth_ids) - 1, count, device=dev).long()]
-            r_sel = torch.linspace(0, len(rod.rest) - 1, count, device=dev).long()
-            rest_length = (cloth.model.rest[c_sel] - rod.rest[r_sel]).norm(dim=-1).clamp_min(1e-4)
-            spring_couplings.append(VertexSpringCoupling(
-                vertex_a=cloth_off + c_sel,
-                vertex_b=rod_off + r_sel,
-                stiffness=self._coupling_k(rng, count, dev),
-                rest_length=rest_length,
-            ))
+            if multi_rod_ends is not None and multi_rod_cloth_ids is not None:
+                rest_length = (cloth.model.rest[multi_rod_cloth_ids] - rod.rest[multi_rod_ends]).norm(dim=-1).clamp_min(1e-4)
+                spring_couplings.append(VertexSpringCoupling(
+                    vertex_a=cloth_off + multi_rod_cloth_ids,
+                    vertex_b=rod_off + multi_rod_ends,
+                    stiffness=self._coupling_k(rng, len(multi_rod_ends), dev).clamp_min(1e4),
+                    rest_length=rest_length,
+                ))
+            else:
+                count = min(len(cloth.ids), len(rod.rest))
+                cloth_ids = cloth.ids[:, 0]
+                c_sel = cloth_ids[torch.linspace(0, len(cloth_ids) - 1, count, device=dev).long()]
+                r_sel = torch.linspace(0, len(rod.rest) - 1, count, device=dev).long()
+                rest_length = (cloth.model.rest[c_sel] - rod.rest[r_sel]).norm(dim=-1).clamp_min(1e-4)
+                spring_couplings.append(VertexSpringCoupling(
+                    vertex_a=cloth_off + c_sel,
+                    vertex_b=rod_off + r_sel,
+                    stiffness=self._coupling_k(rng, count, dev),
+                    rest_length=rest_length,
+                ))
         elif combination == "4way":
             assert cloth is not None and tet is not None and rod is not None
             tet_top = tet.ids[:, -1, :].reshape(-1)
@@ -470,17 +656,43 @@ class CoupledCurriculumSampler:
             ))
 
         abd_x0 = abd_v0 = None
-        if abd is not None:
-            abd_x0, abd_v0 = _perturb(abd.rest, torch.zeros(4, dtype=torch.bool, device=dev), rng)
         tet_x0 = tet_v0 = None
-        if tet is not None:
-            tet_x0, tet_v0 = _perturb(tet.rest, tet.pinned, rng)
         cloth_x0 = cloth_v0 = None
-        if cloth is not None:
-            cloth_x0, cloth_v0 = _perturb(cloth.model.rest, cloth.model.pinned, rng)
         rod_x0 = rod_v0 = None
-        if rod is not None:
-            rod_x0, rod_v0 = _perturb(rod.rest, rod.pinned, rng)
+        if is_zerog:
+            # Coherent rigid-body linear + angular velocity across all subdomains for zero-g conservation training.
+            lin_v = _tensor(rng.uniform(-0.8, 0.8, size=3), dev)
+            omega = _tensor(rng.uniform(-2.5, 2.5, size=3), dev)
+            com_ref = torch.cat(rest_parts, dim=0).mean(dim=0, keepdim=True)
+            if abd is not None:
+                abd_x0 = abd.rest.clone()
+                abd_v0 = lin_v.unsqueeze(0) + torch.linalg.cross(
+                    omega.unsqueeze(0).expand_as(abd_x0), abd_x0 - com_ref, dim=-1,
+                )
+            if tet is not None:
+                tet_x0 = tet.rest.clone()
+                tet_v0 = lin_v.unsqueeze(0) + torch.linalg.cross(
+                    omega.unsqueeze(0).expand_as(tet_x0), tet_x0 - com_ref, dim=-1,
+                )
+            if cloth is not None:
+                cloth_x0 = cloth.model.rest.clone()
+                cloth_v0 = lin_v.unsqueeze(0) + torch.linalg.cross(
+                    omega.unsqueeze(0).expand_as(cloth_x0), cloth_x0 - com_ref, dim=-1,
+                )
+            if rod is not None:
+                rod_x0 = rod.rest.clone()
+                rod_v0 = lin_v.unsqueeze(0) + torch.linalg.cross(
+                    omega.unsqueeze(0).expand_as(rod_x0), rod_x0 - com_ref, dim=-1,
+                )
+        else:
+            if abd is not None:
+                abd_x0, abd_v0 = _perturb(abd.rest, torch.zeros(len(abd.rest), dtype=torch.bool, device=dev), rng)
+            if tet is not None:
+                tet_x0, tet_v0 = _perturb(tet.rest, tet.pinned, rng)
+            if cloth is not None:
+                cloth_x0, cloth_v0 = _perturb(cloth.model.rest, cloth.model.pinned, rng)
+            if rod is not None:
+                rod_x0, rod_v0 = _perturb(rod.rest, rod.pinned, rng)
 
         system = CoupledSystem(
             name=f"train_coupled_{combination.replace('+', '_')}_{index:08d}",
