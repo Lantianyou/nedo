@@ -364,11 +364,11 @@ class MultigridOptimizer(nn.Module):
         raw_gradient: torch.Tensor,
         history: History,
         pinned: torch.Tensor,
-    ) -> tuple[torch.Tensor, bool]:
-        """Exact full-system posterior secant monotone backtrack + descent projection.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA-graph-safe exact full-system posterior secant monotone backtrack + descent projection.
 
-        Uses true full-system ``(g_prev, g_cur)`` along ``s_prev`` (respecting all off-diagonal ``H_ij``
-        cancellations so rigid-body nullspace rotations are never throttled):
+        Uses pure on-device tensor ops (zero ``.item()`` host syncs) so ``Solver`` CUDA graph capture
+        and Rollout work seamlessly:
         1. If the previous step increased trapezoidal energy with a gradient spike (``de_trap > 0`` and
            ``||g_cur|| > 1.25 ||g_prev||``), perform pure exact 1D retraction ``(alpha* - 1) s_prev``
            (with ``alpha* = 0`` if ``s_prev`` was uphill, else ``clamp(-gp_s / sy, 0, 0.5)``).
@@ -379,24 +379,23 @@ class MultigridOptimizer(nn.Module):
         u = u_total[0].float().masked_fill(pinned[:, None], 0.0)
         s_prev = history.last_update[0].detach().float().masked_fill(pinned[:, None], 0.0)
         g_prev = history.last_gradient[0].detach().float().masked_fill(pinned[:, None], 0.0)
-        gc_n2 = float((g * g).sum().item())
-        if float((s_prev * s_prev).sum().item()) > 1e-20:
-            gp_s = float((g_prev * s_prev).sum().item())
-            gc_s = float((g * s_prev).sum().item())
-            de_trap = 0.5 * (gp_s + gc_s)
-            sy = gc_s - gp_s
-            gp_n2 = float((g_prev * g_prev).sum().item())
-            if de_trap > 0.0 and gc_n2 > 1.5625 * gp_n2:
-                if gp_s < 0.0 and sy > 1e-12:
-                    alpha_star = max(0.0, min(0.5, -gp_s / sy))
-                else:
-                    alpha_star = 0.0
-                u_bt = (alpha_star - 1.0) * s_prev
-                return u_bt[None].to(u_total.dtype), True
-        gu = float((g * u).sum().item())
-        if gu > 0.0 and gc_n2 > 1e-24:
-            u = u - (gu / gc_n2) * g
-        return u[None].to(u_total.dtype), False
+        gc_n2 = (g * g).sum()
+        gu = (g * u).sum()
+        uphill = (gu > 0.0) & (gc_n2 > 1e-24)
+        u_desc = torch.where(uphill, u - (gu / gc_n2.clamp_min(1e-24)) * g, u)
+
+        s_n2 = (s_prev * s_prev).sum()
+        gp_s = (g_prev * s_prev).sum()
+        gc_s = (g * s_prev).sum()
+        de_trap = 0.5 * (gp_s + gc_s)
+        sy = gc_s - gp_s
+        gp_n2 = (g_prev * g_prev).sum()
+        did_bt = (s_n2 > 1e-20) & (de_trap > 0.0) & (gc_n2 > 1.5625 * gp_n2)
+        valid_secant = (gp_s < 0.0) & (sy > 1e-12)
+        alpha_star = torch.where(valid_secant, (-gp_s / sy.clamp_min(1e-12)).clamp(0.0, 0.5), gp_s.new_zeros(()))
+        u_bt = (alpha_star - 1.0) * s_prev
+        u_out = torch.where(did_bt, u_bt, u_desc)
+        return u_out[None].to(u_total.dtype), did_bt
 
     def _apply_secant_backtrack_packed(
         self,
@@ -545,8 +544,8 @@ class MultigridOptimizer(nn.Module):
             update = update + (beta * g_gate) * s_prev
         if self.monotone_guard:
             update, did_bt = self._apply_secant_backtrack_single(update, raw_gradient, history, pinned)
-            if did_bt:
-                log_scale = self._clamp_scale(history.log_scale - math.log(2.0))
+            damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
+            log_scale = torch.where(did_bt, damped_ls, log_scale)
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
         return update, History(
             raw_gradient, update, log_scale, next_latent,
