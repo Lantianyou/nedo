@@ -20,7 +20,6 @@ from ..checkpoint import load_optimizer
 from ..config import Material, PhysicsConfig, SolverConfig, TetMaterial
 from ..data.cloth import generate_cloth_sample
 from ..data.tet import generate_tet_sample
-from ..energy.cloth_hessian import cloth_block_hessian6
 from ..energy.tet_hessian import HeterogeneousTetSystem, tet_deformation_det
 from ..model import ModelBuilder, TetModelBuilder
 from ..nn import build_graph as build_foundation_graph
@@ -73,22 +72,23 @@ def benchmark_e2e_10k(
     model = ModelBuilder(rest, faces, pinned=pinned).build(Material(), phys)
     ctrl = Control(body_v, body_v, pin_targets)
 
-    # 1. Measure one-time stiffness_amg graph construction
-    loops = torch.arange(len(model.rest), device=device).expand(2, -1)
-    adj = torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1)
-    h0, _ = cloth_block_hessian6(model, model.rest)
-    v_stiff = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)
-    _sync(device)
-    t_amg0 = time.perf_counter()
-    graph = network.build_graph(adj, len(model.rest), vertex_stiffness=v_stiff)
-    _sync(device)
-    amg_build_ms = (time.perf_counter() - t_amg0) * 1000.0
-
-    # 2. Full captured IterationGraph E2E timing
+    # 1. Single assembly path via Solver: build graph & measure one-time stiffness_amg construction
     cfg_graph = SolverConfig(
         iterations=K, cuda_graph=True, dat=dat, reuse_contacts=True, hessian_interval=hessian_interval,
     )
-    solver_g = Solver(model, network, body_f, config=cfg_graph, graph=graph)
+    solver_g = Solver(model, network, body_f, config=cfg_graph)
+    graph = solver_g.graph
+    loops = torch.arange(len(model.rest), device=device).expand(2, -1)
+    adj = torch.cat((model.edges.T, model.edges.T.flip(0), loops), dim=1)
+    h0, _ = solver_g.compute_block_hessian(model.rest)
+    v_stiff = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)
+    _sync(device)
+    t_amg0 = time.perf_counter()
+    network.build_graph(adj, len(model.rest), vertex_stiffness=v_stiff)
+    _sync(device)
+    amg_build_ms = (time.perf_counter() - t_amg0) * 1000.0
+
+    # 2. Full captured IterationGraph E2E timing (mean + per-frame P50 / P95)
     state_g = State(rest.clone(), torch.zeros_like(rest))
     for _ in range(warmup_frames):
         solver_g.step(state_g, ctrl, compute_energy=False)
@@ -98,7 +98,21 @@ def benchmark_e2e_10k(
     _sync(device)
     e2e_graph_ms = (time.perf_counter() - t0) * 1000.0 / timed_frames
 
-    # 3. Eager E2E timing (reference)
+    # Per-frame latency distribution (P50 / P95) via single-step resident replays
+    per_frame_ms: list[float] = []
+    for _ in range(timed_frames):
+        _sync(device)
+        tf0 = time.perf_counter()
+        solver_g.step(state_g, ctrl, compute_energy=False)
+        _sync(device)
+        per_frame_ms.append((time.perf_counter() - tf0) * 1000.0)
+    per_frame_sorted = sorted(per_frame_ms)
+    p50_idx = len(per_frame_sorted) // 2
+    p95_idx = min(len(per_frame_sorted) - 1, int(math.ceil(0.95 * len(per_frame_sorted))) - 1)
+    e2e_p50_ms = per_frame_sorted[p50_idx]
+    e2e_p95_ms = per_frame_sorted[p95_idx]
+
+    # 3. Eager E2E timing (reference) + exact DAT truncation / contact refresh diagnostics
     cfg_eager = SolverConfig(
         iterations=K, cuda_graph=False, dat=dat, reuse_contacts=True, hessian_interval=hessian_interval,
     )
@@ -106,12 +120,16 @@ def benchmark_e2e_10k(
     state_e = State(rest.clone(), torch.zeros_like(rest))
     for _ in range(2):
         solver_e.step(state_e, ctrl, compute_energy=False)
+    solver_e.reset_diagnostics()
+    eager_frames = min(5, timed_frames)
     _sync(device)
     t0 = time.perf_counter()
-    for _ in range(min(5, timed_frames)):
+    for _ in range(eager_frames):
         solver_e.step(state_e, ctrl, compute_energy=False)
     _sync(device)
-    e2e_eager_ms = (time.perf_counter() - t0) * 1000.0 / min(5, timed_frames)
+    e2e_eager_ms = (time.perf_counter() - t0) * 1000.0 / eager_frames
+    dat_truncation_rate = solver_e.dat_truncations / max(1, solver_e.dat_steps) if dat else 0.0
+    contact_refresh_per_frame = solver_e.contact_refreshes / max(1, eager_frames) if dat else 0.0
 
     # 4. Component breakdown (per K-iteration frame)
     solver_e.prepare(state_e, ctrl)
@@ -138,7 +156,7 @@ def benchmark_e2e_10k(
         _sync(device)
         t0 = time.perf_counter()
         for _ in range(hess_evals * 5):
-            hess6, inertia_diag = solver_e._compute_block_hessian(cand, body_contact=state_e.body_contact, cloth_pairs=pairs)
+            hess6, inertia_diag = solver_e.compute_block_hessian(cand, body_contact=state_e.body_contact, cloth_pairs=pairs)
         _sync(device)
         warp_hess_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
     else:
@@ -175,6 +193,8 @@ def benchmark_e2e_10k(
     _sync(device)
     dat_contact_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
 
+    phys_grad_hess_ms = warp_grad_ms + warp_hess_ms
+    overhead_ms = e2e_graph_ms - (nn_fused_ms + phys_grad_hess_ms + dat_contact_ms)
     return {
         "K": float(K),
         "hessian_interval": float(hessian_interval),
@@ -183,13 +203,19 @@ def benchmark_e2e_10k(
         "coarse_nodes": float(0 if graph.coarse is None else len(graph.coarse.row_ptr) - 1),
         "graph_captured": float(solver_g.iteration_graph is not None),
         "e2e_frame_ms_10k": e2e_graph_ms,
+        "e2e_frame_p50_ms_10k": e2e_p50_ms,
+        "e2e_frame_p95_ms_10k": e2e_p95_ms,
         "e2e_eager_ms_10k": e2e_eager_ms,
         "graph_speedup": e2e_eager_ms / max(e2e_graph_ms, 1e-6),
         "warp_grad_ms": warp_grad_ms,
         "warp_hess_ms": warp_hess_ms,
+        "phys_grad_hess_ms": phys_grad_hess_ms,
         "nn_fused_ms": nn_fused_ms,
         "dat_contact_ms": dat_contact_ms,
+        "overhead_ms": overhead_ms,
         "amg_build_ms": amg_build_ms,
+        "dat_truncation_rate": float(dat_truncation_rate),
+        "contact_refresh_per_frame": float(contact_refresh_per_frame),
     }
 
 
@@ -328,7 +354,9 @@ def evaluate_rollout_300f(
         K=K, frames=frames, dat=True, device=device,
     ))
 
-    # 3b. Official 76k-vert squishy_ball_dt60 (examples/configs/squishy-ball.yaml)
+    # 3b. Official 76k-vert squishy_ball:
+    #   - stress_no_explode: dt=1/60, dat=False, soft cubic (stress-only non-explosion check; NOT physical truth)
+    #   - phys: official squishy-ball.yaml config (dt=1/300, dat=True)
     sq_cfg = cfg_root / "squishy-ball.yaml"
     sq_mesh = ex_root / "squishy-ball" / "ball_e10.npz"
     if sq_cfg.exists() and sq_mesh.exists():
@@ -336,15 +364,30 @@ def evaluate_rollout_300f(
             sq_cfg, ex_root, device,
             dt_override=1.0 / 60.0, contact_model="cubic", dat_override=False, iters_override=K,
         )
-        rows.append(_run_solver_rollout(
-            "squishy_ball_dt60_300f", "tet", sq_model, network,
+        sq_stress_row = _run_solver_rollout(
+            "squishy_ball_dt60_stress_no_explode", "tet", sq_model, network,
             sq_scene.body_at(0.0), sq_scene.body_faces,
             sq_scene.positions, sq_scene.velocity, None,
             K=K, frames=frames, dat=False, device=device,
-        ))
+        )
+        sq_stress_row["category"] = "stress_no_explode"
+        rows.append(sq_stress_row)
+
+        sq_phys_scene, sq_phys_model, _, _ = _build_scene_and_model(
+            sq_cfg, ex_root, device,
+            dt_override=1.0 / 300.0, contact_model="cubic", dat_override=True, iters_override=K,
+        )
+        sq_phys_row = _run_solver_rollout(
+            "squishy_ball_dt300_dat_phys_300f", "tet", sq_phys_model, network,
+            sq_phys_scene.body_at(0.0), sq_phys_scene.body_faces,
+            sq_phys_scene.positions, sq_phys_scene.velocity, None,
+            K=K, frames=frames, dat=True, device=device,
+        )
+        sq_phys_row["category"] = "physical"
+        rows.append(sq_phys_row)
     elif require_official_assets:
         raise FileNotFoundError(
-            f"Official squishy_ball_dt60 assets required but missing: cfg={sq_cfg} mesh={sq_mesh}"
+            f"Official squishy_ball assets required but missing: cfg={sq_cfg} mesh={sq_mesh}"
         )
 
     # 4. Near-incompressible nu=0.495 cantilever & 1000x heterogeneous cantilever (300 frames)
@@ -603,7 +646,8 @@ def evaluate_rollout_300f(
         })
 
     survived_scenes = sum(1 for r in rows if not r["exploded"] and r["survived_frames"] == frames)
-    sq_row = next((r for r in rows if r["scene"] == "squishy_ball_dt60_300f"), None)
+    sq_row = next((r for r in rows if r["scene"] == "squishy_ball_dt60_stress_no_explode"), None)
+    sq_phys_row = next((r for r in rows if r["scene"] == "squishy_ball_dt300_dat_phys_300f"), None)
     summary = {
         "model": model_name,
         "frames": frames,
@@ -611,9 +655,19 @@ def evaluate_rollout_300f(
         "rollout_300f_survived_scenes": survived_scenes,
         "rollout_300f_total_scenes": len(rows),
         "rollout_300f_mean_survival_frac": sum(r["survival_rate"] for r in rows) / max(1, len(rows)),
+        "squishy_ball_dt60_stress_survived": (
+            float(not sq_row["exploded"] and sq_row["survived_frames"] == frames)
+            if sq_row is not None
+            else -1.0
+        ),
         "squishy_ball_dt60_survived": (
             float(not sq_row["exploded"] and sq_row["survived_frames"] == frames)
             if sq_row is not None
+            else -1.0
+        ),
+        "squishy_ball_dt300_dat_phys_survived": (
+            float(not sq_phys_row["exploded"] and sq_phys_row["survived_frames"] == frames)
+            if sq_phys_row is not None
             else -1.0
         ),
     }

@@ -22,9 +22,6 @@ from nedo.model import ModelBuilder, TetModelBuilder
 from nedo.nn import (
     OptimizerNetwork as LearnedOptimizer,
 )
-from nedo.nn import (
-    build_graph as build_foundation_graph,
-)
 from nedo.scene import Scene
 from nedo.scenes import generated_scene
 from nedo.solver.solver import Solver
@@ -84,10 +81,6 @@ def _build_scene_and_model(cfg_path: Path, examples_dir: Path, device: torch.dev
 def eval_suite(model_name: str, ckpt_path: str, examples_dir: Path, configs_dir: Path, device: torch.device) -> list[dict]:
     net = _load_net(ckpt_path, device)
     use_hess = getattr(net, "hessian_features", "none") != "none"
-    cloth_hess_fn = None
-    if use_hess:
-        from nedo.energy.cloth_hessian import cloth_block_hessian6
-        cloth_hess_fn = cloth_block_hessian6
 
     # Curated high-signal official suite covering cloth, multi-layer DAT/IPC, robot, high-res, and tet
     cases = [
@@ -108,25 +101,10 @@ def eval_suite(model_name: str, ckpt_path: str, examples_dir: Path, configs_dir:
             configs_dir / cfg_file, examples_dir, device,
             dt_override=dt, contact_model=cmode, dat_override=dat_on, iters_override=K,
         )
-        # Build graph matching network coarsen_mode
-        graph_edges = model.edges if model.graph_edges is None else model.graph_edges
-        loops = torch.arange(len(model.rest), device=device).expand(2, -1)
-        adj = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-        v_stiff = None
-        if use_hess and getattr(net, "coarsen_mode", "fixed") == "stiffness_amg":
-            h6_r, _ = _eval_model_hess(model, model.rest, cloth_hess_fn)
-            v_stiff = (h6_r[:, 0] + h6_r[:, 1] + h6_r[:, 2]) / 3.0
-        graph = build_foundation_graph(
-            adj, len(model.rest),
-            multigrid=getattr(net, "multigrid", False),
-            coarse_levels=getattr(net, "coarse_levels", 2),
-            coarsen_mode=getattr(net, "coarsen_mode", "fixed"),
-            target_coarsen_ratio=getattr(net, "target_coarsen_ratio", 10.0),
-            vertex_stiffness=v_stiff,
-            amg_ratio_threshold=getattr(net, "amg_ratio_threshold", 10.0),
-        )
+        # Single assembly path: let Solver build self.graph from model.rest Hessian
         body_faces = scene.body_faces_without_hands if scene.body_faces_without_hands is not None else scene.body_faces
-        solver = Solver(model, net, body_faces, config=sol_cfg, prescribe_pins=scene.prescribe_before_step, graph=graph)
+        solver = Solver(model, net, body_faces, config=sol_cfg, prescribe_pins=scene.prescribe_before_step)
+        graph = solver.graph
         state = State(scene.positions.clone(), scene.velocity.clone())
         free = ~model.pinned
 
@@ -154,7 +132,7 @@ def eval_suite(model_name: str, ckpt_path: str, examples_dir: Path, configs_dir:
                 )
                 kwargs = dict(gradient=g[None], history=state.history, pinned=model.pinned, graph=graph)
                 if use_hess:
-                    h6, idg = solver._compute_block_hessian(
+                    h6, idg = solver.compute_block_hessian(
                         state.candidate,
                         body_contact=state.body_contact,
                         cloth_pairs=state.collision_snapshot.contacts,
@@ -218,27 +196,6 @@ def eval_suite(model_name: str, ckpt_path: str, examples_dir: Path, configs_dir:
             flush=True,
         )
     return results
-
-
-def _eval_model_hess(model, x, cloth_hess_fn, *, body_contact=None, cloth_pairs=None):
-    if model.tets is not None:
-        from nedo.energy.tet_hessian import HeterogeneousTetSystem
-        m = len(model.tets)
-        mu0, lam0 = model.tet_material.lame
-        scale = model.tet_stiffness_scale if model.tet_stiffness_scale is not None else torch.ones(m, device=x.device)
-        sys = HeterogeneousTetSystem(
-            model.rest, model.tets,
-            tet_mu=scale * mu0, tet_lam=scale * lam0,
-            tet_density=torch.full((m,), model.tet_material.density, device=x.device),
-            pinned=model.pinned, dt=model.config.dt, gravity=model.config.gravity,
-        )
-        # Override mass directly from model.vertex_mass (handles heterogeneous mass ratios!)
-        sys.vertex_mass = model.vertex_mass.contiguous()
-        from nedo.warp_utils import from_torch
-        sys._mass_wp = from_torch(sys.vertex_mass)
-        _, _, h6 = sys.eval_all(x, x, x, need_energy=False, need_grad=False, need_hess=True)
-        return h6, sys.vertex_mass / (model.config.dt ** 2)
-    return cloth_hess_fn(model, x, body_contact=body_contact, cloth_pairs=cloth_pairs)
 
 
 def main():

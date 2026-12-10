@@ -68,6 +68,9 @@ class Solver:
         # Lagged Hessian (config.hessian_interval > 1): cached (hess6, inertia_diag) buffers plus the
         # contact inputs they were evaluated with, so a contact refresh always forces a recompute.
         self.hessian_calls = 0
+        self.dat_steps = 0
+        self.dat_truncations = 0
+        self.contact_refreshes = 0
         self._hess_cache: tuple[torch.Tensor, torch.Tensor] | None = None
         self._hess_snapshot = None
         self._hess_body = None
@@ -158,14 +161,25 @@ class Solver:
         result[self.pin_indices] = control.pin_targets
         return result
 
+    def reset_diagnostics(self) -> None:
+        """Reset per-rollout DAT truncation, contact refresh, and Hessian call counters."""
+        self.hessian_calls = 0
+        self.dat_steps = 0
+        self.dat_truncations = 0
+        self.contact_refreshes = 0
+
     def _truncate(self, state, proposed):
         if self.dat is None:
             return proposed
         current = state.positions if state.candidate is None else state.candidate
         projection = self.dat.project(state.collision_snapshot, proposed, current)
         projected = projection.positions
+        self.dat_steps += 1
+        if bool(((projected - proposed).abs() > 1e-7).any()):
+            self.dat_truncations += 1
         if projection.needs_refresh[0]:
             state.collision_snapshot = self.detect(projected)
+            self.contact_refreshes += 1
             self.invalidate_hessian()
         return projected
 
@@ -235,6 +249,7 @@ class Solver:
             if not bool(projection.needs_refresh[0]):
                 break
             state.collision_snapshot = self.detect(state.candidate)
+            self.contact_refreshes += 1
 
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
@@ -261,6 +276,29 @@ class Solver:
         self.invalidate_hessian()
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
+
+    @torch.no_grad()
+    def compute_block_hessian(
+        self,
+        candidate: torch.Tensor,
+        *,
+        body_contact=None,
+        cloth_pairs=None,
+        pair_counts=None,
+        body_stiffness=None,
+        cloth_stiffness=None,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single canonical assembly entrypoint for the 3x3 vertex block-diagonal Hessian (incl. contacts)."""
+        return self._compute_block_hessian(
+            candidate,
+            body_contact=body_contact,
+            cloth_pairs=cloth_pairs,
+            pair_counts=pair_counts,
+            body_stiffness=body_stiffness,
+            cloth_stiffness=cloth_stiffness,
+            out=out,
+        )
 
     @torch.no_grad()
     def _compute_block_hessian(
