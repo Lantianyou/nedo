@@ -146,6 +146,8 @@ class LearnedOptimizer(nn.Module):
     def forward(
         self, *, gradient: torch.Tensor, history: History,
         pinned: torch.Tensor, graph: MeshGraph,
+        hessian6: torch.Tensor | None = None,
+        inertia_diag: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, History]:
         batch, vertices, _ = gradient.shape
         features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
@@ -174,7 +176,9 @@ class LearnedOptimizer(nn.Module):
         normalized = self.output_norm(hidden)
         return normalized, torch.tanh(self.direction_head(normalized))
 
-    def build_graph(self, edges: torch.Tensor, vertices: int) -> MeshGraph:
+    def build_graph(
+        self, edges: torch.Tensor, vertices: int, *, vertex_stiffness: torch.Tensor | None = None,
+    ) -> MeshGraph:
         return MeshGraph.build(edges, vertices)
 
     def initial_history(self, positions):

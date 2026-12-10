@@ -449,6 +449,15 @@ class FusedMultigridOptimizer:
             isinstance(network, MultigridOptimizer)
             and network.width == WIDTH
             and network.depth == 1
+            and getattr(network, "post_smooth", True)
+            and getattr(network, "per_vertex_scale", True)
+            and getattr(network, "local_features", True)
+            and int(getattr(network, "latent_dim", LATENT_DIM)) == LATENT_DIM
+            and getattr(network, "hessian_features", "none") == "none"
+            and getattr(network, "step_anchor", "none") == "none"
+            and not getattr(network, "coarse_skip", False)
+            and float(getattr(network, "offset_min", -5.0)) == -5.0
+            and float(getattr(network, "offset_max", 1.0)) == 1.0
             and (graph is None or getattr(graph, "coarse", None) is not None)
         )
 

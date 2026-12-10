@@ -13,6 +13,21 @@ class NetworkConfig:
     depth: int = 1
     initial_scale: float = 1e-4
     multigrid: bool = False
+    coarse_depth: int = 2
+    coarse_levels: int = 2
+    post_smooth: bool = True
+    per_vertex_scale: bool = True
+    local_features: bool = True
+    latent_dim: int = 16
+    max_log_scale: float | None = 0.0
+    hessian_features: str = "none"  # "none", "scalar", "diag3x3"
+    step_anchor: str = "none"       # "none", "newton_scale", "newton_hybrid"
+    coarsen_mode: str = "fixed"     # "fixed", "adaptive_ratio", "stiffness_amg"
+    target_coarsen_ratio: float = 10.0
+    amg_ratio_threshold: float = 10.0
+    offset_min: float = -5.0
+    offset_max: float = 1.0
+    coarse_skip: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,11 +126,37 @@ def resolve_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device())
 
 
+_MULTIGRID_CONFIG_KEYS = (
+    "coarse_depth",
+    "coarse_levels",
+    "post_smooth",
+    "per_vertex_scale",
+    "local_features",
+    "latent_dim",
+    "max_log_scale",
+    "hessian_features",
+    "step_anchor",
+    "coarsen_mode",
+    "target_coarsen_ratio",
+    "amg_ratio_threshold",
+    "offset_min",
+    "offset_max",
+    "coarse_skip",
+)
+
+
 def inference_weights(checkpoint):
     network = {key: value.detach().cpu() for key, value in checkpoint["network"].items()}
     net_config = dict(checkpoint["config"]["network"])
     if not net_config.get("multigrid", False):
         net_config.pop("multigrid", None)
+        for key in _MULTIGRID_CONFIG_KEYS:
+            net_config.pop(key, None)
+    else:
+        defaults = NetworkConfig()
+        for key in _MULTIGRID_CONFIG_KEYS:
+            if key in net_config and net_config[key] == getattr(defaults, key):
+                net_config.pop(key)
     return {"network": network, "config": {"network": net_config}}
 
 
