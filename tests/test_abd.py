@@ -303,7 +303,7 @@ class TestMassInertiaGravity(unittest.TestCase):
         m = abd_mass_matrix(self.masses, self.extents, self.lengths)
         q = torch.randn(8, 3, dtype=DTYPE)
         dq = torch.randn(1, 3, dtype=DTYPE).expand(8, 3).contiguous()
-        nodes = q.reshape(-1, 4, 3)
+        q.reshape(-1, 4, 3)
         dnodes = dq.reshape(-1, 4, 3)
         ke = 0.5 * torch.einsum("bij,bic,bjc->", m, dnodes, dnodes)
         self.assertLess(abs(float(ke) - 0.5 * float(self.masses.sum()) * float(dq[0].square().sum())), 1e-12)
@@ -876,6 +876,57 @@ class TestEdgeCases(unittest.TestCase):
         q_sol, info = solve_abd_newton(system, q, inert, tol_grms=1e-10)
         self.assertLess(info["g_star_rms"], 1e-8)
         self.assertTrue(math.isfinite(info["e_star"]))
+
+    def test_multi_joint_energy_matches_grad_fd(self):
+        """Regression: multi-joint BallJoint & RevoluteJoint energy must not outer-product broadcast k * ||r||^2."""
+        torch.manual_seed(77)
+        lengths = torch.tensor([0.5, 0.4, 0.3], dtype=DTYPE)
+        q = torch.randn(12, 3, dtype=DTYPE) * 0.1
+        body_a = torch.tensor([0, 1, 2], dtype=torch.long)
+        body_b = torch.tensor([1, 2, 0], dtype=torch.long)
+        local_a = torch.randn(3, 3, dtype=DTYPE) * 0.1
+        local_b = torch.randn(3, 3, dtype=DTYPE) * 0.1
+        stiff = torch.tensor([10.0, 200.0, 5000.0], dtype=DTYPE)
+
+        ball = BallJoint(body_a, local_a, stiff, body_b=body_b, local_b=local_b)
+        b_terms = ball.energy_grad_hess(q, lengths, 3)
+        self.assertLess(_rel(b_terms.grad, _fd_grad(lambda qq: ball.energy_grad_hess(qq, lengths, 3).energy, q)), 1e-6)
+
+        rev = RevoluteJoint(
+            body_a, local_a, torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=DTYPE),
+            stiff, stiffness_axis=torch.tensor([50.0, 300.0, 1000.0], dtype=DTYPE),
+            body_b=body_b, local_b=local_b,
+            axis_b=torch.tensor([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], dtype=DTYPE),
+        )
+        r_terms = rev.energy_grad_hess(q, lengths, 3)
+        self.assertLess(_rel(r_terms.grad, _fd_grad(lambda qq: rev.energy_grad_hess(qq, lengths, 3).energy, q)), 1e-6)
+
+    def test_revolute_joint_translation_invariance(self):
+        """Regression: rest-orientation body translated away from origin must have zero axis alignment error."""
+        lengths = torch.tensor([0.2], dtype=DTYPE)
+        centers = torch.tensor([[1.5, -2.0, 3.0]], dtype=DTYPE)
+        q = _rigid_state(lengths, centers, torch.eye(3, dtype=DTYPE))
+        rev = RevoluteJoint(
+            torch.tensor([0], dtype=torch.long),
+            torch.zeros(1, 3, dtype=DTYPE),
+            torch.tensor([[0.0, 0.0, 1.0]], dtype=DTYPE),
+            100.0,
+            stiffness_axis=500.0,
+            world_b=centers,
+            world_axis_b=torch.tensor([[0.0, 0.0, 1.0]], dtype=DTYPE),
+        )
+        terms = rev.energy_grad_hess(q, lengths, 1)
+        self.assertLess(float(terms.energy), 1e-24)
+        self.assertLess(float(terms.grad.abs().max()), 1e-12)
+
+    def test_solve_sym3x3_blocks_stiff_float32(self):
+        """Regression: solve_sym3x3_blocks must scale-normalize and never overflow float32 for H ~ 1e16."""
+        h6 = torch.tensor([[1e16, 2e16, 4e16, 1e15, -1e15, 2e15]], dtype=torch.float32)
+        rhs = torch.tensor([[1e16, 2e16, 3e16]], dtype=torch.float32)
+        x = solve_sym3x3_blocks(h6, rhs, reg_rel=0.0)
+        self.assertTrue(bool(torch.isfinite(x).all()))
+        res = sym3x3_matvec(h6, x)
+        self.assertLess(float((res - rhs).norm() / rhs.norm()), 1e-5)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,19 @@
+base_config: cloth.yaml
+seed: 42
+
+network:
+  multigrid: true
+
+train:
+  steps: 125000  # 125k x 4 unrolled iterations = 500k solver iterations
+  dt_subdivisions: [2, 5, 10]  # 1/60s, 1/150s, 1/300s
+  iteration_budgets: [12, 20, 32]
+  unroll_steps: 4
+  unroll_weight_mode: linear
+  lr_schedule:
+    - {step: 0, rate: 1.0e-4, interpolation: linear}
+    - {step: 125000, rate: 1.0e-7, interpolation: cosine}
+  contact_ramp_steps: 25000
+  horizon_unlock_steps: 1250
+  log_every: 200
+  save_every: 25000

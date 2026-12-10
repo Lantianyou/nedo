@@ -1,0 +1,127 @@
+"""Shared learning-rate schedules, Muon/AdamW parameter grouping, and packed optimizer step helpers."""
+from __future__ import annotations
+
+import math
+
+import torch
+
+from ...nn import MeshGraph, OptimizerNetwork, extract_packed_features, forward_packed_step
+from ...state import History
+
+
+def cosine_lr(step: int, total_steps: int, lr_max: float, lr_min: float, warmup: int = 500) -> float:
+    """Linear warmup followed by cosine decay from ``lr_max`` to ``lr_min``."""
+    if warmup > 0 and step < warmup:
+        return lr_max * (step + 1) / warmup
+    t = min(1.0, max(0.0, (step - warmup) / max(1, total_steps - warmup)))
+    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * t))
+
+
+def build_optimizers(
+    network: OptimizerNetwork, lr: float, weight_decay: float = 1e-6,
+) -> list[torch.optim.Optimizer]:
+    """Build Muon (hidden 2D matrices) + AdamW (biases, norms, output heads), falling back to AdamW."""
+    muon_params: list[torch.nn.Parameter] = []
+    adam_params: list[torch.nn.Parameter] = []
+    output_heads: list[torch.nn.Module] = [network.direction_head[-1], network.scale_head[-1]]
+    latent_head = getattr(network, "latent_head", None)
+    if isinstance(latent_head, torch.nn.Module):
+        output_heads.append(latent_head)
+    coarse_head = getattr(network, "coarse_update_head", None)
+    if isinstance(coarse_head, torch.nn.Module):
+        output_heads.append(coarse_head)
+    out_ids = {id(p) for h in output_heads for p in h.parameters()}
+    for p in network.parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim == 2 and id(p) not in out_ids:
+            muon_params.append(p)
+        else:
+            adam_params.append(p)
+    opts: list[torch.optim.Optimizer] = []
+    if muon_params and hasattr(torch.optim, "Muon"):
+        opts.append(
+            torch.optim.Muon(muon_params, lr=lr, weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw"),
+        )
+        if adam_params:
+            opts.append(torch.optim.AdamW(adam_params, lr=lr, weight_decay=weight_decay))
+    else:
+        opts.append(torch.optim.AdamW(list(network.parameters()), lr=lr, weight_decay=weight_decay))
+    return opts
+
+
+def parameter_groups(network: OptimizerNetwork) -> dict[str, list[int]]:
+    """Map architectural layer groups to indices in ``list(network.parameters())``."""
+    groups: dict[str, list[int]] = {
+        "encoder": [],
+        "fine_blocks": [],
+        "coarse_blocks": [],
+        "output_head": [],
+    }
+    for idx, (name, p) in enumerate(network.named_parameters()):
+        if not p.requires_grad:
+            continue
+        if name.startswith("input_encoder"):
+            groups["encoder"].append(idx)
+        elif name.startswith(("coarse_block", "coarse_out_norm", "restrict_", "prolong_")):
+            groups["coarse_blocks"].append(idx)
+        elif name.startswith(("blocks", "post_block")):
+            groups["fine_blocks"].append(idx)
+        else:
+            groups["output_head"].append(idx)
+    return groups
+
+
+def net_step_packed(
+    net: OptimizerNetwork,
+    grad: torch.Tensor,
+    last_grad: torch.Tensor,
+    last_upd: torch.Tensor,
+    log_scale: torch.Tensor,
+    latent: torch.Tensor | None,
+    pinned: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+    graph: MeshGraph,
+    hess6: torch.Tensor | None,
+    inertia_diag: torch.Tensor | None,
+    *,
+    grad_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Run one packed-batch forward step across any flat or multigrid optimizer."""
+    hist = History(last_grad, last_upd, log_scale, latent)
+    need_newton = getattr(net, "step_anchor", "none") in ("newton_scale", "newton_hybrid")
+    res = extract_packed_features(
+        net,
+        gradient=grad,
+        history=hist,
+        pinned=pinned,
+        lengths=lengths,
+        node_ids=node_ids,
+        graph=graph,
+        hessian6=hess6,
+        inertia_diag=inertia_diag,
+        return_newton=need_newton,
+    )
+    if need_newton:
+        features, raw_grad, p_newton, p_scale = res
+    else:
+        features, raw_grad = res
+        p_newton, p_scale = None, None
+    updates, next_log_scale, next_latent = forward_packed_step(
+        net,
+        features,
+        graph,
+        log_scale,
+        lengths,
+        node_ids,
+        previous_latent=latent,
+        pinned=pinned,
+        grad_scale=grad_scale,
+        p_newton=p_newton,
+        p_scale=p_scale,
+    )
+    return updates, next_log_scale, next_latent, raw_grad
+
+
+__all__ = ["build_optimizers", "cosine_lr", "net_step_packed", "parameter_groups"]

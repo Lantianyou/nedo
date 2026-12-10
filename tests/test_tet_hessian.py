@@ -1,7 +1,6 @@
 """GPU unit tests for heterogeneous Stable Neo-Hookean energy, exact 3x3 block-diagonal Hessian, and Newton-PCG."""
 import unittest
 
-import numpy as np
 import torch
 import warp as wp
 
@@ -107,6 +106,38 @@ class TestTetHessian(unittest.TestCase):
         self.assertLess(info["e_star"], info["e0"])
         j = tet_deformation_det(x_star, tets, sys.dm_inv)
         self.assertGreater(float(j.min()), 0.5)
+
+    def test_ground_friction_zero_eps_and_newton_pcg_consistency(self):
+        """Regression: friction_eps=0 at zero slip must not NaN, and solve_newton_pcg must match eval_all with friction."""
+        rest_np, tets_np = _cuboid_tets(3, 2, 2, 0.05)
+        rest = torch.as_tensor(rest_np, dtype=torch.float32, device=self.device)
+        tets = torch.as_tensor(tets_np, dtype=torch.int64, device=self.device)
+        m = len(tets)
+        mu = torch.full((m,), 2e4, device=self.device)
+        lam = torch.full((m,), 1e5, device=self.device)
+        density = torch.full((m,), 1000.0, device=self.device)
+
+        x = rest.clone()
+        x[:, 1] -= 0.005  # penetrate ground_y = 0
+        sys_zero_eps = HeterogeneousTetSystem(
+            rest, tets, tet_mu=mu, tet_lam=lam, tet_density=density,
+            dt=1.0 / 60.0, has_ground=True, ground_y=0.0, ground_radius=0.002, ground_k=1e5,
+            friction=0.6, friction_eps=0.0,
+        )
+        e, g, h6 = sys_zero_eps.eval_all(x, x, x, need_energy=True, need_grad=True, need_hess=True)
+        self.assertTrue(torch.isfinite(e) and torch.isfinite(g).all() and torch.isfinite(h6).all())
+
+        sys_fric = HeterogeneousTetSystem(
+            rest, tets, tet_mu=mu, tet_lam=lam, tet_density=density,
+            dt=1.0 / 60.0, has_ground=True, ground_y=0.0, ground_radius=0.002, ground_k=1e5,
+            friction=0.5, friction_eps=0.01,
+        )
+        inert = x.clone()
+        inert[:, 0] += 0.01
+        x_star, info = solve_newton_pcg(sys_fric, x, inert, x, max_newton=50, tol_grms=1e-4)
+        e_eval, g_eval, _ = sys_fric.eval_all(x_star, inert, x, need_energy=True, need_grad=True, need_hess=False)
+        self.assertLess(abs(float(e_eval) - info["e_star"]) / max(abs(info["e_star"]), 1e-6), 1e-4)
+        self.assertLess(float(g_eval.square().mean().sqrt()), 1e-2)
 
 
 if __name__ == "__main__":

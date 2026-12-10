@@ -1,4 +1,4 @@
-base_config: ../../config.yaml
+base_config: ../../configs/default.yaml
 sequence: ../../../nedo-examples/basketball
 material:
   cloth_friction: 0.6

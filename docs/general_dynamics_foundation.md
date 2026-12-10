@@ -43,7 +43,7 @@ Controlled causal ablations at $K=15$ on float64 Newton-PCG ground-truth crucibl
 | Model / Causal Step | `med_nu495` | `nu495_dt30` | `nu495_dt60` | `nu499_dt60` | `stiff_1000x` | `stiff_10000x` | Verdict |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `block_jacobi` | 0.9817 | 0.9918 | 0.9738 | 0.9936 | 0.9789 | 0.9689 | Baseline |
-| `official_1205` (1.2M) | 0.6675 | 0.8487 | 0.5759 | 0.8315 | 0.4640 | 1.0868 | Baseline |
+| `official_1205` (114k) | 0.6675 | 0.8487 | 0.5759 | 0.8315 | 0.4640 | 1.0868 | Baseline |
 | `pr8_slim232` (232k) | 0.1473 | 0.3140 | 0.1181 | 0.6327 | 1.1365 | 1.7205 | Baseline |
 | `R1_0_pr8_data_only_40k` (+ Tet data only) | 0.0057 | 0.0573 | 0.0216 | 0.1402 | 0.1657 | 0.8278 | Data helps mild locking, stalls on hetero |
 | `R1_2_hess_scalar_40k` (+ scalar tr($H$)) | 0.0050 | 0.0594 | 0.0200 | 0.0956 | 0.1583 | 0.7472 | Modest gain on $\nu=0.499$ |
@@ -86,7 +86,7 @@ All 56 checkpoints evaluated across the canonical **30-scene 4-family benchmark*
 | **`R4_CHAMPION_ddp8_dat_ipc_5k`** (4B) | **410k** | **0.0128 (0.87)** | **0.0200 (1.28)** | **0.2188 (1.16)** | **0.0069 (1.61)** | **1.20** | **0/30** | [`2026-12-10-foundation-v2-w128.pt`](../checkpoints/2026-12-10-foundation-v2-w128.pt) |
 | `R3_1_pr8_30k` (**PR #8 arch on 4-fam**) | 232k | 0.0257 (1.75) | 0.0269 (1.73) | 0.9466 (5.00) | 0.0276 (6.45) | **3.14** | 0/30 | *Architecture causal proof (3.3× worse than V2)* |
 | `pr8_slim232` (Multigrid Cloth Spec) | 232k | 0.0188 (1.28) | 0.0580 (3.73) | 2.1307 (11.3) | 0.0746 (17.5) | **5.53** | 0/30 | [`2026-12-09-multigrid.pt`](../checkpoints/2026-12-09-multigrid.pt) |
-| `official_1205` (Legacy 1.2M) | 1.2M | 0.0122 (0.83) | 0.1608 (10.3) | 1.3528 (7.14) | 0.4656 (109) | **9.05** | 0/30 | [`2026-12-05.pt`](../checkpoints/2026-12-05.pt) |
+| `official_1205` (Legacy 114k) | 114k | 0.0122 (0.83) | 0.1608 (10.3) | 1.3528 (7.14) | 0.4656 (109) | **9.05** | 0/30 | [`2026-12-05.pt`](../checkpoints/2026-12-05.pt) |
 
 **Key Findings**:
 1. **Gradient-Conflict Mechanism**: Under PR #8's first-order architecture (`R3_1_pr8_30k`), cross-family gradient cosine starts sharply negative (`cloth_vs_abd = -0.659`, `cloth_vs_tet = -0.525`) with a **52×** raw gradient norm gap. Foundation V2 flips early fine- and coarse-block cosines positive (`+0.188 / +0.046`), and `--eq-family-grad` + anti-starvation batching eliminates family starvation.

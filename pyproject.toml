@@ -4,8 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nedo"
-version = "0.1.0"
-description = "Neural Deformable Optimizer"
+version = "0.2.0"
+description = "Neural Deformable Optimizer — unified physics-preconditioned learned dynamics solver"
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.5",
@@ -14,11 +16,93 @@ dependencies = [
     "PyYAML>=6.0",
     "warp-lang>=1.10",
     "trimesh>=5.1",
+    "typer>=0.15",
 ]
 
 [project.optional-dependencies]
 train = ["smplx>=0.1.28"]
 render = ["pyvista", "imageio-ffmpeg"]
 
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+    "ty>=0.0.1a0",
+]
+
+[project.scripts]
+nedo = "nedo.cli:app"
+
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["nedo", "nedo.*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests", "examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = [
+    "E501",   # line length handled gradually across scientific/kernel code
+    "E402",   # environment setup before torch/warp imports in scripts
+    "E731",   # lambda assignments in procedural scene builders
+    "E741",   # math variable names (l, I, O)
+    "B008",   # typer.Option / typer.Argument defaults in function signatures
+    "B905",   # zip() without explicit strict= in numerical/training loops
+    "UP018",  # NVIDIA Warp @wp.kernel/@wp.func requires float(0.0)/int(0) for mutable loop variables
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["nedo", "examples"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-ra"]
+markers = [
+    "cpu: tests that run without a CUDA GPU",
+    "cuda: tests requiring a CUDA GPU (Warp / Triton)",
+]
+
+[tool.ty.environment]
+python-version = "3.12"
+root = ["src", "."]
+
+[tool.ty.src]
+include = ["src", "tests", "examples"]
+exclude = [
+    "**/.venv",
+    "**/__pycache__",
+    # GPU DSL kernel modules (NVIDIA Warp @wp.kernel / Triton @triton.jit lack PEP 484 stubs)
+    "src/nedo/nn/fused/**",
+    "src/nedo/collision/**",
+    "src/nedo/energy/**",
+    "src/nedo/solver/graph.py",
+    "src/nedo/solver/solver.py",
+    "src/nedo/train/energy_batch.py",
+]
+
+# Gradual typing: tighten these modules over time while keeping strict ty checks on core APIs & CLI.
+[[tool.ty.overrides]]
+include = [
+    "src/nedo/data/cloth/**",
+    "src/nedo/data/tet/**",
+    "src/nedo/data/smpl.py",
+    "src/nedo/physics/**",
+    "src/nedo/eval/abd_benchmarks.py",
+    "src/nedo/eval/cloth_suite.py",
+    "src/nedo/eval/rod_benchmarks.py",
+    "src/nedo/eval/suite.py",
+    "src/nedo/eval/tet_benchmarks.py",
+    "src/nedo/train/multiphysics/abd/**",
+    "src/nedo/train/multiphysics/adapters.py",
+    "src/nedo/train/multiphysics/generalist.py",
+    "src/nedo/train/multiphysics/rod.py",
+    "src/nedo/train/multiphysics/tet.py",
+    "tests/**",
+]
+
+[tool.ty.overrides.rules]
+all = "ignore"

@@ -1,4 +1,4 @@
-base_config: ../../config.yaml
+base_config: ../../configs/default.yaml
 sequence: ../../../nedo-examples/squishy-ball/ball_e10.npz
 material:
   density: 1000.0

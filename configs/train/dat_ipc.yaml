@@ -1,0 +1,36 @@
+# DAT-in-the-loop + C^2 Cloth IPC Log-Barrier fine-tuning configuration.
+# Uses Tangent-Projected STE, unprojected energy anchor, and robust asinh gradient normalization.
+base_config: cloth.yaml
+seed: 317
+
+physics:
+  contact_model: ipc_cloth
+  barrier_eps: 5.0e-4
+  body_contact_stiffness: 1000.0
+  cloth_contact_stiffness: 5000.0
+
+solver:
+  dat: true
+  dat_clamp_log_scale: true
+  vt_buffer_size: null
+  ee_buffer_size: null
+  query_radius: 0.02
+  dat_gamma: 0.85
+
+train:
+  steps: 100000
+  init_weights: ../../checkpoints/2026-12-05.pt
+  dt_subdivisions: [2, 5, 10]  # 1/60s, 1/150s, 1/300s
+  lr_schedule:
+    - {step: 0, rate: 5.0e-5, interpolation: linear}
+    - {step: 100000, rate: 1.0e-7, interpolation: cosine}
+  horizon_unlock_steps: 1000
+  contact_scale_start: 0.2
+  contact_ramp_steps: 10000
+  grad_norm_mode: asinh
+  grad_asinh_scale: 1.0
+  dat_ste_mode: tangent
+  dat_waste_weight: 0.5
+  dat_unproj_weight: 0.25
+  log_every: 200
+  save_every: 20000

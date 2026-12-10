@@ -7,7 +7,6 @@ import torch
 import warp as wp
 
 from nedo.config import Material, PhysicsConfig, SolverConfig
-from nedo.energy.contact import cloth_contact_potential_mode, contact_potential_mode
 from nedo.energy.cloth_hessian import (
     PackedClothTopology,
     _contact_stiffness_mode,
@@ -17,13 +16,13 @@ from nedo.energy.cloth_hessian import (
     min_eigenvalue,
     sym6_to_matrix,
 )
+from nedo.energy.contact import cloth_contact_potential_mode, contact_potential_mode
 from nedo.energy.physical import Energy
 from nedo.energy.tet_hessian import solve_sym3x3
 from nedo.model import ModelBuilder
 from nedo.nn.network import LearnedOptimizer
 from nedo.solver.solver import Solver
 from nedo.state import BodyContact, ContactPairs, ContactSnapshot, State
-
 
 # ---------------------------------------------------------------------------------------------
 # helpers

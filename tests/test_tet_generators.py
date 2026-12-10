@@ -7,9 +7,7 @@ import numpy as np
 import torch
 
 from nedo.config import TetMaterial
-from nedo.model import TetModelBuilder
-from nedo.train import tet_generators as generators
-from nedo.train.tet_generators import (
+from nedo.data.tet import (
     DEFAULT_DT_CHOICES,
     GEOMETRY_KINDS,
     LOADING_REGIMES,
@@ -31,6 +29,8 @@ from nedo.train.tet_generators import (
     tet_volumes,
     validate_mesh,
 )
+from nedo.data.tet import geometry as generators
+from nedo.model import TetModelBuilder
 
 SEEDS = range(8)
 CANTILEVER = dict(variant="cantilever", cells=(12, 3, 3), cell=0.1)
@@ -162,7 +162,7 @@ class GeometryTests(unittest.TestCase):
         top = l_bracket(cells=(nx, ny, nz), thickness=thickness, cell=h, mount="top")
         self.assertTrue(np.array_equal(top.pin_mask, top.rest[:, 1] == top.rest[:, 1].max()))
         foot = l_bracket(cells=(nx, ny, nz), thickness=thickness, cell=h, mount="foot")
-        self.assertTrue(np.array_equal(foot.pin_mask, (foot.rest[:, 0] == 0.0) & (foot.rest[:, 1] == 0.0)))
+        self.assertTrue(np.array_equal(foot.pin_mask, (foot.grid_index[:, 0] <= thickness) & (foot.grid_index[:, 1] == 0)))
         for seed in SEEDS:
             bracket = l_bracket(np.random.default_rng(seed))
             _assert_valid_mesh(self, bracket.rest, bracket.tets)

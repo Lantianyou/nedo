@@ -1,0 +1,351 @@
+"""Scale-invariant local and Hessian-preconditioned vertex feature extraction."""
+from __future__ import annotations
+
+import torch
+
+from ..energy.tet_hessian import solve_sym3x3
+from ..state import History
+from .network import (
+    MeshGraph,
+    _packed_gradient_rms,
+    free_rms,
+    node_features,
+    packed_node_features,
+    segment_reduce,
+    soft_clip,
+)
+
+LATENT_DIM = 16
+_REL_CLAMP = 1e18
+
+
+def _safe_vec_norm(value: torch.Tensor) -> torch.Tensor:
+    """Overflow/underflow-safe L2 norm along the last dimension."""
+    peak = value.abs().amax(dim=-1, keepdim=True)
+    scaled = value / torch.where(peak > 0, peak, torch.ones_like(peak))
+    return peak * scaled.square().sum(dim=-1, keepdim=True).sqrt()
+
+
+def _safe_cosine(
+    a: torch.Tensor, b: torch.Tensor, a_norm: torch.Tensor, b_norm: torch.Tensor, eps_sq: float = 1e-12,
+) -> torch.Tensor:
+    """Overflow/underflow-safe cosine similarity matching (a·b) / (||a|| ||b|| + eps_sq) in normal range."""
+    tiny = torch.finfo(a.dtype).tiny
+    a_scale = a_norm.clamp_min(1.0)
+    b_scale = b_norm.clamp_min(1.0)
+    reg = (eps_sq / (a_scale * b_scale)).clamp_min(tiny)
+    return ((a / a_scale) * (b / b_scale)).sum(dim=-1, keepdim=True) / ((a_norm / a_scale) * (b_norm / b_scale) + reg)
+
+
+def _hessian_precond_channels(
+    raw_gradient: torch.Tensor,
+    hessian6: torch.Tensor,
+    inertia_diag: torch.Tensor | None,
+    pinned_mask: torch.Tensor,
+    graph: MeshGraph,
+    mode: str,
+    *,
+    lengths: torch.Tensor | None = None,
+    node_ids: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build 9 strictly scale-invariant physics preconditioning channels + Newton step and local step scale."""
+    tiny = torch.finfo(raw_gradient.dtype).tiny
+    xx, yy, zz = hessian6[:, 0], hessian6[:, 1], hessian6[:, 2]
+    xy, xz, yz = hessian6[:, 3], hessian6[:, 4], hessian6[:, 5]
+    h_trace = ((xx + yy + zz) / 3.0).clamp_min(1e-12)
+
+    if mode == "diag3x3":
+        p_newton = solve_sym3x3(hessian6, raw_gradient).masked_fill(pinned_mask, 0.0)
+    elif mode == "scalar":
+        p_newton = (raw_gradient / h_trace[:, None]).masked_fill(pinned_mask, 0.0)
+    else:
+        raise ValueError(f"Unknown hessian_features mode: {mode!r}")
+
+    free_mask = ~pinned_mask[:, 0]
+    free_f = free_mask.to(raw_gradient.dtype)
+    log_h = torch.log(h_trace)
+    log_h_free = torch.where(free_mask, log_h, torch.zeros_like(log_h))
+    if lengths is not None and node_ids is not None:
+        peak = segment_reduce(p_newton.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+        scaled = p_newton / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+        cnt = (segment_reduce(free_f, "sum", lengths=lengths, unsafe=True) * 3.0).clamp_min(1.0)
+        ms = segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True) / cnt
+        p_rms = (peak * ms.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
+        h_cnt = segment_reduce(free_f, "sum", lengths=lengths, unsafe=True).clamp_min(1.0)
+        log_h_mean = (segment_reduce(log_h_free, "sum", lengths=lengths, unsafe=True) / h_cnt)[node_ids]
+    else:
+        peak = p_newton.abs().amax().clamp_min(0.0)
+        scaled = p_newton / torch.where(peak > 0, peak, torch.ones_like(peak))
+        cnt = (free_f.sum() * 3.0).clamp_min(1.0)
+        p_rms = (peak * (scaled.square().sum() / cnt).clamp_min(tiny).sqrt()).clamp_min(tiny).expand(
+            len(raw_gradient), 1,
+        )
+        log_h_mean = (log_h_free.sum() / free_f.sum().clamp_min(1.0)).expand(len(raw_gradient))
+
+    p_rel = p_newton / p_rms
+    p_sq = p_rel.square().mean(dim=-1, keepdim=True)
+    p_local_rms_rel = graph.neighbor_mean(p_sq).clamp_min(0.0).sqrt().clamp_min(1e-6)
+
+    f_p_global = soft_clip(p_rel)
+    f_p_local = soft_clip(p_rel / p_local_rms_rel)
+    f_log_h = soft_clip((log_h - log_h_mean)[:, None]).masked_fill(pinned_mask, 0.0)
+
+    if inertia_diag is not None:
+        inert_ratio = (inertia_diag.clamp_min(1e-12) / h_trace).clamp_min(1e-12)
+        f_inert = soft_clip(torch.log(inert_ratio)[:, None]).masked_fill(pinned_mask, 0.0)
+    else:
+        f_inert = torch.zeros((len(raw_gradient), 1), dtype=raw_gradient.dtype, device=raw_gradient.device)
+
+    inv_h = 1.0 / h_trace
+    xx_n, yy_n, zz_n = xx * inv_h, yy * inv_h, zz * inv_h
+    xy_n, xz_n, yz_n = xy * inv_h, xz * inv_h, yz * inv_h
+    frob2_n = xx_n * xx_n + yy_n * yy_n + zz_n * zz_n + 2.0 * (xy_n * xy_n + xz_n * xz_n + yz_n * yz_n)
+    aniso = (frob2_n / 3.0 - 1.0).clamp_min(0.0)
+    f_aniso = soft_clip(torch.log(aniso + 1e-4)[:, None]).masked_fill(pinned_mask, 0.0)
+
+    feats = torch.cat((f_p_global, f_p_local, f_log_h, f_inert, f_aniso), dim=-1)
+    p_norm = p_newton.norm(dim=-1, keepdim=True)
+    p_scale = graph.neighbor_mean(p_norm).clamp_min(p_rms * 1e-3).clamp_min(1e-12)
+    return feats, p_newton, p_scale
+
+
+def _assemble_features(
+    raw_gradient: torch.Tensor,
+    prev_gradient: torch.Tensor,
+    prev_update: torch.Tensor,
+    gradient_rms: torch.Tensor,
+    update_scale: torch.Tensor,
+    pinned_mask: torch.Tensor,
+    latent: torch.Tensor | None,
+    graph: MeshGraph,
+    *,
+    local_features: bool = True,
+    hessian6: torch.Tensor | None = None,
+    inertia_diag: torch.Tensor | None = None,
+    hessian_features: str = "none",
+    lengths: torch.Tensor | None = None,
+    node_ids: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Build per-vertex features: 9 base + optional 12 local + optional 9 Hessian + optional latent."""
+    tiny = torch.finfo(raw_gradient.dtype).tiny
+    g_rms = gradient_rms.clamp_min(tiny)
+    u_mean = update_scale.mean(dim=-1, keepdim=True).clamp_min(tiny)
+
+    g_rel = raw_gradient / g_rms
+    pg_rel = (prev_gradient / g_rms).clamp(-_REL_CLAMP, _REL_CLAMP)
+    u_rel = (prev_update / u_mean).clamp(-_REL_CLAMP, _REL_CLAMP)
+    u_scaled = (prev_update / update_scale).clamp(-_REL_CLAMP, _REL_CLAMP)
+
+    parts = [torch.cat((soft_clip(g_rel), soft_clip(pg_rel), soft_clip(u_scaled)), dim=-1)]
+
+    if local_features:
+        g_sq = g_rel.square().mean(dim=-1, keepdim=True)
+        local_rms_rel = graph.neighbor_mean(g_sq).clamp_min(0.0).sqrt().clamp_min(1e-6)
+
+        g_norm = _safe_vec_norm(g_rel)
+        pg_norm = _safe_vec_norm(pg_rel)
+        u_norm = _safe_vec_norm(u_rel)
+        dg_norm = _safe_vec_norm(g_rel - pg_rel)
+
+        parts.append(
+            torch.cat(
+                (
+                    soft_clip(g_rel / local_rms_rel),
+                    soft_clip((pg_rel / local_rms_rel).clamp(-1e4, 1e4)),
+                    soft_clip(torch.log(local_rms_rel)).masked_fill(pinned_mask, 0.0),
+                    _safe_cosine(g_rel, pg_rel, g_norm, pg_norm),
+                    _safe_cosine(g_rel, u_rel, g_norm, u_norm),
+                    soft_clip(torch.log(dg_norm + 1e-6) - torch.log(g_norm + 1e-6)).masked_fill(pinned_mask, 0.0),
+                    soft_clip(torch.log(g_norm + 1e-6) - torch.log(pg_norm + 1e-6)).masked_fill(pinned_mask, 0.0),
+                    pinned_mask.to(raw_gradient.dtype),
+                ),
+                dim=-1,
+            ),
+        )
+
+    p_newton, p_scale = None, None
+    if hessian_features != "none":
+        if hessian6 is None:
+            raise ValueError(f"hessian_features={hessian_features!r} requires hessian6")
+        h_feats, p_newton, p_scale = _hessian_precond_channels(
+            raw_gradient, hessian6, inertia_diag, pinned_mask, graph, hessian_features,
+            lengths=lengths, node_ids=node_ids,
+        )
+        parts.append(h_feats)
+
+    if latent is not None:
+        parts.append(latent.masked_fill(pinned_mask, 0.0))
+
+    return torch.cat(parts, dim=-1), p_newton, p_scale
+
+
+def multigrid_node_features(
+    *,
+    gradient: torch.Tensor,
+    history: History,
+    pinned: torch.Tensor,
+    graph: MeshGraph,
+    local_features: bool = True,
+    latent_dim: int = LATENT_DIM,
+    hessian6: torch.Tensor | None = None,
+    inertia_diag: torch.Tensor | None = None,
+    hessian_features: str = "none",
+    return_newton: bool = False,
+):
+    if gradient.shape[0] != 1:
+        raise ValueError(f"multigrid_node_features requires batch size 1, got {gradient.shape[0]}")
+    mask = pinned[None, :, None]
+    raw_gradient = gradient.detach().masked_fill(mask, 0)
+    gradient_rms = free_rms(raw_gradient, pinned)
+    tiny = torch.finfo(history.last_update.dtype).tiny
+    update_scale = history.log_scale.detach().exp().clamp_min(tiny)
+    prev_g = history.last_gradient.detach().masked_fill(mask, 0)
+    prev_u = history.last_update.detach().masked_fill(mask, 0)
+    if latent_dim > 0:
+        latent = (
+            raw_gradient.new_zeros((raw_gradient.shape[1], latent_dim))
+            if history.latent is None
+            else history.latent[0]
+        )
+    else:
+        latent = None
+    features, p_newton, p_scale = _assemble_features(
+        raw_gradient[0],
+        prev_g[0],
+        prev_u[0],
+        gradient_rms[0],
+        update_scale[0],
+        pinned[:, None],
+        latent,
+        graph,
+        local_features=local_features,
+        hessian6=None if hessian6 is None else (hessian6[0] if hessian6.ndim == 3 else hessian6),
+        inertia_diag=None if inertia_diag is None else (inertia_diag[0] if inertia_diag.ndim == 2 else inertia_diag),
+        hessian_features=hessian_features,
+    )
+    if return_newton:
+        return features[None], raw_gradient, p_newton, p_scale
+    return features[None], raw_gradient
+
+
+def packed_multigrid_node_features(
+    *,
+    gradient: torch.Tensor,
+    history: History,
+    pinned: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+    graph: MeshGraph,
+    local_features: bool = True,
+    latent_dim: int = LATENT_DIM,
+    hessian6: torch.Tensor | None = None,
+    inertia_diag: torch.Tensor | None = None,
+    hessian_features: str = "none",
+    return_newton: bool = False,
+):
+    mask = pinned[:, None]
+    raw_gradient = gradient.detach().masked_fill(mask, 0)
+    tiny = torch.finfo(raw_gradient.dtype).tiny
+    gradient_rms = _packed_gradient_rms(raw_gradient, pinned, lengths, node_ids)
+    update_scale = history.log_scale.detach().exp().clamp_min(tiny).squeeze(1)[node_ids]
+    prev_g = history.last_gradient.detach().masked_fill(mask, 0)
+    prev_u = history.last_update.detach().masked_fill(mask, 0)
+    if latent_dim > 0:
+        latent = (
+            raw_gradient.new_zeros((raw_gradient.shape[0], latent_dim))
+            if history.latent is None
+            else history.latent
+        )
+    else:
+        latent = None
+    features, p_newton, p_scale = _assemble_features(
+        raw_gradient,
+        prev_g,
+        prev_u,
+        gradient_rms,
+        update_scale,
+        mask,
+        latent,
+        graph,
+        local_features=local_features,
+        hessian6=hessian6,
+        inertia_diag=inertia_diag,
+        hessian_features=hessian_features,
+        lengths=lengths,
+        node_ids=node_ids,
+    )
+    if return_newton:
+        return features, raw_gradient, p_newton, p_scale
+    return features, raw_gradient
+
+
+def extract_features(
+    network,
+    *,
+    gradient: torch.Tensor,
+    history: History,
+    pinned: torch.Tensor,
+    graph: MeshGraph,
+    hessian6: torch.Tensor | None = None,
+    inertia_diag: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Polymorphic single-graph feature extraction for flat and multigrid optimizers."""
+    if getattr(network, "multigrid", False):
+        return multigrid_node_features(
+            gradient=gradient,
+            history=history,
+            pinned=pinned,
+            graph=graph,
+            local_features=network.local_features,
+            latent_dim=network.latent_dim,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            hessian_features=network.hessian_features,
+        )
+    return node_features(gradient=gradient, history=history, pinned=pinned)
+
+
+def extract_packed_features(
+    network,
+    *,
+    gradient: torch.Tensor,
+    history: History,
+    pinned: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+    graph: MeshGraph,
+    hessian6: torch.Tensor | None = None,
+    inertia_diag: torch.Tensor | None = None,
+    return_newton: bool = False,
+):
+    """Polymorphic packed-batch feature extraction for flat and multigrid optimizers."""
+    if getattr(network, "multigrid", False):
+        return packed_multigrid_node_features(
+            gradient=gradient,
+            history=history,
+            pinned=pinned,
+            lengths=lengths,
+            node_ids=node_ids,
+            graph=graph,
+            local_features=network.local_features,
+            latent_dim=network.latent_dim,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            hessian_features=network.hessian_features,
+            return_newton=return_newton,
+        )
+    feats, raw = packed_node_features(
+        gradient=gradient, history=history, pinned=pinned, lengths=lengths, node_ids=node_ids,
+    )
+    if return_newton:
+        return feats, raw, None, None
+    return feats, raw
+
+
+__all__ = [
+    "LATENT_DIM",
+    "extract_features",
+    "extract_packed_features",
+    "multigrid_node_features",
+    "packed_multigrid_node_features",
+]

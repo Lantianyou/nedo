@@ -1,0 +1,85 @@
+"""Typer subcommands for running multi-physics benchmarks and metric aggregation."""
+from __future__ import annotations
+
+import sys
+from typing import Annotated
+
+import typer
+
+eval_app = typer.Typer(
+    name="eval",
+    help="Run unified and per-family physics benchmarks.",
+    no_args_is_help=True,
+)
+
+
+def _forward_argv(module_main, extra_args: list[str]) -> None:
+    prev = sys.argv
+    try:
+        sys.argv = [prev[0], *extra_args]
+        module_main()
+    finally:
+        sys.argv = prev
+
+
+@eval_app.command(
+    "suite",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run the unified 30-scene 4-family benchmark suite (Cloth, Tet, ABD, Rod).",
+)
+def eval_suite_cmd(ctx: typer.Context) -> None:
+    from ..eval.suite import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "cloth",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run the cloth DAT/IPC benchmark suite.",
+)
+def eval_cloth_cmd(ctx: typer.Context) -> None:
+    from ..eval.cloth_suite import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "tet",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run 3D tetrahedral locking & heterogeneity crucibles.",
+)
+def eval_tet_cmd(ctx: typer.Context) -> None:
+    from ..eval.tet_benchmarks import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "abd",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run articulated Affine Body Dynamics (ABD) & rigid-soft coupling crucibles.",
+)
+def eval_abd_cmd(ctx: typer.Context) -> None:
+    from ..eval.abd_benchmarks import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "aggregate",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Aggregate JSONL benchmark records into CSV summary tables.",
+)
+def eval_aggregate_cmd(
+    ctx: typer.Context,
+    _dummy: Annotated[bool, typer.Option("--_internal", hidden=True)] = False,
+) -> None:
+    from ..eval.metrics import main
+
+    _forward_argv(main, ctx.args)

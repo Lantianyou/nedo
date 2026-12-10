@@ -1,4 +1,4 @@
-base_config: ../../config.yaml
+base_config: ../../configs/default.yaml
 material:
   density: 1000.0
   young_modulus: 10000.0

@@ -1,7 +1,7 @@
 """Unit and regression tests for Multigrid coarsening, optimizer, short-unroll training, and fused inference."""
 import math
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -16,8 +16,7 @@ from nedo.config import (
 )
 from nedo.model import ModelBuilder
 from nedo.nn import build_optimizer, fused_backend
-from nedo.nn.fused import FusedOptimizer
-from nedo.nn.fused_multigrid import FusedMultigridOptimizer
+from nedo.nn.fused import FusedMultigridOptimizer, FusedOptimizer
 from nedo.nn.multigrid import (
     MultigridMeshGraph,
     MultigridOptimizer,
@@ -138,7 +137,7 @@ class TestMultigridOptimizer(unittest.TestCase):
 
     def test_default_off_factory_and_checkpoint_schema(self):
         self.assertFalse(NetworkConfig().multigrid)
-        self.assertFalse(load_config(_ROOT / "config.yaml").network.multigrid)
+        self.assertFalse(load_config(_ROOT / "configs" / "default.yaml").network.multigrid)
 
         net = build_optimizer().to(self.device).eval()
         mg = build_optimizer(multigrid=True).to(self.device).eval()
@@ -290,11 +289,11 @@ class TestShortUnrollTraining(unittest.TestCase):
         with self.assertRaises(ValueError):
             TrainConfig(unroll_weight_mode="invalid")
 
-        train_yaml = load_train_config(_ROOT / "train.yaml")
+        train_yaml = load_train_config(_ROOT / "configs" / "train" / "cloth.yaml")
         self.assertFalse(train_yaml.network.multigrid)
         self.assertEqual(train_yaml.train.unroll_steps, 1)
 
-        mg_yaml = load_train_config(_ROOT / "train_multigrid.yaml")
+        mg_yaml = load_train_config(_ROOT / "configs" / "train" / "multigrid.yaml")
         self.assertTrue(mg_yaml.network.multigrid)
         self.assertEqual(mg_yaml.train.unroll_steps, 4)
         self.assertEqual(mg_yaml.train.unroll_weight_mode, "linear")

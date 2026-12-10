@@ -1,0 +1,460 @@
+"""Multi-physics generalist trainer with DDP coalesced AllReduce and gradient-conflict diagnostics."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from nedo.checkpoint import build_optimizer_from_config as build_from_config
+from nedo.checkpoint import save_checkpoint
+from nedo.config import NetworkConfig
+
+from .adapters import (
+    ABDFamilyAdapter,
+    ClothFamilyAdapter,
+    ProcClothFamilyAdapter,
+    RodFamilyAdapter,
+    TetFamilyAdapter,
+)
+from .optim import (
+    build_optimizers as _build_optimizers,
+)
+from .optim import (
+    cosine_lr as _lr_at,
+)
+from .optim import (
+    parameter_groups as _parameter_groups,
+)
+
+ALL_FAMILIES = ("cloth", "proc_cloth", "tet", "rod", "abd")
+
+@torch.no_grad()
+def _compute_conflict_record(
+    step: int,
+    family_grads: dict[str, list[torch.Tensor]],
+    groups: dict[str, list[int]],
+) -> dict:
+    fams = list(family_grads.keys())
+    norms = {}
+    for f in fams:
+        s = sum(float(g.float().square().sum().item()) for g in family_grads[f])
+        norms[f] = math.sqrt(max(0.0, s))
+
+    cos_by_group: dict[str, dict[str, float]] = {}
+    all_groups = dict(groups)
+    all_groups["all"] = sorted({idx for idxs in groups.values() for idx in idxs})
+
+    for gname, idxs in all_groups.items():
+        if not idxs:
+            continue
+        pair_map: dict[str, float] = {}
+        for i in range(len(fams)):
+            for j in range(i + 1, len(fams)):
+                fa, fb = fams[i], fams[j]
+                dot = 0.0
+                na2 = 0.0
+                nb2 = 0.0
+                for idx in idxs:
+                    ga = family_grads[fa][idx].float()
+                    gb = family_grads[fb][idx].float()
+                    dot += float((ga * gb).sum().item())
+                    na2 += float(ga.square().sum().item())
+                    nb2 += float(gb.square().sum().item())
+                denom = math.sqrt(na2 * nb2)
+                pair_map[f"{fa}_vs_{fb}"] = dot / denom if denom > 1e-18 else 0.0
+        cos_by_group[gname] = pair_map
+
+    return {"step": step, "grad_norms": norms, "cosine": cos_by_group}
+
+
+@torch.no_grad()
+def _allreduce_grads(params: list[torch.Tensor], world_size: int):
+    if world_size <= 1:
+        return
+    flat = torch.cat([
+        (p.grad.detach().reshape(-1) if p.grad is not None else torch.zeros_like(p).reshape(-1))
+        for p in params
+    ])
+    dist.all_reduce(flat, op=dist.ReduceOp.AVG)
+    off = 0
+    for p in params:
+        n = p.numel()
+        if p.grad is None:
+            p.grad = flat[off:off + n].view_as(p).clone()
+        else:
+            p.grad.copy_(flat[off:off + n].view_as(p))
+        off += n
+
+
+# ---------------------------------------------------------------------------
+# Main training loop
+# ---------------------------------------------------------------------------
+
+
+def _parse_kv_int(spec: str, defaults: dict[str, int]) -> dict[str, int]:
+    out = dict(defaults)
+    if not spec:
+        return out
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        k, v = item.split("=")
+        out[k.strip()] = int(v.strip())
+    return out
+
+
+def _parse_kv_float(spec: str, defaults: dict[str, float]) -> dict[str, float]:
+    out = dict(defaults)
+    if not spec:
+        return out
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        k, v = item.split("=")
+        out[k.strip()] = float(v.strip())
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description="Rung 3 & Rung 4 Unified Multi-Physics Foundation Trainer")
+    p.add_argument("--out", type=str, required=True)
+    p.add_argument("--families", type=str, default="cloth,tet,rod,abd")
+    p.add_argument("--batch-spec", type=str, default="cloth=4,tet=4,rod=2,abd=2")
+    p.add_argument("--pool-spec", type=str, default="cloth=16,tet=24,rod=16,abd=16")
+    p.add_argument("--weight-spec", type=str, default="cloth=1.0,tet=1.0,rod=1.0,abd=1.0")
+    p.add_argument("--data-root", type=str, default="")
+    p.add_argument("--wide-cloth-material", action="store_true", default=True)
+    p.add_argument("--no-wide-cloth-material", dest="wide_cloth_material", action="store_false")
+    p.add_argument("--multi-dt-cloth", action="store_true", default=True)
+    p.add_argument("--dat-ipc", action="store_true", help="Enable Stage 4B DAT-in-the-loop + IPC cloth barrier")
+    p.add_argument("--contact-ramp-steps", type=int, default=10000)
+
+    # Architecture knobs (Foundation V2 defaults)
+    p.add_argument("--width", type=int, default=128)
+    p.add_argument("--depth", type=int, default=1)
+    p.add_argument("--coarse-depth", type=int, default=4)
+    p.add_argument("--coarse-levels", type=int, default=2)
+    p.add_argument("--latent-dim", type=int, default=16)
+    p.add_argument("--hessian-features", type=str, default="diag3x3", choices=["none", "scalar", "diag3x3"])
+    p.add_argument("--step-anchor", type=str, default="none", choices=["none", "newton_scale", "newton_hybrid"])
+    p.add_argument("--coarsen-mode", type=str, default="stiffness_amg", choices=["fixed", "adaptive_ratio", "stiffness_amg"])
+    p.add_argument("--target-coarsen-ratio", type=float, default=10.0)
+    p.add_argument("--amg-ratio-threshold", type=float, default=10.0)
+    p.add_argument("--offset-min", type=float, default=-9.0)
+    p.add_argument("--offset-max", type=float, default=2.0)
+    p.add_argument("--coarse-skip", action="store_true")
+    p.add_argument("--no-coarse-skip", dest="coarse_skip", action="store_false")
+    p.set_defaults(coarse_skip=True)
+
+    # Optimization & logging knobs
+    p.add_argument("--steps", type=int, default=40000)
+    p.add_argument("--unroll-steps", type=int, default=4)
+    p.add_argument("--grad-norm-mode", type=str, default="l2", choices=["l2", "asinh"])
+    p.add_argument("--grad-asinh-scale", type=float, default=1.0)
+    p.add_argument("--eq-family-grad", action="store_true", help="Equalize L2 norm of per-family gradients before sum")
+    p.add_argument("--lr-max", type=float, default=1e-4)
+    p.add_argument("--lr-min", type=float, default=1e-6)
+    p.add_argument("--warmup", type=int, default=500)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--init-weights", type=str, default="")
+    p.add_argument("--log-every", type=int, default=200)
+    p.add_argument("--conflict-every", type=int, default=1000)
+    p.add_argument("--save-every", type=int, default=10000)
+    p.add_argument("--seed", type=int, default=42)
+    args = p.parse_args()
+
+    # DDP setup
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if world_size > 1:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl")
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    torch.manual_seed(args.seed + 1000 * rank)
+    out_dir = Path(args.out)
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    families = [f.strip() for f in args.families.split(",") if f.strip()]
+    for f in families:
+        if f not in ALL_FAMILIES:
+            raise ValueError(f"Unknown family {f!r}, expected subset of {ALL_FAMILIES}")
+
+    batch_spec = _parse_kv_int(args.batch_spec, {"cloth": 4, "proc_cloth": 4, "tet": 4, "rod": 2, "abd": 2})
+    pool_spec = _parse_kv_int(args.pool_spec, {"cloth": 16, "proc_cloth": 16, "tet": 24, "rod": 16, "abd": 16})
+    weight_spec = _parse_kv_float(args.weight_spec, {"cloth": 1.0, "proc_cloth": 1.0, "tet": 1.0, "rod": 1.0, "abd": 1.0})
+    w_sum = sum(weight_spec[f] for f in families)
+    fam_weights = {f: weight_spec[f] / max(1e-8, w_sum) for f in families}
+
+    net_cfg = NetworkConfig(
+        width=args.width,
+        depth=args.depth,
+        multigrid=True,
+        coarse_depth=args.coarse_depth,
+        coarse_levels=args.coarse_levels,
+        post_smooth=True,
+        per_vertex_scale=True,
+        local_features=True,
+        latent_dim=args.latent_dim,
+        hessian_features=args.hessian_features,
+        step_anchor=args.step_anchor,
+        coarsen_mode=args.coarsen_mode,
+        target_coarsen_ratio=args.target_coarsen_ratio,
+        amg_ratio_threshold=args.amg_ratio_threshold,
+        offset_min=args.offset_min,
+        offset_max=args.offset_max,
+        coarse_skip=args.coarse_skip,
+    )
+    network = build_from_config(net_cfg, device, train=True)
+
+    if args.init_weights:
+        ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
+        sd = ckpt.get("network", ckpt.get("model", ckpt))
+        missing, unexpected = network.load_state_dict(sd, strict=False)
+        if rank == 0:
+            print(f"[init] loaded {args.init_weights} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+
+    # Broadcast initial weights across DDP ranks so all ranks start bit-identical
+    if world_size > 1:
+        for p_tensor in network.parameters():
+            dist.broadcast(p_tensor.data, src=0)
+
+    params = [p_t for p_t in network.parameters() if p_t.requires_grad]
+    n_params = sum(p_t.numel() for p_t in params)
+    layer_groups = _parameter_groups(network)
+
+    data_root = Path(args.data_root) if args.data_root else (Path(__file__).resolve().parents[4] / "datasets")
+
+    adapters = {}
+    for f in families:
+        f_seed = args.seed + 1000 * rank + 97 * ALL_FAMILIES.index(f)
+        if f == "cloth":
+            adapters[f] = ClothFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["cloth"], batch_size=batch_spec["cloth"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                data_root=data_root, wide_material=args.wide_cloth_material,
+                multi_dt=args.multi_dt_cloth, dat_ipc=args.dat_ipc,
+                contact_ramp_steps=args.contact_ramp_steps,
+            )
+        elif f == "proc_cloth":
+            adapters[f] = ProcClothFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["proc_cloth"], batch_size=batch_spec["proc_cloth"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+            )
+        elif f == "tet":
+            adapters[f] = TetFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["tet"], batch_size=batch_spec["tet"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+            )
+        elif f == "rod":
+            adapters[f] = RodFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["rod"], batch_size=batch_spec["rod"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+            )
+        elif f == "abd":
+            adapters[f] = ABDFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["abd"], batch_size=batch_spec["abd"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+            )
+
+    optimizers = _build_optimizers(network, lr=args.lr_max)
+
+    if rank == 0:
+        cfg_meta = {
+            "args": vars(args),
+            "network_config": net_cfg.__dict__,
+            "n_params": n_params,
+            "world_size": world_size,
+            "families": families,
+            "fam_weights": fam_weights,
+        }
+        (out_dir / "config.json").write_text(json.dumps(cfg_meta, indent=2) + "\n")
+        print(
+            f"[start] families={families} world_size={world_size} params={n_params:,} "
+            f"width={args.width} cd={args.coarse_depth} hess={args.hessian_features} "
+            f"amg={args.coarsen_mode} cskip={args.coarse_skip} eqgrad={args.eq_family_grad} dat_ipc={args.dat_ipc}",
+            flush=True,
+        )
+
+    def _save_ckpt(step_idx: int):
+        if rank != 0:
+            return
+        payload = {
+            "step": step_idx,
+            "network": network.state_dict(),
+            "config": {"network": net_cfg.__dict__},
+            "args": vars(args),
+        }
+        save_checkpoint(out_dir / f"weights_{step_idx:06d}.pt", payload)
+        save_checkpoint(out_dir / "weights_latest.pt", payload)
+
+    t0 = time.perf_counter()
+    log_path = out_dir / "train.jsonl"
+    conflict_path = out_dir / "grad_conflict.jsonl"
+    running = {f: {"rho_K": [], "monotone_rate": [], "loss": [], "resets": 0} for f in families}
+    skipped_steps = 0
+
+    for step in range(1, args.steps + 1):
+        lr = _lr_at(step - 1, args.steps, args.lr_max, args.lr_min, warmup=args.warmup)
+        for opt in optimizers:
+            for pg in opt.param_groups:
+                pg["lr"] = lr
+            opt.zero_grad(set_to_none=True)
+
+        measure_conflict = (len(families) > 1) and (args.conflict_every > 0) and (step % args.conflict_every == 0)
+        # Always separate per-family grads when multiple families run so post-backward family weights work
+        # (pre-backward scaling of loss_f is cancelled by Normalize*Backward).
+        need_separate_grads = len(families) > 1
+
+        fam_grads: dict[str, list[torch.Tensor]] = {}
+        any_valid = False
+        all_grads_finite = True
+
+        for f in families:
+            loss_f, st = adapters[f].forward_loss(step)
+            running[f]["rho_K"].append(st["rho_K"])
+            running[f]["monotone_rate"].append(st["monotone_rate"])
+            running[f]["loss"].append(st["loss"])
+            running[f]["resets"] = st["resets"]
+
+            if loss_f is None or not bool(torch.isfinite(loss_f)):
+                if need_separate_grads:
+                    fam_grads[f] = [torch.zeros_like(pt) for pt in params]
+                continue
+
+            if need_separate_grads:
+                for pt in params:
+                    pt.grad = None
+                loss_f.backward()
+                fam_ok = all(pt.grad is None or bool(torch.isfinite(pt.grad).all()) for pt in params)
+                if not fam_ok:
+                    all_grads_finite = False
+                    fam_grads[f] = [torch.zeros_like(pt) for pt in params]
+                else:
+                    fam_grads[f] = [
+                        (pt.grad.detach().clone() if pt.grad is not None else torch.zeros_like(pt))
+                        for pt in params
+                    ]
+                    any_valid = True
+            else:
+                loss_f.backward()
+                any_valid = True
+
+        if need_separate_grads and any_valid and all_grads_finite:
+            if measure_conflict and rank == 0:
+                rec = _compute_conflict_record(step, fam_grads, layer_groups)
+                with open(conflict_path, "a") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+
+            # Recombine per-family gradients into p.grad
+            if args.eq_family_grad:
+                norms = {}
+                for f in families:
+                    s = sum(float(g.float().square().sum().item()) for g in fam_grads[f])
+                    norms[f] = math.sqrt(max(0.0, s))
+                active_norms = [v for v in norms.values() if v > 1e-12]
+                mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
+                scales = {
+                    f: (fam_weights[f] * (mean_norm / norms[f]) if norms[f] > 1e-12 else 0.0)
+                    for f in families
+                }
+            else:
+                scales = fam_weights
+
+            for idx_p, pt in enumerate(params):
+                acc = torch.zeros_like(pt)
+                for f in families:
+                    sc = scales[f]
+                    if sc > 0.0:
+                        acc.add_(fam_grads[f][idx_p], alpha=sc)
+                pt.grad = acc
+
+        # Check local finiteness & sync across DDP
+        local_ok = any_valid and all_grads_finite and all(
+            (pt.grad is None or bool(torch.isfinite(pt.grad).all())) for pt in params
+        )
+        if world_size > 1:
+            ok_t = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
+            dist.all_reduce(ok_t, op=dist.ReduceOp.MIN)
+            global_ok = int(ok_t.item()) == 1
+        else:
+            global_ok = local_ok
+
+        if global_ok:
+            _allreduce_grads(params, world_size)
+            if args.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
+            for opt in optimizers:
+                opt.step()
+        else:
+            skipped_steps += 1
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
+
+        if step % args.log_every == 0 or step == 1:
+            elapsed = time.perf_counter() - t0
+            if rank == 0:
+                rec = {
+                    "step": step,
+                    "lr": lr,
+                    "seconds": elapsed,
+                    "world_size": world_size,
+                    "skipped": skipped_steps,
+                    "families": {},
+                }
+                parts = []
+                for f in families:
+                    r = running[f]
+                    rho_m = float(np.mean(r["rho_K"])) if r["rho_K"] else 0.0
+                    mono_m = float(np.mean(r["monotone_rate"])) if r["monotone_rate"] else 0.0
+                    loss_m = float(np.mean(r["loss"])) if r["loss"] else 0.0
+                    rec["families"][f] = {
+                        "loss": loss_m,
+                        "rho_K": rho_m,
+                        "monotone_rate": mono_m,
+                        "resets": r["resets"],
+                    }
+                    parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r['resets']}")
+                    r["rho_K"].clear()
+                    r["monotone_rate"].clear()
+                    r["loss"].clear()
+                with open(log_path, "a") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+                print(
+                    f"[step {step:6d}/{args.steps}] lr={lr:.2e} t={elapsed:6.1f}s skip={skipped_steps} | "
+                    + " | ".join(parts),
+                    flush=True,
+                )
+
+        if step % args.save_every == 0 or step == args.steps:
+            _save_ckpt(step)
+
+    if world_size > 1:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

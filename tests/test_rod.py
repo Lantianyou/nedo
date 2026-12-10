@@ -1,9 +1,9 @@
 """Float64 derivative, invariance, SPD, and curriculum tests for discrete rods."""
 from __future__ import annotations
 
-from dataclasses import fields
 import math
 import unittest
+from dataclasses import fields
 
 import torch
 

@@ -1,0 +1,345 @@
+"""2-level Multigrid physics-preconditioned graph neural optimizer."""
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import nn
+
+from ..state import History
+from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs
+from .features import LATENT_DIM, multigrid_node_features, packed_multigrid_node_features
+from .network import (
+    MIN_LOG_SCALE,
+    MeanGraphBlock,
+    MeshGraph,
+    NormalizeBackward,
+    NormalizePackedBackward,
+)
+
+COARSE_DEPTH = 2
+MAX_LOG_SCALE = 0.0
+
+
+class ScaleBackward(torch.autograd.Function):
+    """Multiply incoming backward gradients by a scalar tensor without altering forward values."""
+
+    @staticmethod
+    def forward(ctx, value: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(scale)
+        return value
+
+    @staticmethod
+    def backward(ctx, gradient: torch.Tensor):  # ty: ignore[incompatible-method-override]
+        (scale,) = ctx.saved_tensors
+        return gradient * scale, None
+
+
+class MultigridOptimizer(nn.Module):
+    """2-level Multigrid physics-preconditioned graph neural optimizer (NetworkConfig.multigrid=True)."""
+
+    multigrid: bool = True
+
+    def __init__(
+        self,
+        width: int = 96,
+        depth: int = 1,
+        initial_scale: float = 1e-4,
+        *,
+        coarse_depth: int = COARSE_DEPTH,
+        coarse_levels: int = COARSEN_PASSES,
+        post_smooth: bool = True,
+        per_vertex_scale: bool = True,
+        local_features: bool = True,
+        latent_dim: int = LATENT_DIM,
+        max_log_scale: float | None = MAX_LOG_SCALE,
+        hessian_features: str = "none",
+        step_anchor: str = "none",
+        coarsen_mode: str = "fixed",
+        target_coarsen_ratio: float = 10.0,
+        amg_ratio_threshold: float = 10.0,
+        offset_min: float = -5.0,
+        offset_max: float = 1.0,
+        coarse_skip: bool = False,
+    ):
+        super().__init__()
+        self.width = width
+        self.depth = depth
+        self.initial_scale = initial_scale
+        self.coarse_depth = int(coarse_depth)
+        self.coarse_levels = int(coarse_levels)
+        self.post_smooth = bool(post_smooth)
+        self.per_vertex_scale = bool(per_vertex_scale)
+        self.local_features = bool(local_features)
+        self.latent_dim = int(latent_dim)
+        self.max_log_scale = max_log_scale
+        self.hessian_features = hessian_features
+        self.step_anchor = step_anchor
+        self.coarsen_mode = coarsen_mode
+        self.target_coarsen_ratio = float(target_coarsen_ratio)
+        self.amg_ratio_threshold = float(amg_ratio_threshold)
+        self.offset_min = float(offset_min)
+        self.offset_max = float(offset_max)
+        if not (
+            math.isfinite(self.offset_min)
+            and math.isfinite(self.offset_max)
+            and self.offset_max > self.offset_min
+        ):
+            raise ValueError(
+                f"offset_max ({self.offset_max}) must be finite and greater than offset_min ({self.offset_min})",
+            )
+        self.coarse_skip = bool(coarse_skip)
+
+        in_dim = (21 if self.local_features else 9) + (9 if self.hessian_features != "none" else 0) + self.latent_dim
+        self.input_encoder = nn.Sequential(nn.Linear(in_dim, width), nn.SiLU(), nn.Linear(width, width))
+        self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
+
+        self.restrict_norm = nn.LayerNorm(width)
+        self.restrict_proj = nn.Linear(width, width)
+        self.coarse_block = MeanGraphBlock(width, mlp_ratio=2)
+        self.coarse_out_norm = nn.LayerNorm(width)
+        self.prolong_proj = nn.Linear(width, width)
+        nn.init.normal_(self.prolong_proj.weight, std=0.02)
+        nn.init.zeros_(self.prolong_proj.bias)
+        self.post_block = MeanGraphBlock(width, mlp_ratio=2) if self.post_smooth else None
+        if self.coarse_skip:
+            self.coarse_update_head: nn.Linear | None = nn.Linear(width, 3)
+            nn.init.zeros_(self.coarse_update_head.weight)
+            nn.init.zeros_(self.coarse_update_head.bias)
+        else:
+            self.coarse_update_head = None
+
+        self.output_norm = nn.LayerNorm(width)
+        dir_out = (6 if self.per_vertex_scale else 3) + (1 if self.step_anchor == "newton_hybrid" else 0)
+        self.direction_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, dir_out))
+        self.scale_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 3))
+        dir_last = self.direction_head[-1]
+        scale_last = self.scale_head[-1]
+        assert isinstance(dir_last, nn.Linear) and isinstance(scale_last, nn.Linear)
+        nn.init.zeros_(dir_last.weight)
+        nn.init.zeros_(dir_last.bias)
+        if self.per_vertex_scale:
+            mid = 0.5 * (self.offset_min + self.offset_max)
+            half = 0.5 * (self.offset_max - self.offset_min)
+            with torch.no_grad():
+                z0 = half * math.atanh(max(-0.999, min(0.999, -mid / max(half, 1e-6))))
+                dir_last.bias[3:6].fill_(z0)
+        if self.step_anchor == "newton_hybrid":
+            with torch.no_grad():
+                dir_last.bias[-1].fill_(-1.9459)
+        nn.init.zeros_(scale_last.weight)
+        nn.init.constant_(scale_last.bias, math.log(3.0))
+
+        if self.latent_dim > 0:
+            self.latent_head: nn.Linear | None = nn.Linear(width, 2 * self.latent_dim)
+            nn.init.normal_(self.latent_head.weight, std=0.02)
+            nn.init.zeros_(self.latent_head.bias)
+        else:
+            self.latent_head = None
+
+    def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
+        log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
+        if self.max_log_scale is not None:
+            log_scale = log_scale.clamp_max(self.max_log_scale)
+        return log_scale
+
+    def _update_latent(
+        self, normalized: torch.Tensor, previous_latent: torch.Tensor | None, pinned: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        if self.latent_head is None:
+            return None
+        gate_logit, candidate = self.latent_head(normalized).chunk(2, dim=-1)
+        gate = torch.sigmoid(gate_logit - 1.0)
+        cand = torch.tanh(candidate)
+        next_latent = (
+            gate * cand
+            if previous_latent is None
+            else (1.0 - gate) * previous_latent.to(gate.dtype) + gate * cand
+        )
+        if pinned is not None:
+            next_latent = next_latent.masked_fill(pinned[..., None], 0.0)
+        return next_latent
+
+    def _head_outputs(
+        self, normalized: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        out = self.direction_head(normalized)
+        direction = torch.tanh(out[..., :3])
+        if self.per_vertex_scale:
+            mid = 0.5 * (self.offset_min + self.offset_max)
+            half = 0.5 * (self.offset_max - self.offset_min)
+            local_offset = mid + half * torch.tanh(out[..., 3:6] / half)
+        else:
+            local_offset = None
+        jacobi_w = 2.0 * torch.sigmoid(out[..., -1:]) if self.step_anchor == "newton_hybrid" else None
+        return direction, local_offset, jacobi_w
+
+    def _encode_hidden_with_coarse(
+        self, features: torch.Tensor, graph: MeshGraph,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        enc0 = self.input_encoder[0]
+        assert isinstance(enc0, nn.Linear)
+        hidden = self.input_encoder(features.to(enc0.weight.dtype))
+        for block in self.blocks:
+            hidden = block(hidden, graph)
+        coarse_dir = None
+        if isinstance(graph, MultigridMeshGraph) and graph.coarse is not None:
+            coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
+            for _ in range(self.coarse_depth):
+                coarse = self.coarse_block(coarse, graph.coarse)
+            coarse_normed = self.coarse_out_norm(coarse)
+            if self.coarse_update_head is not None:
+                coarse_dir = graph.prolongate(torch.tanh(self.coarse_update_head(coarse_normed)))
+            prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
+            hidden = hidden + self.prolong_proj(prolongated)
+            if self.post_block is not None:
+                hidden = self.post_block(hidden, graph)
+        return self.output_norm(hidden), coarse_dir
+
+    def _encode_hidden(self, features: torch.Tensor, graph: MeshGraph) -> torch.Tensor:
+        return self._encode_hidden_with_coarse(features, graph)[0]
+
+    def encode(self, features: torch.Tensor, graph: MeshGraph) -> tuple[torch.Tensor, torch.Tensor]:
+        normalized = self._encode_hidden(features, graph)
+        return normalized, self._head_outputs(normalized)[0]
+
+    def forward(
+        self,
+        *,
+        gradient: torch.Tensor,
+        history: History,
+        pinned: torch.Tensor,
+        graph: MeshGraph,
+        hessian6: torch.Tensor | None = None,
+        inertia_diag: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, History]:
+        batch, vertices, _ = gradient.shape
+        features, raw_gradient, p_newton, p_scale = multigrid_node_features(
+            gradient=gradient,
+            history=history,
+            pinned=pinned,
+            graph=graph,
+            local_features=self.local_features,
+            latent_dim=self.latent_dim,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            hessian_features=self.hessian_features,
+            return_newton=True,
+        )
+        normalized, coarse_dir = self._encode_hidden_with_coarse(features.flatten(0, 1), graph)
+        direction, local_offset, jacobi_w = self._head_outputs(normalized)
+        hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
+        direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
+        delta_global = NormalizeBackward.apply(self.scale_controller(hidden.mean(dim=1, keepdim=True)))
+        assert isinstance(direction, torch.Tensor) and isinstance(delta_global, torch.Tensor)
+        log_scale = self._clamp_scale(history.log_scale + delta_global.to(history.log_scale.dtype))
+        if local_offset is not None:
+            local_offset_n = NormalizeBackward.apply(local_offset.reshape(batch, vertices, 3))
+            assert isinstance(local_offset_n, torch.Tensor)
+            effective_log_scale = self._clamp_scale(log_scale + local_offset_n.to(log_scale.dtype))
+            multigrid_step = effective_log_scale.exp() * direction
+        else:
+            multigrid_step = log_scale.exp() * direction
+        if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
+            multigrid_step = multigrid_step * p_scale[None]
+        if coarse_dir is not None:
+            c_dir = NormalizeBackward.apply(coarse_dir.reshape(batch, vertices, 3))
+            assert isinstance(c_dir, torch.Tensor)
+            multigrid_step = multigrid_step + log_scale.exp() * c_dir
+        if self.step_anchor == "newton_hybrid" and jacobi_w is not None and p_newton is not None:
+            jw = NormalizeBackward.apply(jacobi_w.reshape(batch, vertices, 1))
+            assert isinstance(jw, torch.Tensor)
+            update = -jw * p_newton[None] + multigrid_step
+        else:
+            update = multigrid_step
+        next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
+        return update, History(raw_gradient, update, log_scale, next_latent)
+
+    def forward_packed(
+        self,
+        features: torch.Tensor,
+        graph: MeshGraph,
+        previous_log_scale: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+        *,
+        previous_latent: torch.Tensor | None = None,
+        pinned: torch.Tensor | None = None,
+        grad_scale: torch.Tensor | None = None,
+        p_newton: torch.Tensor | None = None,
+        p_scale: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        hidden, coarse_dir = self._encode_hidden_with_coarse(features, graph)
+        direction, raw_local, raw_jw = self._head_outputs(hidden)
+        if grad_scale is not None:
+            direction = ScaleBackward.apply(direction, grad_scale)
+        direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
+        assert isinstance(direction, torch.Tensor)
+        pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
+        pooled = pooled / lengths.clamp_min(1)[:, None]
+        raw_global = self.scale_controller(pooled[:, None])
+        if grad_scale is not None:
+            raw_global = ScaleBackward.apply(raw_global, grad_scale)
+        delta_global = NormalizeBackward.apply(raw_global)
+        assert isinstance(delta_global, torch.Tensor)
+        log_scale = self._clamp_scale(previous_log_scale + delta_global.to(previous_log_scale.dtype))
+        if raw_local is not None:
+            if grad_scale is not None:
+                raw_local = ScaleBackward.apply(raw_local, grad_scale)
+            local_offset = NormalizePackedBackward.apply(raw_local, lengths, node_ids)
+            assert isinstance(local_offset, torch.Tensor)
+            effective_log_scale = self._clamp_scale(log_scale.squeeze(1)[node_ids] + local_offset.to(log_scale.dtype))
+            multigrid_step = effective_log_scale.exp() * direction
+        else:
+            multigrid_step = log_scale.exp().squeeze(1)[node_ids] * direction
+        if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
+            multigrid_step = multigrid_step * p_scale
+        if coarse_dir is not None:
+            if grad_scale is not None:
+                coarse_dir = ScaleBackward.apply(coarse_dir, grad_scale)
+            c_dir = NormalizePackedBackward.apply(coarse_dir, lengths, node_ids)
+            assert isinstance(c_dir, torch.Tensor)
+            multigrid_step = multigrid_step + log_scale.exp().squeeze(1)[node_ids] * c_dir
+        if self.step_anchor == "newton_hybrid" and raw_jw is not None and p_newton is not None:
+            if grad_scale is not None:
+                raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
+            jw = NormalizePackedBackward.apply(raw_jw, lengths, node_ids)
+            assert isinstance(jw, torch.Tensor)
+            update = -jw * p_newton + multigrid_step
+        else:
+            update = multigrid_step
+        next_latent = self._update_latent(hidden, previous_latent, pinned)
+        return update, log_scale, next_latent
+
+    def build_graph(
+        self, edges: torch.Tensor, vertices: int, *, vertex_stiffness: torch.Tensor | None = None,
+    ) -> MultigridMeshGraph:
+        return MultigridMeshGraph.build(
+            edges,
+            vertices,
+            coarse_levels=self.coarse_levels,
+            coarsen_mode=self.coarsen_mode,
+            target_coarsen_ratio=self.target_coarsen_ratio,
+            vertex_stiffness=vertex_stiffness,
+            amg_ratio_threshold=self.amg_ratio_threshold,
+        )
+
+    def initial_history(self, positions: torch.Tensor) -> History:
+        return History.zeros(positions, self.initial_scale, latent_dim=self.latent_dim)
+
+    def scale_controller(self, features: torch.Tensor) -> torch.Tensor:
+        return 2.0 * torch.tanh(self.scale_head(features) / 2.0) - 1.0
+
+
+__all__ = [
+    "COARSEN_PASSES",
+    "COARSE_DEPTH",
+    "LATENT_DIM",
+    "MAX_LOG_SCALE",
+    "MultigridMeshGraph",
+    "MultigridOptimizer",
+    "ScaleBackward",
+    "join_multigrid_graphs",
+    "multigrid_node_features",
+    "packed_multigrid_node_features",
+]

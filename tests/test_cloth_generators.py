@@ -10,10 +10,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from nedo.config import Material, PhysicsConfig
-from nedo.energy.cloth_hessian import cloth_block_hessian6, min_eigenvalue, sym6_to_matrix
-from nedo.model import ModelBuilder
-from nedo.train import cloth_generators as generators
-from nedo.train.cloth_generators import (
+from nedo.data.cloth import (
     BENDING_RANGE,
     DEFAULT_DT_CHOICES,
     DENSITY_RANGE,
@@ -43,6 +40,9 @@ from nedo.train.cloth_generators import (
     stitched_panels,
     validate_cloth_mesh,
 )
+from nedo.data.cloth import geometry as generators
+from nedo.energy.cloth_hessian import cloth_block_hessian6, min_eigenvalue, sym6_to_matrix
+from nedo.model import ModelBuilder
 
 SEEDS = range(4)
 MAX_VERTS = 400
@@ -323,7 +323,7 @@ class TestStitchHelper(unittest.TestCase):
         # Every stitched vertex gets n * k * I: strictly positive definite in the 3x3 block sense.
         self.assertTrue(bool((eigenvalues[stitched].min(dim=-1).values > 0.0).all()))
         torch.testing.assert_close(eigenvalues[stitched][:, 0], self.stiffness * incidence[stitched], rtol=1e-10, atol=0)
-        self.assertTrue(bool((eigenvalues[~stitched].abs().max() == 0.0)))
+        self.assertTrue(bool(eigenvalues[~stitched].abs().max() == 0.0))
 
     def test_empty_and_degenerate_stitches(self):
         empty = torch.zeros((0, 2), dtype=torch.int64)
