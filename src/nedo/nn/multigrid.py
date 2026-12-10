@@ -371,28 +371,38 @@ class MultigridOptimizer(nn.Module):
         history: History,
         pinned: torch.Tensor,
     ) -> tuple[torch.Tensor, bool]:
-        """Exact full-system posterior secant monotone backtrack when previous step increased trapezoidal energy.
+        """Exact full-system posterior secant monotone backtrack + descent projection.
 
         Uses true full-system ``(g_prev, g_cur)`` along ``s_prev`` (respecting all off-diagonal ``H_ij``
-        cancellations so rigid-body nullspace rotations are never throttled) and triggers only on genuine
-        overshoot spikes (``de_trap > 0``, ``gp_s < 0``, ``||g_cur|| > 1.25 ||g_prev||``).
+        cancellations so rigid-body nullspace rotations are never throttled):
+        1. If the previous step increased trapezoidal energy with a gradient spike (``de_trap > 0`` and
+           ``||g_cur|| > 1.25 ||g_prev||``), perform pure exact 1D retraction ``(alpha* - 1) s_prev``
+           (with ``alpha* = 0`` if ``s_prev`` was uphill, else ``clamp(-gp_s / sy, 0, 0.5)``).
+        2. Otherwise, if the proposed step points uphill (``g · u > 0``), project out the uphill component
+           so every non-backtracked step satisfies ``g · u <= 0``.
         """
         g = raw_gradient[0].float().masked_fill(pinned[:, None], 0.0)
         u = u_total[0].float().masked_fill(pinned[:, None], 0.0)
         s_prev = history.last_update[0].detach().float().masked_fill(pinned[:, None], 0.0)
         g_prev = history.last_gradient[0].detach().float().masked_fill(pinned[:, None], 0.0)
+        gc_n2 = float((g * g).sum().item())
         if float((s_prev * s_prev).sum().item()) > 1e-20:
             gp_s = float((g_prev * s_prev).sum().item())
             gc_s = float((g * s_prev).sum().item())
             de_trap = 0.5 * (gp_s + gc_s)
             sy = gc_s - gp_s
-            gc_n2 = float((g * g).sum().item())
             gp_n2 = float((g_prev * g_prev).sum().item())
-            if de_trap > 0.0 and gp_s < 0.0 and sy > 1e-12 and gc_n2 > 1.5625 * gp_n2:
-                alpha_star = max(0.0, min(0.5, -gp_s / sy))
+            if de_trap > 0.0 and gc_n2 > 1.5625 * gp_n2:
+                if gp_s < 0.0 and sy > 1e-12:
+                    alpha_star = max(0.0, min(0.5, -gp_s / sy))
+                else:
+                    alpha_star = 0.0
                 u_bt = (alpha_star - 1.0) * s_prev
-                return (u_bt + 0.1 * u)[None].to(u_total.dtype), True
-        return u_total, False
+                return u_bt[None].to(u_total.dtype), True
+        gu = float((g * u).sum().item())
+        if gu > 0.0 and gc_n2 > 1e-24:
+            u = u - (gu / gc_n2) * g
+        return u[None].to(u_total.dtype), False
 
     def _apply_secant_backtrack_packed(
         self,
@@ -404,30 +414,37 @@ class MultigridOptimizer(nn.Module):
         lengths: torch.Tensor,
         node_ids: torch.Tensor,
     ) -> torch.Tensor:
-        if previous_update is None or previous_gradient is None:
-            return u_total
         from .network import segment_reduce
 
         g = raw_gradient.detach().float()
         u = u_total.float()
-        s_prev = previous_update.detach().float()
-        g_prev = previous_gradient.detach().float()
         if pinned is not None:
             g = g.masked_fill(pinned[:, None], 0.0)
             u = u.masked_fill(pinned[:, None], 0.0)
+        gc_n2 = segment_reduce((g * g).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
+        gu = segment_reduce((g * u).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
+        uphill = (gu > 0.0) & (gc_n2 > 1e-24)
+        proj_coeff = torch.where(uphill, gu / gc_n2.clamp_min(1e-24), torch.zeros_like(gu))
+        u_desc = u - proj_coeff[node_ids, None] * g
+
+        if previous_update is None or previous_gradient is None:
+            return u_desc.to(u_total.dtype)
+        s_prev = previous_update.detach().float()
+        g_prev = previous_gradient.detach().float()
+        if pinned is not None:
             s_prev = s_prev.masked_fill(pinned[:, None], 0.0)
             g_prev = g_prev.masked_fill(pinned[:, None], 0.0)
         s_n2 = segment_reduce((s_prev * s_prev).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
         gp_s = segment_reduce((g_prev * s_prev).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
         gc_s = segment_reduce((g * s_prev).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
-        gc_n2 = segment_reduce((g * g).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
         gp_n2 = segment_reduce((g_prev * g_prev).sum(dim=-1), "sum", lengths=lengths, unsafe=True)
         de_trap = 0.5 * (gp_s + gc_s)
         sy = gc_s - gp_s
-        bt = (s_n2 > 1e-20) & (de_trap > 0.0) & (gp_s < 0.0) & (sy > 1e-12) & (gc_n2 > 1.5625 * gp_n2)
-        alpha_star = (-gp_s / sy.clamp_min(1e-12)).clamp(0.0, 0.5)
+        bt = (s_n2 > 1e-20) & (de_trap > 0.0) & (gc_n2 > 1.5625 * gp_n2)
+        valid_secant = (gp_s < 0.0) & (sy > 1e-12)
+        alpha_star = torch.where(valid_secant, (-gp_s / sy.clamp_min(1e-12)).clamp(0.0, 0.5), torch.zeros_like(gp_s))
         u_bt = (alpha_star - 1.0)[node_ids, None] * s_prev
-        return torch.where(bt[node_ids, None], u_bt + 0.1 * u, u).to(u_total.dtype)
+        return torch.where(bt[node_ids, None], u_bt, u_desc).to(u_total.dtype)
 
     def forward(
         self,
