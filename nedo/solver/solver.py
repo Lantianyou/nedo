@@ -7,6 +7,8 @@ import warp as wp
 from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
+from ..energy.cloth_hessian import cloth_block_hessian6
+from ..energy.tet_hessian import eval_batched_tet_packed
 from ..nn import fused_backend
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 from ..warp_utils import KernelLauncher, warp_stream
@@ -89,7 +91,13 @@ class Solver:
             loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
             graph_edges = model.edges if model.graph_edges is None else model.graph_edges
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-            self.graph = network.build_graph(edges, len(model.rest))
+            if getattr(network, "coarsen_mode", "fixed") == "stiffness_amg":
+                with torch.no_grad():
+                    h0, _ = self._compute_block_hessian(model.rest)
+                    vertex_stiffness = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)
+                self.graph = network.build_graph(edges, len(model.rest), vertex_stiffness=vertex_stiffness)
+            else:
+                self.graph = network.build_graph(edges, len(model.rest))
 
         if not network.training:
             self.inference_network()
@@ -219,6 +227,48 @@ class Solver:
         if state.history is None:
             state.history = self.network.initial_history(state.positions[None])
 
+    @torch.no_grad()
+    def _compute_block_hessian(
+        self,
+        candidate: torch.Tensor,
+        *,
+        body_contact=None,
+        cloth_pairs=None,
+        body_stiffness=None,
+        cloth_stiffness=None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.model
+        if m.tets is not None:
+            tm = m.tet_material
+            scale = m.tet_stiffness_scale
+            if scale is None:
+                scale = torch.ones(len(m.tets), dtype=candidate.dtype, device=candidate.device)
+            mu_base, lam_base = tm.lame
+            mu = float(mu_base) * scale
+            lam = float(lam_base) * scale
+            nv = len(candidate)
+            nt = len(m.tets)
+            dt_v = candidate.new_full((nv,), float(m.config.dt))
+            grav_v = candidate.new_full((nv,), float(m.config.gravity))
+            has_g_v = torch.zeros(nv, dtype=torch.int32, device=candidate.device)
+            gy_v = candidate.new_zeros((nv,))
+            v_lens = torch.tensor([nv], dtype=torch.int64, device=candidate.device)
+            t_lens = torch.tensor([nt], dtype=torch.int64, device=candidate.device)
+            _, _, hess6 = eval_batched_tet_packed(
+                candidate, candidate, candidate, m.vertex_mass, dt_v, grav_v, has_g_v, gy_v,
+                m.tets.to(torch.int32), m.tet_dm_inverse, m.tet_volume, mu, lam, v_lens, t_lens,
+                need_energy=False, need_grad=False, need_hess=True,
+            )
+            inertia_diag = m.vertex_mass / (float(m.config.dt) ** 2)
+            return hess6, inertia_diag
+        return cloth_block_hessian6(
+            m, candidate,
+            body_contact=body_contact,
+            cloth_pairs=cloth_pairs,
+            body_stiffness=body_stiffness,
+            cloth_stiffness=cloth_stiffness,
+        )
+
     def network_inputs(self, state: State, candidate, *, body_stiffness=None, cloth_stiffness=None):
         gradient = self.energy.gradient(
             candidate,
@@ -229,12 +279,23 @@ class Solver:
             cloth_stiffness=cloth_stiffness,
             body_stiffness=body_stiffness,
         )
-        return {
+        out = {
             "gradient": gradient[None],
             "history": state.history,
             "pinned": self.model.pinned,
             "graph": self.graph,
         }
+        if getattr(self.network, "hessian_features", "none") != "none":
+            hess6, inertia_diag = self._compute_block_hessian(
+                candidate,
+                body_contact=state.body_contact,
+                cloth_pairs=state.collision_snapshot.contacts,
+                body_stiffness=body_stiffness,
+                cloth_stiffness=cloth_stiffness,
+            )
+            out["hessian6"] = hess6
+            out["inertia_diag"] = inertia_diag
+        return out
 
     def evaluate_update(self, state, control, update, history, *, body_stiffness=None,
                         cloth_stiffness=None, compute_energy=True) -> StepResult:
@@ -307,7 +368,12 @@ class Solver:
     @torch.no_grad()
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
-        if self.config.cuda_graph and not self.network.training:
+        use_graph = (
+            self.config.cuda_graph
+            and not self.network.training
+            and getattr(self.network, "hessian_features", "none") == "none"
+        )
+        if use_graph:
             from .graph import ITER_INDEX
 
             self.inference_network()
@@ -396,7 +462,13 @@ class Solver:
                   compute_last_energy=False):
         if not controls:
             return {}
-        if len(controls) > 1 and self.config.cuda_graph and not self.network.training:
+        use_graph = (
+            len(controls) > 1
+            and self.config.cuda_graph
+            and not self.network.training
+            and getattr(self.network, "hessian_features", "none") == "none"
+        )
+        if use_graph:
             self.inference_network()
             key = (body_stiffness, cloth_stiffness)
             graph = self.iteration_graph
