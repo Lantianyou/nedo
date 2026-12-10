@@ -6,9 +6,16 @@ from typing import Any
 import torch
 
 from .coarsening import MultigridMeshGraph, join_multigrid_graphs
-from .features import extract_features, extract_packed_features, multigrid_node_features, packed_multigrid_node_features
+from .features import (
+    INTERFACE_DIM,
+    REGIME_DIM,
+    extract_features,
+    extract_packed_features,
+    multigrid_node_features,
+    packed_multigrid_node_features,
+)
 from .fused import FusedMultigridOptimizer, FusedOptimizer, fused_backend
-from .multigrid import MultigridOptimizer
+from .multigrid import FILM_HIDDEN, MultigridOptimizer, SpectralFiLM
 from .network import LearnedOptimizer, MeshGraph, node_features, packed_node_features
 
 OptimizerNetwork = LearnedOptimizer | MultigridOptimizer
@@ -84,13 +91,17 @@ def forward_packed_step(
 
 
 __all__ = [
+    "FILM_HIDDEN",
     "FusedMultigridOptimizer",
     "FusedOptimizer",
+    "INTERFACE_DIM",
     "LearnedOptimizer",
     "MeshGraph",
     "MultigridMeshGraph",
     "MultigridOptimizer",
     "OptimizerNetwork",
+    "REGIME_DIM",
+    "SpectralFiLM",
     "build_graph",
     "build_optimizer",
     "extract_features",

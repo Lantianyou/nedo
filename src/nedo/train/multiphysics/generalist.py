@@ -12,8 +12,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from nedo.checkpoint import adapt_optimizer_state_dict, save_checkpoint
 from nedo.checkpoint import build_optimizer_from_config as build_from_config
-from nedo.checkpoint import save_checkpoint
 from nedo.config import NetworkConfig
 
 from .adapters import (
@@ -208,6 +208,8 @@ def main():
     p.add_argument("--coarse-skip", action="store_true")
     p.add_argument("--no-coarse-skip", dest="coarse_skip", action="store_false")
     p.set_defaults(coarse_skip=True)
+    p.add_argument("--interface-features", action="store_true", help="Enable 3 scale-invariant cross-interface stiffness-jump features")
+    p.add_argument("--spectral-film", action="store_true", help="Enable zero-scatter per-vertex Spectral FiLM epilogue modulation")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -295,15 +297,19 @@ def main():
         offset_min=args.offset_min,
         offset_max=args.offset_max,
         coarse_skip=args.coarse_skip,
+        interface_features=args.interface_features,
+        spectral_film=args.spectral_film,
     )
     network = build_from_config(net_cfg, device, train=True)
 
     if args.init_weights:
         ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
         sd = ckpt.get("ema_network", ckpt.get("network", ckpt.get("model", ckpt)))
+        sd, adapt_notes = adapt_optimizer_state_dict(network, sd)
         missing, unexpected = network.load_state_dict(sd, strict=False)
         if rank == 0:
-            print(f"[init] loaded {args.init_weights} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+            note_str = f" adapt={adapt_notes}" if adapt_notes else ""
+            print(f"[init] loaded {args.init_weights} (missing={len(missing)}, unexpected={len(unexpected)}){note_str}", flush=True)
 
     # Broadcast initial weights across DDP ranks so all ranks start bit-identical
     if world_size > 1:

@@ -10,6 +10,14 @@
     7. mg_gather_proj_norm  smoothed prolongation + prolong_proj + residual (+ post_block.norm1)
     8. mg_post_heads        post_block + output_norm + mean pool + direction/offset + gated latent
     9. mg_finish            global scale_head + bounded per-vertex offset + fused coarse-skip prolongation
+
+Optional hardware-friendly extensions (constexpr-specialised; the default path is unchanged):
+    * interface_features: 3 cross-interface stiffness-jump channels.  Their neighborhood statistics ride in the two
+      unused ``VSTAT`` lanes (2 = log_h, 3 = log Newton step) that the ``mg_encode`` gather already loads, so they cost
+      no extra global-memory traffic: a signed log-stiffness Laplacian, the closed-neighborhood log-stiffness range
+      (register max / min in the same gather loop), and the signed log Newton-step contrast.
+    * spectral_film: ``mg_encode`` stashes the per-vertex regime descriptors (``COND``), ``mg_post_heads`` runs the tiny
+      conditioning MLP and applies ``(1 + gamma) * output_norm(h) + beta`` before pooling and the heads.
 """
 from __future__ import annotations
 
@@ -95,6 +103,37 @@ def _linear(
     xs, Wmat, B, OUT: tl.constexpr, K: tl.constexpr, n0, N: tl.constexpr, BM: tl.constexpr, PREC: tl.constexpr,
 ):
     return _dot(xs, Wmat, _bias_tiles(B, n0, N, BM), OUT, K, n0, N, PREC)
+
+
+@triton.jit
+def _dot_rows(xs, Wmat, accs, OUT: tl.constexpr, row0, K: tl.constexpr, n0, N: tl.constexpr, PREC: tl.constexpr):
+    """``accs[p] += xs[0] @ Wmat[row0 : row0 + K, n0 + p : ...]`` for every 64-wide output tile (one K chunk)."""
+    outs = ()
+    for p in tl.static_range(0, N, 64):
+        acc = tl.dot(
+            xs[0],
+            tl.load(
+                Wmat + (row0 + tl.arange(0, K))[:, None] * OUT
+                + (n0 + p + tl.arange(0, min(64, N - p)))[None, :]
+            ),
+            accs[p // 64],
+            out_dtype=tl.float32,
+            input_precision=PREC,
+        )
+        outs = outs + (acc,)
+    return outs
+
+
+@triton.jit
+def _dot_split(x, W_HI, W_LO, accs, OUT: tl.constexpr, row0, K: tl.constexpr, n0, N: tl.constexpr, PASSES: tl.constexpr):
+    """EXPERIMENT: fp16 hi/lo split dot (x_hi @ W_hi + x_hi @ W_lo + x_lo @ W_hi)."""
+    x_hi = x.to(tl.float16)
+    accs = _dot_rows((x_hi,), W_HI, accs, OUT, row0, K, n0, N, "tf32")
+    if PASSES > 1:
+        x_lo = (x - x_hi.to(tl.float32)).to(tl.float16)
+        accs = _dot_rows((x_hi,), W_LO, accs, OUT, row0, K, n0, N, "tf32")
+        accs = _dot_rows((x_lo,), W_HI, accs, OUT, row0, K, n0, N, "tf32")
+    return accs
 
 
 @triton.jit
@@ -205,7 +244,7 @@ def _residual_block(
 @triton.jit
 def mg_reduce_a(
     G, PIN, HESS, RAW, PN, VSTAT, LOGH, STAT, POOL, LS, LS_IN, N,
-    W: tl.constexpr, ROWS: tl.constexpr, PARTS: tl.constexpr, HMODE: tl.constexpr,
+    W: tl.constexpr, ROWS: tl.constexpr, PARTS: tl.constexpr, HMODE: tl.constexpr, HAS_IFACE: tl.constexpr,
 ):
     """Mask pinned gradients, compute per-vertex Newton step/stats and per-part peaks, reset pool."""
     pid = tl.program_id(0)
@@ -261,6 +300,9 @@ def mg_reduce_a(
     tl.store(PN + rows * 3 + 1, py, valid)
     tl.store(PN + rows * 3 + 2, pz, valid)
     tl.store(LOGH + rows, log_h, valid)
+    if HAS_IFACE:
+        # log_h rides in VSTAT lane 2: mg_encode's neighbor gather already loads all 4 lanes of every neighbor.
+        tl.store(VSTAT + rows * 4 + 2, log_h, valid)
 
     row_peak = tl.maximum(tl.maximum(tl.abs(gx), tl.abs(gy)), tl.abs(gz))
     p_row_peak = tl.maximum(tl.maximum(tl.abs(px), tl.abs(py)), tl.abs(pz))
@@ -279,8 +321,8 @@ def mg_reduce_a(
 
 @triton.jit
 def mg_reduce_b(
-    RAW, PN, VSTAT, STAT, SUMS, N, NPARTS,
-    ROWS: tl.constexpr, PARTS: tl.constexpr, HMODE: tl.constexpr,
+    RAW, PN, VSTAT, PIN, STAT, SUMS, N, NPARTS,
+    ROWS: tl.constexpr, PARTS: tl.constexpr, HMODE: tl.constexpr, HAS_IFACE: tl.constexpr,
 ):
     """Reduce per-part peaks to global peaks and accumulate peak-scaled partial sums of squares."""
     part = tl.arange(0, PARTS)
@@ -310,18 +352,27 @@ def mg_reduce_b(
         p_sq_peak = (qx * qx + qy * qy + qz * qz) / 3.0
         tl.store(VSTAT + rows * 4 + 1, p_sq_peak, valid)
         tl.store(SUMS + 3 + PARTS + pid, tl.sum(qx * qx + qy * qy + qz * qz, 0))
+        if HAS_IFACE:
+            # VSTAT lane 3 = log(|H^-1 g| / peak + 1e-6) on free vertices (scale invariant), neutral 0 when pinned.
+            free = valid & (tl.load(PIN + rows, valid, 1) == 0)
+            log_step = libdevice.log(libdevice.sqrt(qx * qx + qy * qy + qz * qz) + 1e-6)
+            tl.store(VSTAT + rows * 4 + 3, tl.where(free, log_step, 0.0), valid)
 
 
 @triton.jit
 def mg_encode(
     RAW, PN, VSTAT, LOGH, HESS, INERT, LG, LU, LS, LAT, PIN, STAT, SUMS,
     NEIGHBORS, BLOCK_DEGREE, INV_DEGREE,
-    W1_SCALAR, W1_LAT, B1, W2, B2, GAMMA, BETA, H_OUT, V_OUT, INV_G_RMS,
+    W1_SCALAR, W1_LAT, B1, W2, B2, GAMMA, BETA, H_OUT, V_OUT, INV_G_RMS, COND,
     N, NPARTS,
     W: tl.constexpr, HMODE: tl.constexpr, HAS_INERT: tl.constexpr, PADDED: tl.constexpr,
     BM: tl.constexpr, EPS: tl.constexpr, PARTS: tl.constexpr, PREC: tl.constexpr,
+    HAS_IFACE: tl.constexpr, COND_DIM: tl.constexpr,
 ):
-    """Assemble local + optional Hessian + latent features, run input_encoder and blocks[0].norm1."""
+    """Assemble local + optional Hessian (+ interface) + latent features, run input_encoder and blocks[0].norm1.
+
+    With ``COND_DIM > 0`` it also stores the per-vertex FiLM conditioning descriptors ``COND[: n, :COND_DIM]``.
+    """
     part = tl.arange(0, PARTS)
     pm = part < NPARTS
     peak_g = tl.max(tl.load(STAT + part, pm, 0.0), 0)
@@ -358,18 +409,34 @@ def mg_encode(
     s2 = tl.maximum(libdevice.exp(tl.load(LS + 2)), TINY)
     u_mean = tl.maximum((s0 + s1 + s2) / 3.0, TINY)
 
+    lane = tl.arange(0, 4)[None, :]
     nbr = tl.zeros((BM, 4), tl.float32)
+    if HAS_IFACE:
+        # Lane-wise extrema over the neighbors (pure ALU on the vector the gather already loaded; lane 2 = log_h is
+        # the one used).  Padded slots point at a zero row and are excluded so they cannot act as a fake 0.
+        nbr_hi = tl.full((BM, 4), -1.0e30, tl.float32)
+        nbr_lo = tl.full((BM, 4), 1.0e30, tl.float32)
     deg_limit = tl.load(BLOCK_DEGREE + pid)
     for slot in range(deg_limit):
         src = tl.load(NEIGHBORS + slot * PADDED + rows)
-        nbr += tl.load(VSTAT + src[:, None] * 4 + tl.arange(0, 4)[None, :])
+        vec = tl.load(VSTAT + src[:, None] * 4 + tl.arange(0, 4)[None, :])
+        nbr += vec
+        if HAS_IFACE:
+            real = (src != PADDED)[:, None]
+            nbr_hi = tl.maximum(nbr_hi, tl.where(real, vec, -1.0e30))
+            nbr_lo = tl.minimum(nbr_lo, tl.where(real, vec, 1.0e30))
     nbr *= tl.load(INV_DEGREE + rows)[:, None]
-    lane = tl.arange(0, 4)[None, :]
     nbr_g = tl.sum(tl.where(lane == 0, nbr, 0.0), 1)
     local_rms_rel = tl.maximum(libdevice.sqrt(tl.maximum(nbr_g, 0.0)) * scale_g, 1e-6)
     if HMODE != 0:
         nbr_p = tl.sum(tl.where(lane == 1, nbr, 0.0), 1)
         p_local_rms_rel = tl.maximum(libdevice.sqrt(tl.maximum(nbr_p, 0.0)) * scale_p, 1e-6)
+        if HAS_IFACE:
+            # Lanes 2 / 3 are already summed above: neighbor means of log_h and of the log Newton step.
+            nbr_log_h = tl.sum(tl.where(lane == 2, nbr, 0.0), 1)
+            nbr_log_step = tl.sum(tl.where(lane == 3, nbr, 0.0), 1)
+            h_max = tl.sum(tl.where(lane == 2, nbr_hi, 0.0), 1)
+            h_min = tl.sum(tl.where(lane == 2, nbr_lo, 0.0), 1)
 
     g_rx, g_ry, g_rz = gx / rms, gy / rms, gz / rms
     pg_rx = tl.minimum(tl.maximum(pgx / rms, -1e18), 1e18)
@@ -455,6 +522,25 @@ def mg_encode(
         accs = _accum_feat(accs, f_log_h, W1_SCALAR, 27, W)
         accs = _accum_feat(accs, f_inert, W1_SCALAR, 28, W)
         accs = _accum_feat(accs, f_aniso, W1_SCALAR, 29, W)
+        if HAS_IFACE:
+            # Closed neighborhood (self included explicitly, so the definition does not rely on self-loops).
+            jump = tl.maximum(tl.maximum(h_max, log_h) - tl.minimum(h_min, log_h), 0.0)
+            log_step = tl.load(VSTAT + rows * 4 + 3, valid, 0.0)
+            f30 = tl.where(pinned, 0.0, _soft_clip(log_h - nbr_log_h))
+            f31 = tl.where(pinned, 0.0, _soft_clip(jump))
+            f32 = tl.where(pinned, 0.0, _soft_clip(log_step - nbr_log_step))
+            accs = _accum_feat(accs, f30, W1_SCALAR, 30, W)
+            accs = _accum_feat(accs, f31, W1_SCALAR, 31, W)
+            accs = _accum_feat(accs, f32, W1_SCALAR, 32, W)
+        if COND_DIM > 0:
+            # Spectral FiLM conditioning: (f_log_h, f_inert, f_aniso[, f30, f31, f32]) for mg_post_heads.
+            tl.store(COND + rows * COND_DIM + 0, f_log_h, valid)
+            tl.store(COND + rows * COND_DIM + 1, f_inert, valid)
+            tl.store(COND + rows * COND_DIM + 2, f_aniso, valid)
+            if COND_DIM > 3:
+                tl.store(COND + rows * COND_DIM + 3, f30, valid)
+                tl.store(COND + rows * COND_DIM + 4, f31, valid)
+                tl.store(COND + rows * COND_DIM + 5, f32, valid)
 
     x = [_silu(v).to(dtype) for v in accs]
     h = _linear(x, W2, B2, W, W, 0, W, BM, PREC)
@@ -516,11 +602,18 @@ def mg_gather_proj_norm(
 def mg_post_heads(
     V_IN, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H_IN, P, BP, W3, B3, W4, B4,
     D1, BD1, D2, BD2, LAT_W, LAT_B, LAT_IN, PIN, POOL, HEAD_OUT, LAT_OUT, N,
+    COND, WNORM, BNORM, F1_W, F1_B, F2_W, F2_B, F1_W2, F2_W2,
     W: tl.constexpr, PADDED: tl.constexpr, SENTINEL: tl.constexpr, UNROLL: tl.constexpr, BM: tl.constexpr,
     EPS: tl.constexpr, MLP_CHUNKS: tl.constexpr, MLP_OUT: tl.constexpr, HAS_BLOCK: tl.constexpr,
     OFFSET_MID: tl.constexpr, OFFSET_HALF: tl.constexpr, PREC: tl.constexpr,
+    HAS_FILM: tl.constexpr, COND_DIM: tl.constexpr, FILM_PREC: tl.constexpr, FILM_MODE: tl.constexpr,
 ):
-    """Post-smoother + output_norm + deterministic mean pool + direction/offset + gated latent heads."""
+    """Post-smoother + output_norm (+ optional spectral FiLM) + deterministic mean pool + direction/offset + latent.
+
+    Without ``HAS_FILM`` the ``output_norm`` affine is pre-folded into the heads.  With ``HAS_FILM`` the affine is
+    applied explicitly and the heads read unfolded weights: ``(1 + gamma) * (xn * w + b) + beta``.  The FiLM MLP
+    itself runs on fp32 operands with ``FILM_PREC`` dot precision for every engine dtype.
+    """
     pid = tl.program_id(0)
     rows = pid * BM + tl.arange(0, BM)
     if HAS_BLOCK:
@@ -533,11 +626,45 @@ def mg_post_heads(
     xn = _normalize(ha, W, EPS)
     dtype = D1.dtype.element_ty
     keep = (rows < N)[:, None]
-    for p in tl.static_range(0, W, 64):
-        c = p + tl.arange(0, min(64, W - p))
-        tl.atomic_add(POOL + c, (tl.sum(tl.where(keep, xn[p // 64], 0.0), 0) * POOL_SCALE).to(tl.int64))
-    xd = [v.to(dtype) for v in xn]
-    u = [_silu(v).to(dtype) for v in _linear(xd, D1, BD1, W, W, 0, W, BM, PREC)]
+    if HAS_FILM:
+        # Spectral FiLM.  gamma / beta tiles are consumed as soon as they are produced: the modulation of each
+        # 64-wide hidden tile is fused with the mean pool and one K chunk of the direction / latent heads, so the
+        # width-wide gamma, beta and modulated tensors never coexist (mg_post_heads is register-bound at W=128).
+        ccol = tl.arange(0, 16)
+        cond = tl.load(COND + rows[:, None] * COND_DIM + ccol[None, :], keep & (ccol < COND_DIM)[None, :], 0.0)
+        if FILM_MODE == 0:
+            h1 = _silu(_linear([cond], F1_W, F1_B, 32, 16, 0, 32, BM, FILM_PREC)[0])
+        else:
+            h1 = _silu(_dot_split(cond, F1_W, F1_W2, _bias_tiles(F1_B, 0, 32, BM), 32, 0, 16, 0, 32, FILM_MODE)[0])
+        accs_u = _bias_tiles(BD1, 0, W, BM)
+        accs_g = _bias_tiles(LAT_B, 0, 16, BM)
+        accs_c = _bias_tiles(LAT_B, 16, 16, BM)
+        for q in tl.static_range(0, W, 64):
+            c = q + tl.arange(0, min(64, W - q))
+            if FILM_MODE == 0:
+                gamma = _linear([h1], F2_W, F2_B, 2 * W, 32, q, min(64, W - q), BM, FILM_PREC)[0]
+                beta = _linear([h1], F2_W, F2_B, 2 * W, 32, W + q, min(64, W - q), BM, FILM_PREC)[0]
+            else:
+                gamma = _dot_split(h1, F2_W, F2_W2, _bias_tiles(F2_B, q, min(64, W - q), BM), 2 * W, 0, 32, q, min(64, W - q), FILM_MODE)[0]
+                beta = _dot_split(h1, F2_W, F2_W2, _bias_tiles(F2_B, W + q, min(64, W - q), BM), 2 * W, 0, 32, W + q, min(64, W - q), FILM_MODE)[0]
+            base = xn[q // 64] * tl.load(WNORM + c)[None, :] + tl.load(BNORM + c)[None, :]
+            modulated = base * (1.0 + gamma) + beta
+            tl.atomic_add(POOL + c, (tl.sum(tl.where(keep, modulated, 0.0), 0) * POOL_SCALE).to(tl.int64))
+            xd = (modulated.to(dtype),)
+            accs_u = _dot_rows(xd, D1, accs_u, W, q, min(64, W - q), 0, W, PREC)
+            accs_g = _dot_rows(xd, LAT_W, accs_g, 32, q, min(64, W - q), 0, 16, PREC)
+            accs_c = _dot_rows(xd, LAT_W, accs_c, 32, q, min(64, W - q), 16, 16, PREC)
+        u = [_silu(v).to(dtype) for v in accs_u]
+        gate_logit = accs_g[0]
+        cand_logit = accs_c[0]
+    else:
+        for p in tl.static_range(0, W, 64):
+            c = p + tl.arange(0, min(64, W - p))
+            tl.atomic_add(POOL + c, (tl.sum(tl.where(keep, xn[p // 64], 0.0), 0) * POOL_SCALE).to(tl.int64))
+        xd = [v.to(dtype) for v in xn]
+        u = [_silu(v).to(dtype) for v in _linear(xd, D1, BD1, W, W, 0, W, BM, PREC)]
+        gate_logit = _linear(xd, LAT_W, LAT_B, 32, W, 0, 16, BM, PREC)[0]
+        cand_logit = _linear(xd, LAT_W, LAT_B, 32, W, 16, 16, BM, PREC)[0]
     out = _linear(u, D2, BD2, 16, W, 0, 16, BM, PREC)[0]
     dcol = tl.arange(0, 16)
     head_val = tl.where(
@@ -546,8 +673,8 @@ def mg_post_heads(
         OFFSET_MID + OFFSET_HALF * libdevice.tanh(out / OFFSET_HALF),
     )
     tl.store(HEAD_OUT + rows[:, None] * 8 + dcol[None, :], head_val, mask=(dcol < 6)[None, :])
-    gate = _sigmoid(_linear(xd, LAT_W, LAT_B, 32, W, 0, 16, BM, PREC)[0] - 1.0)
-    cand = libdevice.tanh(_linear(xd, LAT_W, LAT_B, 32, W, 16, 16, BM, PREC)[0])
+    gate = _sigmoid(gate_logit - 1.0)
+    cand = libdevice.tanh(cand_logit)
     prev = tl.load(LAT_IN + rows[:, None] * 16 + dcol[None, :], keep, 0.0)
     pinned = tl.load(PIN + rows, rows < N, 1) != 0
     next_lat = tl.where(pinned[:, None], 0.0, (1.0 - gate) * prev + gate * cand)

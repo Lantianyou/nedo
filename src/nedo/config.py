@@ -27,6 +27,8 @@ class NetworkConfig:
     offset_min: float = -5.0
     offset_max: float = 1.0
     coarse_skip: bool = False
+    interface_features: bool = False  # 3 cross-interface stiffness-jump channels (needs hessian_features)
+    spectral_film: bool = False       # per-vertex FiLM conditioning of the output hidden state
 
 
 @dataclass(frozen=True)
