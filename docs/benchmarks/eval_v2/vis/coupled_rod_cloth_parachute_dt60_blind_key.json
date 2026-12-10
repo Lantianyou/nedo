@@ -1,0 +1,10 @@
+{
+  "A": {
+    "role": "candidate",
+    "model": "V3_Champion"
+  },
+  "B": {
+    "role": "parent",
+    "model": "R3B_4k"
+  }
+}

@@ -1,0 +1,344 @@
+{
+  "eval_version": "v2",
+  "git_sha": "ea6ce07ae2f4",
+  "eval_harness_sha": "2669ce655427dade",
+  "scene": "coupled_rod_cloth_parachute_dt60",
+  "ref_certificate": {
+    "scene": "coupled_rod_cloth_parachute_dt60",
+    "combination": "rod+cloth",
+    "solver_name": "solve_coupled_reference(precond_LBFGS,max_iter=250,restarts=3)",
+    "dt": 0.016666666666666666,
+    "contact_model": "none",
+    "dat": false,
+    "n_frames": 30,
+    "max_iter_per_frame": 250,
+    "restarts": 3,
+    "converged": true,
+    "status": "CERTIFIED",
+    "final_grad_rms_max": 0.06819796562194824,
+    "final_grad_rms_p95": 0.059827285073697535,
+    "final_precond_grad_rms_max": 5.726647941628471e-05,
+    "final_precond_grad_rms_p95": 5.049867686466312e-05,
+    "rel_precond_grad_p95": 0.12787951987813745,
+    "final_newton_dx_p95_m": 9.718677392811513e-06,
+    "energy_monotone_rate": 1.0,
+    "min_det_F_min": null,
+    "max_penetration_mm": 0.0,
+    "abd_ortho_rms_max": null,
+    "scene_sha256": "d61497f319923d10"
+  },
+  "rrd_path": "/data/shared/runs/v3_auto/eval_v2_v3_seal/vis/coupled_rod_cloth_parachute_dt60.rrd",
+  "sheet_png": "/data/shared/runs/v3_auto/eval_v2_v3_seal/vis/coupled_rod_cloth_parachute_dt60_sheet.png",
+  "models": {
+    "R3_ctrl": {
+      "ckpt": "/data/shared/runs/v3_auto/R3_ctrl_w128_cd6_h025/weights_ema_004000.pt",
+      "ckpt_sha256": "afa7f9ba15034e7041cbebd5eab96f35b77ccebb78176b15feb23cb18c6f9644",
+      "deploy_K": 15,
+      "scene_metrics": {
+        "eval_version": "v2",
+        "model": "R3_ctrl",
+        "combination": "rod+cloth",
+        "scene": "coupled_rod_cloth_parachute_dt60",
+        "deploy_K": 15,
+        "frames": 30,
+        "survived_frames": 30,
+        "exploded": false,
+        "relE_safe_mean": -12.820717966952065,
+        "relE_safe_p95": 48.42281341552716,
+        "relE_safe_max": 224.1051197052002,
+        "grad_res_norm_mean": 14.010849477547223,
+        "grad_res_norm_max": 407.72713662618685,
+        "g_end_rms_mean": 0.5269463703036308,
+        "disp_ratio": 0.6863868838886485,
+        "disp_ratio_key": 0.6863868916342458,
+        "rot_ratio": 1.0,
+        "pos_nrmse": 0.48759365460880627,
+        "lin_mom_drift_max": 0.04324740885239776,
+        "lin_mom_free_axis_drift_max": 0.009570387513787543,
+        "ang_mom_drift_max": 0.001074224398545462,
+        "is_ang_conserved": true,
+        "rot_err_max_deg": 0.0,
+        "com_err_max_mm": 39.999715983867645,
+        "inv_tet_frac_peak": 0.0,
+        "inv_tet_frac_end": 0.0,
+        "inv_tet_frames": 0,
+        "min_det_F_peak": null,
+        "min_det_F_end": null,
+        "abd_ortho_peak": 0.0,
+        "abd_ortho_end": 0.0,
+        "stretch_p99_peak": 1.170718789100647,
+        "stretch_max_peak": 1.1855252981185913,
+        "stretch_p99_end": 1.0794621706008911,
+        "stretch_max_end": 1.0868935585021973,
+        "max_penetration_mm": 0.0,
+        "pen_node_frac_peak": 0.0,
+        "obs_delta_j_contact": 0.0
+      }
+    },
+    "R3B_4k": {
+      "ckpt": "/data/shared/runs/v3_auto/R3B_w128_cd6_h025_if_film/weights_ema_004000.pt",
+      "ckpt_sha256": "e82e210ec881bc7ea903f586839fb427565c73efb0977971129177b711302c9e",
+      "deploy_K": 15,
+      "scene_metrics": {
+        "eval_version": "v2",
+        "model": "R3B_4k",
+        "combination": "rod+cloth",
+        "scene": "coupled_rod_cloth_parachute_dt60",
+        "deploy_K": 15,
+        "frames": 30,
+        "survived_frames": 30,
+        "exploded": false,
+        "relE_safe_mean": -11.885648331634759,
+        "relE_safe_p95": 37.95540332794177,
+        "relE_safe_max": 222.21088409423828,
+        "grad_res_norm_mean": 15.561115611026791,
+        "grad_res_norm_max": 454.02038738757795,
+        "g_end_rms_mean": 0.4207256699601809,
+        "disp_ratio": 0.6879122842150063,
+        "disp_ratio_key": 0.6879123023336774,
+        "rot_ratio": 1.0,
+        "pos_nrmse": 0.4838027525598594,
+        "lin_mom_drift_max": 0.04240832320802859,
+        "lin_mom_free_axis_drift_max": 0.008367328732157025,
+        "ang_mom_drift_max": 0.0009708103409522443,
+        "is_ang_conserved": true,
+        "rot_err_max_deg": 0.0,
+        "com_err_max_mm": 39.70133885741234,
+        "inv_tet_frac_peak": 0.0,
+        "inv_tet_frac_end": 0.0,
+        "inv_tet_frames": 0,
+        "min_det_F_peak": null,
+        "min_det_F_end": null,
+        "abd_ortho_peak": 0.0,
+        "abd_ortho_end": 0.0,
+        "stretch_p99_peak": 1.1714844703674316,
+        "stretch_max_peak": 1.1860336065292358,
+        "stretch_p99_end": 1.0797431468963623,
+        "stretch_max_end": 1.088038682937622,
+        "max_penetration_mm": 0.0,
+        "pen_node_frac_peak": 0.0,
+        "obs_delta_j_contact": 0.0
+      }
+    },
+    "V3_Champion": {
+      "ckpt": "/data/shared/runs/v3_auto/V3_Champion_cd6_if_film_K15/weights_ema_latest.pt",
+      "ckpt_sha256": "a742bfd6bc58cf62566cd307ac4823b5d76c13a4d3301fc4ac23124ee4359eae",
+      "deploy_K": 15,
+      "scene_metrics": {
+        "eval_version": "v2",
+        "model": "V3_Champion",
+        "combination": "rod+cloth",
+        "scene": "coupled_rod_cloth_parachute_dt60",
+        "deploy_K": 15,
+        "frames": 30,
+        "survived_frames": 30,
+        "exploded": false,
+        "relE_safe_mean": -8.180542869922727,
+        "relE_safe_p95": 28.639793395996012,
+        "relE_safe_max": 116.92643165588379,
+        "grad_res_norm_mean": 9.488944214587889,
+        "grad_res_norm_max": 271.7372803514491,
+        "g_end_rms_mean": 0.408175827562809,
+        "disp_ratio": 0.6894830359585373,
+        "disp_ratio_key": 0.6894830442351887,
+        "rot_ratio": 1.0,
+        "pos_nrmse": 0.4837723570984567,
+        "lin_mom_drift_max": 0.04287110711595715,
+        "lin_mom_free_axis_drift_max": 0.0109519256415832,
+        "ang_mom_drift_max": 0.0013752926775399148,
+        "is_ang_conserved": true,
+        "rot_err_max_deg": 0.0,
+        "com_err_max_mm": 39.675187319517136,
+        "inv_tet_frac_peak": 0.0,
+        "inv_tet_frac_end": 0.0,
+        "inv_tet_frames": 0,
+        "min_det_F_peak": null,
+        "min_det_F_end": null,
+        "abd_ortho_peak": 0.0,
+        "abd_ortho_end": 0.0,
+        "stretch_p99_peak": 1.1722972393035889,
+        "stretch_max_peak": 1.1878551244735718,
+        "stretch_p99_end": 1.086224913597107,
+        "stretch_max_end": 1.0941427946090698,
+        "max_penetration_mm": 0.0,
+        "pen_node_frac_peak": 0.0,
+        "obs_delta_j_contact": 0.0
+      }
+    },
+    "R4C_4k": {
+      "ckpt": "/data/shared/runs/v3_auto/R4C_w128_cd8_h025/weights_ema_004000.pt",
+      "ckpt_sha256": "9a7c0d102e76d5592fab1d6815d3c145e852f0b579f852b9e6c72c036d2a539e",
+      "deploy_K": 8,
+      "scene_metrics": {
+        "eval_version": "v2",
+        "model": "R4C_4k",
+        "combination": "rod+cloth",
+        "scene": "coupled_rod_cloth_parachute_dt60",
+        "deploy_K": 8,
+        "frames": 30,
+        "survived_frames": 30,
+        "exploded": false,
+        "relE_safe_mean": -293.4543311862798,
+        "relE_safe_p95": 1079.8704028129578,
+        "relE_safe_max": 6659.438610076904,
+        "grad_res_norm_mean": 94.16748129939046,
+        "grad_res_norm_max": 2812.30225035604,
+        "g_end_rms_mean": 3.2436810861031216,
+        "disp_ratio": 0.672528292522257,
+        "disp_ratio_key": 0.6725283055142889,
+        "rot_ratio": 1.0,
+        "pos_nrmse": 0.5160686449797103,
+        "lin_mom_drift_max": 0.04627405752497737,
+        "lin_mom_free_axis_drift_max": 0.008755980830567923,
+        "ang_mom_drift_max": 0.0014053314381248852,
+        "is_ang_conserved": true,
+        "rot_err_max_deg": 0.0,
+        "com_err_max_mm": 42.22770407795906,
+        "inv_tet_frac_peak": 0.0,
+        "inv_tet_frac_end": 0.0,
+        "inv_tet_frames": 0,
+        "min_det_F_peak": null,
+        "min_det_F_end": null,
+        "abd_ortho_peak": 0.0,
+        "abd_ortho_end": 0.0,
+        "stretch_p99_peak": 1.1743621826171875,
+        "stretch_max_peak": 1.1902930736541748,
+        "stretch_p99_end": 1.0923783779144287,
+        "stretch_max_end": 1.1028927564620972,
+        "max_penetration_mm": 0.0,
+        "pen_node_frac_peak": 0.0,
+        "obs_delta_j_contact": 0.0
+      }
+    },
+    "R5_2k": {
+      "ckpt": "/data/shared/runs/v3_auto/R5_shortK_w128_global/weights_ema_002000.pt",
+      "ckpt_sha256": "9d8db65afa5c43195909be2253c00e9486a77967ed266208ddc5f33b1747af1c",
+      "deploy_K": 6,
+      "scene_metrics": {
+        "eval_version": "v2",
+        "model": "R5_2k",
+        "combination": "rod+cloth",
+        "scene": "coupled_rod_cloth_parachute_dt60",
+        "deploy_K": 6,
+        "frames": 30,
+        "survived_frames": 30,
+        "exploded": false,
+        "relE_safe_mean": -425.7204267133373,
+        "relE_safe_p95": 2470.856785774226,
+        "relE_safe_max": 6714.967489242554,
+        "grad_res_norm_mean": 101.04624301761005,
+        "grad_res_norm_max": 3018.5097738781237,
+        "g_end_rms_mean": 5.3201472421487175,
+        "disp_ratio": 0.665945232674543,
+        "disp_ratio_key": 0.6659452556569546,
+        "rot_ratio": 1.0,
+        "pos_nrmse": 0.5199294222994743,
+        "lin_mom_drift_max": 0.049043733445073956,
+        "lin_mom_free_axis_drift_max": 0.011443067420728512,
+        "ang_mom_drift_max": 0.002099834245343508,
+        "is_ang_conserved": true,
+        "rot_err_max_deg": 0.0,
+        "com_err_max_mm": 43.492767959833145,
+        "inv_tet_frac_peak": 0.0,
+        "inv_tet_frac_end": 0.0,
+        "inv_tet_frames": 0,
+        "min_det_F_peak": null,
+        "min_det_F_end": null,
+        "abd_ortho_peak": 0.0,
+        "abd_ortho_end": 0.0,
+        "stretch_p99_peak": 1.1809501647949219,
+        "stretch_max_peak": 1.1987204551696777,
+        "stretch_p99_end": 1.0900731086730957,
+        "stretch_max_end": 1.104170799255371,
+        "max_penetration_mm": 0.0,
+        "pen_node_frac_peak": 0.0,
+        "obs_delta_j_contact": 0.0
+      }
+    }
+  },
+  "panels": [
+    {
+      "frame": 1,
+      "event": "t_impact",
+      "scalars": {
+        "R3_ctrl": {
+          "disp_ratio": 0.9966793858343937,
+          "pos_nrmse_frame": 0.03212196328863615
+        },
+        "R3B_4k": {
+          "disp_ratio": 0.9993588344993817,
+          "pos_nrmse_frame": 0.029513754635482437
+        },
+        "V3_Champion": {
+          "disp_ratio": 1.0012181195148373,
+          "pos_nrmse_frame": 0.032900230885172604
+        },
+        "R4C_4k": {
+          "disp_ratio": 1.0064101015024798,
+          "pos_nrmse_frame": 0.05040565541803404
+        },
+        "R5_2k": {
+          "disp_ratio": 0.9328794053049735,
+          "pos_nrmse_frame": 0.09708430441699077
+        }
+      }
+    },
+    {
+      "frame": 6,
+      "event": "t_peak_vel",
+      "scalars": {
+        "R3_ctrl": {
+          "disp_ratio": 1.0044813507340595,
+          "pos_nrmse_frame": 0.019178601788819333
+        },
+        "R3B_4k": {
+          "disp_ratio": 1.0030308179671996,
+          "pos_nrmse_frame": 0.01565164666303285
+        },
+        "V3_Champion": {
+          "disp_ratio": 1.0031063598660486,
+          "pos_nrmse_frame": 0.02113356543488196
+        },
+        "R4C_4k": {
+          "disp_ratio": 1.019327579264663,
+          "pos_nrmse_frame": 0.02572850718702578
+        },
+        "R5_2k": {
+          "disp_ratio": 1.0018836556922144,
+          "pos_nrmse_frame": 0.023919769391112247
+        }
+      }
+    },
+    {
+      "frame": 30,
+      "event": "t_max_err+t_end",
+      "scalars": {
+        "R3_ctrl": {
+          "disp_ratio": 0.5039823143969433,
+          "pos_nrmse_frame": 0.5375584831578685
+        },
+        "R3B_4k": {
+          "disp_ratio": 0.5088962992746052,
+          "pos_nrmse_frame": 0.5310887259832712
+        },
+        "V3_Champion": {
+          "disp_ratio": 0.5114678925612569,
+          "pos_nrmse_frame": 0.5322740625344121
+        },
+        "R4C_4k": {
+          "disp_ratio": 0.46536674469047884,
+          "pos_nrmse_frame": 0.5751882773656298
+        },
+        "R5_2k": {
+          "disp_ratio": 0.48930305333904595,
+          "pos_nrmse_frame": 0.5584238765820295
+        }
+      }
+    }
+  ],
+  "blind_ab": {
+    "image": "/data/shared/runs/v3_auto/eval_v2_v3_seal/vis/coupled_rod_cloth_parachute_dt60_blind_AB.png",
+    "blind_key_path": "/data/shared/runs/v3_auto/eval_v2_v3_seal/vis/coupled_rod_cloth_parachute_dt60_blind_key.json",
+    "prompt_path": "/data/shared/runs/v3_auto/eval_v2_v3_seal/vis/coupled_rod_cloth_parachute_dt60_vlm_veto_prompt.txt"
+  }
+}
