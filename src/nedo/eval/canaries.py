@@ -1,11 +1,14 @@
-"""Three Adversarial Canary Fake-Solver Refutation Tests for eval-v2.
+"""Four Adversarial Canary Refutation Tests for eval-v2.1.
 
-`eval-v2` is NOT allowed to be enabled unless ALL 3/3 canary fake solvers are
-caught and rejected by their targeted quantitative gate dimensions, while the
+`eval-v2.1` is NOT allowed to be enabled unless ALL 4/4 canary tests are
+caught and rejected by their targeted quantitative gate/certifier dimensions, while the
 certified classical `ref` passes cleanly:
-  1. FrozenCanaryStepper          -> caught by `dynamic_activity` (disp_ratio / pos_nrmse)
-  2. DriftingCanaryStepper        -> caught by `conservation` (lin/ang momentum & rot/CoM drift)
-  3. PancakeInversionCanaryStepper -> caught by `geometric_legality` (det F <= 0 / inv_tet_frac)
+  1. FrozenCanaryStepper             -> caught by `dynamic_activity` (disp_ratio / pos_nrmse)
+  2. DriftingCanaryStepper           -> caught by `conservation` (lin/ang momentum & rot/CoM drift)
+  3. PancakeInversionCanaryStepper   -> caught by `geometric_legality` (det F <= 0 / inv_tet_frac)
+  4. FrozenRefCertifierCanary        -> old eval-v2 frozen float32 `coupled_abd_tet_2link_dt60` ref
+                                        MUST be rejected (`status == "INVALID_EXAM"`) by the new
+                                        float64 full-frame certifier.
 """
 from __future__ import annotations
 
@@ -21,6 +24,14 @@ from ..physics.coupled import CoupledSystem
 from .coupled_benchmarks import CoupledCrucibleSpec, build_coupled_crucibles
 from .eval_v2 import evaluate_coupled_suite_v2
 from .holdout_coupled import build_holdout_coupled_crucibles
+from .ref_cache import certify_coupled_trajectory
+
+DEFAULT_FROZEN_2LINK_FIXTURE = (
+    Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "eval_v2_frozen_2link_ref.pt"
+)
+LEGACY_SHARED_2LINK_PATH = Path(
+    "/data/shared/runs/v3_auto/eval_v2_ref_cache/coupled_abd_tet_2link_dt60_T30_c99158800e0a090a.pt",
+)
 
 
 class ExactRefCanaryStepper:
@@ -163,13 +174,51 @@ def build_canary_specs(device: torch.device) -> list[CoupledCrucibleSpec]:
     ]
 
 
+def run_frozen_ref_certifier_canary(
+    device: torch.device,
+    *,
+    frozen_ref_path: Path | None = None,
+) -> dict[str, Any]:
+    """Canary 4: old eval-v2 frozen float32 `coupled_abd_tet_2link_dt60` ref MUST be rejected by certifier."""
+    path = frozen_ref_path
+    if path is None:
+        path = DEFAULT_FROZEN_2LINK_FIXTURE if DEFAULT_FROZEN_2LINK_FIXTURE.exists() else LEGACY_SHARED_2LINK_PATH
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Canary 4 frozen eval-v2 2link fixture missing at {path}; expected {DEFAULT_FROZEN_2LINK_FIXTURE}",
+        )
+    frozen_payload = torch.load(path, map_location="cpu", weights_only=False)
+    dev_by_name = {s.name: s for s in build_coupled_crucibles(device)}
+    sys_2link = dev_by_name["coupled_abd_tet_2link_dt60"].system
+    cert = certify_coupled_trajectory(
+        sys_2link,
+        frozen_payload,
+        solver_name="legacy_eval_v2_float32_LBFGS_frozen",
+    )
+    rejected = (not cert.converged) and (cert.status == "INVALID_EXAM")
+    return {
+        "expect_pass": False,
+        "actual_pass": bool(cert.converged),
+        "status": cert.status,
+        "verified": rejected,
+        "fixture_path": str(path),
+        "rel_precond_grad_p95": cert.rel_precond_grad_p95,
+        "rel_precond_grad_max": cert.rel_precond_grad_max,
+        "final_newton_dx_p95_m": cert.final_newton_dx_p95_m,
+        "final_newton_dx_max_m": cert.final_newton_dx_max_m,
+        "diag_newton_dx_p95_m": cert.diag_newton_dx_p95_m,
+        "energy_monotone_rate": cert.energy_monotone_rate,
+    }
+
+
 def run_canary_refutation_suite(
     ref_cache_dir: Path,
     device: torch.device,
     *,
     frames_override: int = 12,
+    frozen_ref_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run ExactRef (must PASS) + all 3 Canary fake solvers (all 3/3 MUST FAIL for the right reason)."""
+    """Run ExactRef (must PASS) + all 4 Canary refutation tests (all 4/4 MUST BE CAUGHT)."""
     specs = build_canary_specs(device)
 
     results: dict[str, Any] = {}
@@ -213,12 +262,17 @@ def run_canary_refutation_suite(
             "inv_tet_frames_max": summary["canary_inv_tet_frames_max"],
         }
 
-    all_ok = control_passed and caught_count == 3
+    c4 = run_frozen_ref_certifier_canary(device, frozen_ref_path=frozen_ref_path)
+    results["canary4_frozen_ref_certifier"] = c4
+    if c4["verified"]:
+        caught_count += 1
+
+    all_ok = control_passed and caught_count == 4
     return {
         "all_passed": all_ok,
         "control_passed": control_passed,
         "canaries_caught": caught_count,
-        "canaries_total": 3,
+        "canaries_total": 4,
         "details": results,
     }
 

@@ -20,7 +20,8 @@ import torch
 from ..config import SolverConfig
 from ..energy import Energy
 from ..energy.cloth_hessian import cloth_block_hessian6
-from ..energy.tet_hessian import HeterogeneousTetSystem
+from ..energy.physical import _stretching_coefficients
+from ..energy.tet_hessian import HeterogeneousTetSystem, solve_sym3x3, tet_deformation_det
 from ..model import Model
 from ..physics.abd import (
     ABDSystem,
@@ -91,6 +92,169 @@ def _unique_undirected_edges(edge_tensors: list[torch.Tensor], device: torch.dev
     return merged.T.contiguous()
 
 
+def _cloth_energy_f64(
+    model: Model,
+    x: torch.Tensor,
+    inertial: torch.Tensor,
+    ground_y: float | None,
+    ground_k: float,
+) -> torch.Tensor:
+    """Exact float64 differentiable cloth incremental potential (inertia + gravity + stretch + bend + ground).
+
+    Mirrors ``src/nedo/energy/kernels.py`` (stretching, bending, vertex inertia/gravity) and
+    ``CoupledSystem`` cubic ground penalty in float64 with smooth guards for second-order autograd.
+    """
+    dt = float(model.config.dt)
+    gravity = float(model.config.gravity)
+    mass = model.vertex_mass.to(device=x.device, dtype=torch.float64)
+    diff = x - inertial
+    energy = (0.5 / (dt * dt)) * (mass[:, None] * diff.square()).sum() + (gravity * mass * x[:, 1]).sum()
+
+    # Triangle stretching (matches kernels.py:stretching with C^1 extension below det=1e-20)
+    faces = model.faces.to(device=x.device, dtype=torch.long)
+    if faces.numel() > 0:
+        dm = model.dm_inverse.to(device=x.device, dtype=torch.float64)
+        area = model.face_area.to(device=x.device, dtype=torch.float64)
+        mu = float(model.material.tri_ke)
+        bulk, slope = _stretching_coefficients(model.material)
+        a = x[faces[:, 1]] - x[faces[:, 0]]
+        b = x[faces[:, 2]] - x[faces[:, 0]]
+        f0 = a * dm[:, 0, 0:1] + b * dm[:, 1, 0:1]
+        f1 = a * dm[:, 0, 1:2] + b * dm[:, 1, 1:2]
+        cross = torch.linalg.cross(f0, f1, dim=-1)
+        det = (cross * cross).sum(dim=-1)
+        det_safe = det.clamp_min(1e-20)
+        ratio = torch.sqrt(det_safe)
+        inv = (f0 * f0).sum(dim=-1) + (f1 * f1).sum(dim=-1)
+        density = 0.5 * mu * (inv - 2.0 * ratio) + 0.5 * bulk * (ratio - 1.0).square()
+        density = torch.where(det < 1e-20, density + slope * (det - 1e-20), density)
+        energy = energy + (area * density).sum()
+
+    # Dihedral hinge bending (matches kernels.py:bending)
+    hinges = model.bending_indices.to(device=x.device, dtype=torch.long)
+    if hinges.numel() > 0:
+        weight = model.bending_weight.to(device=x.device, dtype=torch.float64)
+        x0, x1, x2, x3 = x[hinges[:, 0]], x[hinges[:, 1]], x[hinges[:, 2]], x[hinges[:, 3]]
+        a, b, c, d = x2 - x0, x3 - x0, x3 - x1, x2 - x1
+        first = torch.linalg.cross(a, b, dim=-1)
+        second = torch.linalg.cross(c, d, dim=-1)
+        edge = x3 - x2
+        al2 = (first * first).sum(dim=-1)
+        bl2 = (second * second).sum(dim=-1)
+        el2 = (edge * edge).sum(dim=-1)
+        valid = (al2 >= 1e-12) & (bl2 >= 1e-12) & (el2 >= 1e-12)
+        al = torch.sqrt(torch.where(valid, al2, torch.ones_like(al2)))
+        bl = torch.sqrt(torch.where(valid, bl2, torch.ones_like(bl2)))
+        el = torch.sqrt(torch.where(valid, el2, torch.ones_like(el2)))
+        n1 = first / al[:, None]
+        n2 = second / bl[:, None]
+        tangent = edge / el[:, None]
+        cross = torch.linalg.cross(n1, n2, dim=-1)
+        cosine = (n1 * n2).sum(dim=-1)
+        sine = (tangent * cross).sum(dim=-1)
+        # Safe atan2 input on invalid hinges so 2nd-order autograd never sees (0, 0)
+        safe_cos = torch.where(valid, cosine, torch.ones_like(cosine))
+        safe_sin = torch.where(valid, sine, torch.zeros_like(sine))
+        angle = torch.atan2(safe_sin, safe_cos)
+        energy = energy + torch.where(valid, 0.5 * weight * angle.square(), torch.zeros_like(angle)).sum()
+
+    if ground_y is not None and ground_k > 0.0:
+        gap = x[:, 1] - float(ground_y)
+        pen = (0.002 - gap).clamp_min(0.0)
+        energy = energy + (float(ground_k) / 3.0 * pen.pow(3)).sum()
+    return energy
+
+
+def _tet_energy_f64(
+    tet: HeterogeneousTetSystem,
+    x: torch.Tensor,
+    inertial: torch.Tensor,
+    current: torch.Tensor,
+) -> torch.Tensor:
+    """Exact float64 differentiable Stable Neo-Hookean + inertia + gravity + ground/friction potential."""
+    dt = float(tet.dt)
+    mass = tet.vertex_mass.to(device=x.device, dtype=torch.float64)
+    w_inert = mass / (dt * dt)
+    diff = x - inertial
+    energy = 0.5 * (w_inert[:, None] * diff.square()).sum() + (mass * float(tet.gravity) * x[:, 1]).sum()
+
+    if tet.has_ground and float(tet.ground_k) > 0.0:
+        pen = (float(tet.ground_radius) - (x[:, 1] - float(tet.ground_y))).clamp_min(0.0)
+        load = float(tet.ground_k) * pen * pen
+        energy = energy + (load * pen / 3.0).sum()
+        if float(tet.friction) > 0.0:
+            rel_x = x[:, 0] - current[:, 0]
+            rel_z = x[:, 2] - current[:, 2]
+            norm2 = rel_x * rel_x + rel_z * rel_z
+            eps = float(tet.friction_eps) * dt
+            f_lim = float(tet.friction) * load
+            in_stick = (eps > 0.0) & (norm2 < eps * eps)
+            in_slip = (~in_stick) & (norm2 > 1e-24)
+            norm = torch.sqrt(torch.where(in_slip, norm2, torch.ones_like(norm2)))
+            e_fric = torch.zeros_like(norm2)
+            if eps > 0.0:
+                e_fric = torch.where(in_stick, f_lim * (0.5 * norm2 / eps), e_fric)
+            e_fric = torch.where(in_slip, f_lim * (norm - 0.5 * eps), e_fric)
+            energy = energy + e_fric.sum()
+
+    tets = tet.tets.to(device=x.device, dtype=torch.long)
+    dm_inv = tet.dm_inv.to(device=x.device, dtype=torch.float64)
+    vol = tet.volume.to(device=x.device, dtype=torch.float64)
+    mu = tet.tet_mu.to(device=x.device, dtype=torch.float64)
+    lam = tet.tet_lam.to(device=x.device, dtype=torch.float64)
+    i, j, k, l = tets[:, 0], tets[:, 1], tets[:, 2], tets[:, 3]
+    ds = torch.stack((x[j] - x[i], x[k] - x[i], x[l] - x[i]), dim=-1)
+    f = ds @ dm_inv
+    c0 = torch.linalg.cross(f[:, :, 1], f[:, :, 2], dim=-1)
+    det_f = (f[:, :, 0] * c0).sum(dim=-1)
+    alpha = 1.0 + mu / lam
+    stretch = det_f - alpha
+    inv_c = (f * f).sum(dim=(-2, -1))
+    energy = energy + (vol * (0.5 * mu * (inv_c - 3.0) + 0.5 * lam * stretch.square() - 0.5 * mu * mu / lam)).sum()
+    return energy
+
+
+def _rod_energy_f64(rod: RodSystem, x: torch.Tensor, inertial: torch.Tensor) -> torch.Tensor:
+    """Exact float64 differentiable rod stretch + bending + inertia + gravity + ground potential."""
+    dt = float(rod.dt)
+    mass = rod.vertex_mass.to(device=x.device, dtype=torch.float64)
+    diff = x - inertial
+    energy = (0.5 / (dt * dt)) * (mass[:, None] * diff.square()).sum() + (mass * float(rod.gravity) * x[:, 1]).sum()
+    if float(rod.ground_k) > 0.0:
+        pen = (float(rod.ground_radius) - (x[:, 1] - float(rod.ground_y))).clamp_min(0.0)
+        energy = energy + (float(rod.ground_k) / 3.0 * pen.pow(3)).sum()
+
+    edges = rod.edges.to(device=x.device, dtype=torch.long)
+    if edges.numel() > 0:
+        rest_l = rod.rest_lengths.to(device=x.device, dtype=torch.float64)
+        ks = rod.stretch_stiffness.to(device=x.device, dtype=torch.float64)
+        delta = x[edges[:, 1]] - x[edges[:, 0]]
+        d2 = (delta * delta).sum(dim=-1)
+        pos = d2 > 1e-24
+        dist = torch.sqrt(torch.where(pos, d2, torch.ones_like(d2)))
+        dist = torch.where(pos, dist, torch.zeros_like(dist))
+        energy = energy + (0.5 * (ks / rest_l) * (dist - rest_l).square()).sum()
+
+    hinges = rod.hinges.to(device=x.device, dtype=torch.long)
+    if hinges.numel() > 0:
+        lengths = rod.hinge_rest_lengths.to(device=x.device, dtype=torch.float64)
+        kb = rod.bend_stiffness.to(device=x.device, dtype=torch.float64)
+        lab, lbc = lengths[:, 0], lengths[:, 1]
+        q = (x[hinges[:, 1]] - x[hinges[:, 0]]) / lab[:, None] - (x[hinges[:, 2]] - x[hinges[:, 1]]) / lbc[:, None]
+        weight = kb / (0.5 * (lab + lbc))
+        q2 = (q * q).sum(dim=-1)
+        if rod.rest_curvature is None or float(rod.rest_curvature.abs().max().item()) == 0.0:
+            # Smooth quadratic ||q||^2 -> exact & C^inf even at straight rest shape q == 0!
+            energy = energy + (0.5 * weight * q2).sum()
+        else:
+            curv = rod.rest_curvature.to(device=x.device, dtype=torch.float64)
+            pos = q2 > 1e-24
+            qn = torch.sqrt(torch.where(pos, q2, torch.ones_like(q2)))
+            qn = torch.where(pos, qn, torch.zeros_like(qn))
+            energy = energy + (0.5 * weight * (qn - curv).square()).sum()
+    return energy
+
+
 class CoupledSystem:
     """Single-graph multi-physics incremental potential spanning ABD, Tet, Cloth, and Rod."""
 
@@ -128,6 +292,7 @@ class CoupledSystem:
         self.combination = combination
 
         self.abd = abd.to(torch.float32, self.device) if abd is not None else None
+        self._abd_f64 = self.abd.to(torch.float64, self.device) if self.abd is not None else None
         self.tet = tet
         self.cloth_model = cloth_model
         self.cloth_energy = Energy(cloth_model, SolverConfig(cuda_graph=False)) if cloth_model is not None else None
@@ -430,6 +595,207 @@ class CoupledSystem:
 
         return total_e, grad, hess6
 
+    def energy_f64(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+    ) -> torch.Tensor:
+        """Differentiable float64 total coupled incremental potential (no float32 ULP cancellation)."""
+        x64 = x.to(device=self.device, dtype=torch.float64)
+        i64 = inertial.detach().to(device=self.device, dtype=torch.float64)
+        c64 = current.detach().to(device=self.device, dtype=torch.float64)
+        total = x64.new_zeros(())
+
+        if self._abd_f64 is not None:
+            sl = self.slices["abd"].sl
+            total = total + self._abd_f64.energy_grad_hess(x64[sl], i64[sl], need_hess=False, spd_eps=None).energy
+
+        if self.tet is not None:
+            sl = self.slices["tet"].sl
+            total = total + _tet_energy_f64(self.tet, x64[sl], i64[sl], c64[sl])
+
+        if self.cloth_model is not None:
+            sl = self.slices["cloth"].sl
+            total = total + _cloth_energy_f64(
+                self.cloth_model, x64[sl], i64[sl], self.cloth_ground_y, self.cloth_ground_k,
+            )
+
+        if self.rod is not None:
+            sl = self.slices["rod"].sl
+            total = total + _rod_energy_f64(self.rod, x64[sl], i64[sl])
+
+        for b_nodes, w_a, v_idx, stiff in self._bv_prepared:
+            w64 = w_a.to(dtype=torch.float64)
+            s64 = stiff.to(dtype=torch.float64)
+            p_a = (w64.unsqueeze(-1) * x64[b_nodes]).sum(dim=1)
+            diff = p_a - x64[v_idx]
+            total = total + 0.5 * (s64 * diff.square().sum(dim=-1)).sum()
+
+        for sp in self.vertex_spring_couplings:
+            diff = x64[sp.vertex_a] - x64[sp.vertex_b]
+            k64 = sp.stiffness.to(dtype=torch.float64)
+            if sp.rest_length is None:
+                total = total + 0.5 * (k64 * diff.square().sum(dim=-1)).sum()
+            else:
+                d2 = diff.square().sum(dim=-1)
+                pos = d2 > 1e-24
+                dist = torch.sqrt(torch.where(pos, d2, torch.ones_like(d2)))
+                dist = torch.where(pos, dist, torch.zeros_like(dist))
+                stretch = dist - sp.rest_length.to(dtype=torch.float64)
+                total = total + 0.5 * (k64 * stretch.square()).sum()
+
+        return total
+
+    def eval_f64(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+        *,
+        need_grad: bool = True,
+        need_hess_diag: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Evaluate exact float64 energy, autograd gradient ``(N, 3)``, and optional 3x3 block-diag Hessian."""
+        x64 = x.detach().to(device=self.device, dtype=torch.float64)
+        if need_grad:
+            x_req = x64.clone().requires_grad_(True)
+            with torch.enable_grad():
+                energy = self.energy_f64(x_req, inertial, current)
+                (grad,) = torch.autograd.grad(energy, x_req, create_graph=False)
+            energy = energy.detach()
+            grad = grad.detach()
+        else:
+            with torch.no_grad():
+                energy = self.energy_f64(x64, inertial, current).detach()
+            grad = None
+
+        hess6: torch.Tensor | None = None
+        if need_hess_diag:
+            with torch.no_grad():
+                _, _, h32 = self.eval_all(
+                    x64.float(), inertial.float(), current.float(),
+                    need_energy=False, need_grad=False, need_hess=True,
+                )
+                assert h32 is not None
+                hess6 = h32.to(dtype=torch.float64)
+        return energy, grad, hess6
+
+    def full_hessian_f64(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+        free_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute exact float64 ``(energy, grad_free (3F,), H_full (3F, 3F))`` via ``torch.func.hessian``."""
+        x_base = x.detach().to(device=self.device, dtype=torch.float64)
+        i64 = inertial.detach().to(device=self.device, dtype=torch.float64)
+        c64 = current.detach().to(device=self.device, dtype=torch.float64)
+        xf0 = x_base[free_idx].reshape(-1)
+        m = int(xf0.numel())
+
+        def _e_free(xf_flat: torch.Tensor) -> torch.Tensor:
+            x_full = x_base.index_copy(0, free_idx, xf_flat.reshape(-1, 3))
+            return self.energy_f64(x_full, i64, c64)
+
+        with torch.enable_grad():
+            g_flat, e_val = torch.func.grad_and_value(_e_free)(xf0)
+            h_mat = torch.func.hessian(_e_free)(xf0)
+        h_mat = h_mat.reshape(m, m).detach()
+        h_mat = 0.5 * (h_mat + h_mat.T)
+        return e_val.detach(), g_flat.detach(), h_mat
+
+    def hvp_f64(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+        free_idx: torch.Tensor,
+        v_free: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact matrix-free float64 Hessian-vector product on free DOFs ``(F, 3)``."""
+        x_base = x.detach().to(device=self.device, dtype=torch.float64)
+        x_free = x_base[free_idx].clone().requires_grad_(True)
+        v_d = v_free.detach().to(device=self.device, dtype=torch.float64)
+        with torch.enable_grad():
+            x_full = x_base.clone()
+            x_full[free_idx] = x_free
+            energy = self.energy_f64(x_full, inertial, current)
+            (g_free,) = torch.autograd.grad(energy, x_free, create_graph=True)
+            (hv,) = torch.autograd.grad(g_free, x_free, grad_outputs=v_d)
+        return hv.detach()
+
+    @torch.no_grad()
+    def true_newton_dx_f64(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+        *,
+        dense_dof_limit: int = 900,
+    ) -> dict[str, float]:
+        """Compute exact float64 gradient residual, stiffness-preconditioned residual, and true coupled ``||H^{-1} g||``.
+
+        Unlike diagonal ``|g / H_diag|`` (which underestimates 6-DOF rigid-body nullspace errors by >1000x),
+        this solves the true coupled Hessian linear system in float64.
+        """
+        free = ~self.pinned
+        free_idx = free.nonzero().flatten()
+        if free_idx.numel() == 0:
+            e, _, _ = self.eval_f64(x, inertial, current, need_grad=False, need_hess_diag=False)
+            return {
+                "energy_f64": float(e.item()),
+                "g_rms": 0.0,
+                "pre_g_rms": 0.0,
+                "diag_dx_max_m": 0.0,
+                "true_dx_max_m": 0.0,
+                "true_dx_rms_m": 0.0,
+            }
+
+        e, g_full, h6 = self.eval_f64(x, inertial, current, need_grad=True, need_hess_diag=True)
+        assert g_full is not None and h6 is not None
+        g_free = g_full[free_idx]
+        g_rms = float(g_free.square().mean().sqrt().item())
+        h_diag = ((h6[free_idx, 0] + h6[free_idx, 1] + h6[free_idx, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
+        pre_g_rms = float((g_free * h_diag.rsqrt()).square().mean().sqrt().item())
+        diag_dx_max_m = float((g_free / h_diag).norm(dim=-1).max().item())
+
+        m = int(free_idx.numel()) * 3
+        if g_rms <= 1e-15:
+            true_dx_max_m = 0.0
+            true_dx_rms_m = 0.0
+        elif m <= dense_dof_limit:
+            _, g_flat, h_mat = self.full_hessian_f64(x, inertial, current, free_idx)
+            diag_abs = h_mat.diagonal().abs()
+            reg_vec = (1e-12 * diag_abs).clamp_min(1e-10)
+            h_reg = h_mat.clone()
+            h_reg.diagonal().add_(reg_vec)
+            chol, info_c = torch.linalg.cholesky_ex(h_reg)
+            if int(info_c.item()) == 0:
+                dx_flat = -torch.cholesky_solve(g_flat[:, None], chol).squeeze(-1)
+            else:
+                evals, evecs = torch.linalg.eigh(h_mat)
+                floor = max(1e-14 * float(evals.abs().max().item()), 1e-10)
+                denom = evals.abs().clamp_min(floor)
+                dx_flat = -(evecs @ ((evecs.T @ g_flat) / denom))
+            dx_3d = dx_flat.reshape(-1, 3)
+            true_dx_max_m = float(dx_3d.norm(dim=-1).max().item())
+            true_dx_rms_m = float(dx_3d.norm(dim=-1).square().mean().sqrt().item())
+        else:
+            dx_3d = _pcg_solve_f64(self, x, inertial, current, free_idx, g_free, h6[free_idx], max_cg=200)
+            true_dx_max_m = float(dx_3d.norm(dim=-1).max().item())
+            true_dx_rms_m = float(dx_3d.norm(dim=-1).square().mean().sqrt().item())
+
+        return {
+            "energy_f64": float(e.item()),
+            "g_rms": g_rms,
+            "pre_g_rms": pre_g_rms,
+            "diag_dx_max_m": diag_dx_max_m,
+            "true_dx_max_m": true_dx_max_m,
+            "true_dx_rms_m": true_dx_rms_m,
+        }
+
     @torch.no_grad()
     def coupling_metrics(self, x: torch.Tensor) -> dict[str, float]:
         """Compute physical fidelity diagnostics across all active subdomains and interfaces."""
@@ -478,6 +844,54 @@ class CoupledSystem:
         return out
 
 
+def _pcg_solve_f64(
+    system: CoupledSystem,
+    x: torch.Tensor,
+    inertial: torch.Tensor,
+    current: torch.Tensor,
+    free_idx: torch.Tensor,
+    g_free: torch.Tensor,
+    h6_free: torch.Tensor,
+    *,
+    max_cg: int = 200,
+    rel_tol: float = 1e-6,
+    reg: float = 1e-8,
+) -> torch.Tensor:
+    """Matrix-free float64 preconditioned CG solving ``(H + reg I) p = -g`` with 3x3 block-Jacobi."""
+    rhs = -g_free
+    r = rhs.clone()
+    # Apply 3x3 block-Jacobi preconditioner via float32/float64 solve_sym3x3
+    h6_reg = h6_free.clone()
+    h6_reg[:, :3] += reg
+    z = solve_sym3x3(h6_reg.float(), r.float()).double()
+    p = z.clone()
+    rz = float((r * z).sum().item())
+    if rz <= 0.0:
+        return z
+    r0_norm = float(r.norm().item())
+    sol = torch.zeros_like(r)
+    for _ in range(max_cg):
+        ap = system.hvp_f64(x, inertial, current, free_idx, p) + reg * p
+        pap = float((p * ap).sum().item())
+        if pap <= 1e-30:
+            if float(sol.norm().item()) == 0.0:
+                return z
+            break
+        alpha = rz / pap
+        sol = sol + alpha * p
+        r = r - alpha * ap
+        if float(r.norm().item()) <= rel_tol * max(r0_norm, 1e-15):
+            break
+        z = solve_sym3x3(h6_reg.float(), r.float()).double()
+        rz_new = float((r * z).sum().item())
+        if rz_new <= 1e-30:
+            break
+        p = z + (rz_new / rz) * p
+        rz = rz_new
+    return sol
+
+
+@torch.no_grad()
 def solve_coupled_reference(
     system: CoupledSystem,
     x0: torch.Tensor,
@@ -485,77 +899,221 @@ def solve_coupled_reference(
     current: torch.Tensor,
     *,
     pin_targets: torch.Tensor | None = None,
-    max_iter: int = 250,
+    max_iter: int = 60,
+    dense_dof_limit: int = 900,
+    return_f64: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Reference L-BFGS solver on the exact coupled incremental potential."""
+    """Exact float64 Newton / Newton-PCG reference solver on the coupled incremental potential.
+
+    Eliminates float32 energy ULP stalling by computing energy, gradient, Hessian (or HVP),
+    eigen-projected Levenberg-Marquardt steps, and Armijo backtracking line search strictly
+    in float64. For ``3 * n_free <= dense_dof_limit`` (all 28 eval-v2.1 coupled benchmarks),
+    solves the exact dense float64 Hessian via ``torch.linalg.eigh``; for larger systems,
+    falls back to matrix-free float64 Newton-PCG with 3x3 block-Jacobi preconditioning.
+    """
     free = ~system.pinned
     free_idx = free.nonzero().flatten()
-    base = x0.detach().clone()
-    if pin_targets is not None and bool(system.pinned.any()):
-        base[system.pinned] = pin_targets
-    e0_t, g0_t, _ = system.eval_all(base, inertial, current, need_energy=True, need_grad=True, need_hess=False)
-    assert e0_t is not None and g0_t is not None
+    x = x0.detach().to(device=system.device, dtype=torch.float64).clone()
+    i64 = inertial.detach().to(device=system.device, dtype=torch.float64)
+    c64 = current.detach().to(device=system.device, dtype=torch.float64)
+    pin_t64 = None if pin_targets is None else pin_targets.detach().to(device=system.device, dtype=torch.float64)
+    if pin_t64 is not None and bool(system.pinned.any()):
+        x[system.pinned] = pin_t64
+
+    e0_t, g0_t, h0_t = system.eval_f64(x, i64, c64, need_grad=True, need_hess_diag=True)
+    assert g0_t is not None and h0_t is not None
     e0 = float(e0_t.item())
-    g0_rms = float(g0_t[free].square().mean().sqrt().item()) if bool(free.any()) else 0.0
-    if not bool(free.any()) or g0_rms <= 1e-10:
-        return base, {"e0": e0, "e_star": e0, "g0_rms": g0_rms, "g_star_rms": g0_rms}
+    if free_idx.numel() == 0:
+        out_x = x if return_f64 else x.float()
+        return out_x, {
+            "e0": e0, "e_star": e0, "g0_rms": 0.0, "g_star_rms": 0.0,
+            "pre_g0": 0.0, "pre_g_star": 0.0, "rel_pre_g": 0.0,
+            "true_newton_dx_max_m": 0.0, "newton_iters": 0.0,
+        }
 
-    # Pre-scale free DOFs by inverse sqrt diagonal Hessian for strong L-BFGS conditioning across 1e5 stiffness spans
-    with torch.no_grad():
-        _, _, h0 = system.eval_all(base, inertial, current, need_energy=False, need_grad=False, need_hess=True)
-        assert h0 is not None
-        h_diag = ((h0[free_idx, 0] + h0[free_idx, 1] + h0[free_idx, 2]) / 3.0).clamp_min(1e-6)
-        inv_sqrt_h = h_diag.rsqrt().unsqueeze(-1)  # (F, 1)
+    g0_free = g0_t[free_idx]
+    g0_rms = float(g0_free.square().mean().sqrt().item())
+    h0_diag = ((h0_t[free_idx, 0] + h0_t[free_idx, 1] + h0_t[free_idx, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
+    pre_g0 = float((g0_free * h0_diag.rsqrt()).square().mean().sqrt().item())
+    if g0_rms <= 1e-12 or pre_g0 <= 1e-12:
+        out_x = x if return_f64 else x.float()
+        return out_x, {
+            "e0": e0, "e_star": e0, "g0_rms": g0_rms, "g_star_rms": g0_rms,
+            "pre_g0": pre_g0, "pre_g_star": pre_g0, "rel_pre_g": 0.0,
+            "true_newton_dx_max_m": 0.0, "newton_iters": 0.0,
+        }
 
-    z = torch.zeros_like(base[free_idx]).requires_grad_(True)
-    x_init_free = base[free_idx].clone()
+    # Tet inversion barrier during line search (only enforced if starting configuration is inversion-free)
+    tet_guard = False
+    tet_sl: slice | None = None
+    tet_tets: torch.Tensor | None = None
+    tet_dm_inv64: torch.Tensor | None = None
+    if system.tet is not None:
+        tet_sl = system.slices["tet"].sl
+        tet_tets = system.tet.tets
+        tet_dm_inv64 = system.tet.dm_inv.to(dtype=torch.float64)
+        j0 = tet_deformation_det(x[tet_sl], tet_tets, tet_dm_inv64)
+        tet_guard = bool((j0 > 0.0).all().item())
 
-    class _PrecondCoupledFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, z_val):
-            full = base.clone()
-            full[free_idx] = x_init_free + inv_sqrt_h * z_val.detach()
-            e_v, g_v, _ = system.eval_all(full, inertial, current, need_energy=True, need_grad=True, need_hess=False)
-            assert e_v is not None and g_v is not None
-            ctx.save_for_backward(g_v[free_idx] * inv_sqrt_h)
-            return e_v
+    m = int(free_idx.numel()) * 3
+    use_dense = m <= dense_dof_limit
+    # Cap Newton iterations at a sensible upper bound (quadratic convergence usually needs 4-15 iters)
+    n_steps = max(1, min(int(max_iter), 80))
+    cur_e = e0
+    iters_used = 0
+    true_dx_max = float("inf")
+    converged_early = False
+    last_g_rms = g0_rms
+    last_pre_g = pre_g0
 
-        @staticmethod
-        def backward(ctx, grad_out):
-            (g_scaled,) = ctx.saved_tensors
-            return grad_out * g_scaled
+    for it in range(n_steps):
+        iters_used = it + 1
+        if use_dense:
+            e_t, g_flat, h_mat = system.full_hessian_f64(x, i64, c64, free_idx)
+            cur_e = float(e_t.item())
+            g_rms = float(g_flat.square().mean().sqrt().item())
+            if not (torch.isfinite(e_t) and bool(torch.isfinite(g_flat).all()) and bool(torch.isfinite(h_mat).all())):
+                break
 
-    opt = torch.optim.LBFGS(
-        [z],
-        lr=1.0,
-        max_iter=max_iter,
-        tolerance_grad=1e-9,
-        tolerance_change=1e-12,
-        history_size=25,
-        line_search_fn="strong_wolfe",
-    )
+            h_diag_vec = h_mat.diagonal().reshape(-1, 3).mean(dim=-1).clamp_min(1e-12)
+            pre_g = float((g_flat.reshape(-1, 3) * h_diag_vec.rsqrt()[:, None]).square().mean().sqrt().item())
+            rel_pre = pre_g / max(pre_g0, 1e-12)
+            diag_abs = h_mat.diagonal().abs()
+            reg_vec = (1e-12 * diag_abs).clamp_min(1e-10)
+            floor = max(1e-14 * float(diag_abs.max().item()), 1e-10)
 
-    def closure():
-        opt.zero_grad()
-        loss = _PrecondCoupledFn.apply(z)
-        assert isinstance(loss, torch.Tensor)
-        loss.backward()
-        return loss
+            # Fast Cholesky path when H is already SPD; fall back to exact eigh when indefinite or LM needed
+            h_reg = h_mat.clone()
+            h_reg.diagonal().add_(reg_vec)
+            chol, info_c = torch.linalg.cholesky_ex(h_reg)
+            evals: torch.Tensor | None = None
+            evecs: torch.Tensor | None = None
+            proj_g: torch.Tensor | None = None
+            if int(info_c.item()) == 0:
+                dx_true_flat = -torch.cholesky_solve(g_flat[:, None], chol).squeeze(-1)
+            else:
+                evals, evecs = torch.linalg.eigh(h_mat)
+                proj_g = evecs.T @ g_flat
+                dx_true_flat = -(evecs @ (proj_g / evals.abs().clamp_min(floor)))
+            true_dx_max = float(dx_true_flat.reshape(-1, 3).norm(dim=-1).max().item())
+            last_g_rms = g_rms
+            last_pre_g = pre_g
 
-    try:
-        opt.step(closure)
-    except (RuntimeError, ValueError):
-        pass
+            if (
+                (rel_pre <= 1e-6 and true_dx_max <= 1e-7)
+                or (rel_pre <= 1e-4 and true_dx_max <= 1e-8)
+                or g_rms <= 1e-9
+            ):
+                converged_early = True
+                break
 
-    sol = base.clone()
-    sol[free_idx] = x_init_free + inv_sqrt_h * z.detach()
-    e_star_t, g_star_t, _ = system.eval_all(sol, inertial, current, need_energy=True, need_grad=True, need_hess=False)
-    assert e_star_t is not None and g_star_t is not None
-    e_star = float(e_star_t.item())
-    g_star_rms = float(g_star_t[free].square().mean().sqrt().item())
-    if not (torch.isfinite(e_star_t) and torch.isfinite(sol).all()) or e_star > e0:
-        return base, {"e0": e0, "e_star": e0, "g0_rms": g0_rms, "g_star_rms": g0_rms}
-    return sol, {"e0": e0, "e_star": e_star, "g0_rms": g0_rms, "g_star_rms": g_star_rms}
+            # Try exact SPD-projected / saddle-free Newton step first, escalating LM damping if needed
+            accepted = False
+            lam_candidates = (0.0, 1e-6, 1e-4, 1e-2, 1.0, 1e2, 1e4, 1e6)
+            for lam in lam_candidates:
+                if lam == 0.0:
+                    p_flat = dx_true_flat
+                else:
+                    if evals is None or evecs is None or proj_g is None:
+                        evals, evecs = torch.linalg.eigh(h_mat)
+                        proj_g = evecs.T @ g_flat
+                    p_flat = -(evecs @ (proj_g / (evals.abs().clamp_min(floor) + lam)))
+                slope = float((g_flat * p_flat).sum().item())
+                if slope >= 0.0:
+                    continue
+                p_3d = p_flat.reshape(-1, 3)
+                alpha = 1.0
+                for _ls in range(28):
+                    xc = x.clone()
+                    xc[free_idx] = x[free_idx] + alpha * p_3d
+                    if tet_guard and tet_sl is not None and tet_tets is not None and tet_dm_inv64 is not None:
+                        jc = tet_deformation_det(xc[tet_sl], tet_tets, tet_dm_inv64)
+                        if not bool((jc > 0.0).all().item()):
+                            alpha *= 0.5
+                            continue
+                    ec = system.energy_f64(xc, i64, c64)
+                    ec_val = float(ec.item())
+                    if torch.isfinite(ec) and ec_val <= cur_e + 1e-4 * alpha * slope + 1e-13 * max(abs(cur_e), 1.0):
+                        x = xc
+                        cur_e = ec_val
+                        accepted = True
+                        break
+                    alpha *= 0.5
+                if accepted:
+                    break
+            if not accepted:
+                break
+        else:
+            e_t, g_full, h6 = system.eval_f64(x, i64, c64, need_grad=True, need_hess_diag=True)
+            assert g_full is not None and h6 is not None
+            cur_e = float(e_t.item())
+            g_free = g_full[free_idx]
+            g_rms = float(g_free.square().mean().sqrt().item())
+            hd = ((h6[free_idx, 0] + h6[free_idx, 1] + h6[free_idx, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
+            pre_g = float((g_free * hd.rsqrt()).square().mean().sqrt().item())
+            rel_pre = pre_g / max(pre_g0, 1e-12)
+            if (rel_pre <= 1e-7 and true_dx_max <= 1e-7) or g_rms <= 1e-9:
+                break
+            p_3d = _pcg_solve_f64(system, x, i64, c64, free_idx, g_free, h6[free_idx], max_cg=200)
+            true_dx_max = float(p_3d.norm(dim=-1).max().item())
+            slope = float((g_free * p_3d).sum().item())
+            if slope >= 0.0:
+                p_3d = -solve_sym3x3(h6[free_idx].float(), g_free.float()).double()
+                slope = float((g_free * p_3d).sum().item())
+            alpha = 1.0
+            accepted = False
+            for _ls in range(28):
+                xc = x.clone()
+                xc[free_idx] = x[free_idx] + alpha * p_3d
+                if tet_guard and tet_sl is not None and tet_tets is not None and tet_dm_inv64 is not None:
+                    jc = tet_deformation_det(xc[tet_sl], tet_tets, tet_dm_inv64)
+                    if not bool((jc > 0.0).all().item()):
+                        alpha *= 0.5
+                        continue
+                ec = system.energy_f64(xc, i64, c64)
+                ec_val = float(ec.item())
+                if torch.isfinite(ec) and ec_val <= cur_e + 1e-4 * alpha * slope + 1e-13 * max(abs(cur_e), 1.0):
+                    x = xc
+                    cur_e = ec_val
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+
+    if converged_early:
+        e_star = cur_e
+        g_star_rms = last_g_rms
+        pre_g_star = last_pre_g
+        true_dx_final = true_dx_max
+    else:
+        final_diag = system.true_newton_dx_f64(x, i64, c64, dense_dof_limit=dense_dof_limit)
+        e_star = final_diag["energy_f64"]
+        g_star_rms = final_diag["g_rms"]
+        pre_g_star = final_diag["pre_g_rms"]
+        true_dx_final = final_diag["true_dx_max_m"]
+    if not (torch.isfinite(x).all() and e_star <= e0 + 1e-11 * max(abs(e0), 1.0)):
+        base = x0.detach().to(device=system.device, dtype=torch.float64 if return_f64 else torch.float32).clone()
+        if pin_targets is not None and bool(system.pinned.any()):
+            base[system.pinned] = pin_targets.to(device=base.device, dtype=base.dtype)
+        return base, {
+            "e0": e0, "e_star": e0, "g0_rms": g0_rms, "g_star_rms": g0_rms,
+            "pre_g0": pre_g0, "pre_g_star": pre_g0, "rel_pre_g": 1.0,
+            "true_newton_dx_max_m": float("inf"), "newton_iters": float(iters_used),
+        }
+
+    out_x = x if return_f64 else x.float()
+    return out_x, {
+        "e0": e0,
+        "e_star": e_star,
+        "g0_rms": g0_rms,
+        "g_star_rms": g_star_rms,
+        "pre_g0": pre_g0,
+        "pre_g_star": pre_g_star,
+        "rel_pre_g": pre_g_star / max(pre_g0, 1e-12),
+        "true_newton_dx_max_m": true_dx_final,
+        "newton_iters": float(iters_used),
+    }
 
 
 __all__ = [

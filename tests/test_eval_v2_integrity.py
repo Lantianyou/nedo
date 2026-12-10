@@ -98,12 +98,13 @@ class TestReportAndVlmVetoContracts:
     def test_report_v2_refuses_cross_version_mixing_and_marks_noise_floor_tie(self, tmp_path: Path):
         import json
 
+        from nedo.eval.eval_v2 import EVAL_VERSION
         from nedo.eval.report_v2 import load_eval_v2_records, render_eval_v2_markdown
 
         p_bad = tmp_path / "mixed.jsonl"
         p_bad.write_text(
             json.dumps({"eval_version": "v1", "eval_harness_sha": "aaa", "model": "a", "deploy_K": 15}) + "\n"
-            + json.dumps({"eval_version": "v2", "eval_harness_sha": "aaa", "model": "b", "deploy_K": 15}) + "\n",
+            + json.dumps({"eval_version": EVAL_VERSION, "eval_harness_sha": "aaa", "model": "b", "deploy_K": 15}) + "\n",
             encoding="utf-8",
         )
         with pytest.raises(ValueError, match="eval_version"):
@@ -111,7 +112,7 @@ class TestReportAndVlmVetoContracts:
 
         recs = [
             {
-                "eval_version": "v2", "eval_harness_sha": "abc123", "git_sha": "deadbeef",
+                "eval_version": EVAL_VERSION, "eval_harness_sha": "abc123", "git_sha": "deadbeef",
                 "model": "v2_w128", "parent": "", "deploy_K": 15, "ckpt_sha256": "1" * 64,
                 "e2e_frame_ms_10k": 5.50, "e2e_p50_ms_10k": 5.50, "e2e_p95_ms_10k": 5.60,
                 "coupled_dev_relE_safe_gm": 100.0, "coupled_dev_relE_safe_worst": 500.0,
@@ -119,7 +120,7 @@ class TestReportAndVlmVetoContracts:
                 "_jsonl_line": 1,
             },
             {
-                "eval_version": "v2", "eval_harness_sha": "abc123", "git_sha": "deadbeef",
+                "eval_version": EVAL_VERSION, "eval_harness_sha": "abc123", "git_sha": "deadbeef",
                 "model": "D0_6k_w128", "parent": "v2_w128", "deploy_K": 15, "ckpt_sha256": "2" * 64,
                 "e2e_frame_ms_10k": 5.42, "e2e_p50_ms_10k": 5.42, "e2e_p95_ms_10k": 5.52,
                 "coupled_dev_relE_safe_gm": 20.0, "coupled_dev_relE_safe_worst": 100.0,

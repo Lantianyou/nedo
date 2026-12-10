@@ -18,6 +18,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+from .eval_v2 import EVAL_VERSION
+
 
 def _ratio_str(
     val: float | None,
@@ -65,8 +67,8 @@ def load_eval_v2_records(jsonl_path: Path, *, allow_multi_harness: bool = False)
     if not records:
         raise ValueError(f"No records found in {jsonl_path}")
     versions = {r.get("eval_version") for r in records}
-    if versions != {"v2"}:
-        raise ValueError(f"Refusing to mix eval_version values: {versions}")
+    if versions != {EVAL_VERSION}:
+        raise ValueError(f"Refusing to mix eval_version values: {versions} (expected {{{EVAL_VERSION!r}}})")
     shas = {r.get("eval_harness_sha") for r in records}
     if len(shas) > 1 and not allow_multi_harness:
         raise ValueError(f"Refusing to mix cross-harness scores ({shas}); pass --allow-multi-harness only for diagnostics.")

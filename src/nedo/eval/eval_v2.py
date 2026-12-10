@@ -45,7 +45,7 @@ from .ref_cache import (
     compute_coupled_momenta,
 )
 
-EVAL_VERSION = "v2"
+EVAL_VERSION = "v2.1"
 EPS_E_SAFE = 1e-4
 
 # Locked hard gate thresholds (both GM/Median AND Worst-case across all 6 dimensions)

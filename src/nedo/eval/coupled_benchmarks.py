@@ -573,7 +573,16 @@ def build_coupled_crucibles(device: torch.device | str = "cuda") -> list[Coupled
     # Group 3: Rod + Cloth (4 scenes)
     # ------------------------------------------------------------------
     # 9. Stiff 1D pole/cable stitched along cloth flag edge (1e5:1 stretch/bend)
+    # Deterministic smooth 0.5 mm out-of-plane buckling mode (zero at the x=0 flagpole seam)
+    # breaks the unstable planar z=0 saddle so the reference converges to the true 3D minimum.
     cloth9, ids9 = _make_cloth_grid(12, 12, width=0.44, height=0.44, origin=(0.0, 0.60, 0.0), dt=dt, tri_ke=15.0, tri_ka=30.0, device=dev)
+    cloth9_x0 = cloth9.rest.clone()
+    z_mode9 = (
+        5e-4
+        * torch.sin(math.pi * (cloth9_x0[:, 0] / 0.44).clamp(0.0, 1.0))
+        * (1.0 - ((cloth9_x0[:, 1] - 0.16) / 0.44).clamp(0.0, 1.0))
+    )
+    cloth9_x0[:, 2] = cloth9_x0[:, 2] + z_mode9
     rod9 = _make_rod_chain((0.0, 0.60, 0.0), (0.0, 0.16, 0.0), 12, dt=dt, k_stretch=1e5, k_bend=5.0, pin_start=True, device=dev)
     n_c9 = len(cloth9.rest)
     sp9 = VertexSpringCoupling(
@@ -583,7 +592,7 @@ def build_coupled_crucibles(device: torch.device | str = "cuda") -> list[Coupled
     )
     specs.append(CoupledCrucibleSpec(
         "coupled_rod_cloth_flag_dt60", "rod+cloth",
-        CoupledSystem(name="coupled_rod_cloth_flag_dt60", dt=dt, device=dev, cloth_model=cloth9, rod=rod9, vertex_spring_couplings=[sp9], stiffness_span=1e5, mass_ratio=20.0, combination="rod+cloth"),
+        CoupledSystem(name="coupled_rod_cloth_flag_dt60", dt=dt, device=dev, cloth_model=cloth9, cloth_x0=cloth9_x0, rod=rod9, vertex_spring_couplings=[sp9], stiffness_span=1e5, mass_ratio=20.0, combination="rod+cloth"),
         frames=30, K=15, stiffness_span=1e5, mass_ratio=20.0,
     ))
 
