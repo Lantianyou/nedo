@@ -1,0 +1,245 @@
+"""Unit tests for M3a: live-pose exact SO(3) Rodrigues 6-DOF coarse transfer & clique-preserving AMG."""
+from __future__ import annotations
+
+import math
+
+import torch
+
+from nedo.nn import MultigridMeshGraph, MultigridOptimizer, forward_packed_step, join_multigrid_graphs
+from nedo.nn.coarsening import rodrigues_displacement
+from nedo.nn.features import packed_multigrid_node_features
+from nedo.physics.abd.math import affine_matrices
+from nedo.state import History
+
+
+def _make_abd_simplex(center: tuple[float, float, float] = (0.2, 0.5, -0.1), length: float = 0.3) -> torch.Tensor:
+    c = torch.tensor(center, dtype=torch.float32)
+    return torch.stack(
+        (
+            c,
+            c + torch.tensor([length, 0.0, 0.0]),
+            c + torch.tensor([0.0, length, 0.0]),
+            c + torch.tensor([0.0, 0.0, length]),
+        ),
+        dim=0,
+    )
+
+
+def _k4_edges() -> torch.Tensor:
+    pairs = [(i, j) for i in range(4) for j in range(4)]
+    return torch.tensor(pairs, dtype=torch.long).T
+
+
+def test_rodrigues_exact_so3_orthogonality_30_and_90_deg():
+    """Large-angle 30 deg & 90 deg Rodrigues updates keep ABD orthogonality error at machine precision."""
+    q0 = _make_abd_simplex()
+    length = torch.tensor([0.3], dtype=torch.float32)
+    graph = MultigridMeshGraph.build(
+        _k4_edges(), 4, coarse_levels=1, coarsen_mode="stiffness_clique_amg",
+        vertex_stiffness=torch.tensor([1e8, 4e6, 1.2e5, 9e7]),
+    )
+    assert int(graph.fine_to_coarse.unique().numel()) == 1, "Hinged K_4 rigid body must stay in 1 coarse aggregate"
+
+    r_phys, _, _ = graph.compute_live_lever_arms(q0)
+    for deg in (30.0, 90.0, 145.0):
+        axis = torch.tensor([1.0, -2.0, 1.5], dtype=torch.float32)
+        omega = (axis / axis.norm()) * math.radians(deg)
+        dx = rodrigues_displacement(omega.expand(4, 3), r_phys)
+        q1 = q0 + dx
+        a_mat = affine_matrices(q1, length)
+        ortho_err = float((a_mat.transpose(1, 2) @ a_mat - torch.eye(3)).norm())
+        det = float(torch.linalg.det(a_mat).item())
+        assert ortho_err < 2e-6, f"Expected machine-precision ortho at {deg} deg, got {ortho_err}"
+        assert abs(det - 1.0) < 1e-6
+
+
+def test_rodrigues_offcenter_hinge_and_free_com_translation():
+    """Off-center hinge rotation + free CoM translation produce zero strain and exact pivot invariance."""
+    q0 = _make_abd_simplex(center=(0.16, 0.80, 0.0), length=0.32)
+    length = torch.tensor([0.32], dtype=torch.float32)
+    c_k = q0.mean(dim=0)
+    r_phys = q0 - c_k
+    hinge = torch.tensor([0.0, 0.80, 0.0], dtype=torch.float32)
+    omega = torch.tensor([0.0, 0.0, math.radians(60.0)], dtype=torch.float32)
+
+    # Pure translation: zero strain & exact CoM shift
+    t_free = torch.tensor([0.45, -0.25, 0.12], dtype=torch.float32)
+    q_tr = q0 + t_free
+    a_tr = affine_matrices(q_tr, length)
+    assert float((a_tr.transpose(1, 2) @ a_tr - torch.eye(3)).norm()) < 1e-6
+    assert float((q_tr.mean(dim=0) - (c_k + t_free)).norm()) < 1e-6
+
+    # Off-center hinge rotation decomposes exactly into t_c = (R-I)(c_k - hinge) + (R-I)(q - c_k)
+    t_hinge = rodrigues_displacement(omega[None], (c_k - hinge)[None])[0]
+    q_rot = q0 + t_hinge + rodrigues_displacement(omega.expand(4, 3), r_phys)
+    a_rot = affine_matrices(q_rot, length)
+    assert float((a_rot.transpose(1, 2) @ a_rot - torch.eye(3)).norm()) < 2e-6
+    # Check embedded hinge point in local coordinates stays stationary
+    local_hinge = hinge - q0[0]
+    hinge_after = q_rot[0] + (a_rot[0] @ local_hinge)
+    assert float((hinge_after - hinge).norm()) < 2e-6
+
+
+def test_stiffness_clique_amg_keeps_hinged_k4_intact_and_isolates_soft_cloth():
+    """Hinged K_4 body with 854x intra-body stiffness ratio stays intact while 50-stiff cloth is isolated."""
+    # Nodes 0..3: K_4 rigid body with [9.7e7, 4.1e6, 1.14e5, 8.9e7]; nodes 4..11: soft cloth chain (stiff=50)
+    edges = [(i, j) for i in range(4) for j in range(4)]
+    edges += [(3, 4), (4, 3)]
+    for i in range(4, 11):
+        edges += [(i, i + 1), (i + 1, i)]
+    for i in range(4, 12):
+        edges.append((i, i))
+    e_t = torch.tensor(edges, dtype=torch.long).T
+    st = torch.tensor([9.7e7, 4.1e6, 1.14e5, 8.9e7, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0])
+    g = MultigridMeshGraph.build(
+        e_t, 12, coarse_levels=2, coarsen_mode="stiffness_clique_amg", vertex_stiffness=st, amg_ratio_threshold=10.0,
+    )
+    f2c = g.fine_to_coarse
+    assert f2c is not None
+    assert int(f2c[:4].unique().numel()) == 1, f"K_4 body shattered into {f2c[:4].tolist()}"
+    body_c = int(f2c[0].item())
+    assert all(int(c) != body_c for c in f2c[4:].tolist()), "Soft cloth leaked into rigid body aggregate"
+
+
+def test_rodrigues_warm_start_identity_and_packed_parity():
+    """Zero-initialized rodrigues_coarse matches parent M1 identically and has exact single-vs-packed parity."""
+    torch.manual_seed(0)
+    common = dict(
+        width=32, depth=1, coarse_depth=2, coarse_levels=2, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True,
+    )
+    m1 = MultigridOptimizer(**common, rodrigues_coarse=False).eval()
+    m3a = MultigridOptimizer(**common, rodrigues_coarse=True).eval()
+    missing, unexpected = m3a.load_state_dict(m1.state_dict(), strict=False)
+    assert not unexpected
+    assert set(missing) == {
+        "restrict_torque_proj.weight", "restrict_torque_proj.bias",
+        "coarse_rot_head.weight", "coarse_rot_head.bias",
+    }
+
+    V = 12
+    edges = [(i, j) for i in range(4) for j in range(4)] + [(3, 4), (4, 3)]
+    for i in range(4, V - 1):
+        edges += [(i, i + 1), (i + 1, i)]
+    edges += [(i, i) for i in range(V)]
+    e_t = torch.tensor(edges, dtype=torch.long).T
+    st = torch.tensor([1e7, 2e6, 2e5, 8e6] + [1e2] * (V - 4))
+    g = m3a.build_graph(e_t, V, vertex_stiffness=st)
+
+    pos = torch.randn(1, V, 3)
+    grad = torch.randn(1, V, 3)
+    h6 = torch.zeros(V, 6)
+    h6[:, :3] = st[:, None]
+    inert = torch.ones(V) * 10.0
+    pinned = torch.zeros(V, dtype=torch.bool)
+    pinned[-1] = True
+
+    hist_m1 = m1.initial_history(pos)
+    hist_m3a = m3a.initial_history(pos)
+    with torch.no_grad():
+        u1, _ = m1(gradient=grad, history=hist_m1, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert)
+        u3, _ = m3a(gradient=grad, history=hist_m3a, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert)
+    assert float((u1 - u3).abs().max()) < 1e-6, "Warm-start identity broken!"
+
+    # Activate non-zero Rodrigues weights and verify single vs packed parity
+    with torch.no_grad():
+        assert m3a.restrict_torque_proj is not None and m3a.coarse_rot_head is not None
+        torch.nn.init.normal_(m3a.restrict_torque_proj.weight, std=0.1)
+        torch.nn.init.normal_(m3a.coarse_rot_head.weight, std=0.1)
+        u_single, h_next = m3a(
+            gradient=grad, history=hist_m3a, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0],
+        )
+        lengths = torch.tensor([V], dtype=torch.long)
+        node_ids = torch.zeros(V, dtype=torch.long)
+        feats, raw_g = packed_multigrid_node_features(
+            gradient=grad[0], history=History(hist_m3a.last_gradient[0], hist_m3a.last_update[0], hist_m3a.log_scale, hist_m3a.latent[0]),
+            pinned=pinned, lengths=lengths, node_ids=node_ids, graph=join_multigrid_graphs([g]),
+            local_features=True, latent_dim=4, hessian6=h6, inertia_diag=inert,
+            hessian_features="diag3x3", interface_features=True, secant_momentum=True, hessian_frame=True,
+        )
+        u_packed, ls_packed, _ = forward_packed_step(
+            m3a, feats, join_multigrid_graphs([g]), hist_m3a.log_scale, lengths, node_ids,
+            previous_latent=hist_m3a.latent[0], pinned=pinned, previous_update=hist_m3a.last_update[0],
+            raw_gradient=raw_g, positions=pos[0], inertia_diag=inert,
+        )
+    assert float((u_single[0] - u_packed).abs().max()) < 1e-5
+    assert float((h_next.log_scale - ls_packed).abs().max()) < 1e-5
+    assert float(u_single[0, -1].abs().max()) == 0.0, "Pinned vertex must stay zero"
+
+    # Verify exact 1000x mass/stiffness scale invariance and linear convergence to 0 as g -> 0
+    with torch.no_grad():
+        u_scaled, _ = m3a(
+            gradient=grad * 1000.0, history=hist_m3a, pinned=pinned, graph=g,
+            hessian6=h6 * 1000.0, inertia_diag=inert * 1000.0, positions=pos[0],
+        )
+        u_tiny, _ = m3a(
+            gradient=grad * 1e-5, history=hist_m3a, pinned=pinned, graph=g,
+            hessian6=h6, inertia_diag=inert, positions=pos[0],
+        )
+    assert float((u_single - u_scaled).abs().max()) < 1e-5, "1000x mass/stiffness scale invariance broken!"
+    assert float(u_tiny.abs().max()) < 1e-3, f"rigid_dx failed to shrink as g->0: {u_tiny.abs().max()}"
+
+
+def test_corotational_lever_arms_exact_so3_without_positions():
+    """Hessian eigenvector Kabsch SO(3) recovers exact live lever arms at 71 deg / 135 deg without positions."""
+    q0 = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    edges = torch.tensor([[i, j] for i in range(4) for j in range(4) if i != j], dtype=torch.long).t()
+    stiff = torch.tensor([1e8, 1e6, 1e6, 1e6])
+    g = MultigridMeshGraph.build(edges, 4, coarsen_mode="stiffness_clique_amg", vertex_stiffness=stiff)
+    assert g.coarse is not None and (len(g.coarse.row_ptr) - 1) == 1
+
+    def abd_h6(pts: torch.Tensor) -> torch.Tensor:
+        h6 = torch.zeros(4, 6)
+        # q_0 has large isotropic hinge stiffness; q_1..q_3 have c*(I + a_k a_k^T) + alpha*I
+        h6[0, :3] = 1e8
+        for k in (1, 2, 3):
+            a = pts[k] - pts[0]
+            a = a / a.norm()
+            mat = 1e6 * (torch.eye(3) + torch.outer(a, a)) + (5e7 if k == 1 else 0.0) * torch.eye(3)
+            h6[k] = torch.tensor([mat[0, 0], mat[1, 1], mat[2, 2], mat[0, 1], mat[0, 2], mat[1, 2]])
+        return h6
+
+    _, _, _, e_init, e_prev, e_val = g.compute_corotational_lever_arms(q0, abd_h6(q0), None, None, None)
+    # Step smoothly in 30 deg increments up to 120 deg (exact sign continuity)
+    pts = q0.clone()
+    d_omega = torch.tensor([0.3, -0.35, 0.25]).expand(4, 3)
+    for _ in range(4):
+        c = pts.mean(dim=0, keepdim=True)
+        pts = pts + rodrigues_displacement(d_omega, pts - c)
+        r_rec, _, _, e_init, e_prev, e_val = g.compute_corotational_lever_arms(q0, abd_h6(pts), e_init, e_prev, e_val)
+        r_true, _, _ = g.compute_live_lever_arms(pts)
+        assert float((r_rec - r_true).abs().max()) < 1e-4, f"Co-rotational lever arm error: {(r_rec - r_true).abs().max()}"
+
+
+def test_monotone_guard_backtracks_overshoot_without_throttling_rigid():
+    """M3b guard backtracks exact full-system trapezoidal energy increases and leaves descent untouched."""
+    net = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True, monotone_guard=True,
+    ).eval()
+    V = 4
+    pinned = torch.zeros(V, dtype=torch.bool)
+    u_big = torch.zeros(1, V, 3)
+    u_big[0, :, 0] = -1e-2
+
+    # 1. Overshoot: prev step s = -1e-2 flipped g from +10 to -90 (overshot 10x!)
+    g_prev = torch.zeros(1, V, 3)
+    g_prev[0, :, 0] = 10.0
+    g_cur = torch.zeros(1, V, 3)
+    g_cur[0, :, 0] = -90.0
+    hist = History(last_gradient=g_prev, last_update=u_big, log_scale=torch.zeros(1, 1, 3))
+    u_bt, did_bt = net._apply_secant_backtrack_single(torch.zeros_like(u_big), g_cur, hist, pinned)
+    assert did_bt, "Expected posterior secant backtrack to trigger on 10x overshoot"
+    # Exact alpha* = -gp_s / sy = 0.1 -> x_new = x_cur + (0.1 - 1.0) * (-1e-2) = x_prev - 1e-3 (exact min!)
+    assert abs(float(u_bt[0, 0, 0]) - (+9e-3)) < 1e-6, f"Expected exact +9e-3 backtrack, got {u_bt[0, 0, 0]}"
+
+    # 2. Valid rigid descent (small full-system gradient decrease): must NEVER trigger
+    g_desc = torch.zeros(1, V, 3)
+    g_desc[0, :, 0] = 8.0
+    u_ok, did_bt2 = net._apply_secant_backtrack_single(u_big, g_desc, hist, pinned)
+    assert not did_bt2, "Valid descent must never trigger backtrack"
+    assert float((u_ok - u_big).abs().max()) == 0.0

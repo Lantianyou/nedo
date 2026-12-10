@@ -254,6 +254,7 @@ class ClothFamilyAdapter:
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=cand.new_tensor(weights[k] / max(1, len(selected))),
+                positions=cand.detach(),
             )
             if dat_max_ls is not None:
                 next_log_scale = next_log_scale.clamp_max(dat_max_ls)
@@ -569,6 +570,7 @@ class ProcClothFamilyAdapter:
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=cand.new_tensor(weights[k] / max(1, len(selected))),
+                positions=cand.detach(),
             )
             updates_free = updates.masked_fill(pin_mask, 0.0)
             proposal = cand + updates_free
@@ -790,6 +792,7 @@ class TetFamilyAdapter:
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=cand.new_tensor(weights[k] / max(1, len(selected))),
+                positions=cand.detach(),
             )
             updates_free = updates.masked_fill(pin_mask, 0.0)
             proposal = cand + updates_free
@@ -1040,6 +1043,7 @@ class RodFamilyAdapter:
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=cand.new_tensor(weights[k] / max(1, len(selected))),
+                positions=cand.detach(),
             )
             updates_free = updates.masked_fill(pin_mask, 0.0)
             proposal = cand + updates_free
@@ -1229,6 +1233,7 @@ class ABDFamilyAdapter:
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=cand.new_tensor(weights[k] / max(1, len(selected))),
+                positions=cand.detach(),
             )
             updates_free = updates.masked_fill(pin_mask, 0.0)
             proposal = cand + updates_free

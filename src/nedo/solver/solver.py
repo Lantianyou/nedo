@@ -101,7 +101,7 @@ class Solver:
             loops = torch.arange(len(model.rest), device=model.rest.device).expand(2, -1)
             graph_edges = model.edges if model.graph_edges is None else model.graph_edges
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-            if getattr(network, "coarsen_mode", "fixed") == "stiffness_amg":
+            if getattr(network, "coarsen_mode", "fixed") in ("stiffness_amg", "stiffness_clique_amg"):
                 with torch.no_grad():
                     h0, _ = self._compute_block_hessian(model.rest)
                     vertex_stiffness = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)

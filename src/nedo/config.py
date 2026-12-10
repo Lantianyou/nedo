@@ -21,7 +21,7 @@ class NetworkConfig:
     max_log_scale: float | None = 0.0
     hessian_features: str = "none"  # "none", "scalar", "diag3x3"
     step_anchor: str = "none"       # "none", "newton_scale", "newton_hybrid"
-    coarsen_mode: str = "fixed"     # "fixed", "adaptive_ratio", "stiffness_amg"
+    coarsen_mode: str = "fixed"     # "fixed", "adaptive_ratio", "stiffness_amg", "stiffness_clique_amg"
     target_coarsen_ratio: float = 10.0
     amg_ratio_threshold: float = 10.0
     offset_min: float = -5.0
@@ -32,6 +32,8 @@ class NetworkConfig:
     secant_momentum: bool = False     # 6 world-frame secant curvature channels + learned momentum/backtrack skip
     hessian_frame: bool = False       # 6 unit-norm deviatoric 3x3 Hessian orientation channels (body/rod/contact frame)
     stiff_msg: bool = False           # stiffness-weighted dual neighbor aggregation in fine & coarse graph blocks
+    rodrigues_coarse: bool = False    # live-pose exact SO(3) Rodrigues 6-DOF coarse rigid-body update + torque restriction
+    monotone_guard: bool = False      # k=0 block-quadratic trust cap + posterior secant monotone backtrack gate
 
 
 @dataclass(frozen=True)

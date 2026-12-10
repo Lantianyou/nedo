@@ -206,7 +206,7 @@ class CoupledFamilyAdapter:
             system.num_nodes,
             multigrid=self.network.multigrid,
             coarse_levels=cast(int, self.network.coarse_levels),
-            coarsen_mode="stiffness_amg",
+            coarsen_mode=str(getattr(self.network, "coarsen_mode", "stiffness_amg")),
             target_coarsen_ratio=cast(float, self.network.target_coarsen_ratio),
             vertex_stiffness=vertex_stiffness,
             amg_ratio_threshold=cast(float, self.network.amg_ratio_threshold),
@@ -341,6 +341,7 @@ class CoupledFamilyAdapter:
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=candidate.new_tensor(weights[k] / max(1, len(group))),
+                positions=candidate.detach(),
             )
             updates_free = updates.masked_fill(pin_mask, 0.0)
             proposal = candidate + updates_free

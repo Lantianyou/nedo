@@ -70,20 +70,45 @@ class History:
     last_update: torch.Tensor
     log_scale: torch.Tensor
     latent: torch.Tensor | None = None
+    positions: torch.Tensor | None = None
+    evec_init: torch.Tensor | None = None
+    evec_prev: torch.Tensor | None = None
+    evec_valid: torch.Tensor | None = None
 
     @classmethod
     def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4, *, latent_dim: int = 0) -> "History":
         latent = like.new_zeros((*like.shape[:-1], latent_dim)) if latent_dim > 0 else None
-        return cls(torch.zeros_like(like), torch.zeros_like(like),
-                   like.new_full((*like.shape[:-2], 1, 3), math.log(initial_scale)), latent)
+        return cls(
+            torch.zeros_like(like),
+            torch.zeros_like(like),
+            like.new_full((*like.shape[:-2], 1, 3), math.log(initial_scale)),
+            latent,
+            positions=like.detach().clone(),
+        )
 
     def detach(self) -> "History":
-        return History(self.last_gradient.detach(), self.last_update.detach(),
-                       self.log_scale.detach(), None if self.latent is None else self.latent.detach())
+        return History(
+            self.last_gradient.detach(),
+            self.last_update.detach(),
+            self.log_scale.detach(),
+            None if self.latent is None else self.latent.detach(),
+            None if self.positions is None else self.positions.detach(),
+            None if self.evec_init is None else self.evec_init.detach(),
+            None if self.evec_prev is None else self.evec_prev.detach(),
+            None if self.evec_valid is None else self.evec_valid.detach(),
+        )
 
     def clone(self) -> "History":
-        return History(self.last_gradient.clone(), self.last_update.clone(),
-                       self.log_scale.clone(), None if self.latent is None else self.latent.clone())
+        return History(
+            self.last_gradient.clone(),
+            self.last_update.clone(),
+            self.log_scale.clone(),
+            None if self.latent is None else self.latent.clone(),
+            None if self.positions is None else self.positions.clone(),
+            None if self.evec_init is None else self.evec_init.clone(),
+            None if self.evec_prev is None else self.evec_prev.clone(),
+            None if self.evec_valid is None else self.evec_valid.clone(),
+        )
 
 
 @dataclass(frozen=True)

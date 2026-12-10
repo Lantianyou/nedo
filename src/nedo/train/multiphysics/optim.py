@@ -112,6 +112,10 @@ def build_optimizers(
     momentum_head = getattr(network, "momentum_head", None)
     if isinstance(momentum_head, torch.nn.Module):
         output_heads.append(momentum_head)
+    for extra_head_name in ("restrict_torque_proj", "coarse_rot_head"):
+        extra_head = getattr(network, extra_head_name, None)
+        if isinstance(extra_head, torch.nn.Module):
+            output_heads.append(extra_head)
     out_ids = {id(p) for h in output_heads for p in h.parameters()}
     for p in network.parameters():
         if not p.requires_grad:
@@ -169,6 +173,7 @@ def net_step_packed(
     inertia_diag: torch.Tensor | None,
     *,
     grad_scale: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Run one packed-batch forward step across any flat or multigrid optimizer."""
     hist = History(last_grad, last_upd, log_scale, latent)
@@ -204,6 +209,10 @@ def net_step_packed(
         p_scale=p_scale,
         previous_update=last_upd,
         raw_gradient=raw_grad,
+        positions=positions,
+        hessian6=hess6,
+        inertia_diag=inertia_diag,
+        previous_gradient=last_grad,
     )
     return updates, next_log_scale, next_latent, raw_grad
 

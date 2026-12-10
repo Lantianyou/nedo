@@ -126,7 +126,7 @@ class EpisodePool:
                 body_query = old_bq
         det_list = self._detector_pool.get(key)
         detector = det_list.pop() if det_list else None
-        use_graph_cache = getattr(self.network, "coarsen_mode", "fixed") != "stiffness_amg"
+        use_graph_cache = getattr(self.network, "coarsen_mode", "fixed") not in ("stiffness_amg", "stiffness_clique_amg")
         cached_graph = self._graph_cache.get(key) if use_graph_cache else None
         cached_pins = self._pin_cache.get(key)
         solver = Solver(model, self.network, sequence.body_faces.to(self.device),
