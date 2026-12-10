@@ -95,6 +95,54 @@ def eval_gate_cmd(ctx: typer.Context) -> None:
 
 
 @eval_app.command(
+    "v2",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run the eval-v2 Multi-Dimensional Quantitative Gate (6 dimensions, full-trajectory, strict deploy_K).",
+)
+def eval_v2_cmd(ctx: typer.Context) -> None:
+    from ..eval.eval_v2 import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "canary",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run the eval-v2 3/3 Canary Fake-Solver Refutation Suite.",
+)
+def eval_canary_cmd(ctx: typer.Context) -> None:
+    from ..eval.canaries import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "report",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Render eval-v2 Markdown scaling report directly from eval_v2_results.jsonl.",
+)
+def eval_report_cmd(ctx: typer.Context) -> None:
+    from ..eval.report_v2 import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "render",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Export RRD & render eval-v2 ref-ghost contact sheets + vis_manifest.json.",
+)
+def eval_render_cmd(ctx: typer.Context) -> None:
+    from ..eval.vis_v2 import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
     "aggregate",
     add_help_option=False,
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},

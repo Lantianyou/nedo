@@ -55,9 +55,6 @@ from nedo.nn import (
     OptimizerNetwork as LearnedOptimizer,
 )
 from nedo.nn import (
-    build_graph as build_foundation_graph,
-)
-from nedo.nn import (
     fused_backend,
 )
 from nedo.physics.rod import RodSystem, rod_metrics
@@ -807,50 +804,22 @@ def _evaluate_official_case(
         iters_override=K,
     )
     use_hess = getattr(network, "hessian_features", "none") != "none"
-    coarsen_mode = getattr(network, "coarsen_mode", "fixed")
-    need_rest_hess = coarsen_mode == "stiffness_amg"
-    cloth_hess_fn = None
-    if use_hess or need_rest_hess:
-        from nedo.energy.cloth_hessian import cloth_block_hessian6
-        cloth_hess_fn = cloth_block_hessian6
-
-    graph_edges = model.edges if model.graph_edges is None else model.graph_edges
-    loops = torch.arange(len(model.rest), device=device).expand(2, -1)
-    adjacency = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
-    vertex_stiffness = None
-    inertia_diag = None
-    if need_rest_hess:
-        # Stiffness AMG always uses the checkpoint's rest-state Hessian.  For
-        # official tets _eval_model_hess dispatches to HeterogeneousTetSystem;
-        # for cloth it dispatches to cloth_block_hessian6.
-        h6_rest, inertia_diag = official_suite._eval_model_hess(
-            model, model.rest, cloth_hess_fn,
-        )
-        vertex_stiffness = (h6_rest[:, 0] + h6_rest[:, 1] + h6_rest[:, 2]) / 3.0
-    graph = build_foundation_graph(
-        adjacency,
-        len(model.rest),
-        multigrid=getattr(network, "multigrid", False),
-        coarse_levels=getattr(network, "coarse_levels", 2),
-        coarsen_mode=coarsen_mode,
-        target_coarsen_ratio=getattr(network, "target_coarsen_ratio", 10.0),
-        vertex_stiffness=vertex_stiffness,
-        amg_ratio_threshold=getattr(network, "amg_ratio_threshold", 10.0),
-    )
-    coarse_nodes = _coarse_count(graph)
     body_faces = (
         scene.body_faces_without_hands
         if scene.body_faces_without_hands is not None
         else scene.body_faces
     )
+    # Single assembly path: Solver.__init__ computes rest Hessian (incl. tet/cloth dispatch) and builds graph.
     solver = Solver(
         model,
         network,
         body_faces,
         config=solver_config,
         prescribe_pins=scene.prescribe_before_step,
-        graph=graph,
     )
+    graph = solver.graph
+    coarse_nodes = _coarse_count(graph)
+    inertia_diag = None
     state = State(scene.positions.clone(), scene.velocity.clone())
     free = ~model.pinned
     frames = int(args.cloth_frames)
@@ -900,7 +869,7 @@ def _evaluate_official_case(
         for _iteration in range(K):
             h6 = None
             if use_hess:
-                h6, inertia_diag = solver._compute_block_hessian(
+                h6, inertia_diag = solver.compute_block_hessian(
                     state.candidate,
                     body_contact=state.body_contact,
                     cloth_pairs=state.collision_snapshot.contacts,
