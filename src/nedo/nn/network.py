@@ -114,18 +114,31 @@ class NormalizePackedBackward(torch.autograd.Function):
 
 
 class MeanGraphBlock(nn.Module):
-    def __init__(self, width: int, mlp_ratio: int = 4):
+    def __init__(self, width: int, mlp_ratio: int = 4, *, stiff_msg: bool = False):
         super().__init__()
         self.norm1 = nn.LayerNorm(width)
         self.projection = nn.Linear(width, width)
+        if stiff_msg:
+            self.stiff_proj: nn.Linear | None = nn.Linear(width, width)
+            nn.init.zeros_(self.stiff_proj.weight)
+            nn.init.zeros_(self.stiff_proj.bias)
+        else:
+            self.stiff_proj = None
         self.norm2 = nn.LayerNorm(width)
         self.mlp = nn.Sequential(
             nn.Linear(width, mlp_ratio * width), nn.GELU(), nn.Linear(mlp_ratio * width, width),
         )
 
-    def forward(self, x: torch.Tensor, graph: MeshGraph) -> torch.Tensor:
-        mean = graph.neighbor_mean(self.norm1(x))
-        x = x + self.projection(mean)
+    def forward(self, x: torch.Tensor, graph: MeshGraph, stiff_weights: torch.Tensor | None = None) -> torch.Tensor:
+        normed = self.norm1(x)
+        mean = graph.neighbor_mean(normed)
+        delta = self.projection(mean)
+        if self.stiff_proj is not None and stiff_weights is not None:
+            w = stiff_weights.float()
+            num = graph.neighbor_mean(normed.float() * w)
+            den = graph.neighbor_mean(w).clamp_min(1e-12)
+            delta = delta + self.stiff_proj((num / den).to(normed.dtype))
+        x = x + delta
         return x + self.mlp(self.norm2(x))
 
 

@@ -109,7 +109,7 @@ def adapt_optimizer_state_dict(
 
     Any other ``input_encoder[0]`` column mismatch raises ``ValueError``.
     """
-    from .nn.features import INTERFACE_DIM
+    from .nn.features import HESS_FRAME_DIM, INTERFACE_DIM, SECANT_DIM
 
     adapted = dict(state_dict)
     notes: dict[str, str] = {}
@@ -122,23 +122,31 @@ def adapt_optimizer_state_dict(
     if not isinstance(first, torch.nn.Linear) or tuple(source.shape) == tuple(first.weight.shape):
         return adapted, notes
     cols_old, cols_new = int(source.shape[1]), int(first.weight.shape[1])
-    if (
-        not getattr(network, "interface_features", False)
-        or cols_new - cols_old != INTERFACE_DIM
-        or int(source.shape[0]) != int(first.weight.shape[0])
-    ):
+    delta = cols_new - cols_old
+    extra_dims = [
+        d for flag, d in (
+            (getattr(network, "interface_features", False), INTERFACE_DIM),
+            (getattr(network, "secant_momentum", False), SECANT_DIM),
+            (getattr(network, "hessian_frame", False), HESS_FRAME_DIM),
+        )
+        if flag
+    ]
+    allowed_deltas: set[int] = set()
+    for mask in range(1, 1 << len(extra_dims)):
+        allowed_deltas.add(sum(extra_dims[i] for i in range(len(extra_dims)) if (mask >> i) & 1))
+    if delta not in allowed_deltas or int(source.shape[0]) != int(first.weight.shape[0]):
         raise ValueError(
-            f"{key} has {cols_old} input columns in the checkpoint but {cols_new} in the network; only warm-starting "
-            "a V2 checkpoint into interface_features=True is supported",
+            f"{key} has {cols_old} input columns in the checkpoint but {cols_new} in the network; unsupported "
+            "warm-start column expansion",
         )
     latent_head = adapted.get("latent_head.weight")
     latent_dim = 0 if latent_head is None else int(latent_head.shape[0]) // 2
     split = cols_old - latent_dim
     padded = source.new_zeros(first.weight.shape)
     padded[:, :split] = source[:, :split]
-    padded[:, split + INTERFACE_DIM :] = source[:, split:]
+    padded[:, split + delta :] = source[:, split:]
     adapted[key] = padded
-    notes[key] = f"inserted {INTERFACE_DIM} zero input columns at [{split}, {split + INTERFACE_DIM})"
+    notes[key] = f"inserted {delta} zero input columns at [{split}, {split + delta})"
     return adapted, notes
 
 

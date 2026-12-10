@@ -29,6 +29,9 @@ class NetworkConfig:
     coarse_skip: bool = False
     interface_features: bool = False  # 3 cross-interface stiffness-jump channels (needs hessian_features)
     spectral_film: bool = False       # per-vertex FiLM conditioning of the output hidden state
+    secant_momentum: bool = False     # 6 world-frame secant curvature channels + learned momentum/backtrack skip
+    hessian_frame: bool = False       # 6 unit-norm deviatoric 3x3 Hessian orientation channels (body/rod/contact frame)
+    stiff_msg: bool = False           # stiffness-weighted dual neighbor aggregation in fine & coarse graph blocks
 
 
 @dataclass(frozen=True)

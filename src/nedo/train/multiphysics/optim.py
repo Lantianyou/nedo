@@ -109,6 +109,9 @@ def build_optimizers(
     film = getattr(network, "film", None)
     if film is not None and isinstance(getattr(film, "last", None), torch.nn.Module):
         output_heads.append(film.last)
+    momentum_head = getattr(network, "momentum_head", None)
+    if isinstance(momentum_head, torch.nn.Module):
+        output_heads.append(momentum_head)
     out_ids = {id(p) for h in output_heads for p in h.parameters()}
     for p in network.parameters():
         if not p.requires_grad:
@@ -199,6 +202,8 @@ def net_step_packed(
         grad_scale=grad_scale,
         p_newton=p_newton,
         p_scale=p_scale,
+        previous_update=last_upd,
+        raw_gradient=raw_grad,
     )
     return updates, next_log_scale, next_latent, raw_grad
 

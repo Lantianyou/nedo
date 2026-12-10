@@ -210,6 +210,9 @@ def main():
     p.set_defaults(coarse_skip=True)
     p.add_argument("--interface-features", action="store_true", help="Enable 3 scale-invariant cross-interface stiffness-jump features")
     p.add_argument("--spectral-film", action="store_true", help="Enable zero-scatter per-vertex Spectral FiLM epilogue modulation")
+    p.add_argument("--secant-momentum", action="store_true", help="Enable 6 world-frame secant curvature features + learned momentum/backtrack skip")
+    p.add_argument("--hessian-frame", action="store_true", help="Enable 6 unit-norm deviatoric 3x3 Hessian orientation features")
+    p.add_argument("--stiff-msg", action="store_true", help="Enable stiffness-weighted dual neighbor aggregation")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -228,6 +231,12 @@ def main():
     p.add_argument("--warmup", type=int, default=500)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay (<= 0 disables EMA)")
+    p.add_argument(
+        "--horizon-step-offset",
+        type=int,
+        default=0,
+        help="Step offset added when querying adapter horizon/contact schedules.",
+    )
     p.add_argument("--init-weights", type=str, default="")
     p.add_argument("--log-every", type=int, default=200)
     p.add_argument("--conflict-every", type=int, default=1000)
@@ -299,6 +308,9 @@ def main():
         coarse_skip=args.coarse_skip,
         interface_features=args.interface_features,
         spectral_film=args.spectral_film,
+        secant_momentum=args.secant_momentum,
+        hessian_frame=args.hessian_frame,
+        stiff_msg=args.stiff_msg,
     )
     network = build_from_config(net_cfg, device, train=True)
 
@@ -455,7 +467,7 @@ def main():
         all_grads_finite = True
 
         for f in families:
-            loss_f, st = adapters[f].forward_loss(step)
+            loss_f, st = adapters[f].forward_loss(step + args.horizon_step_offset)
             running[f]["rho_K"].append(st["rho_K"])
             running[f]["monotone_rate"].append(st["monotone_rate"])
             running[f]["loss"].append(st["loss"])

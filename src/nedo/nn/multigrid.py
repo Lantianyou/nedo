@@ -9,7 +9,15 @@ from torch import nn
 
 from ..state import History
 from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs
-from .features import INTERFACE_DIM, LATENT_DIM, REGIME_DIM, multigrid_node_features, packed_multigrid_node_features
+from .features import (
+    HESS_FRAME_DIM,
+    INTERFACE_DIM,
+    LATENT_DIM,
+    REGIME_DIM,
+    SECANT_DIM,
+    multigrid_node_features,
+    packed_multigrid_node_features,
+)
 from .network import (
     MIN_LOG_SCALE,
     MeanGraphBlock,
@@ -89,6 +97,9 @@ class MultigridOptimizer(nn.Module):
         coarse_skip: bool = False,
         interface_features: bool = False,
         spectral_film: bool = False,
+        secant_momentum: bool = False,
+        hessian_frame: bool = False,
+        stiff_msg: bool = False,
     ):
         super().__init__()
         self.width = width
@@ -119,27 +130,36 @@ class MultigridOptimizer(nn.Module):
         self.coarse_skip = bool(coarse_skip)
         self.interface_features = bool(interface_features)
         self.spectral_film = bool(spectral_film)
+        self.secant_momentum = bool(secant_momentum)
+        self.hessian_frame = bool(hessian_frame)
+        self.stiff_msg = bool(stiff_msg)
         if self.interface_features and self.hessian_features == "none":
             raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
+        if self.hessian_frame and self.hessian_features == "none":
+            raise ValueError("hessian_frame=True requires hessian_features in ('scalar', 'diag3x3')")
+        if self.stiff_msg and self.hessian_features == "none":
+            raise ValueError("stiff_msg=True requires hessian_features in ('scalar', 'diag3x3')")
         interface_dim = INTERFACE_DIM if self.interface_features else 0
+        secant_dim = SECANT_DIM if self.secant_momentum else 0
+        hframe_dim = HESS_FRAME_DIM if self.hessian_frame else 0
         in_dim = (
             (21 if self.local_features else 9) + (9 if self.hessian_features != "none" else 0) + interface_dim
-            + self.latent_dim
+            + secant_dim + hframe_dim + self.latent_dim
         )
         # Spectral FiLM conditioning: the last 3 Hessian channels (f_log_h, f_inert, f_aniso) + optional interface.
         self.cond_start = (21 if self.local_features else 9) + (9 if self.hessian_features != "none" else 0) - REGIME_DIM
         self.cond_dim = REGIME_DIM + interface_dim
         self.input_encoder = nn.Sequential(nn.Linear(in_dim, width), nn.SiLU(), nn.Linear(width, width))
-        self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
+        self.blocks = nn.ModuleList(MeanGraphBlock(width, stiff_msg=self.stiff_msg) for _ in range(depth))
 
         self.restrict_norm = nn.LayerNorm(width)
         self.restrict_proj = nn.Linear(width, width)
-        self.coarse_block = MeanGraphBlock(width, mlp_ratio=2)
+        self.coarse_block = MeanGraphBlock(width, mlp_ratio=2, stiff_msg=self.stiff_msg)
         self.coarse_out_norm = nn.LayerNorm(width)
         self.prolong_proj = nn.Linear(width, width)
         nn.init.normal_(self.prolong_proj.weight, std=0.02)
         nn.init.zeros_(self.prolong_proj.bias)
-        self.post_block = MeanGraphBlock(width, mlp_ratio=2) if self.post_smooth else None
+        self.post_block = MeanGraphBlock(width, mlp_ratio=2, stiff_msg=self.stiff_msg) if self.post_smooth else None
         if self.coarse_skip:
             self.coarse_update_head: nn.Linear | None = nn.Linear(width, 3)
             nn.init.zeros_(self.coarse_update_head.weight)
@@ -176,6 +196,12 @@ class MultigridOptimizer(nn.Module):
             self.latent_head = None
         # Built last so that, for a fixed seed, every parameter shared with the V2 network keeps its V2 value.
         self.film: SpectralFiLM | None = SpectralFiLM(self.cond_dim, width) if self.spectral_film else None
+        if self.secant_momentum:
+            self.momentum_head: nn.Linear | None = nn.Linear(width, 1)
+            nn.init.zeros_(self.momentum_head.weight)
+            nn.init.zeros_(self.momentum_head.bias)
+        else:
+            self.momentum_head = None
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -220,20 +246,30 @@ class MultigridOptimizer(nn.Module):
         enc0 = self.input_encoder[0]
         assert isinstance(enc0, nn.Linear)
         hidden = self.input_encoder(features.to(enc0.weight.dtype))
+        w_fine = (
+            torch.exp(0.5 * features[:, self.cond_start : self.cond_start + 1].float().clamp(-10.0, 10.0))
+            if self.stiff_msg
+            else None
+        )
         for block in self.blocks:
-            hidden = block(hidden, graph)
+            hidden = block(hidden, graph, w_fine)
         coarse_dir = None
         if isinstance(graph, MultigridMeshGraph) and graph.coarse is not None:
+            w_coarse = (
+                torch.exp(0.5 * graph.restrict(features[:, self.cond_start : self.cond_start + 1].float()).clamp(-10.0, 10.0))
+                if self.stiff_msg
+                else None
+            )
             coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
             for _ in range(self.coarse_depth):
-                coarse = self.coarse_block(coarse, graph.coarse)
+                coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
             coarse_normed = self.coarse_out_norm(coarse)
             if self.coarse_update_head is not None:
                 coarse_dir = graph.prolongate(torch.tanh(self.coarse_update_head(coarse_normed)))
             prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
             hidden = hidden + self.prolong_proj(prolongated)
             if self.post_block is not None:
-                hidden = self.post_block(hidden, graph)
+                hidden = self.post_block(hidden, graph, w_fine)
         return self._modulate(self.output_norm(hidden), features), coarse_dir
 
     def _modulate(self, normalized: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
@@ -273,6 +309,8 @@ class MultigridOptimizer(nn.Module):
             inertia_diag=inertia_diag,
             hessian_features=self.hessian_features,
             interface_features=self.interface_features,
+            secant_momentum=self.secant_momentum,
+            hessian_frame=self.hessian_frame,
             return_newton=True,
         )
         normalized, coarse_dir = self._encode_hidden_with_coarse(features.flatten(0, 1), graph)
@@ -301,6 +339,16 @@ class MultigridOptimizer(nn.Module):
             update = -jw * p_newton[None] + multigrid_step
         else:
             update = multigrid_step
+        if self.momentum_head is not None:
+            raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
+            beta = NormalizeBackward.apply(raw_beta.reshape(batch, vertices, 1))
+            assert isinstance(beta, torch.Tensor)
+            s_prev = history.last_update.detach().to(update.dtype)
+            if pinned is not None:
+                s_prev = s_prev.masked_fill(pinned[None, :, None], 0.0)
+            g_norm = raw_gradient.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
+            g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)
+            update = update + (beta * g_gate) * s_prev
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
         return update, History(raw_gradient, update, log_scale, next_latent)
 
@@ -317,6 +365,8 @@ class MultigridOptimizer(nn.Module):
         grad_scale: torch.Tensor | None = None,
         p_newton: torch.Tensor | None = None,
         p_scale: torch.Tensor | None = None,
+        previous_update: torch.Tensor | None = None,
+        raw_gradient: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         hidden, coarse_dir = self._encode_hidden_with_coarse(features, graph)
         direction, raw_local, raw_jw = self._head_outputs(hidden)
@@ -357,6 +407,24 @@ class MultigridOptimizer(nn.Module):
             update = -jw * p_newton + multigrid_step
         else:
             update = multigrid_step
+        if self.momentum_head is not None and previous_update is not None:
+            raw_beta = 0.95 * torch.tanh(self.momentum_head(hidden))
+            if grad_scale is not None:
+                raw_beta = ScaleBackward.apply(raw_beta, grad_scale)
+            beta = NormalizePackedBackward.apply(raw_beta, lengths, node_ids)
+            assert isinstance(beta, torch.Tensor)
+            s_prev = previous_update.detach().to(update.dtype)
+            if pinned is not None:
+                s_prev = s_prev.masked_fill(pinned[:, None], 0.0)
+            if raw_gradient is not None:
+                from .network import segment_reduce
+
+                g_sq = segment_reduce(raw_gradient.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True)
+                g_norm = g_sq.clamp_min(0.0).sqrt()
+                g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)[node_ids, None]
+                update = update + (beta * g_gate) * s_prev
+            else:
+                update = update + beta * s_prev
         next_latent = self._update_latent(hidden, previous_latent, pinned)
         return update, log_scale, next_latent
 

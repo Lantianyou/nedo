@@ -18,6 +18,8 @@ from .network import (
 
 LATENT_DIM = 16
 INTERFACE_DIM = 3
+SECANT_DIM = 6
+HESS_FRAME_DIM = 6
 REGIME_DIM = 3  # f_log_h, f_inert, f_aniso: the scale-invariant regime descriptors that condition the spectral FiLM
 _REL_CLAMP = 1e18
 _LOG_STEP_EPS = 1e-6
@@ -153,6 +155,111 @@ def _hessian_precond_channels(
     return feats, p_newton, p_scale
 
 
+def _secant_channels(
+    raw_gradient: torch.Tensor,
+    prev_gradient: torch.Tensor,
+    prev_update: torch.Tensor,
+    hessian6: torch.Tensor | None,
+    pinned_mask: torch.Tensor,
+    *,
+    lengths: torch.Tensor | None = None,
+    node_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Build 6 strictly O(N), scale-invariant, SE(3)-equivariant world-frame secant curvature channels.
+
+    From the exact secant pair ``(s, y) = (prev_update, g_k - g_{k-1})`` (which equals ``H(x_k) s`` in the
+    current rotated world frame and never goes stale across large rotations):
+      1-3. ``soft_clip(y / y_rms)``: normalized secant vector.
+      4.   ``soft_clip(log((|s·y| + eps) / (|s·Hs| + eps)))``: directional off-diagonal vs diag3x3 stiffness ratio
+           (strongly negative on rigid-body 6-DOF near-nullspaces, positive on stiff contact/rod walls).
+      5.   ``soft_clip(log((||y|| + eps) / (||Hs|| + eps)))``: norm ratio capturing rotational/shear coupling.
+      6.   ``soft_clip((s·g_k) / (|s·y| + eps))``: 1D quadratic overshoot fraction (>0 overshot, <0 undershot).
+
+    Identically zero on pinned vertices and on steps with ``||s|| == 0``.
+    """
+    dtype = raw_gradient.dtype
+    tiny = torch.finfo(torch.float32).tiny
+    g = raw_gradient.float().masked_fill(pinned_mask, 0.0)
+    s = prev_update.float().masked_fill(pinned_mask, 0.0)
+    y = (raw_gradient.float() - prev_gradient.float()).masked_fill(pinned_mask, 0.0)
+
+    s_sq = s.square().sum(dim=-1, keepdim=True)
+    has_step = (s_sq > 1e-24) & (~pinned_mask)
+
+    free_f = (~pinned_mask[:, 0]).float()
+    if lengths is not None and node_ids is not None:
+        y_peak = segment_reduce(y.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+        y_scaled = y / torch.where(y_peak > 0, y_peak, torch.ones_like(y_peak))[node_ids, None]
+        cnt = (segment_reduce(free_f, "sum", lengths=lengths, unsafe=True) * 3.0).clamp_min(1.0)
+        y_ms = segment_reduce(y_scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True) / cnt
+        y_rms = (y_peak * y_ms.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
+    else:
+        y_peak = y.abs().amax().clamp_min(0.0)
+        y_scaled = y / torch.where(y_peak > 0, y_peak, torch.ones_like(y_peak))
+        cnt = (free_f.sum() * 3.0).clamp_min(1.0)
+        y_rms = (y_peak * (y_scaled.square().sum() / cnt).clamp_min(tiny).sqrt()).clamp_min(tiny).expand(
+            len(raw_gradient), 1,
+        )
+
+    f_y = soft_clip((y / y_rms).clamp(-_REL_CLAMP, _REL_CLAMP))
+
+    if hessian6 is not None:
+        h = hessian6.float()
+        sx, sy_c, sz = s[:, 0], s[:, 1], s[:, 2]
+        hs_x = h[:, 0] * sx + h[:, 3] * sy_c + h[:, 4] * sz
+        hs_y = h[:, 3] * sx + h[:, 1] * sy_c + h[:, 5] * sz
+        hs_z = h[:, 4] * sx + h[:, 5] * sy_c + h[:, 2] * sz
+        hs = torch.stack((hs_x, hs_y, hs_z), dim=-1)
+    else:
+        hs = s
+
+    s_dot_y = (s * y).sum(dim=-1, keepdim=True)
+    s_dot_hs = (s * hs).sum(dim=-1, keepdim=True)
+    y_norm = _safe_vec_norm(y)
+    hs_norm = _safe_vec_norm(hs)
+    g_norm = _safe_vec_norm(g)
+    s_norm = s_sq.clamp_min(0.0).sqrt()
+
+    eps_quad = (s_norm * hs_norm * 1e-8).clamp_min(1e-24)
+    curv_ratio = torch.log((s_dot_y.abs() + eps_quad) / (s_dot_hs.abs() + eps_quad))
+    eps_vec = (hs_norm * 1e-6).clamp_min(1e-18)
+    ynorm_ratio = torch.log((y_norm + eps_vec) / (hs_norm + eps_vec))
+
+    s_dot_g = (s * g).sum(dim=-1, keepdim=True)
+    overshoot_denom = s_dot_y.abs() + (s_norm * g_norm * 1e-4).clamp_min(1e-24)
+    overshoot = s_dot_g / overshoot_denom
+
+    feats = torch.cat((f_y, soft_clip(curv_ratio), soft_clip(ynorm_ratio), soft_clip(overshoot)), dim=-1)
+    return feats.masked_fill(~has_step, 0.0).to(dtype)
+
+
+def _hessian_frame_channels(hessian6: torch.Tensor, pinned_mask: torch.Tensor) -> torch.Tensor:
+    """Build 6 strictly O(N), scale-invariant unit-norm deviatoric 3x3 Hessian orientation channels.
+
+    Encodes the exact current world-frame principal axes of ``H_ii`` (rotated ABD body axes ``a_1, a_2, a_3``,
+    1D rod tangent ``t_i``, active contact normal ``n_i``, and stretch/shear frames) with zero frame-0 staleness.
+    """
+    dtype = hessian6.dtype
+    h = hessian6.float()
+    tr = ((h[:, 0] + h[:, 1] + h[:, 2]) / 3.0).clamp_min(1e-12)
+    inv_tr = 1.0 / tr
+    s2 = 1.4142135623730951
+    dev = torch.stack(
+        (
+            h[:, 0] * inv_tr - 1.0,
+            h[:, 1] * inv_tr - 1.0,
+            h[:, 2] * inv_tr - 1.0,
+            s2 * (h[:, 3] * inv_tr),
+            s2 * (h[:, 4] * inv_tr),
+            s2 * (h[:, 5] * inv_tr),
+        ),
+        dim=-1,
+    )
+    frob = dev.square().sum(dim=-1, keepdim=True).sqrt()
+    unit = dev / (frob + 1e-4)
+    return unit.masked_fill(pinned_mask, 0.0).to(dtype)
+
+
 def _assemble_features(
     raw_gradient: torch.Tensor,
     prev_gradient: torch.Tensor,
@@ -168,6 +275,8 @@ def _assemble_features(
     inertia_diag: torch.Tensor | None = None,
     hessian_features: str = "none",
     interface_features: bool = False,
+    secant_momentum: bool = False,
+    hessian_frame: bool = False,
     lengths: torch.Tensor | None = None,
     node_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -220,6 +329,19 @@ def _assemble_features(
         )
         parts.append(h_feats)
 
+    if secant_momentum:
+        parts.append(
+            _secant_channels(
+                raw_gradient, prev_gradient, prev_update, hessian6, pinned_mask,
+                lengths=lengths, node_ids=node_ids,
+            ),
+        )
+
+    if hessian_frame:
+        if hessian6 is None:
+            raise ValueError("hessian_frame=True requires hessian6")
+        parts.append(_hessian_frame_channels(hessian6, pinned_mask))
+
     if latent is not None:
         parts.append(latent.masked_fill(pinned_mask, 0.0))
 
@@ -238,6 +360,8 @@ def multigrid_node_features(
     inertia_diag: torch.Tensor | None = None,
     hessian_features: str = "none",
     interface_features: bool = False,
+    secant_momentum: bool = False,
+    hessian_frame: bool = False,
     return_newton: bool = False,
 ):
     if gradient.shape[0] != 1:
@@ -271,6 +395,8 @@ def multigrid_node_features(
         inertia_diag=None if inertia_diag is None else (inertia_diag[0] if inertia_diag.ndim == 2 else inertia_diag),
         hessian_features=hessian_features,
         interface_features=interface_features,
+        secant_momentum=secant_momentum,
+        hessian_frame=hessian_frame,
     )
     if return_newton:
         return features[None], raw_gradient, p_newton, p_scale
@@ -291,6 +417,8 @@ def packed_multigrid_node_features(
     inertia_diag: torch.Tensor | None = None,
     hessian_features: str = "none",
     interface_features: bool = False,
+    secant_momentum: bool = False,
+    hessian_frame: bool = False,
     return_newton: bool = False,
 ):
     mask = pinned[:, None]
@@ -322,6 +450,8 @@ def packed_multigrid_node_features(
         inertia_diag=inertia_diag,
         hessian_features=hessian_features,
         interface_features=interface_features,
+        secant_momentum=secant_momentum,
+        hessian_frame=hessian_frame,
         lengths=lengths,
         node_ids=node_ids,
     )
@@ -353,6 +483,8 @@ def extract_features(
             inertia_diag=inertia_diag,
             hessian_features=network.hessian_features,
             interface_features=getattr(network, "interface_features", False),
+            secant_momentum=getattr(network, "secant_momentum", False),
+            hessian_frame=getattr(network, "hessian_frame", False),
         )
     return node_features(gradient=gradient, history=history, pinned=pinned)
 
@@ -385,6 +517,8 @@ def extract_packed_features(
             inertia_diag=inertia_diag,
             hessian_features=network.hessian_features,
             interface_features=getattr(network, "interface_features", False),
+            secant_momentum=getattr(network, "secant_momentum", False),
+            hessian_frame=getattr(network, "hessian_frame", False),
             return_newton=return_newton,
         )
     feats, raw = packed_node_features(
@@ -396,9 +530,11 @@ def extract_packed_features(
 
 
 __all__ = [
+    "HESS_FRAME_DIM",
     "INTERFACE_DIM",
     "LATENT_DIM",
     "REGIME_DIM",
+    "SECANT_DIM",
     "extract_features",
     "extract_packed_features",
     "multigrid_node_features",

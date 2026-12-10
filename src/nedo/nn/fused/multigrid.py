@@ -71,6 +71,12 @@ class FusedMultigridOptimizer:
         blocks = getattr(network, "blocks", None)
         post_smooth = bool(getattr(network, "post_smooth", True))
         coarse_skip = bool(getattr(network, "coarse_skip", False))
+        if (
+            bool(getattr(network, "secant_momentum", False))
+            or bool(getattr(network, "hessian_frame", False))
+            or bool(getattr(network, "stiff_msg", False))
+        ):
+            return False
         interface_features = bool(getattr(network, "interface_features", False))
         cond_dim = REGIME_DIM + (INTERFACE_DIM if interface_features else 0)
         hessian_features = getattr(network, "hessian_features", "none")
