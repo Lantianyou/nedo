@@ -102,6 +102,16 @@ def _allreduce_grads(params: list[torch.Tensor], world_size: int, *, local_ok: b
         off += n
 
 
+def _parse_iter_budgets(spec: str) -> tuple[int, ...]:
+    try:
+        budgets = tuple(int(item.strip()) for item in spec.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("iteration budgets must be comma-separated positive integers") from exc
+    if not budgets or any(budget <= 0 for budget in budgets):
+        raise argparse.ArgumentTypeError("iteration budgets must be comma-separated positive integers")
+    return budgets
+
+
 def _parse_kv_str(spec: str, defaults: dict[str, str]) -> dict[str, str]:
     out = dict(defaults)
     if not spec:
@@ -202,6 +212,12 @@ def main():
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
     p.add_argument("--unroll-steps", type=int, default=4)
+    p.add_argument(
+        "--iter-budgets",
+        type=_parse_iter_budgets,
+        default="10,15,25",
+        help="Comma-separated positive per-frame iteration budgets sampled for each episode.",
+    )
     p.add_argument("--grad-norm-mode", type=str, default="l2", choices=["l2", "asinh"])
     p.add_argument("--grad-asinh-scale", type=float, default=1.0)
     p.add_argument("--eq-family-grad", action="store_true", help="Equalize L2 norm of per-family gradients before sum")
@@ -216,6 +232,7 @@ def main():
     p.add_argument("--save-every", type=int, default=10000)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+    iteration_budgets: tuple[int, ...] = args.iter_budgets
 
     # DDP setup
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -314,6 +331,7 @@ def main():
                 data_root=data_root, wide_material=args.wide_cloth_material,
                 multi_dt=args.multi_dt_cloth, dat_ipc=args.dat_ipc,
                 contact_ramp_steps=args.contact_ramp_steps,
+                iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
             )
         elif f == "proc_cloth":
@@ -324,6 +342,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 vert_range=(args.proc_cloth_min_verts, args.proc_cloth_max_verts),
                 max_verts_mesh=args.proc_cloth_max_verts,
+                iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
             )
         elif f == "tet":
@@ -332,6 +351,7 @@ def main():
                 pool_size=pool_spec["tet"], batch_size=batch_spec["tet"],
                 unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
             )
         elif f == "rod":
@@ -340,6 +360,7 @@ def main():
                 pool_size=pool_spec["rod"], batch_size=batch_spec["rod"],
                 unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
             )
         elif f == "abd":
@@ -348,6 +369,7 @@ def main():
                 pool_size=pool_spec["abd"], batch_size=batch_spec["abd"],
                 unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
             )
         elif f == "coupled":
@@ -357,6 +379,7 @@ def main():
                 unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 loss_mode=args.coupled_loss_mode,
+                iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
             )
 

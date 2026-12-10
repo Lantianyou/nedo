@@ -160,6 +160,7 @@ class CoupledFamilyAdapter:
         grad_asinh_scale: float,
         seed: int,
         loss_mode: CoupledLossMode = "global",
+        iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
@@ -177,6 +178,7 @@ class CoupledFamilyAdapter:
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode: CoupledLossMode = loss_mode
         self.rng = np.random.default_rng(seed)
+        self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = CoupledCurriculumSampler(seed=seed, device=device)
         self._sample_counter = 0
         self.resets = 0
@@ -219,7 +221,7 @@ class CoupledFamilyAdapter:
         horizons = (1, 2, 4, 8, 16)
         count = min(1 + step // 2000, len(horizons))
         horizon = horizons[int(self.rng.integers(0, count))]
-        budget = (10, 15, 25)[int(self.rng.integers(0, 3))]
+        budget = self.iteration_budgets[int(self.rng.integers(0, len(self.iteration_budgets)))]
         return _CoupledEpisode(
             system=system,
             graph=graph,
