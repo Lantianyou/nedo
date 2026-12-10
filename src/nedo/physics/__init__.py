@@ -30,6 +30,13 @@ from .abd import (
     sym3x3_matvec,
     unpack_sym3x3,
 )
+from .coupled import (
+    BodyVertexCoupling,
+    CoupledSystem,
+    SubdomainSlice,
+    VertexSpringCoupling,
+    solve_coupled_reference,
+)
 from .rod import (
     ProceduralRodSample,
     RodCurriculumSampler,
@@ -41,11 +48,15 @@ __all__ = [
     "ABDSystem",
     "ABDTerms",
     "BallJoint",
+    "BodyVertexCoupling",
+    "CoupledSystem",
     "DistanceJoint",
     "RevoluteJoint",
     "ProceduralRodSample",
     "RodCurriculumSampler",
     "RodSystem",
+    "SubdomainSlice",
+    "VertexSpringCoupling",
     "abd_graph_edges",
     "abd_mass_matrix",
     "abd_metrics",
@@ -66,6 +77,7 @@ __all__ = [
     "scatter_vertex_forces",
     "scatter_vertex_hessians",
     "solve_abd_newton",
+    "solve_coupled_reference",
     "solve_sym3x3_blocks",
     "spd_project_sym3x3",
     "sym3x3_matvec",

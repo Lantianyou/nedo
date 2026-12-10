@@ -24,6 +24,9 @@ from .adapters import (
     TetFamilyAdapter,
 )
 from .optim import (
+    ModelEMA,
+)
+from .optim import (
     build_optimizers as _build_optimizers,
 )
 from .optim import (
@@ -75,14 +78,19 @@ def _compute_conflict_record(
 
 
 @torch.no_grad()
-def _allreduce_grads(params: list[torch.Tensor], world_size: int):
+def _allreduce_grads(params: list[torch.Tensor], world_size: int, *, local_ok: bool = True, valid_ranks: int | None = None):
     if world_size <= 1:
         return
-    flat = torch.cat([
-        (p.grad.detach().reshape(-1) if p.grad is not None else torch.zeros_like(p).reshape(-1))
-        for p in params
-    ])
-    dist.all_reduce(flat, op=dist.ReduceOp.AVG)
+    if local_ok:
+        flat = torch.cat([
+            (p.grad.detach().reshape(-1) if p.grad is not None else torch.zeros_like(p).reshape(-1))
+            for p in params
+        ])
+    else:
+        flat = torch.cat([torch.zeros_like(p).reshape(-1) for p in params])
+    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+    denom = float(world_size if valid_ranks is None else max(1, valid_ranks))
+    flat.div_(denom)
     off = 0
     for p in params:
         n = p.numel()
@@ -91,6 +99,19 @@ def _allreduce_grads(params: list[torch.Tensor], world_size: int):
         else:
             p.grad.copy_(flat[off:off + n].view_as(p))
         off += n
+
+
+def _parse_kv_str(spec: str, defaults: dict[str, str]) -> dict[str, str]:
+    out = dict(defaults)
+    if not spec:
+        return out
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        k, v = item.split("=")
+        out[k.strip()] = v.strip()
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +152,21 @@ def main():
     p.add_argument("--batch-spec", type=str, default="cloth=4,tet=4,rod=2,abd=2")
     p.add_argument("--pool-spec", type=str, default="cloth=16,tet=24,rod=16,abd=16")
     p.add_argument("--weight-spec", type=str, default="cloth=1.0,tet=1.0,rod=1.0,abd=1.0")
+    p.add_argument(
+        "--family-grad-norm-spec",
+        type=str,
+        default="",
+        help="Optional per-family grad_norm_mode override (e.g. cloth=asinh,tet=l2,rod=l2,abd=l2). "
+        "When --dat-ipc is set and this is empty, cloth uses asinh while smooth families stay on --grad-norm-mode.",
+    )
+    p.add_argument(
+        "--max-verts-per-family",
+        type=int,
+        default=0,
+        help="Optional per-family total vertex budget per batch (0 = unlimited; e.g. 16384 for 24GB 4090s).",
+    )
+    p.add_argument("--proc-cloth-min-verts", type=int, default=150)
+    p.add_argument("--proc-cloth-max-verts", type=int, default=2000)
     p.add_argument("--data-root", type=str, default="")
     p.add_argument("--wide-cloth-material", action="store_true", default=True)
     p.add_argument("--no-wide-cloth-material", dest="wide_cloth_material", action="store_false")
@@ -165,6 +201,7 @@ def main():
     p.add_argument("--lr-min", type=float, default=1e-6)
     p.add_argument("--warmup", type=int, default=500)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay (<= 0 disables EMA)")
     p.add_argument("--init-weights", type=str, default="")
     p.add_argument("--log-every", type=int, default=200)
     p.add_argument("--conflict-every", type=int, default=1000)
@@ -196,6 +233,15 @@ def main():
     batch_spec = _parse_kv_int(args.batch_spec, {"cloth": 4, "proc_cloth": 4, "tet": 4, "rod": 2, "abd": 2})
     pool_spec = _parse_kv_int(args.pool_spec, {"cloth": 16, "proc_cloth": 16, "tet": 24, "rod": 16, "abd": 16})
     weight_spec = _parse_kv_float(args.weight_spec, {"cloth": 1.0, "proc_cloth": 1.0, "tet": 1.0, "rod": 1.0, "abd": 1.0})
+    default_gn = {f: args.grad_norm_mode for f in ALL_FAMILIES}
+    if args.dat_ipc and not args.family_grad_norm_spec:
+        # Stage 4B rule: tight-contact cloth uses asinh, while smooth elasticity families remain on l2
+        # to prevent Rod/Tet regression during contact polish.
+        default_gn["cloth"] = "asinh"
+    grad_norm_spec = _parse_kv_str(args.family_grad_norm_spec, default_gn)
+    for f, mode in grad_norm_spec.items():
+        if mode not in ("l2", "asinh"):
+            raise ValueError(f"Unknown grad_norm_mode {mode!r} for family {f!r}")
     w_sum = sum(weight_spec[f] for f in families)
     fam_weights = {f: weight_spec[f] / max(1e-8, w_sum) for f in families}
 
@@ -222,7 +268,7 @@ def main():
 
     if args.init_weights:
         ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
-        sd = ckpt.get("network", ckpt.get("model", ckpt))
+        sd = ckpt.get("ema_network", ckpt.get("network", ckpt.get("model", ckpt)))
         missing, unexpected = network.load_state_dict(sd, strict=False)
         if rank == 0:
             print(f"[init] loaded {args.init_weights} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
@@ -231,6 +277,8 @@ def main():
     if world_size > 1:
         for p_tensor in network.parameters():
             dist.broadcast(p_tensor.data, src=0)
+
+    ema = ModelEMA(network, decay=args.ema_decay) if args.ema_decay > 0.0 else None
 
     params = [p_t for p_t in network.parameters() if p_t.requires_grad]
     n_params = sum(p_t.numel() for p_t in params)
@@ -241,43 +289,51 @@ def main():
     adapters = {}
     for f in families:
         f_seed = args.seed + 1000 * rank + 97 * ALL_FAMILIES.index(f)
+        f_gn = grad_norm_spec[f]
         if f == "cloth":
             adapters[f] = ClothFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["cloth"], batch_size=batch_spec["cloth"],
-                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 data_root=data_root, wide_material=args.wide_cloth_material,
                 multi_dt=args.multi_dt_cloth, dat_ipc=args.dat_ipc,
                 contact_ramp_steps=args.contact_ramp_steps,
+                max_verts=args.max_verts_per_family,
             )
         elif f == "proc_cloth":
             adapters[f] = ProcClothFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["proc_cloth"], batch_size=batch_spec["proc_cloth"],
-                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                vert_range=(args.proc_cloth_min_verts, args.proc_cloth_max_verts),
+                max_verts_mesh=args.proc_cloth_max_verts,
+                max_verts=args.max_verts_per_family,
             )
         elif f == "tet":
             adapters[f] = TetFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["tet"], batch_size=batch_spec["tet"],
-                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                max_verts=args.max_verts_per_family,
             )
         elif f == "rod":
             adapters[f] = RodFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["rod"], batch_size=batch_spec["rod"],
-                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                max_verts=args.max_verts_per_family,
             )
         elif f == "abd":
             adapters[f] = ABDFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["abd"], batch_size=batch_spec["abd"],
-                unroll_steps=args.unroll_steps, grad_norm_mode=args.grad_norm_mode,
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                max_verts=args.max_verts_per_family,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)
@@ -308,6 +364,18 @@ def main():
             "config": {"network": net_cfg.__dict__},
             "args": vars(args),
         }
+        if ema is not None:
+            ema_sd = ema.state_dict()
+            payload["ema_network"] = ema_sd
+            ema_payload = {
+                "step": step_idx,
+                "network": ema_sd,
+                "raw_network": payload["network"],
+                "config": {"network": net_cfg.__dict__},
+                "args": vars(args),
+            }
+            save_checkpoint(out_dir / f"weights_ema_{step_idx:06d}.pt", ema_payload)
+            save_checkpoint(out_dir / "weights_ema_latest.pt", ema_payload)
         save_checkpoint(out_dir / f"weights_{step_idx:06d}.pt", payload)
         save_checkpoint(out_dir / "weights_latest.pt", payload)
 
@@ -392,23 +460,28 @@ def main():
                         acc.add_(fam_grads[f][idx_p], alpha=sc)
                 pt.grad = acc
 
-        # Check local finiteness & sync across DDP
+        # Fault-tolerant DDP finiteness sync: bad ranks contribute 0 gradient instead of
+        # aborting the entire cluster step (critical at 16-24 GPUs).
         local_ok = any_valid and all_grads_finite and all(
             (pt.grad is None or bool(torch.isfinite(pt.grad).all())) for pt in params
         )
         if world_size > 1:
             ok_t = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
-            dist.all_reduce(ok_t, op=dist.ReduceOp.MIN)
-            global_ok = int(ok_t.item()) == 1
+            dist.all_reduce(ok_t, op=dist.ReduceOp.SUM)
+            valid_ranks = int(ok_t.item())
+            global_ok = valid_ranks > 0
         else:
+            valid_ranks = 1 if local_ok else 0
             global_ok = local_ok
 
         if global_ok:
-            _allreduce_grads(params, world_size)
+            _allreduce_grads(params, world_size, local_ok=local_ok, valid_ranks=valid_ranks)
             if args.grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
             for opt in optimizers:
                 opt.step()
+            if ema is not None:
+                ema.update(network)
         else:
             skipped_steps += 1
             for opt in optimizers:

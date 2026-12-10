@@ -71,6 +71,30 @@ def eval_abd_cmd(ctx: typer.Context) -> None:
 
 
 @eval_app.command(
+    "coupled",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run the fixed 20-scene Coupled OOD Crucible (ABD+Cloth, ABD+Tet, Rod+Cloth, Rod+ABD, 4-Way).",
+)
+def eval_coupled_cmd(ctx: typer.Context) -> None:
+    from ..eval.coupled_benchmarks import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
+    "gate",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Run the Phase 0 Scaling Gate (E2E 10k CUDA-Graph + 20 Coupled OOD + 300-frame Rollout Survival).",
+)
+def eval_gate_cmd(ctx: typer.Context) -> None:
+    from ..eval.phase0_gate import main
+
+    _forward_argv(main, ctx.args)
+
+
+@eval_app.command(
     "aggregate",
     add_help_option=False,
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},

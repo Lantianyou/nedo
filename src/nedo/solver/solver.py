@@ -242,6 +242,7 @@ class Solver:
         *,
         body_contact=None,
         cloth_pairs=None,
+        pair_counts=None,
         body_stiffness=None,
         cloth_stiffness=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -276,6 +277,7 @@ class Solver:
                 m, candidate, hess6,
                 body_contact=body_contact,
                 cloth_pairs=cloth_pairs,
+                pair_counts=pair_counts,
                 body_stiffness=body_stiffness,
                 cloth_stiffness=cloth_stiffness,
                 edge_epsilon=self.config.edge_eps,
@@ -287,6 +289,7 @@ class Solver:
             m, candidate,
             body_contact=body_contact,
             cloth_pairs=cloth_pairs,
+            pair_counts=pair_counts,
             body_stiffness=body_stiffness,
             cloth_stiffness=cloth_stiffness,
             edge_epsilon=self.config.edge_eps,
@@ -397,7 +400,6 @@ class Solver:
         use_graph = (
             self.config.cuda_graph
             and not self.network.training
-            and getattr(self.network, "hessian_features", "none") == "none"
         )
         if use_graph:
             from .graph import ITER_INDEX
@@ -492,7 +494,6 @@ class Solver:
             len(controls) > 1
             and self.config.cuda_graph
             and not self.network.training
-            and getattr(self.network, "hessian_features", "none") == "none"
         )
         if use_graph:
             self.inference_network()

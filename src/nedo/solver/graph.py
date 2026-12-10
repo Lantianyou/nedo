@@ -138,6 +138,7 @@ class IterationGraph:
         self.cloth_stiffness = cloth_stiffness
         self.key = (body_stiffness, cloth_stiffness)
         self.network = solver.inference_network()
+        self.use_hess = getattr(solver.network, "hessian_features", "none") != "none"
         self.resident = None
         self.last_status = [0] * _STATUS_SIZE
 
@@ -474,12 +475,24 @@ class IterationGraph:
             body_stiffness=self.body_stiffness,
             cloth_stiffness=self.cloth_stiffness,
         )
-        update, history = self.network(
-            gradient=gradient[None],
-            history=state.history,
-            pinned=solver.model.pinned,
-            graph=solver.graph,
-        )
+        net_kwargs = {
+            "gradient": gradient[None],
+            "history": state.history,
+            "pinned": solver.model.pinned,
+            "graph": solver.graph,
+        }
+        if self.use_hess:
+            hess6, inertia_diag = solver._compute_block_hessian(
+                current,
+                body_contact=self.body,
+                cloth_pairs=self.pairs,
+                pair_counts=self.pair_counts,
+                body_stiffness=self.body_stiffness,
+                cloth_stiffness=self.cloth_stiffness,
+            )
+            net_kwargs["hessian6"] = hess6
+            net_kwargs["inertia_diag"] = inertia_diag
+        update, history = self.network(**net_kwargs)
         proposal = solver.constrain(current + update[0], control)
         refresh = self.no_refresh
         if solver.dat is not None:

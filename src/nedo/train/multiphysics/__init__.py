@@ -8,11 +8,19 @@ from .adapters import (
     RodFamilyAdapter,
     TetFamilyAdapter,
 )
-from .optim import build_optimizers, cosine_lr, net_step_packed, parameter_groups
+from .optim import (
+    ModelEMA,
+    build_optimizers,
+    cosine_lr,
+    net_step_packed,
+    parameter_groups,
+    select_episode_indices,
+)
 
 __all__ = [
     "ABDFamilyAdapter",
     "ClothFamilyAdapter",
+    "ModelEMA",
     "ProcClothFamilyAdapter",
     "RodFamilyAdapter",
     "TetFamilyAdapter",
@@ -20,4 +28,5 @@ __all__ = [
     "cosine_lr",
     "net_step_packed",
     "parameter_groups",
+    "select_episode_indices",
 ]

@@ -1,12 +1,88 @@
-"""Shared learning-rate schedules, Muon/AdamW parameter grouping, and packed optimizer step helpers."""
+"""Shared learning-rate schedules, EMA, Muon/AdamW parameter grouping, and packed optimizer step helpers."""
 from __future__ import annotations
 
+import copy
 import math
 
+import numpy as np
 import torch
 
 from ...nn import MeshGraph, OptimizerNetwork, extract_packed_features, forward_packed_step
 from ...state import History
+
+
+class ModelEMA:
+    """Exponential moving average of network parameters with warmup ramp for multi-physics stability."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999) -> None:
+        if not (0.0 <= decay < 1.0):
+            raise ValueError(f"EMA decay must lie in [0, 1), got {decay}")
+        self.decay = float(decay)
+        self.updates = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        for k, v in model.state_dict().items():
+            src = v.detach()
+            dst = self.shadow.get(k)
+            if dst is None or dst.shape != src.shape or dst.device != src.device:
+                self.shadow[k] = src.clone()
+            elif src.is_floating_point():
+                dst.lerp_(src, 1.0 - d)
+            else:
+                dst.copy_(src)
+
+    def state_dict(self) -> dict[str, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state: dict[str, torch.Tensor], *, device: torch.device | None = None) -> None:
+        self.shadow = {
+            k: (v.detach().to(device).clone() if device is not None else v.detach().clone())
+            for k, v in state.items()
+        }
+
+    def copy_to(self, model: torch.nn.Module) -> None:
+        model.load_state_dict(self.shadow, strict=True)
+
+    def clone_module(self, model: torch.nn.Module) -> torch.nn.Module:
+        ema_model = copy.deepcopy(model)
+        ema_model.load_state_dict(self.shadow, strict=True)
+        return ema_model
+
+
+def select_episode_indices(
+    rng: np.random.Generator,
+    sizes: list[int],
+    batch_size: int,
+    max_verts: int = 0,
+) -> list[int]:
+    """Sample up to ``batch_size`` unique episode indices, honoring an optional vertex budget.
+
+    Always selects at least one episode even when that single episode exceeds ``max_verts``.
+    """
+    n = len(sizes)
+    if n == 0:
+        return []
+    k = min(max(1, int(batch_size)), n)
+    order = rng.permutation(n).tolist()
+    if max_verts <= 0:
+        return order[:k]
+    selected: list[int] = []
+    total = 0
+    for idx in order:
+        sz = int(sizes[idx])
+        if selected and total + sz > max_verts:
+            continue
+        selected.append(idx)
+        total += sz
+        if len(selected) >= k:
+            break
+    return selected if selected else [order[0]]
 
 
 def cosine_lr(step: int, total_steps: int, lr_max: float, lr_min: float, warmup: int = 500) -> float:
@@ -124,4 +200,11 @@ def net_step_packed(
     return updates, next_log_scale, next_latent, raw_grad
 
 
-__all__ = ["build_optimizers", "cosine_lr", "net_step_packed", "parameter_groups"]
+__all__ = [
+    "ModelEMA",
+    "build_optimizers",
+    "cosine_lr",
+    "net_step_packed",
+    "parameter_groups",
+    "select_episode_indices",
+]

@@ -1,0 +1,14 @@
+{
+  "K": 15.0,
+  "vertices": 10000.0,
+  "coarse_nodes": 505.0,
+  "graph_captured": 1.0,
+  "e2e_frame_ms_10k": 5.177564249606803,
+  "e2e_eager_ms_10k": 8.896039199316874,
+  "graph_speedup": 1.7181900156994596,
+  "warp_grad_ms": 0.9601722005754709,
+  "warp_hess_ms": 0.0,
+  "nn_fused_ms": 2.29733909945935,
+  "dat_contact_ms": 1.5275870042387396,
+  "amg_build_ms": 39.41637498792261
+}

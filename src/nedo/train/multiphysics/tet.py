@@ -12,13 +12,15 @@ import argparse
 import json
 import math
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from nedo.checkpoint import build_optimizer_from_config as build_from_config
-from nedo.config import NetworkConfig, save_checkpoint
+from nedo.checkpoint import save_checkpoint
+from nedo.config import NetworkConfig
 from nedo.data.tet import ProceduralTetSample, TetCurriculumSampler
 from nedo.energy.tet_hessian import (
     compute_tet_dm_and_volume,
@@ -54,6 +56,24 @@ def _unique_tet_edges(tets: torch.Tensor) -> torch.Tensor:
     return pairs.sort(dim=1).values.unique(dim=0)
 
 
+def _sample_to_device(sample: ProceduralTetSample, device: torch.device) -> ProceduralTetSample:
+    """Ensure all tensor fields of a ProceduralTetSample reside on ``device``."""
+    if sample.rest.device == device:
+        return sample
+    return replace(
+        sample,
+        rest=sample.rest.to(device),
+        initial_positions=sample.initial_positions.to(device),
+        initial_velocity=sample.initial_velocity.to(device),
+        tets=sample.tets.to(device),
+        pin_mask=sample.pin_mask.to(device),
+        pin_targets=None if sample.pin_targets is None else sample.pin_targets.to(device),
+        tet_density=sample.tet_density.to(device),
+        tet_mu=sample.tet_mu.to(device),
+        tet_lam=sample.tet_lam.to(device),
+    )
+
+
 @dataclass
 class TetEpisode:
     sample: ProceduralTetSample
@@ -62,6 +82,8 @@ class TetEpisode:
     vertex_mass: torch.Tensor
     inertia_diag: torch.Tensor
     tets_i32: torch.Tensor
+    tet_mu: torch.Tensor
+    tet_lam: torch.Tensor
     graph: MeshGraph
     positions: torch.Tensor
     velocity: torch.Tensor
@@ -96,6 +118,8 @@ class TetEpisodePool:
         self.horizon_unlock_steps = horizon_unlock_steps
         self.resets = 0
         self.resets_by_regime: dict[str, int] = {}
+        self._rng = np.random.default_rng(int(getattr(sampler, "_seed", 0)) + 17)
+        self._sample_counter = 0
         self.episodes: list[TetEpisode] = []
         # Stratified regime quota across pool slots so no regime starves
         regimes = ["locking", "hetero", "drop", "inversion"]
@@ -117,10 +141,51 @@ class TetEpisodePool:
         cnt = min(1 + step // self.horizon_unlock_steps, len(self.horizons))
         return list(self.horizons[:cnt])
 
+    def _draw_sample(self, regime: str) -> ProceduralTetSample:
+        idx = self._sample_counter
+        self._sample_counter += 1
+        sampler = self.sampler
+        overrides: dict = {}
+        difficulty: float | None = None
+        avail_regimes = sampler.regimes
+        avail_mats = sampler.materials
+
+        def _pick(candidates: tuple[str, ...], allowed: tuple[str, ...]) -> str:
+            valid = [c for c in candidates if c in allowed]
+            pool = valid if valid else list(allowed)
+            return pool[int(self._rng.integers(0, len(pool)))]
+
+        if regime == "locking":
+            overrides["regime"] = _pick(("cantilever_gravity", "compression_or_twist"), avail_regimes)
+            if "uniform" in avail_mats:
+                overrides["material"] = "uniform"
+            nu_lo, nu_hi = sampler.nu_range
+            lo = min(max(nu_lo, 0.45), nu_hi)
+            overrides["nu"] = float(self._rng.uniform(lo, nu_hi))
+            difficulty = 1.0
+        elif regime == "hetero":
+            overrides["regime"] = _pick(("cantilever_gravity", "compression_or_twist"), avail_regimes)
+            hetero_mats = tuple(m for m in avail_mats if m != "uniform")
+            if hetero_mats:
+                overrides["material"] = hetero_mats[int(self._rng.integers(0, len(hetero_mats)))]
+            difficulty = 1.0
+        elif regime == "drop":
+            overrides["regime"] = _pick(("drop_impact",), avail_regimes)
+        elif regime == "inversion":
+            overrides["regime"] = _pick(("collapse_recovery",), avail_regimes)
+        elif regime in avail_regimes:
+            overrides["regime"] = regime
+
+        sample = sampler.sample(idx, difficulty=difficulty, **overrides)
+        return _sample_to_device(sample, self.device)
+
     @torch.no_grad()
     def _make_episode(self, step: int, regime: str) -> TetEpisode:
-        sample = self.sampler.sample(self.device, regime=regime)
+        sample = self._draw_sample(regime)
         dm_inv, vol = compute_tet_dm_and_volume(sample.rest, sample.tets)
+        tet_mu, tet_lam = sample.lame(shift=True)
+        tet_mu = tet_mu.contiguous()
+        tet_lam = tet_lam.contiguous()
         vmass = torch.zeros(len(sample.rest), device=self.device, dtype=torch.float32)
         tmass = vol * sample.tet_density / 4.0
         for c in range(4):
@@ -130,7 +195,7 @@ class TetEpisodePool:
 
         # Estimate static vertex stiffness for stiffness_amg coarsening (fast 1-pass proxy)
         v_stiff = inert_diag.clone()
-        tet_k = vol * (sample.tet_mu + sample.tet_lam) / (vol.clamp_min(1e-12).pow(2.0 / 3.0))
+        tet_k = vol * (tet_mu + tet_lam) / (vol.clamp_min(1e-12).pow(2.0 / 3.0))
         for c in range(4):
             v_stiff.index_add_(0, sample.tets[:, c], tet_k * 0.25)
 
@@ -157,8 +222,8 @@ class TetEpisodePool:
         hist = self.network.initial_history(pos[None])
 
         avail_h = self._active_horizons(step)
-        horizon = avail_h[int(self.sampler.rng.integers(0, len(avail_h)))]
-        budget = self.budgets[int(self.sampler.rng.integers(0, len(self.budgets)))]
+        horizon = avail_h[int(self._rng.integers(0, len(avail_h)))]
+        budget = self.budgets[int(self._rng.integers(0, len(self.budgets)))]
         return TetEpisode(
             sample=sample,
             dm_inv=dm_inv,
@@ -166,6 +231,8 @@ class TetEpisodePool:
             vertex_mass=vmass,
             inertia_diag=inert_diag,
             tets_i32=tets_i32,
+            tet_mu=tet_mu,
+            tet_lam=tet_lam,
             graph=graph,
             positions=pos,
             velocity=vel,
@@ -307,10 +374,8 @@ def main():
             lengths=lengths,
             node_ids=node_ids,
             graph=graph,
-            local_features=True,
             hessian6=hess6 if use_hess else None,
             inertia_diag=inert_diag if use_hess else None,
-            hessian_features=args.hessian_features,
             return_newton=True,
         )
         upd, next_ls, next_lat = forward_packed(
@@ -384,8 +449,8 @@ def main():
         tets_packed = torch.cat(tets_list, dim=0)
         dm_inv = torch.cat([e.dm_inv for e in group], dim=0)
         vol = torch.cat([e.volume for e in group], dim=0)
-        tet_mu = torch.cat([e.sample.tet_mu for e in group], dim=0)
-        tet_lam = torch.cat([e.sample.tet_lam for e in group], dim=0)
+        tet_mu = torch.cat([e.tet_mu for e in group], dim=0)
+        tet_lam = torch.cat([e.tet_lam for e in group], dim=0)
 
         graph = join_graphs([e.graph for e in group])
         last_grad = torch.cat([e.history.last_gradient[0] for e in group]).detach()
@@ -533,7 +598,7 @@ def main():
                     j = tet_deformation_det(ep.candidate, ep.sample.tets, ep.dm_inv)
                     max_disp = float((ep.candidate - ep.sample.rest).abs().max())
                     bad = (not torch.isfinite(j).all()) or (max_disp > 5.0)
-                    if ep.sample.regime != "inversion" and float((j < -0.5).float().mean()) > 0.15:
+                    if ep.sample.regime not in ("inversion", "collapse_recovery") and float((j < -0.5).float().mean()) > 0.15:
                         bad = True
                     if bad or (ep.frame + 1 >= ep.horizon):
                         pool.reset(slot, step)

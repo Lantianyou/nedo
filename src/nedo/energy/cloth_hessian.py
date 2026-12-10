@@ -332,12 +332,18 @@ def _cloth_pair_contact_blocks_kernel(
     edge_epsilon: float,
     contact_mode: int,
     barrier_eps: float,
+    pair_counts: wp.array[int],
     hess6: wp.array2d[float],
 ):
     pair = wp.tid()
     vertex_count = vertices.shape[0]
     valid = True
-    if pair < vertex_count:
+    if pair_counts.shape[0] > 0:
+        if pair < vertex_count:
+            valid = pair < int(pair_counts[0])
+        else:
+            valid = (pair - vertex_count) < int(pair_counts[1])
+    if valid and pair < vertex_count:
         vertex = int(vertices[pair])
         valid = vertex >= 0 and vertex < x.shape[0]
     if valid:
@@ -424,6 +430,7 @@ class _StaticTopology:
         self.edges = from_torch(e)
         self.empty_planes = from_torch(m.new_empty((0, 0, 3)), dtype=wp.vec3)
         self.empty_indices = from_torch(f.new_empty(0))
+        self.empty_counts = from_torch(f.new_empty(0))
 
 
 class _ModelCache:
@@ -591,6 +598,7 @@ def _evaluate(
     barrier_eps: float,
     edge_epsilon: float,
     geometric: bool,
+    pair_counts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if contact_model not in CONTACT_MODEL_IDS:
         raise ValueError(f"Unknown contact_model: {contact_model!r}")
@@ -606,6 +614,7 @@ def _evaluate(
         planes = [from_torch(points.to(torch.float32).contiguous(), dtype=wp.vec3),
                   from_torch(normals.to(torch.float32).contiguous(), dtype=wp.vec3)]
     vertex_ids, face_ids, edge_a, edge_b = _pair_arrays(pairs, topology)
+    counts_wp = topology.empty_counts if pair_counts is None else from_torch(pair_counts)
     pair_count = len(vertex_ids) + len(edge_a)
     mode = CONTACT_MODEL_IDS[contact_model]
     device = str(x.device)
@@ -632,7 +641,7 @@ def _evaluate(
                 _cloth_pair_contact_blocks_kernel, pair_count,
                 inputs=[
                     (x, wp.vec3), topology.faces, topology.edges, vertex_ids, face_ids, edge_a, edge_b,
-                    cloth_radius, cloth_stiffness, edge_epsilon, mode, barrier_eps, hess6,
+                    cloth_radius, cloth_stiffness, edge_epsilon, mode, barrier_eps, counts_wp, hess6,
                 ], device=device,
             )
     return hess6, inertia_diag
@@ -646,6 +655,7 @@ def add_contact_hessian6(
     *,
     body_contact=None,
     cloth_pairs=None,
+    pair_counts: torch.Tensor | None = None,
     body_stiffness: float | None = None,
     cloth_stiffness: float | None = None,
     contact_model: str | None = None,
@@ -679,6 +689,7 @@ def add_contact_hessian6(
             )
         if has_pairs:
             vertex_ids, face_ids, edge_a, edge_b = _pair_arrays(cloth_pairs, cache.topology)
+            counts_wp = cache.topology.empty_counts if pair_counts is None else from_torch(pair_counts)
             pair_count = len(vertex_ids) + len(edge_a)
             if pair_count:
                 cache.launcher.launch(
@@ -686,7 +697,7 @@ def add_contact_hessian6(
                     inputs=[
                         (x, wp.vec3), cache.topology.faces, cache.topology.edges,
                         vertex_ids, face_ids, edge_a, edge_b,
-                        config.cloth_contact_radius, cloth_k, edge_epsilon, mode, barrier_eps, hess6,
+                        config.cloth_contact_radius, cloth_k, edge_epsilon, mode, barrier_eps, counts_wp, hess6,
                     ], device=device,
                 )
     return hess6
@@ -720,6 +731,7 @@ def cloth_block_hessian6(
     geometric: bool = False,
     spd_floor: float = 1e-6,
     edge_epsilon: float = 1e-5,
+    pair_counts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SPD 3x3 vertex block-diagonal Hessian ``(hess6, inertia_diag)`` of the cloth incremental potential.
 
@@ -754,7 +766,7 @@ def cloth_block_hessian6(
         cache.launcher, cache.topology, x, points, normals, cloth_pairs,
         dt=config.dt, mu=mu, bulk=bulk, body_radius=config.body_contact_radius, body_stiffness=body_k,
         cloth_radius=config.cloth_contact_radius, cloth_stiffness=cloth_k, contact_model=contact_model,
-        barrier_eps=barrier_eps, edge_epsilon=edge_epsilon, geometric=geometric,
+        barrier_eps=barrier_eps, edge_epsilon=edge_epsilon, geometric=geometric, pair_counts=pair_counts,
     )
     return _finish(hess6, geometric, spd_floor), inertia_diag
 
@@ -771,6 +783,7 @@ def cloth_block_hessian6_packed(
     geometric: bool = False,
     spd_floor: float = 1e-6,
     edge_epsilon: float = 1e-5,
+    pair_counts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Batched :func:`cloth_block_hessian6` for a packed group of episodes (single kernel launches).
 
