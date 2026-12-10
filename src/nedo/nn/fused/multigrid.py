@@ -8,6 +8,8 @@ import torch
 import triton
 
 from ...state import History
+from ..features import INTERFACE_DIM, REGIME_DIM
+from ..multigrid import FILM_HIDDEN, SpectralFiLM
 from .common import build_padded_soa_table, pack_bias, pack_graph_block, pack_norm, pack_weight
 from .kernels import (
     mg_encode,
@@ -21,6 +23,9 @@ from .kernels import (
 
 WIDTHS = (64, 96, 128, 192)
 LATENT_DIM = 16
+# tl.dot precision of the fp32 FiLM MLP ("tf32x3" = 3-pass tensor-core emulation of fp32: near-fp32 accuracy).
+FILM_PRECISION = "tf32x3"
+FILM_MODE = 0
 HESSIAN_MODES = {"none": 0, "scalar": 1, "diag3x3": 2}
 COARSE_BLOCK = (32, 4)
 
@@ -50,6 +55,8 @@ class FusedMultigridOptimizer:
     - ``hessian_features`` in ``("none", "scalar", "diag3x3")``
     - ``coarse_skip`` True or False, ``post_smooth`` True or False
     - arbitrary finite ``offset_min < offset_max``
+    - ``interface_features`` True or False (3 cross-interface channels; needs Hessian features)
+    - ``spectral_film`` True or False (per-vertex FiLM on the output hidden state)
     """
 
     WIDTHS = WIDTHS
@@ -64,9 +71,23 @@ class FusedMultigridOptimizer:
         blocks = getattr(network, "blocks", None)
         post_smooth = bool(getattr(network, "post_smooth", True))
         coarse_skip = bool(getattr(network, "coarse_skip", False))
+        interface_features = bool(getattr(network, "interface_features", False))
+        cond_dim = REGIME_DIM + (INTERFACE_DIM if interface_features else 0)
         hessian_features = getattr(network, "hessian_features", "none")
+        film = getattr(network, "film", None)
         latent_head = getattr(network, "latent_head", None)
         coarse_head = getattr(network, "coarse_update_head", None)
+        # The eager forward is driven by ``network.film``; the fused engine must mirror exactly that module.
+        film_ok = film is None or (
+            isinstance(film, SpectralFiLM)
+            and film.cond_dim == cond_dim
+            and film.width == width
+            and film.hidden == FILM_HIDDEN
+            and film.first.in_features == cond_dim
+            and film.first.out_features == FILM_HIDDEN
+            and film.last.in_features == FILM_HIDDEN
+            and film.last.out_features == 2 * width
+        )
         try:
             block0 = blocks[0]
             norms = [
@@ -117,8 +138,11 @@ class FusedMultigridOptimizer:
                 and latent_head.in_features == width
                 and latent_head.out_features == 2 * LATENT_DIM
                 and hessian_features in HESSIAN_MODES
+                and (not interface_features or hessian_features != "none")
+                and film_ok
                 and getattr(network, "step_anchor", "none") == "none"
-                and network.input_encoder[0].in_features == 21 + (9 if hessian_features != "none" else 0) + LATENT_DIM
+                and network.input_encoder[0].in_features
+                == 21 + (9 if hessian_features != "none" else 0) + (INTERFACE_DIM if interface_features else 0) + LATENT_DIM
                 and network.input_encoder[0].out_features == width
                 and network.input_encoder[2].in_features == width
                 and network.input_encoder[2].out_features == width
@@ -214,6 +238,11 @@ class FusedMultigridOptimizer:
         self.coarse_skip = bool(network.coarse_skip)
         self.post_smooth = bool(network.post_smooth)
         self.hmode = HESSIAN_MODES[network.hessian_features]
+        self.has_iface = bool(network.interface_features)
+        self.film = network.film
+        self.has_film = self.film is not None
+        # Kernel-facing conditioning width: 0 disables the COND buffer traffic entirely (no FiLM).
+        self.cond_dim = (REGIME_DIM + (INTERFACE_DIM if self.has_iface else 0)) if self.has_film else 0
         self.eps = float(network.blocks[0].norm1.eps)
         self.max_log_scale = 1.0e30 if network.max_log_scale is None else float(network.max_log_scale)
         mid = 0.5 * (float(network.offset_min) + float(network.offset_max))
@@ -305,18 +334,52 @@ class FusedMultigridOptimizer:
             self.skip_b = torch.zeros(16, device=device)
 
         out_norm = network.output_norm
-        self.d1 = pack_weight(network.direction_head[0], device, scale=out_norm.weight, out_dtype=dtype)
-        self.bd1 = pack_bias(network.direction_head[0], device, norm=out_norm)
         self.d2 = pack_weight(network.direction_head[2], device, columns=16, out_dtype=dtype)
         self.bd2 = pack_bias(network.direction_head[2], device, size=16)
-        self.lat_w = pack_weight(network.latent_head, device, columns=32, scale=out_norm.weight, out_dtype=dtype)
-        self.lat_b = pack_bias(network.latent_head, device, size=32, norm=out_norm)
-        self.s1 = pack_weight(
-            network.scale_head[0], device, columns=w, rows=w, scale=out_norm.weight, out_dtype=torch.float32,
-        )
-        self.bs1 = pack_bias(network.scale_head[0], device, size=w, norm=out_norm)
         self.s2 = pack_weight(network.scale_head[2], device, columns=4, rows=w, out_dtype=torch.float32)
         self.bs2 = pack_bias(network.scale_head[2], device, size=4)
+        film = self.film
+        if film is None:
+            # Fold the output_norm affine into the three consumers (heads read the un-affined normalized state).
+            self.d1 = pack_weight(network.direction_head[0], device, scale=out_norm.weight, out_dtype=dtype)
+            self.bd1 = pack_bias(network.direction_head[0], device, norm=out_norm)
+            self.lat_w = pack_weight(network.latent_head, device, columns=32, scale=out_norm.weight, out_dtype=dtype)
+            self.lat_b = pack_bias(network.latent_head, device, size=32, norm=out_norm)
+            self.s1 = pack_weight(
+                network.scale_head[0], device, columns=w, rows=w, scale=out_norm.weight, out_dtype=torch.float32,
+            )
+            self.bs1 = pack_bias(network.scale_head[0], device, size=w, norm=out_norm)
+            self.w_norm, self.b_norm = torch.zeros(16, device=device), torch.zeros(16, device=device)
+            self.f1_w, self.f2_w = torch.zeros(16, dtype=dtype, device=device), torch.zeros(16, dtype=dtype, device=device)
+            self.f1_b, self.f2_b = torch.zeros(16, device=device), torch.zeros(16, device=device)
+            self.f1_w2, self.f2_w2 = torch.zeros(16, dtype=dtype, device=device), torch.zeros(16, dtype=dtype, device=device)
+        else:
+            # Spectral FiLM: the kernel applies (1 + gamma) * (xn * w + b) + beta itself, so the heads stay unfolded.
+            self.w_norm, self.b_norm = pack_norm(out_norm, device)
+            self.d1 = pack_weight(network.direction_head[0], device, out_dtype=dtype)
+            self.bd1 = pack_bias(network.direction_head[0], device)
+            self.lat_w = pack_weight(network.latent_head, device, columns=32, out_dtype=dtype)
+            self.lat_b = pack_bias(network.latent_head, device, size=32)
+            self.s1 = pack_weight(network.scale_head[0], device, columns=w, rows=w, out_dtype=torch.float32)
+            self.bs1 = pack_bias(network.scale_head[0], device, size=w)
+            # The FiLM MLP runs in fp32 inside the kernel for every engine dtype (see mg_post_heads).
+            if FILM_MODE == 0:
+                self.f1_w = pack_weight(film.first, device, rows=16, columns=FILM_HIDDEN, out_dtype=torch.float32)
+                self.f1_b = pack_bias(film.first, device, size=FILM_HIDDEN)
+                self.f2_w = pack_weight(film.last, device, rows=FILM_HIDDEN, columns=2 * w, out_dtype=torch.float32)
+                self.f2_b = pack_bias(film.last, device, size=2 * w)
+                self.f1_w2 = torch.zeros(16, dtype=dtype, device=device)
+                self.f2_w2 = torch.zeros(16, dtype=dtype, device=device)
+            else:
+                self.f1_w = pack_weight(film.first, device, rows=16, columns=FILM_HIDDEN, out_dtype=torch.float16)
+                self.f2_w = pack_weight(film.last, device, rows=FILM_HIDDEN, columns=2 * w, out_dtype=torch.float16)
+                f1_full = torch.zeros(16, FILM_HIDDEN, dtype=torch.float64, device=device)
+                f1_full[: film.first.in_features] = film.first.weight.detach().double().T
+                f2_full = film.last.weight.detach().double().T
+                self.f1_w2 = (f1_full - self.f1_w.double()).to(torch.float16).contiguous()
+                self.f2_w2 = (f2_full - self.f2_w.double()).to(torch.float16).contiguous()
+                self.f1_b = pack_bias(film.first, device, size=FILM_HIDDEN)
+                self.f2_b = pack_bias(film.last, device, size=2 * w)
 
     def _allocate_buffers(
         self, device: torch.device, dtype: torch.dtype, n: int, nc: int, w: int, f_padded: int, c_padded: int,
@@ -340,6 +403,10 @@ class FusedMultigridOptimizer:
         self.pn = torch.zeros(n, 3, device=device)
         self.vstat = torch.zeros(f_padded + 1, 4, device=device)
         self.logh = torch.zeros(n, device=device)
+        self._dummy = torch.zeros(16, device=device)
+        self._dummy_h = torch.zeros(16, dtype=dtype, device=device)
+        # FiLM conditioning descriptors written by mg_encode and read by mg_post_heads (spectral_film only).
+        self.cond = torch.zeros(n, self.cond_dim, device=device) if self.has_film else self._dummy
         self.head_out = torch.zeros(f_padded, 8, device=device)
         self.cdir = torch.zeros(nc, 3, device=device)
         self.h_f0 = torch.zeros(f_padded, w, dtype=dtype, device=device)
@@ -350,8 +417,6 @@ class FusedMultigridOptimizer:
         self.h_c1 = torch.zeros(c_padded, w, dtype=dtype, device=device)
         self.v_c0 = torch.zeros(c_padded + 1, w, dtype=dtype, device=device)
         self.v_c1 = torch.zeros(c_padded + 1, w, dtype=dtype, device=device)
-        self._dummy = torch.zeros(16, device=device)
-        self._dummy_h = torch.zeros(16, dtype=dtype, device=device)
         self.io: SimpleNamespace | None = None
         self.cuda_graph: torch.cuda.CUDAGraph | None = None
         self._feedback = False
@@ -536,6 +601,7 @@ class FusedMultigridOptimizer:
         n, nc, w = self.vertices, self.coarse_vertices, self.width
         hmode = self.hmode
         has_inert = hmode != 0 and INERT is not None
+        has_iface = self.has_iface
         hess = HESS if hmode != 0 else self._dummy
         inert = INERT if has_inert else self._dummy
         parts, partsp = self.parts, self.parts_p2
@@ -543,19 +609,21 @@ class FusedMultigridOptimizer:
 
         mg_reduce_a[(parts,)](
             G, PIN, hess, self.raw, self.pn, self.vstat, self.logh, self.stat, self.pool, LS, self.ls_in, n,
-            W=w, ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, num_warps=4, enable_fp_fusion=False,
+            W=w, ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=has_iface, num_warps=4,
+            enable_fp_fusion=False,
         )
         mg_reduce_b[(parts,)](
-            self.raw, self.pn, self.vstat, self.stat, self.sums, n, parts,
-            ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, num_warps=4,
+            self.raw, self.pn, self.vstat, PIN, self.stat, self.sums, n, parts,
+            ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=has_iface, num_warps=4,
         )
         mg_encode[self.e_grid](
             self.raw, self.pn, self.vstat, self.logh, hess, inert, LG, LU, LS, LAT, PIN, self.stat, self.sums,
             self.e_nbr, self.e_bdeg, self.e_invdeg,
             self.w1_scalar, self.w1_lat, self.b1, self.w2, self.b2, self.b0_gamma, self.b0_beta,
-            self.h_f0, self.v_f0, INV, n, parts,
+            self.h_f0, self.v_f0, INV, self.cond, n, parts,
             W=w, HMODE=hmode, HAS_INERT=has_inert, PADDED=self.f_padded, BM=self.e_block, EPS=eps,
-            PARTS=partsp, PREC=prec, num_warps=self.e_warps, num_stages=1,
+            PARTS=partsp, PREC=prec, HAS_IFACE=has_iface, COND_DIM=self.cond_dim,
+            num_warps=self.e_warps, num_stages=1,
         )
         self._block(
             self.v_f0, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0, self.block0,
@@ -601,9 +669,13 @@ class FusedMultigridOptimizer:
             *block_args,
             self.d1, self.bd1, self.d2, self.bd2, self.lat_w, self.lat_b, LAT, PIN,
             self.pool, self.head_out, self.latent, n,
+            self.cond, self.w_norm, self.b_norm, self.f1_w, self.f1_b, self.f2_w, self.f2_b,
+            self.f1_w2, self.f2_w2,
             W=w, PADDED=self.f_padded, SENTINEL=self.f_padded, UNROLL=unroll, BM=self.f_block, EPS=eps,
             MLP_CHUNKS=mlp_chunks, MLP_OUT=mlp_out, HAS_BLOCK=has_block,
-            OFFSET_MID=mid, OFFSET_HALF=half, PREC=prec, num_warps=self.f_warps, num_stages=self.stages,
+            OFFSET_MID=mid, OFFSET_HALF=half, PREC=prec, HAS_FILM=self.has_film, COND_DIM=self.cond_dim,
+            FILM_PREC=FILM_PRECISION, FILM_MODE=FILM_MODE,
+            num_warps=self.f_warps, num_stages=self.stages,
         )
         mg_finish[(triton.cdiv(n, 512),)](
             self.pool, self.head_out, self.ls_in, self.raw, self.last_gradient, self.cdir, self.f2c,

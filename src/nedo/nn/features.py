@@ -1,7 +1,8 @@
-"""Scale-invariant local and Hessian-preconditioned vertex feature extraction."""
+"""Scale-invariant local, Hessian-preconditioned, and cross-interface vertex feature extraction."""
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 from ..energy.tet_hessian import solve_sym3x3
 from ..state import History
@@ -16,7 +17,10 @@ from .network import (
 )
 
 LATENT_DIM = 16
+INTERFACE_DIM = 3
+REGIME_DIM = 3  # f_log_h, f_inert, f_aniso: the scale-invariant regime descriptors that condition the spectral FiLM
 _REL_CLAMP = 1e18
+_LOG_STEP_EPS = 1e-6
 
 
 def _safe_vec_norm(value: torch.Tensor) -> torch.Tensor:
@@ -37,6 +41,43 @@ def _safe_cosine(
     return ((a / a_scale) * (b / b_scale)).sum(dim=-1, keepdim=True) / ((a_norm / a_scale) * (b_norm / b_scale) + reg)
 
 
+def _neighbor_extreme(graph: MeshGraph, values: torch.Tensor, *, high: bool) -> torch.Tensor:
+    """Row-wise max (``high``) or min of ``values`` over each vertex's neighbors (``embedding_bag`` has no min mode)."""
+    source = values if high else -values
+    out = F.embedding_bag(
+        graph.neighbors, source[:, None].float(), graph.row_ptr, mode="max", include_last_offset=True,
+    )
+    return (out if high else -out).to(values.dtype).flatten()
+
+
+def _interface_channels(
+    log_h: torch.Tensor,
+    step_over_peak: torch.Tensor,
+    free_mask: torch.Tensor,
+    pinned_mask: torch.Tensor,
+    graph: MeshGraph,
+) -> torch.Tensor:
+    """3 strictly scale-invariant node-level cross-interface stiffness-jump channels (Hessian + graph only).
+
+    1. ``soft_clip(log_h - nbr_mean(log_h))``: signed log-stiffness Laplacian (positive on the stiff side of an
+       interface, negative on the soft side).  Unlike ``f_log_h`` it never saturates on a far-away global mean.
+    2. ``soft_clip(max - min)`` of ``log_h`` over the closed neighborhood: unsigned stiffness-jump magnitude.
+    3. ``soft_clip(log_step - nbr_mean(log_step))`` with ``log_step = log(|H^-1 g| / peak + 1e-6)``: signed local
+       discontinuity of the Newton step magnitude.  Pinned vertices contribute a neutral 0 to neighbor means.
+    """
+    log_step = torch.where(
+        free_mask, torch.log(step_over_peak.norm(dim=-1) + _LOG_STEP_EPS), torch.zeros_like(log_h),
+    )
+    mean_log_h, mean_log_step = graph.neighbor_mean(torch.stack((log_h, log_step), dim=-1)).unbind(-1)
+    high = torch.maximum(_neighbor_extreme(graph, log_h, high=True), log_h)
+    low = torch.minimum(_neighbor_extreme(graph, log_h, high=False), log_h)
+    feats = torch.stack(
+        (soft_clip(log_h - mean_log_h), soft_clip((high - low).clamp_min(0.0)), soft_clip(log_step - mean_log_step)),
+        dim=-1,
+    )
+    return feats.masked_fill(pinned_mask, 0.0)
+
+
 def _hessian_precond_channels(
     raw_gradient: torch.Tensor,
     hessian6: torch.Tensor,
@@ -47,8 +88,9 @@ def _hessian_precond_channels(
     *,
     lengths: torch.Tensor | None = None,
     node_ids: torch.Tensor | None = None,
+    interface_features: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build 9 strictly scale-invariant physics preconditioning channels + Newton step and local step scale."""
+    """Build 9 strictly scale-invariant physics preconditioning channels (+3 interface) + Newton step/scale."""
     tiny = torch.finfo(raw_gradient.dtype).tiny
     xx, yy, zz = hessian6[:, 0], hessian6[:, 1], hessian6[:, 2]
     xy, xz, yz = hessian6[:, 3], hessian6[:, 4], hessian6[:, 5]
@@ -104,6 +146,8 @@ def _hessian_precond_channels(
     f_aniso = soft_clip(torch.log(aniso + 1e-4)[:, None]).masked_fill(pinned_mask, 0.0)
 
     feats = torch.cat((f_p_global, f_p_local, f_log_h, f_inert, f_aniso), dim=-1)
+    if interface_features:
+        feats = torch.cat((feats, _interface_channels(log_h, scaled, free_mask, pinned_mask, graph)), dim=-1)
     p_norm = p_newton.norm(dim=-1, keepdim=True)
     p_scale = graph.neighbor_mean(p_norm).clamp_min(p_rms * 1e-3).clamp_min(1e-12)
     return feats, p_newton, p_scale
@@ -123,10 +167,11 @@ def _assemble_features(
     hessian6: torch.Tensor | None = None,
     inertia_diag: torch.Tensor | None = None,
     hessian_features: str = "none",
+    interface_features: bool = False,
     lengths: torch.Tensor | None = None,
     node_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Build per-vertex features: 9 base + optional 12 local + optional 9 Hessian + optional latent."""
+    """Build per-vertex features: 9 base + optional 12 local + optional 9 Hessian + optional 3 interface + latent."""
     tiny = torch.finfo(raw_gradient.dtype).tiny
     g_rms = gradient_rms.clamp_min(tiny)
     u_mean = update_scale.mean(dim=-1, keepdim=True).clamp_min(tiny)
@@ -164,12 +209,14 @@ def _assemble_features(
         )
 
     p_newton, p_scale = None, None
+    if interface_features and hessian_features == "none":
+        raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
     if hessian_features != "none":
         if hessian6 is None:
             raise ValueError(f"hessian_features={hessian_features!r} requires hessian6")
         h_feats, p_newton, p_scale = _hessian_precond_channels(
             raw_gradient, hessian6, inertia_diag, pinned_mask, graph, hessian_features,
-            lengths=lengths, node_ids=node_ids,
+            lengths=lengths, node_ids=node_ids, interface_features=interface_features,
         )
         parts.append(h_feats)
 
@@ -190,6 +237,7 @@ def multigrid_node_features(
     hessian6: torch.Tensor | None = None,
     inertia_diag: torch.Tensor | None = None,
     hessian_features: str = "none",
+    interface_features: bool = False,
     return_newton: bool = False,
 ):
     if gradient.shape[0] != 1:
@@ -222,6 +270,7 @@ def multigrid_node_features(
         hessian6=None if hessian6 is None else (hessian6[0] if hessian6.ndim == 3 else hessian6),
         inertia_diag=None if inertia_diag is None else (inertia_diag[0] if inertia_diag.ndim == 2 else inertia_diag),
         hessian_features=hessian_features,
+        interface_features=interface_features,
     )
     if return_newton:
         return features[None], raw_gradient, p_newton, p_scale
@@ -241,6 +290,7 @@ def packed_multigrid_node_features(
     hessian6: torch.Tensor | None = None,
     inertia_diag: torch.Tensor | None = None,
     hessian_features: str = "none",
+    interface_features: bool = False,
     return_newton: bool = False,
 ):
     mask = pinned[:, None]
@@ -271,6 +321,7 @@ def packed_multigrid_node_features(
         hessian6=hessian6,
         inertia_diag=inertia_diag,
         hessian_features=hessian_features,
+        interface_features=interface_features,
         lengths=lengths,
         node_ids=node_ids,
     )
@@ -301,6 +352,7 @@ def extract_features(
             hessian6=hessian6,
             inertia_diag=inertia_diag,
             hessian_features=network.hessian_features,
+            interface_features=getattr(network, "interface_features", False),
         )
     return node_features(gradient=gradient, history=history, pinned=pinned)
 
@@ -332,6 +384,7 @@ def extract_packed_features(
             hessian6=hessian6,
             inertia_diag=inertia_diag,
             hessian_features=network.hessian_features,
+            interface_features=getattr(network, "interface_features", False),
             return_newton=return_newton,
         )
     feats, raw = packed_node_features(
@@ -343,7 +396,9 @@ def extract_packed_features(
 
 
 __all__ = [
+    "INTERFACE_DIM",
     "LATENT_DIM",
+    "REGIME_DIM",
     "extract_features",
     "extract_packed_features",
     "multigrid_node_features",

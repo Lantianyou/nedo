@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,8 @@ _MULTIGRID_CONFIG_KEYS = (
     "offset_min",
     "offset_max",
     "coarse_skip",
+    "interface_features",
+    "spectral_film",
 )
 
 def save_checkpoint(path: str | Path, payload: dict[str, Any]) -> None:
@@ -91,6 +94,54 @@ def load_optimizer(
     return net.eval() if eval_mode else net.train()
 
 
+def adapt_optimizer_state_dict(
+    network: OptimizerNetwork, state_dict: Mapping[str, torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Adapt a Foundation V2 checkpoint for warm-starting ``network`` (extended architecture).
+
+    Returns ``(state_dict_to_load, notes)``; ``load_state_dict(..., strict=False)`` then accepts the result.
+
+    - ``interface_features=True``: ``input_encoder[0].weight`` has ``INTERFACE_DIM`` extra input columns.  They are
+      inserted as **zeros** right behind the Hessian block (in front of the latent block), so every V2 weight keeps
+      multiplying the same feature and step-0 outputs are mathematically identical to V2.
+    - ``spectral_film=True``: a V2 checkpoint has no ``film.*`` keys; the freshly built zero-initialised FiLM (the
+      identity) is kept, again leaving step-0 outputs identical to V2.
+
+    Any other ``input_encoder[0]`` column mismatch raises ``ValueError``.
+    """
+    from .nn.features import INTERFACE_DIM
+
+    adapted = dict(state_dict)
+    notes: dict[str, str] = {}
+    key = "input_encoder.0.weight"
+    source = adapted.get(key)
+    encoder = getattr(network, "input_encoder", None)
+    if source is None or encoder is None:
+        return adapted, notes
+    first = encoder[0]
+    if not isinstance(first, torch.nn.Linear) or tuple(source.shape) == tuple(first.weight.shape):
+        return adapted, notes
+    cols_old, cols_new = int(source.shape[1]), int(first.weight.shape[1])
+    if (
+        not getattr(network, "interface_features", False)
+        or cols_new - cols_old != INTERFACE_DIM
+        or int(source.shape[0]) != int(first.weight.shape[0])
+    ):
+        raise ValueError(
+            f"{key} has {cols_old} input columns in the checkpoint but {cols_new} in the network; only warm-starting "
+            "a V2 checkpoint into interface_features=True is supported",
+        )
+    latent_head = adapted.get("latent_head.weight")
+    latent_dim = 0 if latent_head is None else int(latent_head.shape[0]) // 2
+    split = cols_old - latent_dim
+    padded = source.new_zeros(first.weight.shape)
+    padded[:, :split] = source[:, :split]
+    padded[:, split + INTERFACE_DIM :] = source[:, split:]
+    adapted[key] = padded
+    notes[key] = f"inserted {INTERFACE_DIM} zero input columns at [{split}, {split + INTERFACE_DIM})"
+    return adapted, notes
+
+
 def build_optimizer_from_config(
     cfg: NetworkConfig,
     device: torch.device | str = "cuda",
@@ -106,6 +157,7 @@ def build_optimizer_from_config(
 
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
+    "adapt_optimizer_state_dict",
     "build_optimizer_from_config",
     "inference_weights",
     "load_checkpoint",

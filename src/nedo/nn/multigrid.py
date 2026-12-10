@@ -4,11 +4,12 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from ..state import History
 from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs
-from .features import LATENT_DIM, multigrid_node_features, packed_multigrid_node_features
+from .features import INTERFACE_DIM, LATENT_DIM, REGIME_DIM, multigrid_node_features, packed_multigrid_node_features
 from .network import (
     MIN_LOG_SCALE,
     MeanGraphBlock,
@@ -19,6 +20,7 @@ from .network import (
 
 COARSE_DEPTH = 2
 MAX_LOG_SCALE = 0.0
+FILM_HIDDEN = 32
 
 
 class ScaleBackward(torch.autograd.Function):
@@ -33,6 +35,30 @@ class ScaleBackward(torch.autograd.Function):
     def backward(ctx, gradient: torch.Tensor):  # ty: ignore[incompatible-method-override]
         (scale,) = ctx.saved_tensors
         return gradient * scale, None
+
+
+class SpectralFiLM(nn.Module):
+    """Zero-scatter per-vertex feature-wise modulation driven by scale-invariant regime descriptors.
+
+    ``cond -> Linear(cond_dim, 32) -> SiLU -> Linear(32, 2 * width)`` split into ``(gamma, beta)``.  The last layer
+    is zero-initialised, so a fresh module is the identity ``(1 + 0) * h + 0`` and a checkpoint trained without it
+    warm-starts without changing step-0 outputs.  Every conditioning input is a per-vertex feature that the input
+    encoder already computed, so eager execution only slices the feature tensor (no gather / scatter / family ID).
+    """
+
+    def __init__(self, cond_dim: int, width: int, hidden: int = FILM_HIDDEN):
+        super().__init__()
+        self.cond_dim = int(cond_dim)
+        self.width = int(width)
+        self.hidden = int(hidden)
+        self.first = nn.Linear(self.cond_dim, self.hidden)
+        self.last = nn.Linear(self.hidden, 2 * self.width)
+        nn.init.zeros_(self.last.weight)
+        nn.init.zeros_(self.last.bias)
+
+    def forward(self, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = self.last(F.silu(self.first(cond.to(self.first.weight.dtype))))
+        return out[..., : self.width], out[..., self.width :]
 
 
 class MultigridOptimizer(nn.Module):
@@ -61,6 +87,8 @@ class MultigridOptimizer(nn.Module):
         offset_min: float = -5.0,
         offset_max: float = 1.0,
         coarse_skip: bool = False,
+        interface_features: bool = False,
+        spectral_film: bool = False,
     ):
         super().__init__()
         self.width = width
@@ -89,8 +117,18 @@ class MultigridOptimizer(nn.Module):
                 f"offset_max ({self.offset_max}) must be finite and greater than offset_min ({self.offset_min})",
             )
         self.coarse_skip = bool(coarse_skip)
-
-        in_dim = (21 if self.local_features else 9) + (9 if self.hessian_features != "none" else 0) + self.latent_dim
+        self.interface_features = bool(interface_features)
+        self.spectral_film = bool(spectral_film)
+        if self.interface_features and self.hessian_features == "none":
+            raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
+        interface_dim = INTERFACE_DIM if self.interface_features else 0
+        in_dim = (
+            (21 if self.local_features else 9) + (9 if self.hessian_features != "none" else 0) + interface_dim
+            + self.latent_dim
+        )
+        # Spectral FiLM conditioning: the last 3 Hessian channels (f_log_h, f_inert, f_aniso) + optional interface.
+        self.cond_start = (21 if self.local_features else 9) + (9 if self.hessian_features != "none" else 0) - REGIME_DIM
+        self.cond_dim = REGIME_DIM + interface_dim
         self.input_encoder = nn.Sequential(nn.Linear(in_dim, width), nn.SiLU(), nn.Linear(width, width))
         self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
 
@@ -136,6 +174,8 @@ class MultigridOptimizer(nn.Module):
             nn.init.zeros_(self.latent_head.bias)
         else:
             self.latent_head = None
+        # Built last so that, for a fixed seed, every parameter shared with the V2 network keeps its V2 value.
+        self.film: SpectralFiLM | None = SpectralFiLM(self.cond_dim, width) if self.spectral_film else None
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -194,7 +234,15 @@ class MultigridOptimizer(nn.Module):
             hidden = hidden + self.prolong_proj(prolongated)
             if self.post_block is not None:
                 hidden = self.post_block(hidden, graph)
-        return self.output_norm(hidden), coarse_dir
+        return self._modulate(self.output_norm(hidden), features), coarse_dir
+
+    def _modulate(self, normalized: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
+        """Spectral FiLM epilogue ``(1 + gamma) * normalized + beta``; a no-op without ``spectral_film``."""
+        film = self.film
+        if film is None:
+            return normalized
+        gamma, beta = film(features[:, self.cond_start : self.cond_start + self.cond_dim])
+        return (1.0 + gamma.to(normalized.dtype)) * normalized + beta.to(normalized.dtype)
 
     def _encode_hidden(self, features: torch.Tensor, graph: MeshGraph) -> torch.Tensor:
         return self._encode_hidden_with_coarse(features, graph)[0]
@@ -224,6 +272,7 @@ class MultigridOptimizer(nn.Module):
             hessian6=hessian6,
             inertia_diag=inertia_diag,
             hessian_features=self.hessian_features,
+            interface_features=self.interface_features,
             return_newton=True,
         )
         normalized, coarse_dir = self._encode_hidden_with_coarse(features.flatten(0, 1), graph)
@@ -334,11 +383,15 @@ class MultigridOptimizer(nn.Module):
 __all__ = [
     "COARSEN_PASSES",
     "COARSE_DEPTH",
+    "FILM_HIDDEN",
+    "INTERFACE_DIM",
     "LATENT_DIM",
     "MAX_LOG_SCALE",
+    "REGIME_DIM",
     "MultigridMeshGraph",
     "MultigridOptimizer",
     "ScaleBackward",
+    "SpectralFiLM",
     "join_multigrid_graphs",
     "multigrid_node_features",
     "packed_multigrid_node_features",

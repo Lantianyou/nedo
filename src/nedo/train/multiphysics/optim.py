@@ -106,6 +106,9 @@ def build_optimizers(
     coarse_head = getattr(network, "coarse_update_head", None)
     if isinstance(coarse_head, torch.nn.Module):
         output_heads.append(coarse_head)
+    film = getattr(network, "film", None)
+    if film is not None and isinstance(getattr(film, "last", None), torch.nn.Module):
+        output_heads.append(film.last)
     out_ids = {id(p) for h in output_heads for p in h.parameters()}
     for p in network.parameters():
         if not p.requires_grad:
