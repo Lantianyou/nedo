@@ -4,6 +4,7 @@ from __future__ import annotations
 from .adapters import (
     ABDFamilyAdapter,
     ClothFamilyAdapter,
+    CoupledFamilyAdapter,
     ProcClothFamilyAdapter,
     RodFamilyAdapter,
     TetFamilyAdapter,
@@ -20,6 +21,7 @@ from .optim import (
 __all__ = [
     "ABDFamilyAdapter",
     "ClothFamilyAdapter",
+    "CoupledFamilyAdapter",
     "ModelEMA",
     "ProcClothFamilyAdapter",
     "RodFamilyAdapter",
