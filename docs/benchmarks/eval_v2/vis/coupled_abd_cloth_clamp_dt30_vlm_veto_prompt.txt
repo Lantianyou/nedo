@@ -1,0 +1,22 @@
+You are a strict visual physics verifier inspecting a BLIND A/B contact sheet for scene `coupled_abd_cloth_clamp_dt30`.
+Left column is `Model A`, right column is `Model B`. Both columns have a translucent grey wireframe `ref` ghost overlaid.
+Do NOT give numeric 1-10 scores. Answer ONLY the following observable geometric yes/no questions for Model A and Model B:
+  - `q1_motion_lag`: Relative to the translucent grey `ref` ghost silhouette, does the mesh show noticeable motion lag or freezing?
+  - `q2_cable_inward_collapse`: Are cables/rods collapsing inward, excessively sagging, or visibly distorting away from the grey `ref` ghost?
+  - `q3_rigid_tilt_or_drift`: Does any rigid block/bar exhibit noticeable tilt (e.g. >10 deg) or vertical/lateral drift relative to the grey `ref` ghost?
+  - `q4_spikes_or_whiskers`: Are there visible mesh spikes, flying vertices, or whisker/filament stretching artifacts?
+  - `q5_permanent_pancake`: After ground impact (if applicable), does a volumetric body stay permanently flattened/collapsed compared to `ref`?
+
+Rendered panel rows:
+  - Panel row 1: frame=2 (event=t_impact)
+  - Panel row 2: frame=12 (event=t_mid)
+  - Panel row 3: frame=25 (event=t_peak_vel+t_max_err+t_end)
+
+Return STRICT JSON ONLY with schema:
+{
+  "verdict_A": "PASS" | "FLAG",
+  "verdict_B": "PASS" | "FLAG",
+  "questions": [
+    {"id": "q1_motion_lag", "A": true|false, "B": true|false, "frame": <int>, "panel": "A"|"B"|"both"|"none", "evidence": "<short factual visual observation>"}
+  ]
+}

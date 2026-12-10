@@ -1,0 +1,42 @@
+{
+  "eval_version": "v2",
+  "model": "V3_Champion",
+  "ckpt": "/data/shared/runs/v3_auto/V3_Champion_cd6_if_film_K15/weights_ema_latest.pt",
+  "ckpt_sha256": "a742bfd6bc58cf62566cd307ac4823b5d76c13a4d3301fc4ac23124ee4359eae",
+  "deploy_K": 15,
+  "repeats": 3,
+  "gpu_env": {
+    "cuda_available": true,
+    "torch_version": "2.14.1+cu126",
+    "device_name": "NVIDIA GeForce RTX 4090",
+    "gpu_name": "NVIDIA GeForce RTX 4090",
+    "driver_version": "580.196.07",
+    "clock_gr_mhz": "2460",
+    "clock_sm_mhz": "2460",
+    "clock_mem_mhz": "10251",
+    "power_draw_w": "129.34",
+    "temp_c": "45",
+    "util_gpu_pct": "97",
+    "mem_used_mib": "1002",
+    "mem_total_mib": "49140"
+  },
+  "e2e_frame_ms_runs": [
+    5.750856133333097,
+    5.485180899995612,
+    5.513257733400678
+  ],
+  "e2e_p50_ms_runs": [
+    5.345194000256015,
+    5.367047997424379,
+    5.35590299841715
+  ],
+  "nn_fused_ms_runs": [
+    3.7166957001318224,
+    3.7117946998478146,
+    3.722940199804725
+  ],
+  "e2e_mean_ms": 5.583098255576463,
+  "e2e_std_ms": 0.14595926248639193,
+  "e2e_span_pct": 4.758562740179715,
+  "tie_band_pct": 5.2286116347892015
+}
