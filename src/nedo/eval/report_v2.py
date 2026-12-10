@@ -159,7 +159,7 @@ def render_eval_v2_markdown(
     # Table 2: 6-Dimension Physical Fidelity (Dev + Holdout)
     lines.append("## 2. Coupled Dev (20-Scene Full-Trajectory) 6-Dimension Physical Fidelity")
     lines.append("")
-    lines.append("| Row | Model (`K`) | `grad_norm` (Med / Max) | `disp_ratio` (Min / Key-Min / Max) | `pos_nrmse` (Med / Worst) | `ΔP_free` (m/s) | `ΔL` | `rot_err` (°) | `CoM_err` (mm) | `inv_tet` (Peak / End / Fr) | `ABD ortho` | `pen_max` (mm) | `obs ΔJ_c` |")
+    lines.append("| Row | Model (`K`) | `grad_norm` (Med / Max) | `disp_ratio` (Min / Key-Min / Max) | `pos_nrmse` (Med / Worst) | `ΔP_free` (m/s) | `ΔL` | `rot_err` (°) | `CoM_err` (mm) | `inv_tet` (Peak / End / Fr) | `ABD ortho` | `pen_exc` (`raw`/`ref` mm) | `obs ΔJ_c` |")
     lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in records:
         inv_s = f"`{_fmt(r.get('coupled_dev_inv_tet_frac_peak'), '.4f')}` / `{_fmt(r.get('coupled_dev_inv_tet_frac_end'), '.4f')}` / `{r.get('coupled_dev_inv_tet_frames_max', 0)}`"
@@ -174,7 +174,7 @@ def render_eval_v2_markdown(
             f"| `{_fmt(r.get('coupled_dev_com_err_max_mm'), '.2f')}` "
             f"| {inv_s} "
             f"| `{_fmt(r.get('coupled_dev_abd_ortho_peak'), '.4f')}` "
-            f"| `{_fmt(r.get('coupled_dev_max_penetration_mm'), '.2f')}` "
+            f"| `{_fmt(r.get('coupled_dev_max_excess_penetration_mm', r.get('coupled_dev_max_penetration_mm')), '.2f')}` (`{_fmt(r.get('coupled_dev_max_penetration_mm'), '.1f')}`/`{_fmt(r.get('coupled_dev_ref_max_penetration_mm', 0.0), '.1f')}`) "
             f"| `{_fmt(r.get('coupled_dev_obs_delta_j_contact_max'), '.3f')}` |"
         )
     lines.append("")

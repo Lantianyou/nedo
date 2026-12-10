@@ -1232,6 +1232,14 @@ def main(argv: list[str] | None = None) -> None:
         args.pareto_ks = _pareto_values(args.pareto_ks)
         Path(args.out_dir).mkdir(parents=True, exist_ok=True)
 
+        import os
+
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.manual_seed(0)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(0)
+        torch.use_deterministic_algorithms(True, warn_only=True)
+
         device = torch.device(args.device) if args.device else torch.device(
             "cuda:0" if torch.cuda.is_available() else "cpu"
         )

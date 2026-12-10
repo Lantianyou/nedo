@@ -45,8 +45,23 @@ from .ref_cache import (
     compute_coupled_momenta,
 )
 
-EVAL_VERSION = "v2.1"
+EVAL_VERSION = "v2.2"
 EPS_E_SAFE = 1e-4
+GRAD_RES_ULP_MULT = 2.0  # first-principles f32 coordinate quantization floor: max(g0, 2.0 * rms(|H_diag| * 0.5 * eps_f32 * |x|))
+
+
+def _set_deterministic_eval(enabled: bool = True, seed: int = 0) -> bool:
+    """Toggle deterministic CUDA reductions + fixed seed for reproducible accuracy evals."""
+    prev = torch.are_deterministic_algorithms_enabled()
+    if enabled:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    else:
+        torch.use_deterministic_algorithms(False)
+    return prev
 
 # Locked hard gate thresholds (both GM/Median AND Worst-case across all 6 dimensions)
 V2_GATE_THRESHOLDS: dict[str, float] = {
@@ -295,6 +310,11 @@ def evaluate_coupled_scene_v2(
     sys_c = spec.system
     n_frames = int(frames_override) if frames_override is not None else int(cert["n_frames"])
     x_ref_all = ref_payload["x_traj"][: n_frames + 1].to(device=device, dtype=torch.float32)  # (T+1, N, 3)
+    x_ref_all_f64 = (
+        ref_payload["x_traj_f64"][: n_frames + 1].to(device=device, dtype=torch.float64)
+        if "x_traj_f64" in ref_payload
+        else x_ref_all.double()
+    )
     lin_ref_all = ref_payload["lin_mom_traj"][: n_frames + 1].to(device=device, dtype=torch.float64)
     ang_ref_all = ref_payload["ang_mom_traj"][: n_frames + 1].to(device=device, dtype=torch.float64)
     imp_ref_all = ref_payload["contact_impulse_traj"][:n_frames].to(device=device, dtype=torch.float64)
@@ -303,9 +323,13 @@ def evaluate_coupled_scene_v2(
     stepper.reset_scene(sys_c, ref_payload)
     positions = sys_c.initial_positions.clone()
     velocity = sys_c.initial_velocity.clone()
+    positions_f64 = sys_c.initial_positions.double().clone()
+    velocity_f64 = sys_c.initial_velocity.double().clone()
     x0 = sys_c.initial_positions.clone()
     free = ~sys_c.pinned
     pin_targets = sys_c.initial_positions[sys_c.pinned].clone() if bool(sys_c.pinned.any()) else None
+    pin_targets_f64 = pin_targets.double() if pin_targets is not None else None
+    eps_f32 = float(torch.finfo(torch.float32).eps)
 
     # Determine unforced/free momentum axes directly from certified ref conservation (|P_ref(t) - P_ref(0)| < 5e-3*M)
     p_ref_span = (lin_ref_all - lin_ref_all[0:1]).abs().max(dim=0).values
@@ -326,6 +350,8 @@ def evaluate_coupled_scene_v2(
 
     rel_e_safe_list: list[float] = []
     grad_res_norm_list: list[float] = []
+    grad_res_f64_raw_list: list[float] = []
+    grad_ulp_floor_list: list[float] = []
     g_end_rms_list: list[float] = []
     disp_ratios: list[float] = []
     disp_ratios_key: list[float] = []
@@ -351,6 +377,8 @@ def evaluate_coupled_scene_v2(
     stretch_p99_end = 1.0
     stretch_max_end = 1.0
     max_pen_mm = 0.0
+    ref_max_pen_mm = 0.0
+    max_excess_pen_mm = 0.0
     pen_node_frac_peak = 0.0
     imp_model_total = torch.zeros(3, dtype=torch.float64, device=device)
     imp_ref_total = imp_ref_all.sum(dim=0) if len(imp_ref_all) else torch.zeros(3, dtype=torch.float64, device=device)
@@ -364,8 +392,26 @@ def evaluate_coupled_scene_v2(
         if pin_targets is not None:
             inertial[sys_c.pinned] = pin_targets
 
-        e_init_t, g0_t, _ = sys_c.eval_all(inertial, inertial, positions, need_energy=True, need_grad=True, need_hess=False)
-        assert e_init_t is not None and g0_t is not None
+        candidate, step_exploded = stepper.step_frame(frame, sys_c, positions, velocity, inertial, pin_targets, deploy_K)
+        if step_exploded or (not bool(torch.isfinite(candidate).all())) or float(candidate.abs().max().item()) > 1e3:
+            exploded = True
+            break
+
+        # Evaluate energies & gradients in float64 (matching ref_cache.py). Preserve exact float64
+        # trajectory if stepper emits float64 (ExactFloat64RefOracle); otherwise cast float32 -> float64.
+        if candidate.dtype == torch.float64:
+            pos_eval_64 = positions_f64
+            inert_eval_64 = positions_f64 + float(sys_c.dt) * velocity_f64
+            if pin_targets_f64 is not None:
+                inert_eval_64[sys_c.pinned] = pin_targets_f64
+            cand_eval_64 = candidate
+        else:
+            pos_eval_64 = positions.double()
+            inert_eval_64 = inertial.double()
+            cand_eval_64 = candidate.double()
+
+        e_init_t, g0_t, _ = sys_c.eval_f64(inert_eval_64, inert_eval_64, pos_eval_64)
+        assert g0_t is not None
         e_init = float(e_init_t.item())
         g0_rms = float(g0_t[free].square().mean().sqrt().item()) if bool(free.any()) else 0.0
 
@@ -380,13 +426,8 @@ def evaluate_coupled_scene_v2(
         else:
             e_star = e_init
 
-        candidate, step_exploded = stepper.step_frame(frame, sys_c, positions, velocity, inertial, pin_targets, deploy_K)
-        if step_exploded or (not bool(torch.isfinite(candidate).all())) or float(candidate.abs().max().item()) > 1e3:
-            exploded = True
-            break
-
-        e_end_t, g_end_t, _ = sys_c.eval_all(candidate, inertial, positions, need_energy=True, need_grad=True, need_hess=False)
-        assert e_end_t is not None and g_end_t is not None
+        e_end_t, g_end_t, _ = sys_c.eval_f64(cand_eval_64, inert_eval_64, pos_eval_64)
+        assert g_end_t is not None
         e_end = float(e_end_t.item())
         if not math.isfinite(e_end):
             exploded = True
@@ -394,15 +435,38 @@ def evaluate_coupled_scene_v2(
 
         g_end_rms = float(g_end_t[free].square().mean().sqrt().item()) if bool(free.any()) else 0.0
         g_end_rms_list.append(g_end_rms)
-        grad_res_norm_list.append(g_end_rms / max(g0_rms, 1e-6))
+        # First-principles float32 coordinate quantization floor at the reference configuration:
+        # g_ulp = rms(|H_diag(x_ref)| * 0.5 * eps_f32 * max(|x_ref|, 1e-6)) over free DOFs.
+        x_ref_f64 = x_ref_all_f64[frame + 1]
+        _, _, h_ref_32 = sys_c.eval_all(
+            x_ref_f64.float(), inertial, positions, need_energy=False, need_grad=False, need_hess=True,
+        )
+        assert h_ref_32 is not None
+        ulp_half = 0.5 * eps_f32 * x_ref_f64.abs().clamp_min(1e-6)
+        g_ulp_rms = (
+            float((h_ref_32[:, :3].double().abs() * ulp_half)[free].square().mean().sqrt().item())
+            if bool(free.any())
+            else 0.0
+        )
+        grad_ulp_floor_list.append(g_ulp_rms)
+        grad_res_f64_raw_list.append(g_end_rms / max(g0_rms, 1e-12))
+        grad_res_norm_list.append(g_end_rms / max(g0_rms, GRAD_RES_ULP_MULT * g_ulp_rms, 1e-12))
 
         # Denominator-floored relE_safe = (E - E*) / max(E_init - E*, eps_E)
         denom = max(e_init - e_star, EPS_E_SAFE)
         rel_e_safe = (e_end - e_star) / denom
         rel_e_safe_list.append(rel_e_safe)
 
-        velocity = (candidate - positions) / sys_c.dt
-        positions = candidate.detach().clone()
+        if candidate.dtype == torch.float64:
+            velocity_f64 = (cand_eval_64 - positions_f64) / float(sys_c.dt)
+            positions_f64 = cand_eval_64.detach().clone()
+            positions = positions_f64.float()
+            velocity = velocity_f64.float()
+        else:
+            velocity = (candidate - positions) / sys_c.dt
+            positions = candidate.detach().clone()
+            positions_f64 = positions.double()
+            velocity_f64 = velocity.double()
         survived_frames = frame + 1
         if record_traj:
             traj_out.append(positions.cpu())
@@ -487,7 +551,12 @@ def evaluate_coupled_scene_v2(
 
         # --- Contact & observation-only net impulse ---
         cdiag = compute_coupled_contact_diagnostics(sys_c, positions)
-        max_pen_mm = max(max_pen_mm, float(cdiag["max_penetration_mm"]))
+        cdiag_ref = compute_coupled_contact_diagnostics(sys_c, x_ref_f)
+        pen_f = float(cdiag["max_penetration_mm"])
+        pen_ref_f = float(cdiag_ref["max_penetration_mm"])
+        max_pen_mm = max(max_pen_mm, pen_f)
+        ref_max_pen_mm = max(ref_max_pen_mm, pen_ref_f)
+        max_excess_pen_mm = max(max_excess_pen_mm, max(0.0, pen_f - pen_ref_f))
         pen_node_frac_peak = max(pen_node_frac_peak, float(cdiag["pen_node_frac"]))
         imp_model_total = imp_model_total + cdiag["net_contact_force"] * sys_c.dt
 
@@ -498,6 +567,8 @@ def evaluate_coupled_scene_v2(
         rel_e_max = 1e6
         grad_norm_mean = 1e6
         grad_norm_max = 1e6
+        grad_raw_max = 1e6
+        grad_ulp_max = 0.0
         pos_nrmse = 1e6
         disp_ratio_mean = 0.0
         disp_ratio_key_mean = 0.0
@@ -508,6 +579,8 @@ def evaluate_coupled_scene_v2(
         rel_e_max = float(np.max(np.abs(rel_arr))) if len(rel_arr) else 0.0
         grad_norm_mean = float(np.mean(grad_res_norm_list)) if grad_res_norm_list else 0.0
         grad_norm_max = float(np.max(grad_res_norm_list)) if grad_res_norm_list else 0.0
+        grad_raw_max = float(np.max(grad_res_f64_raw_list)) if grad_res_f64_raw_list else 0.0
+        grad_ulp_max = float(np.max(grad_ulp_floor_list)) if grad_ulp_floor_list else 0.0
         rmse_pos = math.sqrt(float(np.mean(pos_sq_errs))) if pos_sq_errs else 0.0
         rms_ref_disp = math.sqrt(float(np.mean(ref_sq_disps))) if ref_sq_disps else 0.0
         pos_nrmse = rmse_pos / max(rms_ref_disp, 1e-3)
@@ -531,6 +604,8 @@ def evaluate_coupled_scene_v2(
         "relE_safe_max": float(rel_e_max),
         "grad_res_norm_mean": float(grad_norm_mean),
         "grad_res_norm_max": float(grad_norm_max),
+        "grad_res_f64_raw_max": float(grad_raw_max),
+        "grad_ulp_floor_rms_max": float(grad_ulp_max),
         "g_end_rms_mean": float(np.mean(g_end_rms_list)) if g_end_rms_list else (1e6 if exploded else 0.0),
         # 2. Dynamic activity
         "disp_ratio": float(disp_ratio_mean),
@@ -557,7 +632,9 @@ def evaluate_coupled_scene_v2(
         "stretch_p99_end": float(stretch_p99_end),
         "stretch_max_end": float(stretch_max_end),
         # 5. Contact & observation-only net contact impulse
+        "max_excess_penetration_mm": float(max_excess_pen_mm),
         "max_penetration_mm": float(max_pen_mm),
+        "ref_max_penetration_mm": float(ref_max_pen_mm),
         "pen_node_frac_peak": float(pen_node_frac_peak),
         "obs_delta_j_contact": float(delta_j_contact),
     }
@@ -589,6 +666,9 @@ def aggregate_coupled_v2(
     ortho_peak_vals = [float(r["abd_ortho_peak"]) for r in rows]
     stretch_p99_vals = [float(r["stretch_p99_peak"]) for r in rows]
     pen_vals = [float(r["max_penetration_mm"]) for r in rows]
+    ref_pen_vals = [float(r.get("ref_max_penetration_mm", 0.0)) for r in rows]
+    excess_pen_vals = [float(r.get("max_excess_penetration_mm", r["max_penetration_mm"])) for r in rows]
+    grad_raw_maxes = [float(r.get("grad_res_f64_raw_max", r["grad_res_norm_max"])) for r in rows]
     obs_dj_vals = [float(r["obs_delta_j_contact"]) for r in rows]
 
     exploded_cnt = sum(1 for r in rows if r["exploded"])
@@ -661,8 +741,13 @@ def aggregate_coupled_v2(
     if max_stretch > th["coupled_stretch_p99_peak_max"]:
         failures.append(f"geometric_legality:stretch_p99_peak={max_stretch:.3f} > {th['coupled_stretch_p99_peak_max']}")
     max_pen = max(pen_vals) if pen_vals else 0.0
-    if max_pen > th["coupled_max_penetration_mm"]:
-        failures.append(f"contact:max_penetration_mm={max_pen:.2f} > {th['coupled_max_penetration_mm']}")
+    max_ref_pen = max(ref_pen_vals) if ref_pen_vals else 0.0
+    max_excess_pen = max(excess_pen_vals) if excess_pen_vals else 0.0
+    if max_excess_pen > th["coupled_max_penetration_mm"]:
+        failures.append(
+            f"contact:excess_penetration_mm={max_excess_pen:.2f} > {th['coupled_max_penetration_mm']}"
+            f" (raw={max_pen:.2f}, ref={max_ref_pen:.2f})",
+        )
 
     return {
         "model": model_name,
@@ -674,6 +759,7 @@ def aggregate_coupled_v2(
         f"{prefix}_relE_safe_worst_scene": worst_scene_rel,
         f"{prefix}_grad_res_norm_median": float(np.median(grad_maxes)) if grad_maxes else 0.0,
         f"{prefix}_grad_res_norm_worst": max(grad_maxes) if grad_maxes else 0.0,
+        f"{prefix}_grad_res_f64_raw_worst": max(grad_raw_maxes) if grad_raw_maxes else 0.0,
         f"{prefix}_disp_ratio_min": min_disp,
         f"{prefix}_disp_ratio_max": max_disp,
         f"{prefix}_disp_ratio_key_min": min_disp_key,
@@ -690,7 +776,9 @@ def aggregate_coupled_v2(
         f"{prefix}_inv_tet_frames_max": max_inv_frames,
         f"{prefix}_abd_ortho_peak": max_ortho,
         f"{prefix}_stretch_p99_peak": max_stretch,
+        f"{prefix}_max_excess_penetration_mm": max_excess_pen,
         f"{prefix}_max_penetration_mm": max_pen,
+        f"{prefix}_ref_max_penetration_mm": max_ref_pen,
         f"{prefix}_obs_delta_j_contact_max": max(obs_dj_vals) if obs_dj_vals else 0.0,
         f"{prefix}_by_combo_gm": by_combo_gm,
         f"{prefix}_by_combo_worst": by_combo_worst,
@@ -889,58 +977,63 @@ def run_eval_v2(
         })
 
     # 2. Coupled Dev (20 scenes, full-trajectory frame-by-frame) + Optional Sealed Holdout (8 scenes)
-    if not skip_coupled:
-        stepper = LearnedCoupledStepper(network, device)
-        dev_specs = build_coupled_crucibles(device)
-        dev_rows, dev_sum = evaluate_coupled_suite_v2(
-            model_name, stepper, dev_specs, ref_cache_dir, device,
-            deploy_K=deploy_K, prefix="coupled_dev", step_ref_max_iter=step_ref_max_iter,
-        )
-        _save_rows(out_dir / f"coupled_dev_v2_{model_name}_K{deploy_K}", dev_rows)
-        record.update(dev_sum)
-
-        if include_holdout:
-            ho_specs = build_holdout_coupled_crucibles(device)
-            ho_rows, ho_sum = evaluate_coupled_suite_v2(
-                model_name, stepper, ho_specs, ref_cache_dir, device,
-                deploy_K=deploy_K, prefix="coupled_holdout", step_ref_max_iter=step_ref_max_iter,
+    # Deterministic reductions + fixed seed for all accuracy suites (E2E above kept at native inference mode).
+    prev_det = _set_deterministic_eval(True, seed=0)
+    try:
+        if not skip_coupled:
+            stepper = LearnedCoupledStepper(network, device)
+            dev_specs = build_coupled_crucibles(device)
+            dev_rows, dev_sum = evaluate_coupled_suite_v2(
+                model_name, stepper, dev_specs, ref_cache_dir, device,
+                deploy_K=deploy_K, prefix="coupled_dev", step_ref_max_iter=step_ref_max_iter,
             )
-            _save_rows(out_dir / f"coupled_holdout_v2_{model_name}_K{deploy_K}", ho_rows)
-            record.update(ho_sum)
+            _save_rows(out_dir / f"coupled_dev_v2_{model_name}_K{deploy_K}", dev_rows)
+            record.update(dev_sum)
 
-    # 3. Single-family 30-scene guard at STRICT `deploy_K`
-    if not skip_single_family:
-        assert examples_dir is not None and configs_dir is not None, "examples_dir & configs_dir required for single_family"
-        sf = evaluate_single_family_guard_v2(
-            model_name, ckpt_path, deploy_K, out_dir,
-            examples_dir=examples_dir, configs_dir=configs_dir,
-            tet_truth_path=tet_truth_path, device=str(device),
-        )
-        record.update(sf)
+            if include_holdout:
+                ho_specs = build_holdout_coupled_crucibles(device)
+                ho_rows, ho_sum = evaluate_coupled_suite_v2(
+                    model_name, stepper, ho_specs, ref_cache_dir, device,
+                    deploy_K=deploy_K, prefix="coupled_holdout", step_ref_max_iter=step_ref_max_iter,
+                )
+                _save_rows(out_dir / f"coupled_holdout_v2_{model_name}_K{deploy_K}", ho_rows)
+                record.update(ho_sum)
 
-    # 4. 300-frame closed-loop rollout (separating stress_no_explode vs physical)
-    if not skip_rollout:
-        r_rows, r_sum = evaluate_rollout_300f(
-            model_name, network, device, frames=rollout_frames, K=deploy_K,
-            examples_dir=examples_dir, configs_dir=configs_dir,
-            require_official_assets=require_official_assets,
-        )
-        _save_rows(out_dir / f"rollout_v2_{rollout_frames}f_{model_name}_K{deploy_K}", r_rows)
-        phys_rows = [r for r in r_rows if r.get("category", "physical") != "stress_no_explode"]
-        stress_rows = [r for r in r_rows if r.get("category") == "stress_no_explode"]
-        phys_surv = sum(1 for r in phys_rows if not r["exploded"] and r["survived_frames"] == rollout_frames)
-        stress_surv = sum(1 for r in stress_rows if not r["exploded"] and r["survived_frames"] == rollout_frames)
-        record.update({
-            "rollout_300f_survival": float(r_sum["rollout_300f_survival"]),
-            "rollout_300f_survived": int(r_sum["rollout_300f_survived_scenes"]),
-            "rollout_300f_total": int(r_sum["rollout_300f_total_scenes"]),
-            "rollout_phys_survived": int(phys_surv),
-            "rollout_phys_total": int(len(phys_rows)),
-            "rollout_stress_survived": int(stress_surv),
-            "rollout_stress_total": int(len(stress_rows)),
-            "squishy_ball_dt60_stress_survived": float(r_sum.get("squishy_ball_dt60_stress_survived", -1.0)),
-            "squishy_ball_dt300_dat_phys_survived": float(r_sum.get("squishy_ball_dt300_dat_phys_survived", -1.0)),
-        })
+        # 3. Single-family 30-scene guard at STRICT `deploy_K`
+        if not skip_single_family:
+            assert examples_dir is not None and configs_dir is not None, "examples_dir & configs_dir required for single_family"
+            sf = evaluate_single_family_guard_v2(
+                model_name, ckpt_path, deploy_K, out_dir,
+                examples_dir=examples_dir, configs_dir=configs_dir,
+                tet_truth_path=tet_truth_path, device=str(device),
+            )
+            record.update(sf)
+
+        # 4. 300-frame closed-loop rollout (separating stress_no_explode vs physical)
+        if not skip_rollout:
+            r_rows, r_sum = evaluate_rollout_300f(
+                model_name, network, device, frames=rollout_frames, K=deploy_K,
+                examples_dir=examples_dir, configs_dir=configs_dir,
+                require_official_assets=require_official_assets,
+            )
+            _save_rows(out_dir / f"rollout_v2_{rollout_frames}f_{model_name}_K{deploy_K}", r_rows)
+            phys_rows = [r for r in r_rows if r.get("category", "physical") != "stress_no_explode"]
+            stress_rows = [r for r in r_rows if r.get("category") == "stress_no_explode"]
+            phys_surv = sum(1 for r in phys_rows if not r["exploded"] and r["survived_frames"] == rollout_frames)
+            stress_surv = sum(1 for r in stress_rows if not r["exploded"] and r["survived_frames"] == rollout_frames)
+            record.update({
+                "rollout_300f_survival": float(r_sum["rollout_300f_survival"]),
+                "rollout_300f_survived": int(r_sum["rollout_300f_survived_scenes"]),
+                "rollout_300f_total": int(r_sum["rollout_300f_total_scenes"]),
+                "rollout_phys_survived": int(phys_surv),
+                "rollout_phys_total": int(len(phys_rows)),
+                "rollout_stress_survived": int(stress_surv),
+                "rollout_stress_total": int(len(stress_rows)),
+                "squishy_ball_dt60_stress_survived": float(r_sum.get("squishy_ball_dt60_stress_survived", -1.0)),
+                "squishy_ball_dt300_dat_phys_survived": float(r_sum.get("squishy_ball_dt300_dat_phys_survived", -1.0)),
+            })
+    finally:
+        torch.use_deterministic_algorithms(prev_det)
 
     # Overall gate pass check
     all_failures: list[str] = []

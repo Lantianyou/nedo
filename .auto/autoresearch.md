@@ -187,3 +187,25 @@ Reproducible read-only audit script: `scripts/verify_eval_v2_ref_defects.py` →
 - **Honest separation of genuine remaining solver gaps (5 Dev gates on `V4_M2_3k@30` + SF Cloth `0.0037–0.0049` vs `v2` `0.0029`)**:
   - `rot_err_max_deg = 122.45° > 10.0°`, `com_err_max_mm = 567.58 mm > 15.0 mm`, `disp_ratio_min = 0.474 < 0.55`, `pos_nrmse_worst = 0.889 > 0.45`, `lin_mom_free_drift = 0.3042 > 0.03`.
   - **Iteration-by-iteration microscope diagnosis (`V4_M2_3k`)**: At `k=10..29` on `pendulum` and `2link`, the neural direction already aligns with `x* - x_k` at `cos = +0.92..+0.95`, yet `||u_k|| ~ 5e-5 m` (`50×` smaller than `||x* - x_k||`) due to (a) `k=0` step overshoot (`+5567 J` energy spike on `4way_extreme_stiff`) collapsing `log_scale` to `-13`, and (b) quadratic step ceiling `alpha* = g_rot / (H_soft + eps^2 H_stiff) ~ 4e-5 m` when a fine-grid `tanh` step leaks even `eps ~ 5%` into `H_ortho = 1e8`. Next solver rungs after ruler clarification: live-position skew-symmetric 6-DOF coarse rotation `omega_c x r_k` (zero first-order orthogonality leak) + scale-calibrated `k=0` / bounded monotone step control + Cloth weight restore.
+
+## V4 `eval-v2.2` Upgrade & Single-Family Determinism Audit
+
+1. **Step 1.1 Single-Family `v2_w128@15` Shift Root Cause (Non-Deterministic CUDA Reductions)**:
+   - Back-to-back runs of `nedo.eval.suite` on identical weights (`v2_w128`, `sha256=dd630c09...`) and identical RTX 4090 diverged on **26/30 scenes** (`coupled_rigid_soft_cantilever` `+0.287 vs +2.987`, `ballet_dt60` `-0.0018 vs -0.0251`, `rod_cable_1e5_dt30` `+0.0046 vs +0.0014`), explaining the apparent `eval-v2 -> eval-v2.1` anchor shift.
+   - Bisection proved weights (`max_diff=0.0`), graphs (`f2c_equal=True`), and single forward passes (`diff=0.0`) are identical; CUDA non-deterministic `index_add_` / cuBLAS reduction jitter (`~1e-7`) amplifies across 300 nonlinear iterations.
+   - **Fix in `eval-v2.2`**: Added `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `torch.manual_seed(0)`, `torch.cuda.manual_seed_all(0)`, and `torch.use_deterministic_algorithms(True, warn_only=True)` in `suite.py:main()` and `eval_v2.py` accuracy suites (E2E timing left native). Verified **3/3 bit-identical** on both eager (`0.09424069 / 0.00102231`) and fused (`0.07400415 / 0.00301668`) runs.
+2. **`eval-v2.2` Dual-Oracle & Gate Upgrade (`EVAL_VERSION="v2.2"`, `eval_harness_sha=6a3c7102d11d0348`)**:
+   - **Contact penetration (Option A)**: Hard gate switched to excess penetration over exact reference `max_f max(0.0, pen_model_f - pen_ref_f) <= 12.0 mm` (raw `max_penetration_mm` & `ref_max_penetration_mm` kept read-only; 28 certified float64 ref cache files unchanged).
+   - **Gradient residual**: Evaluated in exact `float64` (`eval_f64`) with first-principles `float32` coordinate quantization floor `max(g0_rms_f64, 2.0 * rms(|H_diag(x_ref)| * 0.5 * eps_f32 * max(|x_ref|, 1e-6)), 1e-12)` (`grad_res_f64_raw_max` kept read-only).
+   - **Full 28/28 Dual-Oracle Audit** (`docs/benchmarks/eval_v2_2/oracle_audit_manifest.json`):
+     - `Dev 20/20`: `Exact Float64 Ref Oracle` **PASS** (`grad_res_worst=3.02e-6`, `excess_pen=0.0 mm`); `Float32-Quantized Ref Oracle` **PASS** (`grad_res_worst=0.2931 <= 0.90`, raw `1.5978`, `excess_pen=0.0 mm`).
+     - `Holdout 8/8` (aggregate-boolean-only): `holdout_oracle_f64: 8/8 PASS`, `holdout_oracle_f32: 8/8 PASS`.
+     - Adversarial Canaries: **4/4 CAUGHT** (`frozen`, `drifting`, `pancake_inversion`, `frozen_2link_certifier`).
+3. **`lin_mom_free_drift` Scene Breakdown (Pre-Step 2 Audit)**:
+   - On `V4_M2_3k@30` (`0.3042 > 0.03`): `coupled_abd_tet_drop_impact_dt60` (`0.304`), `coupled_4way_ground_drop_dt60` (`0.195`), `coupled_rod_abd_sling_dt60` (`0.092`), `coupled_abd_cloth_drape_dt60` (`0.071`), `coupled_rod_abd_tether_drop_dt60` (`0.053`), `coupled_abd_cloth_clamp_dt30` (`0.047`), `coupled_rod_cloth_flag_dt60` (`0.045`).
+   - All top offenders are free-falling / free-horizontal-axis scenes (`drop_impact`, `ground_drop`, `sling`, `drape`) where `k=0` step overshoot + asymmetric fine/coarse updates induce spurious net horizontal momentum on unforced axes!
+
+### V4 `eval-v2.2` Inner-Loop Log
+
+| run_id | lane | axis | parent | change | deploy_K | dev_gates_passed | dev_relE_gm/max | tet_err | inv_frames | K_scaling(15/30/60) | rho | e2e_p50_ms | vlm_veto | decision | artifact_dir | key_finding |
+|---|---|---|---|---|---:|---|---|---|---|---|---|---|---|---|---|---|
