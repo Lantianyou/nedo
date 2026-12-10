@@ -210,9 +210,13 @@ class MultigridOptimizer(nn.Module):
             self.restrict_torque_proj: nn.Linear | None = nn.Linear(6, width)
             nn.init.zeros_(self.restrict_torque_proj.weight)
             nn.init.zeros_(self.restrict_torque_proj.bias)
-            self.coarse_rot_head: nn.Linear | None = nn.Linear(width, 6)
+            # Outputs (omega_dir[3], t_dir[3], s_rigid_raw[1]) where s_rigid in [-4, +6] (init=0.0)
+            self.coarse_rot_head: nn.Linear | None = nn.Linear(width, 7)
             nn.init.zeros_(self.coarse_rot_head.weight)
             nn.init.zeros_(self.coarse_rot_head.bias)
+            with torch.no_grad():
+                # 1.0 + 5.0 * tanh(z0 / 5.0) = 0.0 -> z0 = -5.0 * atanh(0.2)
+                self.coarse_rot_head.bias[6].fill_(-5.0 * math.atanh(0.2))
         else:
             self.restrict_torque_proj = None
             self.coarse_rot_head = None
@@ -261,9 +265,7 @@ class MultigridOptimizer(nn.Module):
         *,
         live_positions: torch.Tensor | None = None,
         lever_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-        raw_gradient_flat: torch.Tensor | None = None,
-        inertia_diag: torch.Tensor | None = None,
-        pinned: torch.Tensor | None = None,
+        base_log_scale_per_vertex: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         enc0 = self.input_encoder[0]
         assert isinstance(enc0, nn.Linear)
@@ -318,28 +320,20 @@ class MultigridOptimizer(nn.Module):
                 and sigma_c is not None
             ):
                 raw_twist = self.coarse_rot_head(coarse_normed)
-                # Dimensionally exact, mass/stiffness-scale-invariant inertial step scales:
-                #   theta_inert_c = ||mean(r x g)|| / mean(I_diag * ||r||^2)   [radians]
-                #   d_inert_c     = ||mean(g)||     / mean(I_diag)             [meters]
-                # Immune to H_ortho=1e8 and log_scale=-13 while shrinking linearly to 0 as ||g|| -> 0.
-                if raw_gradient_flat is not None and inertia_diag is not None:
-                    g_f = raw_gradient_flat.detach().float()
-                    inert_f = inertia_diag.detach().float().clamp_min(1e-12)
-                    if pinned is not None:
-                        g_f = g_f.masked_fill(pinned[:, None], 0.0)
-                    r_f = r_phys.detach().float()
-                    tau_c = graph.restrict(torch.linalg.cross(r_f, g_f, dim=-1))
-                    f_c = graph.restrict(g_f)
-                    m_c = graph.restrict(inert_f[:, None]).clamp_min(1e-12)
-                    i_rot_c = graph.restrict((inert_f * r_f.square().sum(dim=-1))[:, None]).clamp_min(1e-12)
-                    theta_scale = (2.0 * tau_c.norm(dim=-1, keepdim=True) / i_rot_c).clamp_max(0.35)
-                    d_inert = f_c.norm(dim=-1, keepdim=True) / m_c
-                    t_scale = torch.maximum(2.0 * d_inert, sigma_c.float() * theta_scale).clamp_max(0.35)
-                    omega_c = theta_scale.to(raw_twist.dtype) * torch.tanh(raw_twist[:, :3])
-                    t_rigid_c = t_scale.to(raw_twist.dtype) * torch.tanh(raw_twist[:, 3:6])
+                omega_dir = torch.tanh(raw_twist[:, :3])
+                t_dir = torch.tanh(raw_twist[:, 3:6])
+                # Log-scale-coupled bounded coarse rigid step: s_rigid in [-4, +6] (init=0.0).
+                # Safe on cloth/rod (starts at fine log_scale ~1e-4 m) while allowing hinged ABD
+                # cliques to boost up to exp(+6) ~ 400x above fine log_scale with zero H_ortho leak.
+                s_rigid = 1.0 + 5.0 * torch.tanh(raw_twist[:, 6:7].float() / 5.0)
+                if base_log_scale_per_vertex is not None:
+                    base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
                 else:
-                    omega_c = 0.35 * torch.tanh(raw_twist[:, :3])
-                    t_rigid_c = sigma_c.to(raw_twist.dtype) * (0.35 * torch.tanh(raw_twist[:, 3:6]))
+                    base_ls_c = s_rigid.new_full((s_rigid.shape[0], 1), -9.0)
+                step_rigid = (base_ls_c + s_rigid).clamp(MIN_LOG_SCALE, math.log(0.25)).exp()
+                omega_scale = (step_rigid / sigma_c.float().clamp_min(0.05)).clamp_max(0.25)
+                omega_c = omega_scale.to(raw_twist.dtype) * omega_dir
+                t_rigid_c = step_rigid.to(raw_twist.dtype) * t_dir
                 rigid_dx = graph.prolongate(t_rigid_c) + rodrigues_displacement(
                     graph.prolongate(omega_c), r_phys,
                 )
@@ -500,14 +494,13 @@ class MultigridOptimizer(nn.Module):
                 lever_triple = (r_phys, r_hat, sigma_c)
             elif history.positions is not None:
                 live_pos = history.positions
+        base_ls_v = history.log_scale.mean(dim=-1, keepdim=True).expand(batch, vertices, 1).flatten(0, 1)
         normalized, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
             features.flatten(0, 1),
             graph,
             live_positions=None if live_pos is None else live_pos.flatten(0, 1),
             lever_triple=lever_triple,
-            raw_gradient_flat=raw_gradient.flatten(0, 1),
-            inertia_diag=inertia_diag,
-            pinned=pinned,
+            base_log_scale_per_vertex=base_ls_v,
         )
         direction, local_offset, jacobi_w = self._head_outputs(normalized)
         hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
@@ -583,13 +576,12 @@ class MultigridOptimizer(nn.Module):
         inertia_diag: torch.Tensor | None = None,
         previous_gradient: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        base_ls_v = previous_log_scale.squeeze(1).mean(dim=-1, keepdim=True)[node_ids]
         hidden, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
             features,
             graph,
             live_positions=positions,
-            raw_gradient_flat=raw_gradient,
-            inertia_diag=inertia_diag,
-            pinned=pinned,
+            base_log_scale_per_vertex=base_ls_v,
         )
         direction, raw_local, raw_jw = self._head_outputs(hidden)
         if grad_scale is not None:

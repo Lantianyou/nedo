@@ -297,16 +297,25 @@ class MultigridMeshGraph(MeshGraph):
         heuristics.
         """
         r0, r0_hat, sigma_c = self.compute_live_lever_arms(rest_positions, eps=eps)
-        h = hessian6.detach().float()
-        m = torch.zeros((h.shape[0], 3, 3), dtype=torch.float64, device=h.device)
-        m[:, 0, 0], m[:, 1, 1], m[:, 2, 2] = h[:, 0], h[:, 1], h[:, 2]
-        m[:, 0, 1] = m[:, 1, 0] = h[:, 3]
-        m[:, 0, 2] = m[:, 2, 0] = h[:, 4]
-        m[:, 1, 2] = m[:, 2, 1] = h[:, 5]
-        evals, evecs = torch.linalg.eigh(m)
-        gap = (evals[:, 2] - evals[:, 1]) / evals[:, 2].abs().clamp_min(1e-12)
-        valid_cur = gap > 1e-4
-        v_cur = evecs[:, :, 2].float()
+        h = torch.nan_to_num(hessian6.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
+        n_verts = h.shape[0]
+        # Chunk eigh to stay well within cuSOLVER batched syev limits on large (10k-50k) cloth meshes.
+        chunk = 4096
+        v_cur_parts: list[torch.Tensor] = []
+        valid_parts: list[torch.Tensor] = []
+        for start in range(0, n_verts, chunk):
+            hc = h[start : start + chunk]
+            m = torch.zeros((hc.shape[0], 3, 3), dtype=torch.float64, device=h.device)
+            m[:, 0, 0], m[:, 1, 1], m[:, 2, 2] = hc[:, 0], hc[:, 1], hc[:, 2]
+            m[:, 0, 1] = m[:, 1, 0] = hc[:, 3]
+            m[:, 0, 2] = m[:, 2, 0] = hc[:, 4]
+            m[:, 1, 2] = m[:, 2, 1] = hc[:, 5]
+            evals, evecs = torch.linalg.eigh(m)
+            gap = (evals[:, 2] - evals[:, 1]) / evals[:, 2].abs().clamp_min(1e-12)
+            valid_parts.append(gap > 1e-4)
+            v_cur_parts.append(evecs[:, :, 2].float())
+        valid_cur = torch.cat(valid_parts, dim=0)
+        v_cur = torch.cat(v_cur_parts, dim=0)
 
         if evec_init is None or evec_prev is None or evec_valid is None:
             return r0, r0_hat, sigma_c, v_cur.detach(), v_cur.detach(), valid_cur.detach()
