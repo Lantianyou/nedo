@@ -364,7 +364,7 @@ class ABDEpisodePool:
         network: LearnedOptimizer,
         device: torch.device,
         pool_size: int,
-        budgets: tuple[int, ...] = (12, 20, 32),
+        budgets: tuple[int, ...] = (10, 15, 25),
         horizons: tuple[int, ...] = (1, 2, 4, 8, 16, 32),
         horizon_unlock_steps: int = 1500,
     ):

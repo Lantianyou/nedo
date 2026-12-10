@@ -78,6 +78,7 @@ class ClothFamilyAdapter:
         multi_dt: bool = True,
         dat_ipc: bool = False,
         contact_ramp_steps: int = 10000,
+        iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
     ):
         self.network = network
@@ -130,7 +131,7 @@ class ClothFamilyAdapter:
             pool_size=pool_size,
             batch_size=self.batch_size,
             dt_subdivisions=[1, 2, 5, 10] if multi_dt else [10],
-            iteration_budgets=[10, 15, 25],
+            iteration_budgets=list(iteration_budgets),
             unroll_steps=unroll_steps,
             grad_norm_mode=grad_norm_mode,
             grad_asinh_scale=grad_asinh_scale,
@@ -418,6 +419,7 @@ class ProcClothFamilyAdapter:
         seed: int,
         vert_range: tuple[int, int] = (150, 1800),
         max_verts_mesh: int = 2000,
+        iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
     ):
         self.network = network
@@ -428,6 +430,7 @@ class ProcClothFamilyAdapter:
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
+        self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = ClothCurriculumSampler(
             seed=seed,
             vert_range=vert_range,
@@ -479,7 +482,7 @@ class ProcClothFamilyAdapter:
         horizons = [1, 2, 4, 8, 16]
         cnt = min(1 + step // 2000, len(horizons))
         horizon = horizons[int(self.rng.integers(0, cnt))]
-        budget = (10, 15, 25)[int(self.rng.integers(0, 3))]
+        budget = self.iteration_budgets[int(self.rng.integers(0, len(self.iteration_budgets)))]
         return _ProcClothEpisode(
             sample=s, energy=energy, empty_pairs=self.empty_pairs, graph=graph,
             positions=pos, velocity=vel, candidate=inert.clone(), inertial=inert,
@@ -682,6 +685,7 @@ class TetFamilyAdapter:
         seed: int,
         max_hetero_ratio: float = 10000.0,
         max_nu: float = 0.499,
+        iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
     ):
         self.network = network
@@ -699,7 +703,9 @@ class TetFamilyAdapter:
             stiffness_ratio_range=(1.0, max_hetero_ratio),
             device=str(device),
         )
-        self.pool = TetEpisodePool(sampler, network, device, pool_size=pool_size)
+        self.pool = TetEpisodePool(
+            sampler, network, device, pool_size=pool_size, budgets=iteration_budgets,
+        )
 
     def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
         pool = self.pool
@@ -916,6 +922,7 @@ class RodFamilyAdapter:
         grad_norm_mode: str,
         grad_asinh_scale: float,
         seed: int,
+        iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
     ):
         self.network = network
@@ -926,6 +933,7 @@ class RodFamilyAdapter:
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
+        self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = RodCurriculumSampler(seed=seed)
         self.regimes = ("hanging_cable", "catenary_chain", "braid", "net")
         self.resets = 0
@@ -951,7 +959,7 @@ class RodFamilyAdapter:
         horizons = [1, 2, 4, 8, 16]
         cnt = min(1 + step // 2000, len(horizons))
         horizon = horizons[int(self.rng.integers(0, cnt))]
-        budget = (12, 20, 30)[int(self.rng.integers(0, 3))]
+        budget = self.iteration_budgets[int(self.rng.integers(0, len(self.iteration_budgets)))]
         return _RodEpisode(
             sys=sys, graph=graph, positions=pos, velocity=vel, candidate=inert.clone(),
             inertial=inert, history=hist, pin_targets=pin_targets,
@@ -1146,6 +1154,7 @@ class ABDFamilyAdapter:
         grad_norm_mode: str,
         grad_asinh_scale: float,
         seed: int,
+        iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
     ):
         self.network = network
@@ -1158,7 +1167,9 @@ class ABDFamilyAdapter:
         self.rng = np.random.default_rng(seed)
 
         sampler = ABDCurriculumSampler(seed=seed, device=device)
-        self.pool = ABDEpisodePool(sampler, network, device, pool_size=pool_size)
+        self.pool = ABDEpisodePool(
+            sampler, network, device, pool_size=pool_size, budgets=iteration_budgets,
+        )
 
     def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
         pool = self.pool
