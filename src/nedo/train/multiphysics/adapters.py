@@ -41,6 +41,7 @@ from nedo.train.unroll import _unroll_weights
 
 from .abd import ABDCurriculumSampler, ABDEpisodePool
 from .abd import PackedBatch as ABDPackedBatch
+from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .tet import TetEpisodePool

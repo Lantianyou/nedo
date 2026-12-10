@@ -19,6 +19,7 @@ from nedo.config import NetworkConfig
 from .adapters import (
     ABDFamilyAdapter,
     ClothFamilyAdapter,
+    CoupledFamilyAdapter,
     ProcClothFamilyAdapter,
     RodFamilyAdapter,
     TetFamilyAdapter,
@@ -36,7 +37,7 @@ from .optim import (
     parameter_groups as _parameter_groups,
 )
 
-ALL_FAMILIES = ("cloth", "proc_cloth", "tet", "rod", "abd")
+ALL_FAMILIES = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled")
 
 @torch.no_grad()
 def _compute_conflict_record(
@@ -173,6 +174,13 @@ def main():
     p.add_argument("--multi-dt-cloth", action="store_true", default=True)
     p.add_argument("--dat-ipc", action="store_true", help="Enable Stage 4B DAT-in-the-loop + IPC cloth barrier")
     p.add_argument("--contact-ramp-steps", type=int, default=10000)
+    p.add_argument(
+        "--coupled-loss-mode",
+        type=str,
+        default="global",
+        choices=["global", "subdomain", "precond_h025", "precond_h050"],
+        help="Coupled backward loss balancing; subdomain information is never exposed to the network.",
+    )
 
     # Architecture knobs (Foundation V2 defaults)
     p.add_argument("--width", type=int, default=128)
@@ -230,9 +238,16 @@ def main():
         if f not in ALL_FAMILIES:
             raise ValueError(f"Unknown family {f!r}, expected subset of {ALL_FAMILIES}")
 
-    batch_spec = _parse_kv_int(args.batch_spec, {"cloth": 4, "proc_cloth": 4, "tet": 4, "rod": 2, "abd": 2})
-    pool_spec = _parse_kv_int(args.pool_spec, {"cloth": 16, "proc_cloth": 16, "tet": 24, "rod": 16, "abd": 16})
-    weight_spec = _parse_kv_float(args.weight_spec, {"cloth": 1.0, "proc_cloth": 1.0, "tet": 1.0, "rod": 1.0, "abd": 1.0})
+    batch_spec = _parse_kv_int(
+        args.batch_spec, {"cloth": 4, "proc_cloth": 4, "tet": 4, "rod": 2, "abd": 2, "coupled": 2},
+    )
+    pool_spec = _parse_kv_int(
+        args.pool_spec, {"cloth": 16, "proc_cloth": 16, "tet": 24, "rod": 16, "abd": 16, "coupled": 10},
+    )
+    weight_spec = _parse_kv_float(
+        args.weight_spec,
+        {"cloth": 1.0, "proc_cloth": 1.0, "tet": 1.0, "rod": 1.0, "abd": 1.0, "coupled": 1.0},
+    )
     default_gn = {f: args.grad_norm_mode for f in ALL_FAMILIES}
     if args.dat_ipc and not args.family_grad_norm_spec:
         # Stage 4B rule: tight-contact cloth uses asinh, while smooth elasticity families remain on l2
@@ -333,6 +348,15 @@ def main():
                 pool_size=pool_spec["abd"], batch_size=batch_spec["abd"],
                 unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                max_verts=args.max_verts_per_family,
+            )
+        elif f == "coupled":
+            adapters[f] = CoupledFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["coupled"], batch_size=batch_spec["coupled"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                loss_mode=args.coupled_loss_mode,
                 max_verts=args.max_verts_per_family,
             )
 

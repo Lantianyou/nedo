@@ -1,0 +1,448 @@
+"""Packed same-graph multi-physics coupled training adapter (Rung 1).
+
+Only unified positions, topology, gradients, inertia, and optional ``hess6``
+features reach the optimizer.  Subdomain slices are used exclusively to shape
+training gradients; they are never network inputs or inference-time features.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, cast
+
+import numpy as np
+import torch
+
+from nedo.data.coupled import CoupledCurriculumSampler
+from nedo.nn import MeshGraph
+from nedo.nn import OptimizerNetwork as LearnedOptimizer
+from nedo.nn import build_graph as build_foundation_graph
+from nedo.nn import join_multigrid_graphs as join_graphs
+from nedo.nn.network import segment_reduce
+from nedo.physics.coupled import CoupledSystem
+from nedo.state import History
+from nedo.train.batch import _robust_compress_grad
+from nedo.train.unroll import _unroll_weights
+
+from .optim import net_step_packed as _net_step_packed
+from .optim import select_episode_indices as _select_episodes
+
+CoupledLossMode = Literal["global", "subdomain", "precond_h025", "precond_h050"]
+COUPLED_LOSS_MODES = ("global", "subdomain", "precond_h025", "precond_h050")
+
+
+def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    valid = mask & torch.isfinite(values)
+    return torch.where(valid, values, torch.zeros_like(values)).sum() / valid.to(values.dtype).sum().clamp_min(1.0)
+
+
+def _sanitize_episode_grad(grad: torch.Tensor, ep_ok: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
+    return torch.where(ep_ok[node_ids, None] & torch.isfinite(grad), grad, torch.zeros_like(grad))
+
+
+def _normalized_coupled_backward(
+    summed_gradient: torch.Tensor,
+    node_ids: torch.Tensor,
+    lengths: torch.Tensor,
+    subdomain_ids: torch.Tensor,
+    subdomain_lengths: torch.Tensor,
+    sizes: tuple[int, ...],
+    subdomain_sizes: tuple[int, ...],
+    grad_norm_mode: str,
+    grad_asinh_scale: float,
+    preconditioner: torch.Tensor | None,
+    pinned: torch.Tensor | None,
+    mode: str,
+) -> torch.Tensor:
+    """Frozen-gradient backward transform shared by autograd and gradient tests.
+
+    The returned vector is the derivative of an explicit linear surrogate in the
+    candidate positions.  Hessian diagonal preconditioners and normalization
+    denominators are detached constants, so no HVP or second derivative is taken.
+    """
+    grad = summed_gradient if preconditioner is None else summed_gradient * preconditioner
+    if pinned is not None:
+        grad = grad.masked_fill(pinned[:, None], 0.0)
+    by_subdomain = mode == "subdomain"
+    norm_ids = subdomain_ids if by_subdomain else node_ids
+    norm_lengths = subdomain_lengths if by_subdomain else lengths
+    norm_sizes = subdomain_sizes if by_subdomain else sizes
+    if grad_norm_mode == "asinh":
+        grad = _robust_compress_grad(grad, norm_ids, norm_sizes, grad_asinh_scale, pinned=pinned)
+    peak = segment_reduce(grad.abs().amax(-1), "max", lengths=norm_lengths, unsafe=True)
+    scaled = grad / torch.where(peak > 0.0, peak, torch.ones_like(peak))[norm_ids, None]
+    norm = segment_reduce(scaled.square().sum(-1), "sum", lengths=norm_lengths, unsafe=True).sqrt()
+    unit = scaled / torch.where(norm > 0.0, norm, torch.ones_like(norm))[norm_ids, None]
+    if pinned is not None:
+        unit = unit.masked_fill(pinned[:, None], 0.0)
+    return unit
+
+
+class _CoupledEnergyNormalized(torch.autograd.Function):
+    """Energy-valued forward with global, per-subdomain, or H-diag-preconditioned backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        candidate,
+        total,
+        summed_gradient,
+        node_ids,
+        lengths,
+        subdomain_ids,
+        subdomain_lengths,
+        sizes,
+        subdomain_sizes,
+        grad_norm_mode,
+        grad_asinh_scale,
+        preconditioner,
+        pinned,
+        mode,
+    ):
+        ctx.save_for_backward(
+            summed_gradient, node_ids, lengths, subdomain_ids, subdomain_lengths,
+            preconditioner, pinned,
+        )
+        ctx.sizes = sizes
+        ctx.subdomain_sizes = subdomain_sizes
+        ctx.grad_norm_mode = grad_norm_mode
+        ctx.grad_asinh_scale = grad_asinh_scale
+        ctx.mode = mode
+        return total
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        grad_output = grad_outputs[0]
+        (
+            summed_gradient, node_ids, lengths, subdomain_ids, subdomain_lengths,
+            preconditioner, pinned,
+        ) = ctx.saved_tensors
+        unit = _normalized_coupled_backward(
+            summed_gradient, node_ids, lengths, subdomain_ids, subdomain_lengths,
+            ctx.sizes, ctx.subdomain_sizes, ctx.grad_norm_mode, ctx.grad_asinh_scale,
+            preconditioner, pinned, ctx.mode,
+        )
+        return (
+            grad_output[node_ids, None] * unit,
+            None, None, None, None, None, None, None, None, None, None, None, None, None,
+        )
+
+
+@dataclass
+class _CoupledEpisode:
+    system: CoupledSystem
+    graph: MeshGraph
+    positions: torch.Tensor
+    velocity: torch.Tensor
+    candidate: torch.Tensor
+    inertial: torch.Tensor
+    history: History
+    frozen_preconditioner: torch.Tensor | None
+    frame: int
+    iteration: int
+    budget: int
+    horizon: int
+
+
+class CoupledFamilyAdapter:
+    """Episode pool and packed unrolled trainer for all five coupling regimes."""
+
+    name = "coupled"
+
+    def __init__(
+        self,
+        network: LearnedOptimizer,
+        device: torch.device,
+        *,
+        pool_size: int,
+        batch_size: int,
+        unroll_steps: int,
+        grad_norm_mode: str,
+        grad_asinh_scale: float,
+        seed: int,
+        loss_mode: CoupledLossMode = "global",
+        max_verts: int = 0,
+    ) -> None:
+        if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
+            raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
+        if loss_mode not in COUPLED_LOSS_MODES:
+            raise ValueError(f"unknown coupled loss mode {loss_mode!r}")
+        if grad_norm_mode not in ("l2", "asinh"):
+            raise ValueError(f"unknown grad_norm_mode {grad_norm_mode!r}")
+        self.network = network
+        self.device = device
+        self.batch_size = min(batch_size, pool_size)
+        self.max_verts = int(max_verts)
+        self.unroll_steps = int(unroll_steps)
+        self.grad_norm_mode = grad_norm_mode
+        self.grad_asinh_scale = float(grad_asinh_scale)
+        self.loss_mode: CoupledLossMode = loss_mode
+        self.rng = np.random.default_rng(seed)
+        self.sampler = CoupledCurriculumSampler(seed=seed, device=device)
+        self._sample_counter = 0
+        self.resets = 0
+        self.episodes = [self._make_episode(0) for _ in range(pool_size)]
+
+    @torch.no_grad()
+    def _make_episode(self, step: int) -> _CoupledEpisode:
+        index = self._sample_counter
+        self._sample_counter += 1
+        system = self.sampler.sample(index)
+        positions = system.initial_positions.clone()
+        velocity = system.initial_velocity.clone()
+        inertial = positions + system.dt * velocity
+        if bool(system.pinned.any()):
+            inertial[system.pinned] = positions[system.pinned]
+        _, _, h0 = system.eval_all(
+            positions, positions, positions, need_energy=False, need_grad=False, need_hess=True,
+        )
+        assert h0 is not None
+        if not bool(torch.isfinite(h0).all()) or not bool((h0[:, :3] > 0.0).all()):
+            raise RuntimeError(f"non-finite or non-SPD initial coupled Hessian in {system.name}")
+        vertex_stiffness = h0[:, :3].sum(dim=-1).clamp_min(1e-6)
+        graph = build_foundation_graph(
+            system.adjacency,
+            system.num_nodes,
+            multigrid=self.network.multigrid,
+            coarse_levels=cast(int, self.network.coarse_levels),
+            coarsen_mode="stiffness_amg",
+            target_coarsen_ratio=cast(float, self.network.target_coarsen_ratio),
+            vertex_stiffness=vertex_stiffness,
+            amg_ratio_threshold=cast(float, self.network.amg_ratio_threshold),
+        )
+        alpha = 0.25 if self.loss_mode == "precond_h025" else 0.5
+        preconditioner = None
+        if self.loss_mode in ("precond_h025", "precond_h050"):
+            # Frozen diagonal approximation to (H + eps I)^(-alpha).  The trace
+            # comes only from rest hess6 and never introduces a family feature.
+            h_diag = h0[:, :3].mean(dim=-1).clamp_min(1e-6)
+            preconditioner = (h_diag + 1e-6).pow(-alpha).detach()
+        horizons = (1, 2, 4, 8, 16)
+        count = min(1 + step // 2000, len(horizons))
+        horizon = horizons[int(self.rng.integers(0, count))]
+        budget = (10, 15, 25)[int(self.rng.integers(0, 3))]
+        return _CoupledEpisode(
+            system=system,
+            graph=graph,
+            positions=positions,
+            velocity=velocity,
+            candidate=inertial.clone(),
+            inertial=inertial,
+            history=self.network.initial_history(positions[None]),
+            frozen_preconditioner=preconditioner,
+            frame=0,
+            iteration=0,
+            budget=budget,
+            horizon=horizon,
+        )
+
+    def _reset(self, slot: int, step: int) -> None:
+        self.episodes[slot] = self._make_episode(step)
+        self.resets += 1
+
+    def _sanitize_episodes(self, step: int) -> None:
+        """Reset poisoned/exploded episodes before their values can enter a packed network call."""
+        for slot, ep in enumerate(self.episodes):
+            tensors = (
+                ep.positions, ep.velocity, ep.candidate, ep.inertial,
+                ep.history.last_gradient, ep.history.last_update, ep.history.log_scale,
+            )
+            finite = all(bool(torch.isfinite(t).all()) for t in tensors)
+            bounded = bool((ep.candidate.abs() <= 50.0).all()) and bool((ep.positions.abs() <= 50.0).all())
+            if not finite or not bounded:
+                self._reset(slot, step)
+
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+        self._sanitize_episodes(step)
+        net = self.network
+        selected = _select_episodes(
+            self.rng,
+            [ep.system.num_nodes for ep in self.episodes],
+            self.batch_size,
+            self.max_verts,
+        )
+        group = [self.episodes[i] for i in selected]
+        sizes = [ep.system.num_nodes for ep in group]
+        lengths = torch.tensor(sizes, dtype=torch.int64, device=self.device)
+        node_ids = torch.repeat_interleave(
+            torch.arange(len(sizes), dtype=torch.int64, device=self.device), lengths,
+            output_size=sum(sizes),
+        )
+        subdomain_sizes = [part.count for ep in group for part in ep.system.slices.values()]
+        subdomain_lengths = torch.tensor(subdomain_sizes, dtype=torch.int64, device=self.device)
+        subdomain_ids = torch.repeat_interleave(
+            torch.arange(len(subdomain_sizes), dtype=torch.int64, device=self.device), subdomain_lengths,
+            output_size=sum(sizes),
+        )
+
+        candidate = torch.cat([ep.candidate for ep in group]).detach()
+        pinned = torch.cat([ep.system.pinned for ep in group])
+        pin_mask = pinned[:, None]
+        inertia_diag = torch.cat([ep.system.inertia_diag for ep in group]).detach()
+        graph = join_graphs([ep.graph for ep in group])
+        preconditioner = None
+        if self.loss_mode in ("precond_h025", "precond_h050"):
+            preconditioner = torch.cat([
+                value for ep in group if (value := ep.frozen_preconditioner) is not None
+            ]).detach()[:, None]
+
+        last_grad = torch.cat([ep.history.last_gradient[0] for ep in group]).detach()
+        last_update = torch.cat([ep.history.last_update[0] for ep in group]).detach()
+        log_scale = torch.cat([ep.history.log_scale for ep in group]).detach()
+        has_latent = getattr(net, "latent_dim", 0) > 0
+        latent = None
+        if has_latent:
+            latent = torch.cat([
+                value[0] for ep in group if (value := ep.history.latent) is not None
+            ]).detach()
+        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        k_steps = min(self.unroll_steps, min(max(1, ep.budget - ep.iteration) for ep in group))
+        weights = _unroll_weights(k_steps, "linear")
+
+        def eval_group(x_packed: torch.Tensor, need_h: bool):
+            energies, gradients, hessians = [], [], []
+            offset = 0
+            for ep, size in zip(group, sizes):
+                x = x_packed[offset:offset + size]
+                offset += size
+                energy, gradient, hess6 = ep.system.eval_all(
+                    x, ep.inertial, ep.positions,
+                    need_energy=True, need_grad=True, need_hess=need_h,
+                )
+                assert energy is not None and gradient is not None
+                energies.append(energy)
+                gradients.append(gradient)
+                if need_h:
+                    assert hess6 is not None
+                    hessians.append(hess6)
+            return (
+                torch.stack(energies), torch.cat(gradients),
+                torch.cat(hessians) if need_h else None,
+            )
+
+        with torch.no_grad():
+            e_start, grad, hess6 = eval_group(candidate, need_hess)
+        e_previous = e_start
+        monotone_hits = 0
+        monotone_total = 0
+        total_loss = None
+        after = e_start
+        raw_grad = last_grad
+        actual_step = last_update
+        next_log_scale = log_scale
+        next_latent = latent
+        episode_ok = torch.ones(len(group), dtype=torch.bool, device=self.device)
+
+        for k in range(k_steps):
+            updates, next_log_scale, next_latent, raw_grad = _net_step_packed(
+                net, grad, last_grad, last_update, log_scale, latent,
+                pinned, lengths, node_ids, graph,
+                hess6 if need_hess else None,
+                inertia_diag if need_hess else None,
+                grad_scale=candidate.new_tensor(weights[k] / max(1, len(group))),
+            )
+            updates_free = updates.masked_fill(pin_mask, 0.0)
+            proposal = candidate + updates_free
+            with torch.no_grad():
+                after, proposal_grad, next_hess6 = eval_group(
+                    proposal.detach(), need_hess and k + 1 < k_steps,
+                )
+                prop_ok = segment_reduce(
+                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
+                ).bool()
+                grad_ok = segment_reduce(
+                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
+                ).bool()
+                step_ok = (
+                    torch.isfinite(after) & prop_ok & grad_ok
+                    & torch.isfinite(next_log_scale).reshape(len(group), -1).all(dim=-1)
+                )
+                monotone_hits += int((after <= e_previous + 1e-5 * e_previous.abs()).sum().item())
+                monotone_total += len(group)
+                e_previous = torch.where(step_ok, after, e_previous)
+
+            # Invalid proposals never enter the backward graph, preventing 0 * NaN
+            # from contaminating otherwise valid packed episodes.
+            valid_nodes = step_ok[node_ids, None] & torch.isfinite(proposal)
+            loss_proposal = torch.where(valid_nodes, proposal, candidate.detach())
+            e_term = _CoupledEnergyNormalized.apply(
+                loss_proposal,
+                torch.where(step_ok, after, torch.zeros_like(after)),
+                _sanitize_episode_grad(proposal_grad, step_ok, node_ids),
+                node_ids, lengths, subdomain_ids, subdomain_lengths,
+                tuple(sizes), tuple(subdomain_sizes),
+                self.grad_norm_mode, self.grad_asinh_scale,
+                preconditioner, pinned, self.loss_mode,
+            )
+            weighted_loss = weights[k] * _safe_masked_mean(e_term, episode_ok & step_ok)
+            total_loss = weighted_loss if total_loss is None else total_loss + weighted_loss
+
+            episode_ok = episode_ok & step_ok
+            ok_nodes = episode_ok[node_ids, None]
+            actual_step = torch.where(
+                ok_nodes & torch.isfinite(updates_free), updates_free.detach(), torch.zeros_like(candidate),
+            )
+            candidate = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), candidate)
+            grad = _sanitize_episode_grad(proposal_grad.detach(), episode_ok, node_ids)
+            if next_hess6 is not None:
+                assert hess6 is not None
+                hess6 = torch.where(ok_nodes & torch.isfinite(next_hess6), next_hess6, hess6)
+            else:
+                hess6 = None
+            last_grad = _sanitize_episode_grad(raw_grad.detach(), episode_ok, node_ids)
+            last_update = actual_step
+            log_scale = torch.where(episode_ok[:, None, None], next_log_scale, log_scale.detach())
+            latent = (
+                torch.where(ok_nodes & torch.isfinite(next_latent), next_latent, torch.zeros_like(next_latent))
+                if next_latent is not None else None
+            )
+
+        with torch.no_grad():
+            rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
+            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
+            offset = 0
+            for row, (slot, ep, size) in enumerate(zip(selected, group, sizes)):
+                sl = slice(offset, offset + size)
+                offset += size
+                c_i = candidate[sl].detach()
+                if (
+                    not bool(episode_ok[row]) or not bool(torch.isfinite(c_i).all())
+                    or float(c_i.abs().max()) > 50.0
+                ):
+                    self._reset(slot, step)
+                    continue
+                ep.candidate = c_i
+                lat_i = next_latent[sl][None].detach() if next_latent is not None else None
+                ep.history = History(
+                    last_grad[sl][None].detach(),
+                    actual_step[sl][None].detach(),
+                    next_log_scale[row:row + 1].detach(),
+                    lat_i,
+                )
+                ep.iteration += k_steps
+                if ep.iteration >= ep.budget:
+                    ep.velocity = (ep.candidate - ep.positions) / ep.system.dt
+                    ep.positions = ep.candidate.clone()
+                    ep.frame += 1
+                    ep.iteration = 0
+                    if ep.frame >= ep.horizon:
+                        self._reset(slot, step)
+                    else:
+                        ep.inertial = ep.positions + ep.system.dt * ep.velocity
+                        if bool(ep.system.pinned.any()):
+                            ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]
+                        ep.candidate = ep.inertial.clone()
+
+        stats = {
+            "rho_K": rho_mean,
+            "monotone_rate": monotone_hits / max(1, monotone_total),
+            "resets": self.resets,
+            "valid_frac": float(episode_ok.float().mean().item()),
+            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "loss_mode": self.loss_mode,
+        }
+        if not bool(episode_ok.any()):
+            return None, stats
+        return total_loss, stats
+
+
+__all__ = ["COUPLED_LOSS_MODES", "CoupledFamilyAdapter", "CoupledLossMode"]
