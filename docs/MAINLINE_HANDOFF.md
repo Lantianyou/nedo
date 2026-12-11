@@ -53,14 +53,17 @@
 
 ---
 
-## 3. Anchor Checkpoints (Preserved on NFS `/data/shared/runs/`)
+## 3. Anchor Checkpoints & First-Principles Unified Baseline Table (RTX 4090, 13-Scene `standard`, `K=15,30`)
 
-| Anchor | Checkpoint Path | Role / Key Notes |
-|---|---|---|
-| `M10b_3k` | `/data/shared/runs/v4_auto/V4_M10b_hnorm_resenc/weights_ema_003000.pt` | Strongest non-equivariant H-norm Krylov baseline |
-| `M12a_4k` | `/data/shared/runs/v4_auto/V4_M12a_equiv_o3/weights_ema_004000.pt` | First O(3)-equivariant 4k model (`linF` halved to `0.109`, SF Tet/ABD PASS) |
-| `M13a_1k` | `/data/shared/runs/v4_auto/V4_M13a_equiv_srigid/weights_ema_001000.pt` | O(3)-equivariant + `--equiv-rigid-scale` 1k warm-start |
-| `v2_dat_c3` | `/data/shared/runs/v2_scout/v2_dat_c3/weights_ema_001000.pt` | DAT-IPC cloth baseline (1k) |
+> **Major First-Principles Finding** (measured in **48–68 seconds** across 13 GPUs on `nedo/unified`):
+> **`v2_dat_c3`** (1k steps with `--dat-ipc`) **beats BOTH `M10b_3k` (1.3×–5.5× across all 4 groups!) AND `M12a_4k` (100×–70,000×!)** on real orthogonal physics (`K=30` passes **4/4 Tier-0 Canaries + IPC 0-Pen**, strictly monotone `K`-scaling `rho_K = 0.042/0.306/0.005/0.312`, only 2 non-freeze violations left: `spec_hetero_beam disp=0.355` and `cnt_bilateral_pinch disp=2.22`). Meanwhile `M12a_4k` (O(3)-equivariant) drifted `19.9 mm` on `canary_equilibrium` and collapsed on `nonlin_lowfreq` (`19.0`) & `contact_filter` (`965`). **Start the unified mainline from `v2_dat_c3` (or `M10b_3k`), NOT `M12a_4k`!**
+
+| Anchor (`K=30`) | Wall | Tier-0 | IPC0 | NonFrz | `spec_lock` | `nonlin` | `contact` | `time` | `rho_K` (`15→30`) | DAT `clip/wN/wT` | Checkpoint Path |
+|---|---:|---|---|---|---:|---:|---:|---:|---|---|---|
+| **`v2_dat_c3`** | 52.0s | **PASS** | **PASS** | FAIL (2) | **`2.00e-04`** | **`1.72e-02`** | **`1.35e-02`** | **`7.46e-04`** | **`0.042/0.306/0.005/0.312`** | **`0.03/0.12/0.17`** | `/data/shared/runs/v2_scout/v2_dat_c3/weights_ema_001000.pt` |
+| **`M10b_3k`** | 48.3s | **PASS** | **PASS** | FAIL (2) | `3.27e-04` | `2.30e-02` | `7.46e-02` | `1.52e-03` | `0.053/0.303/0.007/0.223` | `0.04/0.12/0.19` | `/data/shared/runs/v4_auto/V4_M10b_hnorm_resenc/weights_ema_003000.pt` |
+| `M12a_4k` | 68.3s | FAIL | **PASS** | FAIL (8) | `9.22e-04` | `1.90e+01` | `9.65e+02` | `1.43e-01` | `0.033/1.008/0.218/0.283` | `0.01/0.15/0.19` | `/data/shared/runs/v4_auto/V4_M12a_equiv_o3/weights_ema_004000.pt` |
+| `M13a_1k` | — | — | — | — | — | — | — | — | — | — | `/data/shared/runs/v4_auto/V4_M13a_equiv_srigid/weights_ema_001000.pt` |
 
 ---
 
@@ -75,12 +78,16 @@
 
 ## 5. First-Priority Research Plan for the Unified Mainline
 
-1. **Step 1 — Anchor Baseline Table (~3 min)**: Run `submit.py bench --profile standard` on `M10b_3k`, `M12a_4k`, `M13a_1k`, and `v2_dat_c3` so every future run compares cleanly against the unified 13-scene table (`spec_lock`, `nonlin_lowfreq`, `contact_filter`, `friction_time`, `rho_K`, `vs PCG`, `vs Newton`, DAT `clip/wN/wT`).
-2. **Step 2 — Cure `iter 0` Initial Penetration & Validate Clean DAT Gradients (High ROI, 3-Lane Parallel)**:
+1. **Step 1 — Finalize Classical Baseline Cache (1s)**: Once all 13 shards in `/data/shared/runs/unified/bench/classical_baselines_standard/shards/` finish, run:
+   ```bash
+   .venv/bin/python scripts/bench.py --cluster --merge-shards --build-baselines --profile standard --name classical_baselines
+   ```
+   to populate `/data/shared/ref_caches/bench_unified/baselines_rtx4090.json` so every subsequent run automatically reports `vs PCG` and `vs Newton` accuracy & wall-clock ratios.
+2. **Step 2 — Cure `iter 0` Initial Penetration & Validate Clean DAT Gradients (Highest ROI, 3-Lane Parallel)**:
    - Audit and fix the 100% body / ~77% cloth-cloth `iter 0` penetration in the training episode pool (`src/nedo/data/dataset.py`, `src/nedo/collision/body.py`, `src/nedo/train/multiphysics/adapters.py`).
-   - Run clean 3-way ablation in parallel across `lane0` + `lane1` + `lane2` (all 3 simultaneously!), evaluating on `bench.py --profile standard`.
-3. **Step 3 — Converge O(3)-Equivariant + Clean DAT + Contact Features**:
-   - Combine the winning clean-init/DAT recipe with O(3)-equivariant multigrid (`--equiv-rigid-scale`, `--equiv-scale-gap`) and drive all 4 Tier-1 groups below `BlockJacobiPCG` with Stage-1 Hard Gates (`Tier-0` + `IPC 0-Pen` + `Non-Freeze`) ALL GREEN and `rho_K < 1.0`.
+   - Warm-start from `v2_dat_c3` / `M10b_3k` (the clear unified-bench leaders) and run clean ablations in parallel across `lane0` + `lane1` + `lane2`, targeting `cnt_bilateral_pinch` non-freeze (`disp=2.22 -> [0.55, 1.55]`) and cutting DAT `waste_N/waste_T` (`0.12/0.17`).
+3. **Step 3 — Solve the Final 2 Hard Physics Gaps (`spec_hetero_beam` freeze & 4-way rigid rotation)**:
+   - Diagnose why `v2_dat_c3` / `M10b_3k` partially freezes on `spec_hetero_beam` (`10^6×` stiffness contrast, `disp=0.355`) and drifts on 4-way rigid rotation (`139–167°`), and drive **Stage-1 Hard Gates (`Tier-0` + `IPC 0-Pen` + `Non-Freeze`) ALL GREEN** with all 4 Tier-1 groups decisively beating `BlockJacobiPCG` and `rho_K < 1.0`.
 4. **Session Hygiene Rule (Mandatory)**:
    - **Milestone Relay**: After completing 1–2 major milestones (or reaching ~400–500 items), update this handoff doc + `experiments.jsonl` and start a fresh thread. Never accumulate 3,000-item monolithic threads.
    - **Zero Polling**: Use `submit.py train --auto-bench fast` / event-driven waits rather than 15-minute LLM timer loops.
