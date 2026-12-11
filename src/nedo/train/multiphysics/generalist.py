@@ -246,6 +246,7 @@ def main():
     p.add_argument("--zero-dir-bias", action="store_true", help="Zero vector-direction readout biases for reflection symmetry on unforced axes")
     p.add_argument("--krylov-dim", type=int, default=0, help="O(m^2 N) Galerkin Neural Krylov subspace dimension (0=disabled, >=2 enabled)")
     p.add_argument("--krylov-pre-residual", action="store_true", help="Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer")
+    p.add_argument("--krylov-res-encoder", action="store_true", help="Clean zero-init, zero-bias g_rem residual + coarse-torque encoder")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -353,6 +354,7 @@ def main():
         zero_dir_bias=args.zero_dir_bias,
         krylov_dim=args.krylov_dim,
         krylov_pre_residual=args.krylov_pre_residual,
+        krylov_res_encoder=args.krylov_res_encoder,
     )
     network = build_from_config(net_cfg, device, train=True)
 

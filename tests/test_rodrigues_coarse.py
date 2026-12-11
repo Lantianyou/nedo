@@ -621,3 +621,82 @@ def test_krylov_pre_residual_and_dmetric_cuda_graph() -> None:
             assert bool(torch.isfinite(out_u).all())
 
 
+def test_krylov_hnorm_unit_diagonal_and_res_encoder_parity() -> None:
+    """H-energy-norm gives unit diagonal H_sub across 1e8 stiffness; krylov_res_encoder is zero-init SO(3)-equivariant."""
+    from nedo.nn.multigrid import MultigridOptimizer
+
+    torch.manual_seed(31)
+    V = 4
+    edges = torch.tensor([[i, j] for i in range(V) for j in range(V) if i != j], dtype=torch.long).t()
+    stiff = torch.tensor([1e8, 1e8, 1e2, 1e2])
+    g = MultigridMeshGraph.build(edges, V, coarsen_mode="stiffness_clique_amg", vertex_stiffness=stiff)
+    h6 = torch.tensor([
+        [1e8, 1e8, 1e8, 0.0, 0.0, 0.0],
+        [1e8, 1e8, 1e8, 0.0, 0.0, 0.0],
+        [1e2, 1e2, 1e2, 0.0, 0.0, 0.0],
+        [1e2, 1e2, 1e2, 0.0, 0.0, 0.0],
+    ])
+    pinned = torch.tensor([False, False, False, False])
+    inert = torch.ones(V) * 10.0
+    pos = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]])
+
+    base = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True, geom_features=True,
+        zero_dir_bias=True, krylov_dim=8, krylov_res_encoder=False,
+    ).eval()
+    renc = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True, geom_features=True,
+        zero_dir_bias=True, krylov_dim=8, krylov_res_encoder=True,
+    ).eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(base.direction_head[-1].weight, std=0.1)
+    renc.load_state_dict(base.state_dict(), strict=False)
+
+    # 1. Exact step-0 warm-start identity (zero-init krylov_res_enc_proj / krylov_res_torque_proj)
+    grad = torch.randn(1, V, 3) * 10.0
+    h0 = base.initial_history(pos)
+    with torch.no_grad():
+        u_b, h_b = base(gradient=grad, history=h0, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        u_r, h_r = renc(gradient=grad, history=h0, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        assert float((u_b - u_r).abs().max()) < 1e-6, "krylov_res_encoder must preserve exact step-0 identity"
+
+        # 2. H-energy-norm normalization produces exact unit diagonal H_sub[i,i] = 1.0
+        g_next = grad + torch.tensor([[[1e8, 1e8, 1e8], [1e8, 1e8, 1e8], [1e2, 1e2, 1e2], [1e2, 1e2, 1e2]]]) * u_b
+        ks = renc._krylov_prepare_single(g_next, pinned, h_b, positions=(pos[0] + u_b[0]), hessian6=h6)
+        S_v, Y_v, valid = ks[4], ks[5], ks[2]
+        assert bool(valid[0]), "Valid secant pair must be pushed"
+        H_sub = 0.5 * (S_v @ Y_v.T + Y_v @ S_v.T)
+        assert abs(float(H_sub[0, 0]) - 1.0) < 1e-10, f"Expected unit diagonal H_sub[0,0]=1.0, got {float(H_sub[0, 0])}"
+
+        # 3. Exact g_rem=0 fixed point & SO(3) equivariance of _compute_krylov_res6_single
+        z0 = renc._compute_krylov_res6_single(torch.zeros(V, 3), h6, pinned)
+        assert float(z0.abs().max()) == 0.0
+        g_rem = torch.randn(V, 3)
+        res_orig = renc._compute_krylov_res6_single(g_rem, h6, pinned)
+        # Random orthogonal rotation R in SO(3)
+        Q, _ = torch.linalg.qr(torch.randn(3, 3))
+        if torch.det(Q) < 0:
+            Q[:, 0] = -Q[:, 0]
+        # For isotropic diagonal h6 = c*I, R H R^T = H
+        res_rot = renc._compute_krylov_res6_single(g_rem @ Q.T, h6, pinned)
+        assert float((res_rot[:, :3] - res_orig[:, :3] @ Q.T).abs().max()) < 1e-5
+        assert float((res_rot[:, 3:6] - res_orig[:, 3:6] @ Q.T).abs().max()) < 1e-5
+
+        # 4. Single vs packed parity with non-zero krylov_res_enc_proj / krylov_res_torque_proj
+        assert renc.krylov_res_enc_proj is not None and renc.krylov_res_torque_proj is not None
+        torch.nn.init.normal_(renc.krylov_res_enc_proj.weight, std=0.1)
+        torch.nn.init.normal_(renc.krylov_res_torque_proj.weight, std=0.1)
+        res_s = renc._compute_krylov_res6_single(g_rem, h6, pinned)
+        lengths = torch.tensor([V], dtype=torch.long)
+        node_ids = torch.zeros(V, dtype=torch.long)
+        res_p = renc._compute_krylov_res6_packed(g_rem, h6, pinned, lengths, node_ids)
+        assert float((res_s - res_p).abs().max()) < 1e-6, "krylov_res6 single vs packed mismatch"
+
+
+

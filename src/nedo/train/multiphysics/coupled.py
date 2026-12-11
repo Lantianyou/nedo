@@ -364,6 +364,7 @@ class CoupledFamilyAdapter:
         need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
         krylov_dim = int(getattr(net, "krylov_dim", 0))
         krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
+        krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
         krylov_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] | None = None
         if krylov_dim > 0:
             krylov_bufs = []
@@ -428,15 +429,16 @@ class CoupledFamilyAdapter:
 
         for k in range(k_steps):
             true_raw_grad = grad.masked_fill(pin_mask, 0.0)
-            # Pre-prepare D^{1/2}-metric Galerkin Krylov subspace so both Pre-Krylov (g_rem fed to net)
-            # and post-Krylov (g_raw fed to net) share exact O(m^2 N) subspace projections.
+            # Pre-prepare H-energy-norm Galerkin Krylov subspace so train and eval match 100%.
             ep_krylov_prep: list[
                 tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None
             ] | None = None
             grad_for_net = grad
+            krylov_g_rem_packed: torch.Tensor | None = None
             if krylov_bufs is not None:
                 ep_krylov_prep = []
                 g_rem_parts: list[torch.Tensor] = []
+                g_rem_zero_parts: list[torch.Tensor] = []
                 offset = 0
                 for row, (ep, size) in enumerate(zip(group, sizes)):
                     sl = slice(offset, offset + size)
@@ -457,9 +459,10 @@ class CoupledFamilyAdapter:
                         sn_d = float((d_sqrt * s_prev_i).square().sum().sqrt().item())
                         yn_d = float((d_inv_sqrt * y_k_i).square().sum().sqrt().item())
                         sy_i = float((s_prev_i * y_k_i).sum().item())
-                        if sn_d > 1e-12 and yn_d > 1e-12 and sy_i > 1e-4 * sn_d * yn_d:
-                            S_m[ptr_m] = s_prev_i / sn_d
-                            Y_m[ptr_m] = y_k_i / sn_d
+                        if sn_d > 1e-12 and yn_d > 1e-12 and sy_i > 1e-4 * sn_d * yn_d and sy_i > 1e-20:
+                            inv_h = sy_i ** -0.5
+                            S_m[ptr_m] = s_prev_i * inv_h
+                            Y_m[ptr_m] = y_k_i * inv_h
                             valid_m[ptr_m] = True
                             ptr_m = (ptr_m + 1) % krylov_dim
                             krylov_bufs[row] = (S_m, Y_m, valid_m, ptr_m)
@@ -471,26 +474,31 @@ class CoupledFamilyAdapter:
                         H_sub = 0.5 * (G_sy + G_sy.T)
                         evals, evecs = torch.linalg.eigh(H_sub)
                         ev_max = float(evals.amax().clamp_min(1e-12).item())
-                        ev_floor = max(1e-6 * ev_max, 1e-12)
+                        ev_floor = max(1e-3 * ev_max, 1e-12)
                         inv_ev = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
                         H_inv = (evecs * inv_ev[None, :]) @ evecs.T
                         g_flat = g_i.reshape(-1)
                         c_newt = H_inv @ (S_v @ g_flat)
                         u_sub = -(c_newt @ S_v).reshape_as(g_i)
                         u_max = float(u_sub.abs().amax().item())
-                        scale_u = 0.03 / u_max if u_max > 0.03 else 1.0
+                        scale_u = 0.04 / u_max if u_max > 0.04 else 1.0
                         u_sub = u_sub * scale_u
                         g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g_i).masked_fill(pin_i, 0.0)
                         g_sq_d = float((d_inv_sqrt * g_i).square().sum().item())
                         g_rem_sq_d = float((d_inv_sqrt * g_rem).square().sum().item())
                         pure_polish = g_rem_sq_d < 0.25 * g_sq_d
                         ep_krylov_prep.append((S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, pure_polish))
-                        g_rem_parts.append(g_rem.to(grad.dtype))
+                        g_rem_f = g_rem.to(grad.dtype)
+                        g_rem_parts.append(g_rem_f)
+                        g_rem_zero_parts.append(g_rem_f)
                     else:
                         ep_krylov_prep.append(None)
                         g_rem_parts.append(grad[sl])
+                        g_rem_zero_parts.append(torch.zeros_like(grad[sl]))
                 if krylov_pre_res:
                     grad_for_net = torch.cat(g_rem_parts, dim=0)
+                if krylov_res_enc:
+                    krylov_g_rem_packed = torch.cat(g_rem_zero_parts, dim=0)
 
             updates, next_log_scale, next_latent, _ = _net_step_packed(
                 net, grad_for_net, last_grad, last_update, log_scale, latent,
@@ -499,6 +507,7 @@ class CoupledFamilyAdapter:
                 inertia_diag if need_hess else None,
                 grad_scale=candidate.new_tensor(weights[k] / max(1, len(group))),
                 positions=candidate.detach(),
+                krylov_g_rem=krylov_g_rem_packed,
             )
             raw_grad = true_raw_grad
             updates_free = updates.masked_fill(pin_mask, 0.0)
@@ -515,16 +524,21 @@ class CoupledFamilyAdapter:
                     z_i = updates_free[sl]
                     prep = ep_krylov_prep[row]
                     if prep is not None:
-                        S_v, Y_v, H_inv, u_sub, g_rem, _, pure_polish = prep
+                        S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt_i, pure_polish = prep
                         z_d = z_i.double().reshape(-1)
                         c_z = H_inv @ (Y_v @ z_d)
                         z_orth = (z_d - (c_z @ S_v)).reshape_as(z_i).to(z_i.dtype)
+                        d_sqrt_i = 1.0 / d_inv_sqrt_i
+                        zn_d = float((d_sqrt_i * z_i.detach().double()).square().sum().sqrt().item())
+                        zon_d = float((d_sqrt_i * z_orth.detach().double()).square().sum().sqrt().item())
+                        if zon_d > 1.5 * max(zn_d, 1e-18):
+                            z_orth = z_orth * ((1.5 * max(zn_d, 1e-18)) / max(zon_d, 1e-18))
                         zg = float((z_orth.detach().double() * g_rem).sum().item())
                         if zg > 0.0:
                             z_orth = -z_orth
                         zo_max = float(z_orth.detach().abs().amax().item())
-                        if zo_max > 0.03:
-                            z_orth = z_orth * (0.03 / zo_max)
+                        if zo_max > 0.04:
+                            z_orth = z_orth * (0.04 / zo_max)
                         if pure_polish:
                             p_i = u_sub.to(z_i.dtype) + 0.0 * z_orth
                         else:
@@ -532,8 +546,8 @@ class CoupledFamilyAdapter:
                     else:
                         p_i = z_i
                     p_max = float(p_i.detach().abs().amax().item())
-                    if p_max > 0.06:
-                        p_i = p_i * (0.06 / p_max)
+                    if p_max > 0.08:
+                        p_i = p_i * (0.08 / p_max)
                     proj_parts.append(p_i.masked_fill(pin_i, 0.0))
                 updates_free = torch.cat(proj_parts, dim=0)
             proposal = candidate + updates_free

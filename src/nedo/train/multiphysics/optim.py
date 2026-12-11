@@ -174,6 +174,7 @@ def net_step_packed(
     *,
     grad_scale: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
+    krylov_g_rem: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Run one packed-batch forward step across any flat or multigrid optimizer."""
     hist = History(last_grad, last_upd, log_scale, latent)
@@ -213,6 +214,7 @@ def net_step_packed(
         hessian6=hess6,
         inertia_diag=inertia_diag,
         previous_gradient=last_grad,
+        krylov_g_rem=krylov_g_rem,
     )
     return updates, next_log_scale, next_latent, raw_grad
 

@@ -228,6 +228,7 @@ class MultigridOptimizer(nn.Module):
         zero_dir_bias: bool = False,
         krylov_dim: int = 0,
         krylov_pre_residual: bool = False,
+        krylov_res_encoder: bool = False,
     ):
         super().__init__()
         self.width = width
@@ -270,6 +271,7 @@ class MultigridOptimizer(nn.Module):
         self.zero_dir_bias = bool(zero_dir_bias)
         self.krylov_dim = int(krylov_dim)
         self.krylov_pre_residual = bool(krylov_pre_residual)
+        self.krylov_res_encoder = bool(krylov_res_encoder)
         if self.krylov_dim < 0 or self.krylov_dim == 1:
             raise ValueError(f"krylov_dim must be 0 or >= 2, got {self.krylov_dim}")
         if self.interface_features and self.hessian_features == "none":
@@ -382,6 +384,16 @@ class MultigridOptimizer(nn.Module):
             self.register_buffer("_krylov_q_rounds", torch.tensor(qr, dtype=torch.long), persistent=False)
             self.register_buffer("_krylov_slots", torch.arange(self.krylov_dim, dtype=torch.long), persistent=False)
             self.register_buffer("_krylov_rec_offsets", torch.tensor([1, 2, 3], dtype=torch.long), persistent=False)
+        if self.krylov_res_encoder:
+            # Zero-init, zero-bias SO(3)-equivariant unsolved Krylov residual projections:
+            # exact step-0 warm-start identity and exact g_rem=0 fixed point without corrupting secant_momentum.
+            self.krylov_res_enc_proj: nn.Linear | None = nn.Linear(6, width, bias=False)
+            self.krylov_res_torque_proj: nn.Linear | None = nn.Linear(6, width, bias=False)
+            nn.init.zeros_(self.krylov_res_enc_proj.weight)
+            nn.init.zeros_(self.krylov_res_torque_proj.weight)
+        else:
+            self.krylov_res_enc_proj = None
+            self.krylov_res_torque_proj = None
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -433,10 +445,13 @@ class MultigridOptimizer(nn.Module):
         live_positions: torch.Tensor | None = None,
         lever_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         base_log_scale_per_vertex: torch.Tensor | None = None,
+        krylov_res6: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         enc0 = self.input_encoder[0]
         assert isinstance(enc0, nn.Linear)
         hidden = self.input_encoder(features.to(enc0.weight.dtype))
+        if self.krylov_res_enc_proj is not None and krylov_res6 is not None:
+            hidden = hidden + self.krylov_res_enc_proj(krylov_res6.to(hidden.dtype))
         r_phys: torch.Tensor | None = None
         r_hat: torch.Tensor | None = None
         sigma_c: torch.Tensor | None = None
@@ -488,6 +503,14 @@ class MultigridOptimizer(nn.Module):
                     tau_pn = torch.zeros_like(tau_g)
                 tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
                 coarse = coarse + self.restrict_torque_proj(tau_6)
+            if (
+                self.krylov_res_torque_proj is not None
+                and krylov_res6 is not None
+                and r_hat is not None
+            ):
+                tau_rg = graph.restrict_torque(krylov_res6[:, :3], r_hat)
+                tau_rp = graph.restrict_torque(krylov_res6[:, 3:6], r_hat)
+                coarse = coarse + self.krylov_res_torque_proj(torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype))
             for _ in range(self.coarse_depth):
                 coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
             coarse_normed = self.coarse_out_norm(coarse)
@@ -727,6 +750,63 @@ class MultigridOptimizer(nn.Module):
             out = out.masked_fill(pinned[:, None], 0.0)
         return out.to(u_total.dtype)
 
+    @staticmethod
+    def _compute_krylov_res6_single(
+        g_rem: torch.Tensor,
+        hessian6: torch.Tensor | None,
+        pinned: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """SO(3)-equivariant, zero-bias unit-RMS features [g_rem_u, H_3x3^{-1} g_rem_u] (N, 6)."""
+        g_r = g_rem.detach().float()
+        if pinned is not None:
+            g_r = g_r.masked_fill(pinned[:, None], 0.0)
+        p_r = (
+            solve_sym3x3_blocks(hessian6.detach().float(), g_r, eps=1e-9, reg_rel=1e-4)
+            if hessian6 is not None
+            else g_r
+        )
+        if pinned is not None:
+            p_r = p_r.masked_fill(pinned[:, None], 0.0)
+        g_rms = (g_r.square().mean() + 1e-12).sqrt()
+        p_rms = (p_r.square().mean() + 1e-12).sqrt()
+        g_u = g_r / g_rms
+        p_u = p_r / p_rms
+        g_u = g_u / (1.0 + 0.1 * g_u.norm(dim=-1, keepdim=True))
+        p_u = p_u / (1.0 + 0.1 * p_u.norm(dim=-1, keepdim=True))
+        return torch.cat((g_u, p_u), dim=-1)
+
+    @staticmethod
+    def _compute_krylov_res6_packed(
+        g_rem: torch.Tensor,
+        hessian6: torch.Tensor | None,
+        pinned: torch.Tensor | None,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Packed-batch counterpart of ``_compute_krylov_res6_single`` with exact per-episode parity."""
+        from .network import segment_reduce
+
+        g_r = g_rem.detach().float()
+        if pinned is not None:
+            g_r = g_r.masked_fill(pinned[:, None], 0.0)
+        p_r = (
+            solve_sym3x3_blocks(hessian6.detach().float(), g_r, eps=1e-9, reg_rel=1e-4)
+            if hessian6 is not None
+            else g_r
+        )
+        if pinned is not None:
+            p_r = p_r.masked_fill(pinned[:, None], 0.0)
+        denom = lengths.clamp_min(1).float()
+        g_ms = segment_reduce(g_r.square().mean(dim=-1), "sum", lengths=lengths, unsafe=True) / denom
+        p_ms = segment_reduce(p_r.square().mean(dim=-1), "sum", lengths=lengths, unsafe=True) / denom
+        g_rms = (g_ms + 1e-12).sqrt()[node_ids, None]
+        p_rms = (p_ms + 1e-12).sqrt()[node_ids, None]
+        g_u = g_r / g_rms
+        p_u = p_r / p_rms
+        g_u = g_u / (1.0 + 0.1 * g_u.norm(dim=-1, keepdim=True))
+        p_u = p_u / (1.0 + 0.1 * p_u.norm(dim=-1, keepdim=True))
+        return torch.cat((g_u, p_u), dim=-1)
+
     def _krylov_prepare_single(
         self,
         raw_gradient: torch.Tensor,
@@ -739,14 +819,14 @@ class MultigridOptimizer(nn.Module):
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         torch.Tensor, torch.Tensor,
     ]:
-        """Prepare D^{1/2}-metric O(m^2 N) Galerkin Krylov state, subspace Newton step u_sub, and residual g_rem.
+        """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state, subspace Newton step u_sub, and residual g_rem.
 
         Zero host syncs, 100% CUDA-graph safe, zero K/family info:
-        - Normalizes secant pairs in the diagonal-Hessian energy norm ||D^{1/2} s||_2 so 1e8 ABD
-          stiffness never drowns out cloth/tet/rod or rigid-body swing modes in H_sub.
-        - Detects frame boundaries exactly via ``positions`` when provided, or via recent-3-slot
-          Hessian symmetry ``||S_3 y - Y_3 s|| / (||S_3 y|| + ||Y_3 s||) > 0.82`` plus large gradient
-          jump ``||g||^2 > 36 ||g_prev||^2`` when ``positions is None``.
+        - Normalizes secant pairs by exact H-energy norm ``sqrt(s^T y)`` so ``diag(H_sub) = 1.0`` across
+          all 10 orders of magnitude of stiffness (from 1e-1 cloth to 1e8 ABD ortho + 1e2 rigid swing).
+        - Detects frame boundaries via ``positions`` when provided, or via Gershgorin bound
+          ``||D^{-1/2} y|| / ||D^{1/2} s|| > 2.2``, orthogonal curvature + symmetry/jump, and recent-3-slot
+          symmetry ``s3_err > 0.80`` when ``positions is None``.
         """
         m = self.krylov_dim
         pin_m = pinned[:, None]
@@ -781,6 +861,9 @@ class MultigridOptimizer(nn.Module):
 
         u_prev_max = s_prev.abs().amax()
         y_k = g - g_prev
+        sn_d = (d_sqrt * s_prev).square().sum().sqrt()
+        yn_d = (d_inv_sqrt * y_k).square().sum().sqrt()
+        sy = (s_prev * y_k).sum()
         has_prev = valid.any()
 
         if positions is not None and history.positions is not None:
@@ -798,9 +881,13 @@ class MultigridOptimizer(nn.Module):
             a3 = S3 @ y_k.reshape(-1)
             b3 = Y3 @ s_prev.reshape(-1)
             s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm()).clamp_min(1e-18)
+            ratio = yn_d / sn_d.clamp_min(1e-18)
+            cos = sy / (sn_d * yn_d).clamp_min(1e-18)
             g_jump = has_prev & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
-            sym_reset = (valid.sum() >= 2) & (s3_err > 0.75)
-            is_new_frame = (u_prev_max < 1e-14) | g_jump | sym_reset
+            ratio_reset = has_prev & (ratio > 2.2)
+            orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
+            sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
+            is_new_frame = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
 
         # Reset ring buffer cleanly on frame boundary (zero host syncs).
         valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
@@ -808,16 +895,13 @@ class MultigridOptimizer(nn.Module):
         S_m = torch.where(is_new_frame, torch.zeros_like(S_m), S_m)
         Y_m = torch.where(is_new_frame, torch.zeros_like(Y_m), Y_m)
 
-        # Push D^{1/2}-energy-norm normalized secant pair into ring buffer.
-        sn_d = (d_sqrt * s_prev).square().sum().sqrt()
-        yn_d = (d_inv_sqrt * y_k).square().sum().sqrt()
-        sy = (s_prev * y_k).sum()
-        push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d)
+        # Push H-energy-norm normalized secant pair (s / sqrt(s^T y), y / sqrt(s^T y)) -> diag(H_sub) = 1.0.
+        push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
         slot_mask = self._krylov_slots == ptr
         write_mask = push_ok & slot_mask
-        inv_sn = torch.where(push_ok, 1.0 / sn_d.clamp_min(1e-18), torch.zeros_like(sn_d))
-        S_m = torch.where(write_mask[:, None, None], (s_prev * inv_sn)[None], S_m)
-        Y_m = torch.where(write_mask[:, None, None], (y_k * inv_sn)[None], Y_m)
+        inv_h = torch.where(push_ok, 1.0 / sy.clamp_min(1e-24).sqrt(), torch.zeros_like(sy))
+        S_m = torch.where(write_mask[:, None, None], (s_prev * inv_h)[None], S_m)
+        Y_m = torch.where(write_mask[:, None, None], (y_k * inv_h)[None], Y_m)
         valid = valid | write_mask
         ptr = torch.where(push_ok, (ptr + 1) % m, ptr)
 
@@ -835,7 +919,7 @@ class MultigridOptimizer(nn.Module):
         else:
             evals, evecs = torch.linalg.eigh(H_sub)
         ev_max = evals.amax().clamp_min(1e-12)
-        ev_floor = (1e-6 * ev_max).clamp_min(1e-12)
+        ev_floor = (1e-3 * ev_max).clamp_min(1e-12)
         inv_evals = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
         H_inv = (evecs * inv_evals[None, :]) @ evecs.T
 
@@ -843,7 +927,7 @@ class MultigridOptimizer(nn.Module):
         c_newt = H_inv @ (S_v @ g_flat)
         u_sub = -(c_newt @ S_v).reshape_as(g)
         u_sub_max = u_sub.abs().amax()
-        scale_u = torch.where(u_sub_max > 0.03, 0.03 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
+        scale_u = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
         u_sub = u_sub * scale_u
         g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g).masked_fill(pin_m, 0.0)
         return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt
@@ -861,16 +945,22 @@ class MultigridOptimizer(nn.Module):
         d_inv_sqrt: torch.Tensor,
         valid: torch.Tensor,
     ) -> torch.Tensor:
-        """Combine subspace Newton step ``u_sub`` with H-orthogonal neural proposal ``z_orth``."""
+        """Combine subspace Newton step ``u_sub`` with guarded H-orthogonal neural proposal ``z_orth``."""
         pin_m = pinned[:, None]
         g = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
         z = u_total[0].detach().double().masked_fill(pin_m, 0.0)
         c_z = H_inv @ (Y_v @ z.reshape(-1))
         z_orth = z - (c_z @ S_v).reshape_as(z)
+        # Amplification guard: prevent H_inv projection error from blowing up z_orth beyond 1.5x ||z||_D.
+        d_sqrt = 1.0 / d_inv_sqrt
+        zn_d = (d_sqrt * z).square().sum().sqrt().clamp_min(1e-18)
+        zon_d = (d_sqrt * z_orth).square().sum().sqrt()
+        amp_cap = torch.where(zon_d > 1.5 * zn_d, (1.5 * zn_d) / zon_d.clamp_min(1e-18), torch.ones_like(zon_d))
+        z_orth = z_orth * amp_cap
         zg = (z_orth * g_rem).sum()
         z_orth = torch.where(zg > 0.0, -z_orth, z_orth)
         zo_max = z_orth.abs().amax()
-        scale_z = torch.where(zo_max > 0.03, 0.03 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max))
+        scale_z = torch.where(zo_max > 0.04, 0.04 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max))
         z_orth = z_orth * scale_z
 
         has_valid = valid.any()
@@ -879,7 +969,7 @@ class MultigridOptimizer(nn.Module):
         pure_polish = has_valid & (g_rem_sq_d < 0.25 * g_sq_d)
         p = torch.where(has_valid, torch.where(pure_polish, u_sub, u_sub + z_orth), z)
         p_max = p.abs().amax()
-        scale_p = torch.where(p_max > 0.06, 0.06 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
+        scale_p = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
         p = (p * scale_p).masked_fill(pin_m, 0.0)
         return p[None].to(u_total.dtype)
 
@@ -902,16 +992,20 @@ class MultigridOptimizer(nn.Module):
             torch.Tensor, torch.Tensor,
         ] | None = None
         net_gradient = gradient
+        krylov_res6: torch.Tensor | None = None
         if self.krylov_dim > 0:
             krylov_state = self._krylov_prepare_single(
                 true_raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
             )
+            has_v = krylov_state[2].any()
             if self.krylov_pre_residual:
                 # Pre-Krylov residual feedback: feed unsolved residual g_rem = g + H u_sub into
                 # MultigridOptimizer whenever Krylov has >=1 basis vector, while History preserves true g.
-                has_v = krylov_state[2].any()
                 g_rem_in = krylov_state[8].to(gradient.dtype)[None]
                 net_gradient = torch.where(has_v, g_rem_in, gradient)
+            if self.krylov_res_encoder:
+                g_rem_zeroed = torch.where(has_v, krylov_state[8], torch.zeros_like(krylov_state[8]))
+                krylov_res6 = self._compute_krylov_res6_single(g_rem_zeroed, hessian6, pinned)
         features, _, p_newton, p_scale = multigrid_node_features(
             gradient=net_gradient,
             history=history,
@@ -962,6 +1056,7 @@ class MultigridOptimizer(nn.Module):
             live_positions=None if live_pos is None else live_pos.flatten(0, 1),
             lever_triple=lever_triple,
             base_log_scale_per_vertex=base_ls_v,
+            krylov_res6=krylov_res6,
         )
         direction, local_offset, jacobi_w = self._head_outputs(normalized)
         hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
@@ -1071,13 +1166,20 @@ class MultigridOptimizer(nn.Module):
         hessian6: torch.Tensor | None = None,
         inertia_diag: torch.Tensor | None = None,
         previous_gradient: torch.Tensor | None = None,
+        krylov_g_rem: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         base_ls_v = previous_log_scale.squeeze(1).mean(dim=-1, keepdim=True)[node_ids]
+        krylov_res6 = (
+            self._compute_krylov_res6_packed(krylov_g_rem, hessian6, pinned, lengths, node_ids)
+            if (self.krylov_res_encoder and krylov_g_rem is not None)
+            else None
+        )
         hidden, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
             features,
             graph,
             live_positions=positions,
             base_log_scale_per_vertex=base_ls_v,
+            krylov_res6=krylov_res6,
         )
         direction, raw_local, raw_jw = self._head_outputs(hidden)
         if grad_scale is not None:

@@ -77,6 +77,7 @@ def forward_packed_step(
     hessian6: torch.Tensor | None = None,
     inertia_diag: torch.Tensor | None = None,
     previous_gradient: torch.Tensor | None = None,
+    krylov_g_rem: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Polymorphic packed-batch forward pass returning ``(update, next_log_scale, next_latent)``."""
     if isinstance(network, MultigridOptimizer):
@@ -97,6 +98,7 @@ def forward_packed_step(
             hessian6=hessian6,
             inertia_diag=inertia_diag,
             previous_gradient=previous_gradient,
+            krylov_g_rem=krylov_g_rem,
         )
     update, next_log_scale = network.forward_packed(features, graph, previous_log_scale, lengths, node_ids)
     return update, next_log_scale, None
