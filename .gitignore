@@ -9,3 +9,9 @@ src/*.egg-info/
 outputs/
 .cache/
 .DS_Store
+
+# Autoresearch runtime artifacts
+.auto/ckpts/
+.auto/logs/
+.auto/eval_local/
+research/tmp/
