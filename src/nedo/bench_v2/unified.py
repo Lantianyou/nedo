@@ -423,24 +423,36 @@ def _run_remote_shard(
         cmd_parts.append("--no-fused")
 
     remote_cmd = f"mkdir -p '{shard_out.parent}' && " + " ".join(cmd_parts[:1]) + " && " + " ".join(cmd_parts[1:])
-    proc = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=15", host, remote_cmd],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(3):
+        proc = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30", host, remote_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 or proc.returncode != 255:
+            break
+        time.sleep(2.0 * (attempt + 1))
+    assert proc is not None
     if proc.returncode != 0:
         raise RuntimeError(
             f"Shard on {slot} ({scene_ids}) failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout[-2000:]}\nSTDERR:\n{proc.stderr[-2000:]}"
         )
     # Read shard JSON via ssh (works even when local host does not mount /data/shared)
-    cat_proc = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=15", host, f"cat '{shard_out}'"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    cat_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(3):
+        cat_proc = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=20", host, f"cat '{shard_out}'"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cat_proc.returncode == 0:
+            break
+        time.sleep(1.5 * (attempt + 1))
+    assert cat_proc is not None and cat_proc.returncode == 0, f"Failed to read {shard_out}: {cat_proc.stderr if cat_proc else ''}"
     return json.loads(cat_proc.stdout)
 
 
@@ -508,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-fused", action="store_true")
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--cluster", action="store_true", help="Fan out shards across remote cluster eval pool via SSH")
+    ap.add_argument("--merge-shards", action="store_true", help="Merge existing shard_*.json files in --out/shards without re-running")
     ap.add_argument("--pool", type=str, default=",".join(DEFAULT_EVAL_POOL), help="Comma-separated host:gpu slots")
     ap.add_argument("--checkout-dir", type=str, default=None, help="Remote NFS checkout dir for --cluster")
     args = ap.parse_args(argv)
@@ -545,7 +558,22 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     ssh_host: str | None = None
 
-    if args.cluster:
+    if args.merge_shards:
+        slots = [s.strip() for s in args.pool.split(",") if s.strip()]
+        ssh_host = slots[0].split(":", 1)[0] if args.cluster else None
+        shards = []
+        if ssh_host:
+            ls_out = subprocess.check_output(
+                ["ssh", "-o", "ConnectTimeout=15", ssh_host, f"ls -1 '{out_dir}/shards'/shard_*.json | sort -V"],
+                text=True,
+            ).splitlines()
+            for p_str in ls_out:
+                raw = subprocess.check_output(["ssh", "-o", "ConnectTimeout=15", ssh_host, f"cat '{p_str}'"], text=True)
+                shards.append(json.loads(raw))
+        else:
+            for p in sorted((out_dir / "shards").glob("shard_*.json")):
+                shards.append(json.loads(p.read_text(encoding="utf-8")))
+    elif args.cluster:
         slots = [s.strip() for s in args.pool.split(",") if s.strip()]
         ssh_host = slots[0].split(":", 1)[0]
         checkout_dir = args.checkout_dir
