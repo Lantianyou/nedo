@@ -77,6 +77,11 @@ class ClothFamilyAdapter:
         wide_material: bool = True,
         multi_dt: bool = True,
         dat_ipc: bool = False,
+        contact_model: str | None = None,
+        cloth_dat: bool | None = None,
+        dat_ste_mode: str | None = None,
+        dat_unproj_weight: float | None = None,
+        cloth_contact_stiffness: float | None = None,
         contact_ramp_steps: int = 10000,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
@@ -88,7 +93,16 @@ class ClothFamilyAdapter:
         self.unroll_steps = unroll_steps
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
-        self.dat_ipc = dat_ipc
+        self.contact_model = contact_model if contact_model else ("ipc_cloth" if dat_ipc else "cubic")
+        self.cloth_dat = bool(dat_ipc if cloth_dat is None else cloth_dat)
+        self.dat_ipc = self.cloth_dat
+        self.dat_ste_mode = dat_ste_mode if dat_ste_mode else ("tangent" if self.cloth_dat else "ste")
+        if self.dat_ste_mode not in ("tangent", "detach", "ste"):
+            raise ValueError(f"Unknown dat_ste_mode: {self.dat_ste_mode!r}")
+        if dat_unproj_weight is None:
+            self.dat_unproj_weight = 0.1 if (self.cloth_dat and self.dat_ste_mode == "tangent") else 0.0
+        else:
+            self.dat_unproj_weight = float(dat_unproj_weight)
         self.contact_ramp_steps = contact_ramp_steps
         self.rng = np.random.default_rng(seed)
 
@@ -116,13 +130,15 @@ class ClothFamilyAdapter:
                 "friction": [0.1, 1.5],
             }
 
+        default_cloth_k = 10000.0 if self.contact_model == "ipc_cloth" else 1000.0
+        cloth_k_val = default_cloth_k if cloth_contact_stiffness is None else float(cloth_contact_stiffness)
         physics = PhysicsConfig(
-            contact_model="ipc_cloth" if dat_ipc else "cubic",
-            cloth_contact_stiffness=10000.0 if dat_ipc else 1000.0,
+            contact_model=self.contact_model,
+            cloth_contact_stiffness=cloth_k_val,
         )
         solver_cfg = SolverConfig(
             iterations=15,
-            dat=dat_ipc,
+            dat=self.cloth_dat,
             dat_gamma=0.5,
             dat_clamp_log_scale=True,
             cuda_graph=False,
@@ -135,12 +151,12 @@ class ClothFamilyAdapter:
             unroll_steps=unroll_steps,
             grad_norm_mode=grad_norm_mode,
             grad_asinh_scale=grad_asinh_scale,
-            dat_ste_mode="tangent" if dat_ipc else "ste",
-            dat_unproj_weight=0.1 if dat_ipc else 0.0,
+            dat_ste_mode="tangent" if self.dat_ste_mode == "tangent" else "ste",
+            dat_unproj_weight=self.dat_unproj_weight,
             horizons=[1, 2, 4, 8, 16, 32, 64],
             horizon_caps={32: max(2, pool_size // 4), 64: max(2, pool_size // 4)},
             horizon_unlock_steps=2000,
-            contact_scale_start=1.0 if dat_ipc else 1.0 / 300.0,
+            contact_scale_start=1.0 if (self.cloth_dat or self.contact_model == "ipc_cloth" or self.contact_ramp_steps <= 0) else 1.0 / 300.0,
             contact_ramp_steps=contact_ramp_steps,
             cloth_contact_prob=1.0,
             material_ranges=mat_ranges,
@@ -218,6 +234,9 @@ class ClothFamilyAdapter:
         e_prev = e_start
         monotone_hits = 0
         monotone_total = 0
+        clip_frac_sum = 0.0
+        clip_frac_cnt = 0
+        dat_refresh_cnt = 0
         total_loss = None
         after = e_start
         proposal = cand
@@ -273,6 +292,7 @@ class ClothFamilyAdapter:
                     prop_det = proposed.detach()
                     proj_slices = []
                     off = 0
+                    any_refreshed = False
                     for ep, sz in zip(group, sizes):
                         p_sl = prop_det[off:off + sz]
                         c_sl = cand.detach()[off:off + sz]
@@ -283,21 +303,31 @@ class ClothFamilyAdapter:
                             if pr.needs_refresh[0]:
                                 ep.state.collision_snapshot = ep.solver.detect(p_sl)
                                 cache_episode_trajectory(ep)
+                                dat_refresh_cnt += 1
+                                any_refreshed = True
                         proj_slices.append(p_sl)
                     proj_det = torch.cat(proj_slices, dim=0)
                     diff = prop_det - proj_det
                     dnorm = diff.norm(dim=-1, keepdim=True)
-                    wall_dir = torch.where(dnorm > 1e-9, diff / dnorm.clamp_min(1e-9), torch.zeros_like(diff))
-                    energy = BatchedEnergy(group, body_k, cloth_k)
-                # Unprojected anchor + Tangent-STE
-                with torch.no_grad():
-                    u_after, u_grad = energy.total_and_gradient(proposed.detach(), inertial, current)
-                u_terms = _TotalEnergyNormalized.apply(
-                    proposed, u_after, u_grad, node_ids, lengths, tuple(sizes),
-                    self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned if pins is not None else None,
-                )
-                unproj_loss = u_terms
-                proposal = proposed + (proj_det - proposed.detach())
+                    trunc_mask = (dnorm.squeeze(-1) > 1e-7) & (~pinned)
+                    free_cnt = (~pinned).sum().clamp_min(1)
+                    clip_frac_sum += float(trunc_mask.sum().item()) / float(free_cnt.item())
+                    clip_frac_cnt += 1
+                    if self.dat_ste_mode == "tangent":
+                        wall_dir = torch.where(dnorm > 1e-9, diff / dnorm.clamp_min(1e-9), torch.zeros_like(diff))
+                    if any_refreshed:
+                        energy = BatchedEnergy(group, body_k, cloth_k)
+                if self.dat_unproj_weight > 0.0:
+                    with torch.no_grad():
+                        u_after, u_grad = energy.total_and_gradient(proposed.detach(), inertial, current)
+                    unproj_loss = _TotalEnergyNormalized.apply(
+                        proposed, u_after, u_grad, node_ids, lengths, tuple(sizes),
+                        self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned if pins is not None else None,
+                    )
+                if self.dat_ste_mode == "detach":
+                    proposal = torch.where(trunc_mask[:, None], proj_det, proposed)
+                else:
+                    proposal = proposed + (proj_det - proposed.detach())
             else:
                 proposal = proposed
 
@@ -321,7 +351,10 @@ class ClothFamilyAdapter:
                 node_ids, lengths, tuple(sizes),
                 self.grad_norm_mode, self.grad_asinh_scale, None, wall_dir, pinned if pins is not None else None,
             )
-            step_loss = e_term if unproj_loss is None else (0.9 * e_term + 0.1 * unproj_loss)
+            if unproj_loss is None:
+                step_loss = e_term
+            else:
+                step_loss = (1.0 - self.dat_unproj_weight) * e_term + self.dat_unproj_weight * unproj_loss
             w_k = weights[k]
             w_loss = w_k * _safe_masked_mean(step_loss, episode_ok & step_ok)
             total_loss = w_loss if total_loss is None else (total_loss + w_loss)
@@ -366,12 +399,22 @@ class ClothFamilyAdapter:
                 pool.accept_many(completed, step)
             pool.prepare_pending()
 
+            body_pen_verts = 0
+            for ep in group:
+                bc = ep.state.body_contact
+                if bc is not None and getattr(bc, "clearance", None) is not None:
+                    rad = float(ep.solver.model.config.body_contact_radius)
+                    body_pen_verts += int((bc.clearance < rad).sum().item())
+
         stats = {
             "rho_K": rho_mean,
             "monotone_rate": mono_rate,
             "resets": pool.resets,
             "valid_frac": float(episode_ok.float().mean().item()),
             "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "clip_frac": (clip_frac_sum / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
+            "dat_refreshes": float(dat_refresh_cnt),
+            "body_pen_verts": float(body_pen_verts),
         }
         self._last_stats = stats
         if not bool(episode_ok.any()):
