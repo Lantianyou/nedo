@@ -77,6 +77,8 @@ class FusedMultigridOptimizer:
             or bool(getattr(network, "stiff_msg", False))
             or bool(getattr(network, "rodrigues_coarse", False))
             or bool(getattr(network, "monotone_guard", False))
+            or bool(getattr(network, "coarse_local_scale", False))
+            or bool(getattr(network, "conserve_momentum", False))
         ):
             return False
         interface_features = bool(getattr(network, "interface_features", False))

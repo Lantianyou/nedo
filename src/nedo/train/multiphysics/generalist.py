@@ -214,7 +214,9 @@ def main():
     p.add_argument("--hessian-frame", action="store_true", help="Enable 6 unit-norm deviatoric 3x3 Hessian orientation features")
     p.add_argument("--stiff-msg", action="store_true", help="Enable stiffness-weighted dual neighbor aggregation")
     p.add_argument("--rodrigues-coarse", action="store_true", help="Enable live-pose exact SO(3) Rodrigues 6-DOF coarse rigid-body update + torque restriction")
-    p.add_argument("--monotone-guard", action="store_true", help="Enable k=0 block-quadratic trust cap + posterior secant monotone backtrack gate")
+    p.add_argument("--monotone-guard", action="store_true", help="Enable posterior secant monotone backtrack + descent projection gate")
+    p.add_argument("--coarse-local-scale", action="store_true", help="Scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale")
+    p.add_argument("--conserve-momentum", action="store_true", help="Enable exact Newton's 3rd Law free-axis linear momentum conservation projection")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -315,6 +317,8 @@ def main():
         stiff_msg=args.stiff_msg,
         rodrigues_coarse=args.rodrigues_coarse,
         monotone_guard=args.monotone_guard,
+        coarse_local_scale=args.coarse_local_scale,
+        conserve_momentum=args.conserve_momentum,
     )
     network = build_from_config(net_cfg, device, train=True)
 

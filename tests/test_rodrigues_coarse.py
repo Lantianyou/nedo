@@ -242,5 +242,24 @@ def test_monotone_guard_backtracks_overshoot_without_throttling_rigid():
     g_desc = torch.zeros(1, V, 3)
     g_desc[0, :, 0] = 8.0
     u_ok, did_bt2 = net._apply_secant_backtrack_single(u_big, g_desc, hist, pinned)
-    assert not did_bt2, "Valid descent must never trigger backtrack"
+    assert not bool(did_bt2), "Valid descent must never trigger backtrack"
     assert float((u_ok - u_big).abs().max()) == 0.0
+
+
+def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
+    """Exact Newton's 3rd Law free-axis projection zeroes unforced x/z drift while preserving gravity y."""
+    V = 4
+    pinned = torch.zeros(V, dtype=torch.bool)
+    inert = torch.tensor([2.0, 3.0, 5.0, 10.0])
+    # Internal balanced x/z forces (sum=0) + net downward gravity on y (sum != 0)
+    g = torch.tensor([[[1.0, -2.0, -3.0], [-1.0, -3.0, 3.0], [2.0, -5.0, 1.0], [-2.0, -10.0, -1.0]]])
+    u = torch.tensor([[[0.05, 0.01, -0.02], [0.04, 0.02, -0.03], [0.06, 0.01, -0.01], [0.03, 0.03, -0.04]]])
+    u_s = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned)
+    lengths = torch.tensor([V], dtype=torch.long)
+    node_ids = torch.zeros(V, dtype=torch.long)
+    u_p = MultigridOptimizer._apply_momentum_conservation_packed(u[0], g[0], inert, pinned, lengths, node_ids)
+    assert float((u_s[0] - u_p).abs().max()) < 1e-6, "Single vs packed momentum conservation mismatch"
+    # Net momentum along unforced x and z must be 0; gravity axis y must be untouched
+    mom = (inert[:, None] * u_s[0]).sum(dim=0)
+    assert abs(float(mom[0])) < 1e-6 and abs(float(mom[2])) < 1e-6, f"Unforced momentum leaked: {mom}"
+    assert float((u_s[0, :, 1] - u[0, :, 1]).abs().max()) < 1e-6, "Forced gravity axis y must remain untouched"

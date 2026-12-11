@@ -102,6 +102,8 @@ class MultigridOptimizer(nn.Module):
         stiff_msg: bool = False,
         rodrigues_coarse: bool = False,
         monotone_guard: bool = False,
+        coarse_local_scale: bool = False,
+        conserve_momentum: bool = False,
     ):
         super().__init__()
         self.width = width
@@ -137,6 +139,8 @@ class MultigridOptimizer(nn.Module):
         self.stiff_msg = bool(stiff_msg)
         self.rodrigues_coarse = bool(rodrigues_coarse)
         self.monotone_guard = bool(monotone_guard)
+        self.coarse_local_scale = bool(coarse_local_scale)
+        self.conserve_momentum = bool(conserve_momentum)
         if self.interface_features and self.hessian_features == "none":
             raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
         if self.hessian_frame and self.hessian_features == "none":
@@ -439,6 +443,63 @@ class MultigridOptimizer(nn.Module):
         u_bt = (alpha_star - 1.0)[node_ids, None] * s_prev
         return torch.where(bt[node_ids, None], u_bt, u_desc).to(u_total.dtype)
 
+    @staticmethod
+    def _apply_momentum_conservation_single(
+        u_total: torch.Tensor,
+        raw_gradient: torch.Tensor,
+        inertia_diag: torch.Tensor | None,
+        pinned: torch.Tensor,
+    ) -> torch.Tensor:
+        """CUDA-graph-safe Newton's 3rd Law free-axis linear momentum conservation (zero .item() syncs)."""
+        if inertia_diag is None:
+            return u_total
+        no_pins = ~pinned.any()
+        g = raw_gradient[0].float().masked_fill(pinned[:, None], 0.0)
+        u = u_total[0].float().masked_fill(pinned[:, None], 0.0)
+        inert_w = inertia_diag.detach().float().clamp_min(1e-12)[:, None]
+        inert_sum = inert_w.sum().clamp_min(1e-12)
+        g_sum = g.sum(dim=0)
+        g_abs = g.abs().sum(dim=0)
+        unforced = no_pins & (g_sum.abs() <= 0.10 * g_abs.clamp_min(1e-6))
+        du_bar = ((inert_w * u).sum(dim=0) + g_sum) / inert_sum
+        shift = torch.where(unforced, du_bar, torch.zeros_like(du_bar))[None, :]
+        return (u - shift).masked_fill(pinned[:, None], 0.0)[None].to(u_total.dtype)
+
+    @staticmethod
+    def _apply_momentum_conservation_packed(
+        u_total: torch.Tensor,
+        raw_gradient: torch.Tensor,
+        inertia_diag: torch.Tensor | None,
+        pinned: torch.Tensor | None,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        if inertia_diag is None:
+            return u_total
+        from .network import segment_reduce
+
+        g = raw_gradient.detach().float()
+        u = u_total.float()
+        if pinned is not None:
+            g = g.masked_fill(pinned[:, None], 0.0)
+            u = u.masked_fill(pinned[:, None], 0.0)
+            pin_cnt = segment_reduce(pinned.float(), "sum", lengths=lengths, unsafe=True)
+            no_pins = (pin_cnt < 0.5)[:, None]
+        else:
+            no_pins = torch.ones((lengths.shape[0], 1), dtype=torch.bool, device=u.device)
+        inert_w = inertia_diag.detach().float().clamp_min(1e-12)[:, None]
+        inert_sum = segment_reduce(inert_w, "sum", lengths=lengths, unsafe=True).clamp_min(1e-12)
+        g_sum = segment_reduce(g, "sum", lengths=lengths, unsafe=True)
+        g_abs = segment_reduce(g.abs(), "sum", lengths=lengths, unsafe=True)
+        unforced = no_pins & (g_sum.abs() <= 0.10 * g_abs.clamp_min(1e-6))
+        u_mom = segment_reduce(inert_w * u, "sum", lengths=lengths, unsafe=True)
+        du_bar = (u_mom + g_sum) / inert_sum
+        shift = torch.where(unforced, du_bar, torch.zeros_like(du_bar))[node_ids]
+        out = u - shift
+        if pinned is not None:
+            out = out.masked_fill(pinned[:, None], 0.0)
+        return out.to(u_total.dtype)
+
     def forward(
         self,
         *,
@@ -511,15 +572,18 @@ class MultigridOptimizer(nn.Module):
             local_offset_n = NormalizeBackward.apply(local_offset.reshape(batch, vertices, 3))
             assert isinstance(local_offset_n, torch.Tensor)
             effective_log_scale = self._clamp_scale(log_scale + local_offset_n.to(log_scale.dtype))
-            multigrid_step = effective_log_scale.exp() * direction
+            step_scale = effective_log_scale.exp()
+            multigrid_step = step_scale * direction
         else:
-            multigrid_step = log_scale.exp() * direction
+            step_scale = log_scale.exp()
+            multigrid_step = step_scale * direction
         if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
             multigrid_step = multigrid_step * p_scale[None]
         if coarse_dir is not None:
             c_dir = NormalizeBackward.apply(coarse_dir.reshape(batch, vertices, 3))
             assert isinstance(c_dir, torch.Tensor)
-            multigrid_step = multigrid_step + log_scale.exp() * c_dir
+            c_scale = step_scale if self.coarse_local_scale else log_scale.exp()
+            multigrid_step = multigrid_step + c_scale * c_dir
         if self.step_anchor == "newton_hybrid" and jacobi_w is not None and p_newton is not None:
             jw = NormalizeBackward.apply(jacobi_w.reshape(batch, vertices, 1))
             assert isinstance(jw, torch.Tensor)
@@ -546,6 +610,8 @@ class MultigridOptimizer(nn.Module):
             update, did_bt = self._apply_secant_backtrack_single(update, raw_gradient, history, pinned)
             damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
             log_scale = torch.where(did_bt, damped_ls, log_scale)
+        if self.conserve_momentum:
+            update = self._apply_momentum_conservation_single(update, raw_gradient, inertia_diag, pinned)
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
         return update, History(
             raw_gradient, update, log_scale, next_latent,
@@ -601,9 +667,11 @@ class MultigridOptimizer(nn.Module):
             local_offset = NormalizePackedBackward.apply(raw_local, lengths, node_ids)
             assert isinstance(local_offset, torch.Tensor)
             effective_log_scale = self._clamp_scale(log_scale.squeeze(1)[node_ids] + local_offset.to(log_scale.dtype))
-            multigrid_step = effective_log_scale.exp() * direction
+            step_scale = effective_log_scale.exp()
+            multigrid_step = step_scale * direction
         else:
-            multigrid_step = log_scale.exp().squeeze(1)[node_ids] * direction
+            step_scale = log_scale.exp().squeeze(1)[node_ids]
+            multigrid_step = step_scale * direction
         if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
             multigrid_step = multigrid_step * p_scale
         if coarse_dir is not None:
@@ -611,7 +679,8 @@ class MultigridOptimizer(nn.Module):
                 coarse_dir = ScaleBackward.apply(coarse_dir, grad_scale)
             c_dir = NormalizePackedBackward.apply(coarse_dir, lengths, node_ids)
             assert isinstance(c_dir, torch.Tensor)
-            multigrid_step = multigrid_step + log_scale.exp().squeeze(1)[node_ids] * c_dir
+            c_scale = step_scale if self.coarse_local_scale else log_scale.exp().squeeze(1)[node_ids]
+            multigrid_step = multigrid_step + c_scale * c_dir
         if self.step_anchor == "newton_hybrid" and raw_jw is not None and p_newton is not None:
             if grad_scale is not None:
                 raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
@@ -648,6 +717,10 @@ class MultigridOptimizer(nn.Module):
         if self.monotone_guard and raw_gradient is not None:
             update = self._apply_secant_backtrack_packed(
                 update, raw_gradient, previous_update, previous_gradient, pinned, lengths, node_ids,
+            )
+        if self.conserve_momentum and raw_gradient is not None:
+            update = self._apply_momentum_conservation_packed(
+                update, raw_gradient, inertia_diag, pinned, lengths, node_ids,
             )
         next_latent = self._update_latent(hidden, previous_latent, pinned)
         return update, log_scale, next_latent
