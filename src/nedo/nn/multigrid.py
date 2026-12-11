@@ -748,12 +748,14 @@ class MultigridOptimizer(nn.Module):
         inertia_diag: torch.Tensor | None,
         pinned: torch.Tensor,
         history: History | None = None,
+        is_frame_boundary: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CUDA-graph-safe Newton's 3rd Law free-axis linear momentum conservation (zero .item() syncs).
 
         Uses the exact Newton's 3rd Law invariance check ``|sum(g - g_prev)| <= 1.05 * sum(I_i |s_prev_i|)``
         plus a persistent per-scene ``ext_force_seen`` latch in ``History`` so world-jointed ABD scenes
         (where ``|dG|/dP_abs ~ 10-1000`` on step 0->1) never falsely trigger on any later step.
+        Gated by ``~is_frame_boundary`` so cross-frame jumps never falsely latch ``ext_force_seen``.
         """
         prev_ext = None if history is None else history.ext_force_seen
         if inertia_diag is None or history is None:
@@ -768,11 +770,15 @@ class MultigridOptimizer(nn.Module):
         dG = (g - g_prev).sum(dim=0).abs()
         dP_abs = (inert_w * s_prev.abs()).sum(dim=0)
         ext_now = (dP_abs > 1e-6) & (dG > 5.0 * dP_abs)
+        if is_frame_boundary is not None:
+            ext_now = ext_now & (~is_frame_boundary)
         # Only permanently latch bilateral multi-axis world constraints (>=2 axes simultaneously);
         # unilateral 1-axis ground contact (e.g. y-plane) is guarded per-step by dG <= 1.05*dP_abs.
         multi_latch = ext_now & (ext_now.sum() >= 2)
         next_ext = multi_latch if prev_ext is None else (prev_ext | multi_latch)
         no_ext_force = (~next_ext) & (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
+        if is_frame_boundary is not None:
+            no_ext_force = no_ext_force & (~is_frame_boundary)
         g_sum = g.sum(dim=0)
         g_abs = g.abs().sum(dim=0)
         g_bar = g_sum / inert_sum
@@ -1268,8 +1274,9 @@ class MultigridOptimizer(nn.Module):
             )
         next_ext_force_seen = history.ext_force_seen
         if self.conserve_momentum:
+            fb_flag = None if krylov_state is None else krylov_state[10]
             update, next_ext_force_seen = self._apply_momentum_conservation_single(
-                update, raw_gradient, inertia_diag, pinned, history,
+                update, raw_gradient, inertia_diag, pinned, history, is_frame_boundary=fb_flag,
             )
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
         next_positions = (
