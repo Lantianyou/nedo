@@ -75,10 +75,24 @@ class History:
     evec_prev: torch.Tensor | None = None
     evec_valid: torch.Tensor | None = None
     ext_force_seen: torch.Tensor | None = None
+    krylov_s: torch.Tensor | None = None
+    krylov_y: torch.Tensor | None = None
+    krylov_valid: torch.Tensor | None = None
+    krylov_ptr: torch.Tensor | None = None
 
     @classmethod
-    def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4, *, latent_dim: int = 0) -> "History":
+    def zeros(
+        cls, like: torch.Tensor, initial_scale: float = 1e-4, *, latent_dim: int = 0, krylov_dim: int = 0,
+    ) -> "History":
         latent = like.new_zeros((*like.shape[:-1], latent_dim)) if latent_dim > 0 else None
+        if krylov_dim > 0:
+            nv = like.shape[-2]
+            krylov_s = torch.zeros((krylov_dim, nv, 3), dtype=torch.float64, device=like.device)
+            krylov_y = torch.zeros((krylov_dim, nv, 3), dtype=torch.float64, device=like.device)
+            krylov_valid = torch.zeros((krylov_dim,), dtype=torch.bool, device=like.device)
+            krylov_ptr = torch.zeros((1,), dtype=torch.long, device=like.device)
+        else:
+            krylov_s = krylov_y = krylov_valid = krylov_ptr = None
         return cls(
             torch.zeros_like(like),
             torch.zeros_like(like),
@@ -86,6 +100,10 @@ class History:
             latent,
             positions=like.detach().clone(),
             ext_force_seen=torch.zeros(3, dtype=torch.bool, device=like.device),
+            krylov_s=krylov_s,
+            krylov_y=krylov_y,
+            krylov_valid=krylov_valid,
+            krylov_ptr=krylov_ptr,
         )
 
     def detach(self) -> "History":
@@ -99,6 +117,10 @@ class History:
             None if self.evec_prev is None else self.evec_prev.detach(),
             None if self.evec_valid is None else self.evec_valid.detach(),
             None if self.ext_force_seen is None else self.ext_force_seen.detach(),
+            None if self.krylov_s is None else self.krylov_s.detach(),
+            None if self.krylov_y is None else self.krylov_y.detach(),
+            None if self.krylov_valid is None else self.krylov_valid.detach(),
+            None if self.krylov_ptr is None else self.krylov_ptr.detach(),
         )
 
     def clone(self) -> "History":
@@ -112,6 +134,10 @@ class History:
             None if self.evec_prev is None else self.evec_prev.clone(),
             None if self.evec_valid is None else self.evec_valid.clone(),
             None if self.ext_force_seen is None else self.ext_force_seen.clone(),
+            None if self.krylov_s is None else self.krylov_s.clone(),
+            None if self.krylov_y is None else self.krylov_y.clone(),
+            None if self.krylov_valid is None else self.krylov_valid.clone(),
+            None if self.krylov_ptr is None else self.krylov_ptr.clone(),
         )
 
 

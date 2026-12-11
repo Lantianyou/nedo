@@ -362,6 +362,32 @@ class CoupledFamilyAdapter:
                 value[0] for ep in group if (value := ep.history.latent) is not None
             ]).detach()
         need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        krylov_dim = int(getattr(net, "krylov_dim", 0))
+        krylov_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] | None = None
+        if krylov_dim > 0:
+            krylov_bufs = []
+            for ep, size in zip(group, sizes):
+                if (
+                    ep.iteration > 0
+                    and ep.history.krylov_s is not None
+                    and ep.history.krylov_y is not None
+                    and ep.history.krylov_valid is not None
+                    and ep.history.krylov_ptr is not None
+                    and int(ep.history.krylov_s.shape[0]) == krylov_dim
+                ):
+                    krylov_bufs.append((
+                        ep.history.krylov_s.detach().clone(),
+                        ep.history.krylov_y.detach().clone(),
+                        ep.history.krylov_valid.detach().clone(),
+                        int(ep.history.krylov_ptr.item()),
+                    ))
+                else:
+                    krylov_bufs.append((
+                        torch.zeros((krylov_dim, size, 3), dtype=torch.float64, device=self.device),
+                        torch.zeros((krylov_dim, size, 3), dtype=torch.float64, device=self.device),
+                        torch.zeros((krylov_dim,), dtype=torch.bool, device=self.device),
+                        0,
+                    ))
         k_steps = min(self.unroll_steps, min(max(1, ep.budget - ep.iteration) for ep in group))
         weights = _unroll_weights(k_steps, "linear")
 
@@ -409,6 +435,72 @@ class CoupledFamilyAdapter:
                 positions=candidate.detach(),
             )
             updates_free = updates.masked_fill(pin_mask, 0.0)
+            if krylov_bufs is not None:
+                # Differentiable O(m^2 N) Galerkin Neural Krylov projection per coupled episode:
+                # gradients flow through z_orth = z - S H_sub^{-1} (Y^T z), training the network to
+                # generate diverse H-orthogonal global transport basis vectors.
+                proj_parts: list[torch.Tensor] = []
+                offset = 0
+                for row, (ep, size) in enumerate(zip(group, sizes)):
+                    sl = slice(offset, offset + size)
+                    offset += size
+                    S_m, Y_m, valid_m, ptr_m = krylov_bufs[row]
+                    pin_i = pin_mask[sl]
+                    g_i = raw_grad[sl].detach().double().masked_fill(pin_i, 0.0)
+                    z_i = updates_free[sl]
+                    if k > 0 or ep.iteration > 0:
+                        s_prev_i = last_update[sl].detach().double().masked_fill(pin_i, 0.0)
+                        y_k_i = g_i - last_grad[sl].detach().double().masked_fill(pin_i, 0.0)
+                        sn_i = float(s_prev_i.square().sum().sqrt().item())
+                        yn_i = float(y_k_i.square().sum().sqrt().item())
+                        sy_i = float((s_prev_i * y_k_i).sum().item())
+                        if sn_i > 1e-12 and yn_i > 1e-12 and sy_i > 1e-12 * sn_i * yn_i:
+                            S_m[ptr_m] = s_prev_i / sn_i
+                            Y_m[ptr_m] = y_k_i / sn_i
+                            valid_m[ptr_m] = True
+                            ptr_m = (ptr_m + 1) % krylov_dim
+                            krylov_bufs[row] = (S_m, Y_m, valid_m, ptr_m)
+                    if bool(valid_m.any()):
+                        v_mask = valid_m.to(torch.float64)
+                        S_v = S_m.reshape(krylov_dim, -1) * v_mask[:, None]
+                        Y_v = Y_m.reshape(krylov_dim, -1) * v_mask[:, None]
+                        G_sy = S_v @ Y_v.T
+                        H_sub = 0.5 * (G_sy + G_sy.T)
+                        evals, evecs = torch.linalg.eigh(H_sub)
+                        ev_max = float(evals.amax().clamp_min(1e-12).item())
+                        ev_floor = max(1e-9 * ev_max, 1e-18)
+                        inv_ev = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
+                        H_inv = (evecs * inv_ev[None, :]) @ evecs.T
+                        g_flat = g_i.reshape(-1)
+                        c_newt = H_inv @ (S_v @ g_flat)
+                        u_sub = -(c_newt @ S_v).reshape_as(g_i)
+                        u_max = float(u_sub.abs().amax().item())
+                        scale_u = 0.03 / u_max if u_max > 0.03 else 1.0
+                        u_sub = u_sub * scale_u
+                        g_rem = g_flat - scale_u * (c_newt @ Y_v)
+                        g_sq = float(g_flat.square().sum().item())
+                        g_rem_sq = float(g_rem.square().sum().item())
+                        # Differentiable projection of neural proposal z_i onto H-orthogonal complement.
+                        z_d = z_i.double().reshape(-1)
+                        c_z = H_inv @ (Y_v @ z_d)
+                        z_orth = (z_d - (c_z @ S_v)).reshape_as(z_i).to(z_i.dtype)
+                        zg = float((z_orth.detach().double().reshape(-1) * g_rem).sum().item())
+                        if zg > 0.0:
+                            z_orth = -z_orth
+                        zo_max = float(z_orth.detach().abs().amax().item())
+                        if zo_max > 0.03:
+                            z_orth = z_orth * (0.03 / zo_max)
+                        if g_rem_sq < 0.25 * g_sq:
+                            p_i = u_sub.to(z_i.dtype) + 0.0 * z_orth
+                        else:
+                            p_i = u_sub.to(z_i.dtype) + z_orth
+                    else:
+                        p_i = z_i
+                    p_max = float(p_i.detach().abs().amax().item())
+                    if p_max > 0.06:
+                        p_i = p_i * (0.06 / p_max)
+                    proj_parts.append(p_i.masked_fill(pin_i, 0.0))
+                updates_free = torch.cat(proj_parts, dim=0)
             proposal = candidate + updates_free
             with torch.no_grad():
                 after, proposal_grad, next_hess6 = eval_group(
@@ -513,16 +605,38 @@ class CoupledFamilyAdapter:
                     continue
                 ep.candidate = c_i
                 lat_i = next_latent[sl][None].detach() if next_latent is not None else None
+                ks_i = ky_i = kv_i = kp_i = None
+                if krylov_bufs is not None:
+                    S_m, Y_m, valid_m, ptr_m = krylov_bufs[row]
+                    ks_i = S_m.detach()
+                    ky_i = Y_m.detach()
+                    kv_i = valid_m.detach()
+                    kp_i = torch.tensor([ptr_m], dtype=torch.long, device=self.device)
                 ep.history = History(
                     last_grad[sl][None].detach(),
                     actual_step[sl][None].detach(),
                     next_log_scale[row:row + 1].detach(),
                     lat_i,
+                    positions=c_i[None].detach(),
+                    krylov_s=ks_i,
+                    krylov_y=ky_i,
+                    krylov_valid=kv_i,
+                    krylov_ptr=kp_i,
                 )
                 ep.iteration += k_steps
                 if ep.iteration >= ep.budget:
                     ep.frame += 1
                     ep.iteration = 0
+                    if (
+                        ep.history.krylov_valid is not None
+                        and ep.history.krylov_ptr is not None
+                        and ep.history.krylov_s is not None
+                        and ep.history.krylov_y is not None
+                    ):
+                        ep.history.krylov_valid.zero_()
+                        ep.history.krylov_ptr.zero_()
+                        ep.history.krylov_s.zero_()
+                        ep.history.krylov_y.zero_()
                     if ep.frame >= ep.horizon:
                         self._reset(slot, step)
                     elif ep.ref_x_traj is not None and ep.ref_v_traj is not None:

@@ -32,6 +32,124 @@ MAX_LOG_SCALE = 0.0
 FILM_HIDDEN = 32
 
 
+def _solve_sym3x3_f64(h6: torch.Tensor, rhs: torch.Tensor, eps: float = 1e-9, reg_rel: float = 1e-4) -> torch.Tensor:
+    """Solve batched symmetric 3x3 linear systems ``H x = rhs`` in float64 (zero-sync, CUDA-graph safe)."""
+    h00 = h6[:, 0]
+    h11 = h6[:, 1]
+    h22 = h6[:, 2]
+    h01 = h6[:, 3]
+    h02 = h6[:, 4]
+    h12 = h6[:, 5]
+    tr = (h00.abs() + h11.abs() + h22.abs()) / 3.0
+    reg = (reg_rel * tr).clamp_min(eps)
+    a00 = h00 + reg
+    a11 = h11 + reg
+    a22 = h22 + reg
+    c00 = a11 * a22 - h12 * h12
+    c01 = h02 * h12 - h01 * a22
+    c02 = h01 * h12 - h02 * a11
+    c11 = a00 * a22 - h02 * h02
+    c12 = h01 * h02 - a00 * h12
+    c22 = a00 * a11 - h01 * h01
+    det = a00 * c00 + h01 * c01 + h02 * c02
+    det_scale = (a00 * a11 * a22).abs().clamp_min(1e-30)
+    safe = det > 1e-12 * det_scale
+    inv_det = torch.where(safe, 1.0 / torch.where(safe, det, torch.ones_like(det)), torch.zeros_like(det))
+    # Fallback to diagonal solve when 3x3 block is nearly singular/indefinite.
+    r0, r1, r2 = rhs[:, 0], rhs[:, 1], rhs[:, 2]
+    x0 = (c00 * r0 + c01 * r1 + c02 * r2) * inv_det
+    x1 = (c01 * r0 + c11 * r1 + c12 * r2) * inv_det
+    x2 = (c02 * r0 + c12 * r1 + c22 * r2) * inv_det
+    fb0 = r0 / a00.abs().clamp_min(eps)
+    fb1 = r1 / a11.abs().clamp_min(eps)
+    fb2 = r2 / a22.abs().clamp_min(eps)
+    return torch.stack((
+        torch.where(safe, x0, fb0),
+        torch.where(safe, x1, fb1),
+        torch.where(safe, x2, fb2),
+    ), dim=-1)
+
+
+def _round_robin_pairs(m: int) -> tuple[list[list[int]], list[list[int]]]:
+    M = m + (m % 2)
+    half = M // 2
+    ring = list(range(M))
+    p_rounds: list[list[int]] = []
+    q_rounds: list[list[int]] = []
+    for _ in range(M - 1):
+        ps, qs = [], []
+        for k in range(half):
+            p, q = ring[k], ring[M - 1 - k]
+            if p > q:
+                p, q = q, p
+            ps.append(p)
+            qs.append(q)
+        p_rounds.append(ps)
+        q_rounds.append(qs)
+        ring = [ring[0], ring[-1], *ring[1:-1]]
+    return p_rounds, q_rounds
+
+
+def _jacobi_eigh_small(
+    A: torch.Tensor,
+    sweeps: int = 5,
+    p_rounds: torch.Tensor | None = None,
+    q_rounds: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """CUDA-graph-capturable parallel cyclic Jacobi eigensolver for small symmetric float64 matrices.
+
+    Avoids cuSOLVER (which raises CUDA error 901 during graph capture) while achieving machine-precision
+    eigenvalues/eigenvectors on m <= 32 symmetric (possibly indefinite) matrices with zero host syncs.
+    """
+    m = int(A.shape[0])
+    pad = m % 2
+    if pad:
+        M = m + 1
+        B = A.new_zeros((M, M))
+        B[:m, :m] = A
+    else:
+        M = m
+        B = A.clone()
+    V = torch.eye(M, dtype=A.dtype, device=A.device)
+    if p_rounds is None or q_rounds is None:
+        pr, qr = _round_robin_pairs(m)
+        p_rounds = torch.tensor(pr, dtype=torch.long, device=A.device)
+        q_rounds = torch.tensor(qr, dtype=torch.long, device=A.device)
+    n_rounds = int(p_rounds.shape[0])
+    for _ in range(sweeps):
+        for r in range(n_rounds):
+            p_idx = p_rounds[r]
+            q_idx = q_rounds[r]
+            app = B[p_idx, p_idx]
+            aqq = B[q_idx, q_idx]
+            apq = B[p_idx, q_idx]
+            active = apq.abs() > 1e-30
+            safe_apq = torch.where(active, apq, torch.ones_like(apq))
+            tau = (aqq - app) / (2.0 * safe_apq)
+            sign_tau = torch.where(tau >= 0.0, 1.0, -1.0)
+            t = torch.where(active, sign_tau / (tau.abs() + torch.sqrt(1.0 + tau * tau)), torch.zeros_like(tau))
+            c = torch.rsqrt(1.0 + t * t)
+            s = t * c
+            # Left multiply: B <- G^T B on disjoint row pairs (p, q).
+            bp = B[p_idx, :]
+            bq = B[q_idx, :]
+            B[p_idx, :] = c[:, None] * bp - s[:, None] * bq
+            B[q_idx, :] = s[:, None] * bp + c[:, None] * bq
+            # Right multiply: B <- B G on disjoint column pairs (p, q).
+            bcp = B[:, p_idx]
+            bcq = B[:, q_idx]
+            B[:, p_idx] = c[None, :] * bcp - s[None, :] * bcq
+            B[:, q_idx] = s[None, :] * bcp + c[None, :] * bcq
+            # Accumulate eigenvectors: V <- V G.
+            vp = V[:, p_idx]
+            vq = V[:, q_idx]
+            V[:, p_idx] = c[None, :] * vp - s[None, :] * vq
+            V[:, q_idx] = s[None, :] * vp + c[None, :] * vq
+    evals = torch.diagonal(B)[:m]
+    evecs = V[:m, :m]
+    return evals, evecs
+
+
 class ScaleBackward(torch.autograd.Function):
     """Multiply incoming backward gradients by a scalar tensor without altering forward values."""
 
@@ -108,6 +226,7 @@ class MultigridOptimizer(nn.Module):
         geom_features: bool = False,
         jacobi_smoother: bool = False,
         zero_dir_bias: bool = False,
+        krylov_dim: int = 0,
     ):
         super().__init__()
         self.width = width
@@ -148,6 +267,9 @@ class MultigridOptimizer(nn.Module):
         self.geom_features = bool(geom_features)
         self.jacobi_smoother = bool(jacobi_smoother)
         self.zero_dir_bias = bool(zero_dir_bias)
+        self.krylov_dim = int(krylov_dim)
+        if self.krylov_dim < 0 or self.krylov_dim == 1:
+            raise ValueError(f"krylov_dim must be 0 or >= 2, got {self.krylov_dim}")
         if self.interface_features and self.hessian_features == "none":
             raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
         if self.hessian_frame and self.hessian_features == "none":
@@ -252,6 +374,11 @@ class MultigridOptimizer(nn.Module):
             nn.init.constant_(self.jacobi_head.bias, -2.5)
         else:
             self.jacobi_head = None
+        if self.krylov_dim > 0:
+            pr, qr = _round_robin_pairs(self.krylov_dim)
+            self.register_buffer("_krylov_p_rounds", torch.tensor(pr, dtype=torch.long), persistent=False)
+            self.register_buffer("_krylov_q_rounds", torch.tensor(qr, dtype=torch.long), persistent=False)
+            self.register_buffer("_krylov_slots", torch.arange(self.krylov_dim, dtype=torch.long), persistent=False)
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -597,6 +724,138 @@ class MultigridOptimizer(nn.Module):
             out = out.masked_fill(pinned[:, None], 0.0)
         return out.to(u_total.dtype)
 
+    def _apply_krylov_subspace_single(
+        self,
+        u_total: torch.Tensor,
+        raw_gradient: torch.Tensor,
+        pinned: torch.Tensor,
+        history: History,
+        positions: torch.Tensor | None = None,
+        hessian6: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """O(m^2 N) Galerkin Neural Krylov subspace projection (zero-sync, CUDA-graph safe, zero K/family info).
+
+        Combines Neural Multigrid's global transport proposal ``z`` with an exact symmetric-Galerkin
+        subspace Newton solve ``u_sub = -S H_sub^{-1} (S^T g)`` plus H-orthogonal basis expansion
+        ``z_orth = z - S H_sub^{-1} (Y^T z)``, with self-regulating terminal polish when ``u_sub`` alone
+        reduces the squared gradient norm by >75% (||g_rem|| < 0.5 ||g||).
+        """
+        m = self.krylov_dim
+        pin_m = pinned[:, None]
+        g = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+        z = u_total[0].detach().double().masked_fill(pin_m, 0.0)
+        g_prev = history.last_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+        s_prev = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
+        nv = int(g.shape[0])
+        if (
+            history.krylov_s is not None
+            and history.krylov_y is not None
+            and history.krylov_valid is not None
+            and history.krylov_ptr is not None
+            and int(history.krylov_s.shape[0]) == m
+        ):
+            S_m = history.krylov_s.detach()
+            Y_m = history.krylov_y.detach()
+            valid = history.krylov_valid.detach()
+            ptr = history.krylov_ptr.detach()
+        else:
+            S_m = torch.zeros((m, nv, 3), dtype=torch.float64, device=g.device)
+            Y_m = torch.zeros((m, nv, 3), dtype=torch.float64, device=g.device)
+            valid = torch.zeros((m,), dtype=torch.bool, device=g.device)
+            ptr = torch.zeros((1,), dtype=torch.long, device=g.device)
+
+        u_prev_max = s_prev.abs().amax()
+        sn = s_prev.square().sum().sqrt()
+        y_k = g - g_prev
+        yn = y_k.square().sum().sqrt()
+
+        if positions is not None and history.positions is not None:
+            x_cur = (positions[0] if positions.ndim == 3 else positions).detach().double()
+            x_prev = history.positions[0].detach().double()
+            pos_mismatch = (x_cur - (x_prev + s_prev)).abs().amax() > 1e-4
+            is_new_frame = pos_mismatch | (u_prev_max < 1e-14)
+        else:
+            # Zero-positions frame-boundary detection via scale- & stiffness-contrast-invariant
+            # Gershgorin dual-norm bound: within a frame y = H s satisfies y^T D^{-1} y <= d_max^2 * s^T D s.
+            if hessian6 is not None:
+                h6_f = hessian6.detach().double()
+                hs_x = h6_f[:, 0] * s_prev[:, 0] + h6_f[:, 3] * s_prev[:, 1] + h6_f[:, 4] * s_prev[:, 2]
+                hs_y = h6_f[:, 3] * s_prev[:, 0] + h6_f[:, 1] * s_prev[:, 1] + h6_f[:, 5] * s_prev[:, 2]
+                hs_z = h6_f[:, 4] * s_prev[:, 0] + h6_f[:, 5] * s_prev[:, 1] + h6_f[:, 2] * s_prev[:, 2]
+                sDs = (s_prev[:, 0] * hs_x + s_prev[:, 1] * hs_y + s_prev[:, 2] * hs_z).clamp_min(0.0).sum()
+                h_inv_y = _solve_sym3x3_f64(h6_f, y_k)
+                yDinv_y = (y_k * h_inv_y).sum().clamp_min(0.0)
+                gersh_violation = (sDs > 1e-18) & (yDinv_y > 100.0 * sDs)
+            else:
+                gersh_violation = torch.zeros((), dtype=torch.bool, device=g.device)
+            g_jump = valid.any() & (g.square().sum() > 2.25 * g_prev.square().sum().clamp_min(1e-24))
+            is_new_frame = (u_prev_max < 1e-14) | gersh_violation | g_jump
+
+        # Reset ring buffer cleanly on frame boundary (zero host syncs).
+        valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
+        ptr = torch.where(is_new_frame, torch.zeros_like(ptr), ptr)
+        S_m = torch.where(is_new_frame, torch.zeros_like(S_m), S_m)
+        Y_m = torch.where(is_new_frame, torch.zeros_like(Y_m), Y_m)
+
+        # Push normalized secant pair (s_prev / ||s_prev||, y_k / ||s_prev||) into ring buffer.
+        sy = (s_prev * y_k).sum()
+        push_ok = (~is_new_frame) & (sn > 1e-12) & (yn > 1e-12) & (sy > 1e-12 * sn * yn)
+        slot_mask = self._krylov_slots == ptr
+        write_mask = push_ok & slot_mask
+        inv_sn = torch.where(push_ok, 1.0 / sn.clamp_min(1e-18), torch.zeros_like(sn))
+        s_unit = s_prev * inv_sn
+        y_unit = y_k * inv_sn
+        S_m = torch.where(write_mask[:, None, None], s_unit[None], S_m)
+        Y_m = torch.where(write_mask[:, None, None], y_unit[None], Y_m)
+        valid = valid | write_mask
+        ptr = torch.where(push_ok, (ptr + 1) % m, ptr)
+
+        # Build symmetric Galerkin projected Hessian H_sub = 0.5 * (S^T Y + Y^T S) in O(m^2 N).
+        v_mask = valid.to(torch.float64)
+        S_v = S_m.reshape(m, -1) * v_mask[:, None]
+        Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
+        G_sy = S_v @ Y_v.T
+        H_sub = 0.5 * (G_sy + G_sy.T)
+        if g.is_cuda and torch.cuda.is_current_stream_capturing():
+            p_r = self._krylov_p_rounds
+            q_r = self._krylov_q_rounds
+            assert isinstance(p_r, torch.Tensor) and isinstance(q_r, torch.Tensor)
+            evals, evecs = _jacobi_eigh_small(H_sub, sweeps=5, p_rounds=p_r, q_rounds=q_r)
+        else:
+            evals, evecs = torch.linalg.eigh(H_sub)
+        ev_max = evals.amax().clamp_min(1e-12)
+        ev_floor = (1e-9 * ev_max).clamp_min(1e-18)
+        inv_evals = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
+        H_inv = (evecs * inv_evals[None, :]) @ evecs.T
+
+        g_flat = g.reshape(-1)
+        z_flat = z.reshape(-1)
+        c_newt = H_inv @ (S_v @ g_flat)
+        u_sub = -(c_newt @ S_v).reshape_as(g)
+        u_sub_max = u_sub.abs().amax()
+        scale_u = torch.where(u_sub_max > 0.03, 0.03 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
+        u_sub = u_sub * scale_u
+
+        g_rem = g_flat - scale_u * (c_newt @ Y_v)
+        g_sq = g_flat.square().sum()
+        g_rem_sq = g_rem.square().sum()
+
+        c_z = H_inv @ (Y_v @ z_flat)
+        z_orth = z - (c_z @ S_v).reshape_as(z)
+        zg = (z_orth.reshape(-1) * g_rem).sum()
+        z_orth = torch.where(zg > 0.0, -z_orth, z_orth)
+        zo_max = z_orth.abs().amax()
+        scale_z = torch.where(zo_max > 0.03, 0.03 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max))
+        z_orth = z_orth * scale_z
+
+        has_valid = valid.any()
+        pure_polish = has_valid & (g_rem_sq < 0.25 * g_sq)
+        p = torch.where(has_valid, torch.where(pure_polish, u_sub, u_sub + z_orth), z)
+        p_max = p.abs().amax()
+        scale_p = torch.where(p_max > 0.06, 0.06 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
+        p = (p * scale_p).masked_fill(pin_m, 0.0)
+        return p[None].to(u_total.dtype), S_m, Y_m, valid, ptr
+
     def forward(
         self,
         *,
@@ -715,19 +974,38 @@ class MultigridOptimizer(nn.Module):
             update, did_bt = self._apply_secant_backtrack_single(update, raw_gradient, history, pinned)
             damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
             log_scale = torch.where(did_bt, damped_ls, log_scale)
+        next_krylov_s = history.krylov_s
+        next_krylov_y = history.krylov_y
+        next_krylov_valid = history.krylov_valid
+        next_krylov_ptr = history.krylov_ptr
+        if self.krylov_dim > 0:
+            update, next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr = (
+                self._apply_krylov_subspace_single(
+                    update, raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
+                )
+            )
         next_ext_force_seen = history.ext_force_seen
         if self.conserve_momentum:
             update, next_ext_force_seen = self._apply_momentum_conservation_single(
                 update, raw_gradient, inertia_diag, pinned, history,
             )
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
+        next_positions = (
+            (positions[None] if positions.ndim == 2 else positions).detach()
+            if positions is not None
+            else history.positions
+        )
         return update, History(
             raw_gradient, update, log_scale, next_latent,
-            positions=history.positions,
+            positions=next_positions,
             evec_init=next_evec_init,
             evec_prev=next_evec_prev,
             evec_valid=next_evec_valid,
             ext_force_seen=next_ext_force_seen,
+            krylov_s=next_krylov_s,
+            krylov_y=next_krylov_y,
+            krylov_valid=next_krylov_valid,
+            krylov_ptr=next_krylov_ptr,
         )
 
     def forward_packed(
@@ -861,7 +1139,9 @@ class MultigridOptimizer(nn.Module):
         )
 
     def initial_history(self, positions: torch.Tensor) -> History:
-        return History.zeros(positions, self.initial_scale, latent_dim=self.latent_dim)
+        return History.zeros(
+            positions, self.initial_scale, latent_dim=self.latent_dim, krylov_dim=self.krylov_dim,
+        )
 
     def scale_controller(self, features: torch.Tensor) -> torch.Tensor:
         return 2.0 * torch.tanh(self.scale_head(features) / 2.0) - 1.0

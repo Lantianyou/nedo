@@ -388,7 +388,7 @@ class Solver:
             "pinned": self.model.pinned,
             "graph": self.graph,
         }
-        if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False):
+        if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False) or int(getattr(self.network, "krylov_dim", 0)) > 0:
             out["positions"] = candidate
         if getattr(self.network, "hessian_features", "none") != "none":
             lagged = self.hessian_interval > 1
@@ -439,8 +439,12 @@ class Solver:
             (proposal - current)[None],
             self.clamp_log_scale(history.log_scale).clone(),
             None if history.latent is None else history.latent.clone(),
-            positions=proposal[None].detach().clone(),
+            positions=current[None].detach().clone(),
             ext_force_seen=None if history.ext_force_seen is None else history.ext_force_seen.clone(),
+            krylov_s=None if history.krylov_s is None else history.krylov_s.clone(),
+            krylov_y=None if history.krylov_y is None else history.krylov_y.clone(),
+            krylov_valid=None if history.krylov_valid is None else history.krylov_valid.clone(),
+            krylov_ptr=None if history.krylov_ptr is None else history.krylov_ptr.clone(),
         )
         return StepResult(proposal, next_history, energy, terms)
 

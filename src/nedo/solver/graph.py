@@ -438,6 +438,18 @@ class IterationGraph:
         if self.state.history.ext_force_seen is not None and state.history.ext_force_seen is not None:
             targets.append(self.state.history.ext_force_seen)
             sources.append(state.history.ext_force_seen)
+        if self.state.history.positions is not None and state.history.positions is not None:
+            targets.append(self.state.history.positions)
+            sources.append(state.history.positions)
+        if self.state.history.krylov_s is not None and state.history.krylov_s is not None:
+            targets.extend((
+                self.state.history.krylov_s, self.state.history.krylov_y,
+                self.state.history.krylov_valid, self.state.history.krylov_ptr,
+            ))
+            sources.extend((
+                state.history.krylov_s, state.history.krylov_y,
+                state.history.krylov_valid, state.history.krylov_ptr,
+            ))
         if self.body is not None:
             contact = state.body_contact
             targets.extend((self.body.collision_points, self.body.collision_displacement, self.body.collision_normals))
@@ -544,7 +556,7 @@ class IterationGraph:
             "pinned": solver.model.pinned,
             "graph": solver.graph,
         }
-        if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False):
+        if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False) or int(getattr(self.network, "krylov_dim", 0)) > 0:
             net_kwargs["positions"] = current
         if self.use_hess:
             if self.lag_hessian:
@@ -603,6 +615,13 @@ class IterationGraph:
             self.state.history.latent.copy_(history.latent)
         if self.state.history.ext_force_seen is not None and history.ext_force_seen is not None:
             self.state.history.ext_force_seen.copy_(history.ext_force_seen)
+        if self.state.history.positions is not None and history.positions is not None:
+            self.state.history.positions.copy_(history.positions)
+        if self.state.history.krylov_s is not None and history.krylov_s is not None:
+            self.state.history.krylov_s.copy_(history.krylov_s)
+            self.state.history.krylov_y.copy_(history.krylov_y)
+            self.state.history.krylov_valid.copy_(history.krylov_valid)
+            self.state.history.krylov_ptr.copy_(history.krylov_ptr)
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 

@@ -39,6 +39,7 @@ class NetworkConfig:
     geom_features: bool = False       # co-rotational lever-arm & aggregate-scale geometric features in fine & post-prolong blocks
     jacobi_smoother: bool = False     # strictly contractive learned per-vertex damped block-Jacobi smoother -w*H_3x3^-1*g (w in (0, 0.85))
     zero_dir_bias: bool = False       # zero vector-direction readout biases to preserve reflection/translation symmetry on unforced axes
+    krylov_dim: int = 0               # O(m^2 N) Galerkin Neural Krylov subspace projection inside forward() (0=disabled, even m>=2)
 
 
 @dataclass(frozen=True)

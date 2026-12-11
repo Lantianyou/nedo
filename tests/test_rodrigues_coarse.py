@@ -418,3 +418,142 @@ def test_multiaxis_n3l_latch() -> None:
     g_joint = torch.ones(1, 4, 3) * 100.0
     _, ext3 = MultigridOptimizer._apply_momentum_conservation_single(u, g_joint, inert, pinned, hist)
     assert ext3 is not None and bool(ext3.all()), f"3-axis world joint must latch: {ext3}"
+
+
+def test_jacobi_eigh_small_parity() -> None:
+    """Parallel cyclic Jacobi eigensolver matches torch.linalg.eigh on indefinite m=16 & odd m=7 matrices."""
+    from nedo.nn.multigrid import _jacobi_eigh_small
+
+    torch.manual_seed(123)
+    for m in (7, 16):
+        M = torch.randn(m, m, dtype=torch.float64)
+        A = 0.5 * (M + M.T)
+        # Make strongly indefinite & ill-conditioned
+        A[0, 0] += 1e4
+        A[-1, -1] -= 1e3
+        ev_ref, V_ref = torch.linalg.eigh(A)
+        ev_j, V_j = _jacobi_eigh_small(A, sweeps=6)
+        ev_j_sorted, _ = torch.sort(ev_j)
+        assert float((ev_j_sorted - ev_ref).abs().max()) < 1e-8 * float(ev_ref.abs().max()), "Eigenvalue mismatch"
+        recon = (V_j * ev_j[None, :]) @ V_j.T
+        assert float((recon - A).abs().max()) < 1e-7 * float(A.abs().max()), "Eigenvector reconstruction mismatch"
+        ortho = V_j.T @ V_j - torch.eye(m, dtype=torch.float64)
+        assert float(ortho.abs().max()) < 1e-10, "Eigenvectors not orthonormal"
+
+
+def test_krylov_subspace_quadratic_convergence_and_frame_reset() -> None:
+    """Built-in krylov_dim=16 solves ill-conditioned quadratic, respects pins, and resets on frame jumps."""
+    from nedo.nn.multigrid import MultigridOptimizer
+
+    torch.manual_seed(17)
+    V = 5
+    edges = torch.tensor([[i, i + 1] for i in range(V - 1)] + [[i + 1, i] for i in range(V - 1)], dtype=torch.long).t()
+    stiff = torch.tensor([1e6, 1e6, 1e6, 1e2, 1e2])
+    g = MultigridMeshGraph.build(edges, V, coarsen_mode="stiffness_amg", vertex_stiffness=stiff)
+    net = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_amg", coarse_skip=True,
+        stiff_msg=True, krylov_dim=16,
+    ).eval()
+    # Non-zero small weights so network produces non-zero diverse directions
+    with torch.no_grad():
+        torch.nn.init.normal_(net.direction_head[-1].weight, std=0.1)
+    # Build an SPD quadratic H with condition number ~1e5 on free vertices 1..4 (12 free DOF <= krylov_dim=16)
+    R = torch.randn(3 * V, 3 * V, dtype=torch.float64)
+    Q, _ = torch.linalg.qr(R)
+    eigs = torch.logspace(0.0, 5.0, 3 * V, dtype=torch.float64)
+    H = (Q * eigs[None, :]) @ Q.T
+    h6 = torch.zeros(V, 6)
+    for i in range(V):
+        blk = H[3 * i:3 * i + 3, 3 * i:3 * i + 3].float()
+        h6[i] = torch.tensor([blk[0, 0], blk[1, 1], blk[2, 2], blk[0, 1], blk[0, 2], blk[1, 2]])
+    pinned = torch.zeros(V, dtype=torch.bool)
+    pinned[0] = True
+    inert = torch.ones(V) * 10.0
+    x_star = torch.randn(V, 3, dtype=torch.float64) * 0.02
+    x_star[0] = 0.0
+    x = torch.zeros(V, 3, dtype=torch.float64)
+    hist = net.initial_history(x.float()[None])
+    g0_norm = None
+    with torch.no_grad():
+        for k in range(18):
+            grad_k = (H @ (x - x_star).reshape(-1)).reshape(V, 3).float()
+            grad_k[0] = 0.0
+            if k == 0:
+                g0_norm = float(grad_k.norm())
+            upd, hist = net(
+                gradient=grad_k[None], history=hist, pinned=pinned, graph=g,
+                hessian6=h6, inertia_diag=inert, positions=x.float(),
+            )
+            assert float(upd[0, 0].abs().max()) == 0.0, "Pinned vertex must stay strictly zero"
+            x = x + upd[0].double()
+        g_end = (H @ (x - x_star).reshape(-1)).reshape(V, 3).float()
+        g_end[0] = 0.0
+        assert g0_norm is not None and float(g_end.norm()) < 1e-2 * g0_norm, (
+            f"Expected >100x residual drop via Galerkin Krylov, got {float(g_end.norm()):.4e} vs {g0_norm:.4e}"
+        )
+        assert hist.krylov_valid is not None and int(hist.krylov_valid.sum()) >= 3
+
+        # 1) Frame reset with positions passed: jumping x without matching s_prev resets krylov_valid
+        x_jump = x + 0.5
+        grad_jump = (H @ (x_jump - x_star).reshape(-1)).reshape(V, 3).float()
+        grad_jump[0] = 0.0
+        _, hist_after = net(
+            gradient=grad_jump[None], history=hist, pinned=pinned, graph=g,
+            hessian6=h6, inertia_diag=inert, positions=x_jump.float(),
+        )
+        assert hist_after.krylov_valid is not None and int(hist_after.krylov_valid.sum()) == 0, (
+            "Position jump must reset krylov buffer on frame boundary"
+        )
+
+        # 2) Frame reset with positions=None (eval_v2.py path): huge gradient jump resets krylov_valid
+        _, hist_nopos = net(
+            gradient=(grad_jump * 100.0)[None], history=hist, pinned=pinned, graph=g,
+            hessian6=h6, inertia_diag=inert, positions=None,
+        )
+        assert hist_nopos.krylov_valid is not None and int(hist_nopos.krylov_valid.sum()) == 0, (
+            "Zero-positions frame boundary jump must reset krylov buffer"
+        )
+
+
+def test_krylov_cuda_graph_capture() -> None:
+    """MultigridOptimizer with krylov_dim=16 captures and replays inside CUDA Graph without cuSOLVER errors."""
+    if not torch.cuda.is_available():
+        return
+    from nedo.nn.multigrid import MultigridOptimizer
+
+    device = torch.device("cuda")
+    torch.manual_seed(19)
+    V = 8
+    edges = torch.tensor([[i, i + 1] for i in range(V - 1)] + [[i + 1, i] for i in range(V - 1)], dtype=torch.long).t()
+    stiff = torch.ones(V) * 1e4
+    g = MultigridMeshGraph.build(edges.to(device), V, coarsen_mode="stiffness_amg", vertex_stiffness=stiff.to(device))
+    net = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_amg", coarse_skip=True,
+        stiff_msg=True, krylov_dim=16,
+    ).to(device).eval()
+    pos = torch.randn(V, 3, device=device)
+    grad = torch.randn(1, V, 3, device=device)
+    pinned = torch.zeros(V, dtype=torch.bool, device=device)
+    h6 = torch.tensor([[1e4, 1e4, 1e4, 0.0, 0.0, 0.0]], device=device).expand(V, 6).contiguous()
+    inert = torch.ones(V, device=device) * 10.0
+    hist = net.initial_history(pos[None])
+    # Warmup
+    with torch.no_grad():
+        for _ in range(3):
+            upd, hist = net(
+                gradient=grad, history=hist, pinned=pinned, graph=g,
+                hessian6=h6, inertia_diag=inert, positions=pos,
+            )
+    torch.cuda.synchronize()
+    cg = torch.cuda.CUDAGraph()
+    with torch.no_grad(), torch.cuda.graph(cg):
+        out_u, out_h = net(
+            gradient=grad, history=hist, pinned=pinned, graph=g,
+            hessian6=h6, inertia_diag=inert, positions=pos,
+        )
+    cg.replay()
+    torch.cuda.synchronize()
+    assert bool(torch.isfinite(out_u).all()) and out_h.krylov_s is not None
+
