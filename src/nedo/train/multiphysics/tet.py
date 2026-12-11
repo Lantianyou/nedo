@@ -94,6 +94,7 @@ class TetEpisode:
     iteration: int
     budget: int
     horizon: int
+    frozen_preconditioner: torch.Tensor | None = None
     grad_cache: torch.Tensor | None = None
     hess_cache: torch.Tensor | None = None
 
@@ -108,6 +109,7 @@ class TetEpisodePool:
         budgets: tuple[int, ...] = (10, 15, 25),
         horizons: tuple[int, ...] = (1, 2, 4, 8, 16, 32),
         horizon_unlock_steps: int = 1500,
+        loss_mode: str = "global",
     ):
         self.sampler = sampler
         self.network = network
@@ -116,6 +118,9 @@ class TetEpisodePool:
         self.budgets = budgets
         self.horizons = horizons
         self.horizon_unlock_steps = horizon_unlock_steps
+        if loss_mode not in ("global", "precond_h025", "precond_h050"):
+            raise ValueError(f"Unknown tet loss_mode: {loss_mode!r}")
+        self.loss_mode = loss_mode
         self.resets = 0
         self.resets_by_regime: dict[str, int] = {}
         self._rng = np.random.default_rng(int(getattr(sampler, "_seed", 0)) + 17)
@@ -199,6 +204,26 @@ class TetEpisodePool:
         for c in range(4):
             v_stiff.index_add_(0, sample.tets[:, c], tet_k * 0.25)
 
+        preconditioner: torch.Tensor | None = None
+        if self.loss_mode in ("precond_h025", "precond_h050"):
+            nv = len(sample.rest)
+            nt = len(sample.tets)
+            dt_v = sample.rest.new_full((nv,), float(sample.dt))
+            grav_v = sample.rest.new_full((nv,), float(sample.gravity))
+            has_g_v = torch.full((nv,), 1 if sample.has_ground else 0, dtype=torch.int32, device=self.device)
+            gy_v = sample.rest.new_full((nv,), float(sample.ground_y))
+            v_lens = torch.tensor([nv], dtype=torch.int64, device=self.device)
+            t_lens = torch.tensor([nt], dtype=torch.int64, device=self.device)
+            _, _, h0 = eval_batched_tet_packed(
+                sample.rest, sample.rest, sample.rest, vmass, dt_v, grav_v, has_g_v, gy_v,
+                tets_i32, dm_inv, vol, tet_mu, tet_lam, v_lens, t_lens,
+                need_energy=False, need_grad=False, need_hess=True,
+            )
+            h_diag = h0[:, :3].mean(dim=-1).clamp_min(1e-6)
+            alpha = 0.25 if self.loss_mode == "precond_h025" else 0.5
+            preconditioner = (h_diag + 1e-6).pow(-alpha).detach()
+            v_stiff = h0[:, :3].sum(dim=-1).clamp_min(1e-6)
+
         edges = _unique_tet_edges(sample.tets)
         loops = torch.arange(len(sample.rest), device=self.device).expand(2, -1)
         adj = torch.cat((edges.T, edges.T.flip(0), loops), dim=1)
@@ -243,6 +268,7 @@ class TetEpisodePool:
             iteration=0,
             budget=budget,
             horizon=horizon,
+            frozen_preconditioner=preconditioner,
         )
 
     def reset(self, slot: int, step: int):

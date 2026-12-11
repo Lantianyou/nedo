@@ -56,6 +56,10 @@ class TrainConfig:
     contact_scale_start: float = 1 / 300
     contact_ramp_steps: int = 100000
     cloth_contact_prob: float = 1.0
+    clean_cloth_init: bool = False
+    clean_cloth_min_clearance: float = 0.0025
+    clean_cloth_relax_iters: int = 12
+    clean_cloth_max_attempts: int = 6
     material_ranges: dict[str, list[float]] = field(default_factory=lambda: {
         name: list(bounds) for name, bounds in DEFAULT_MATERIAL_RANGES.items()})
     max_edge_ratio: float = 4.0

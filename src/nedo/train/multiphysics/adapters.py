@@ -84,6 +84,7 @@ class ClothFamilyAdapter:
         dat_unproj_weight: float | None = None,
         cloth_contact_stiffness: float | None = None,
         contact_ramp_steps: int = 10000,
+        clean_cloth_init: bool = False,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
         sync_k_steps: bool = True,
@@ -107,6 +108,7 @@ class ClothFamilyAdapter:
         else:
             self.dat_unproj_weight = float(dat_unproj_weight)
         self.contact_ramp_steps = contact_ramp_steps
+        self.clean_cloth_init = bool(clean_cloth_init)
         self.rng = np.random.default_rng(seed)
 
         data_cfg = DataConfig(
@@ -115,6 +117,7 @@ class ClothFamilyAdapter:
             ccraft_root=str(data_root / "ccraft_data"),
             vto_root=str(data_root / "vto-dataset" / "dress"),
             motion_root=str(data_root / "vto-dataset" / "motions_dress_shape01_30hz"),
+            body_shape_range=[-1.5, 1.5] if self.clean_cloth_init else [-3.0, 3.0],
         )
         if wide_material:
             mat_ranges = {
@@ -133,7 +136,7 @@ class ClothFamilyAdapter:
                 "friction": [0.1, 1.5],
             }
 
-        default_cloth_k = 10000.0 if self.contact_model == "ipc_cloth" else 1000.0
+        default_cloth_k = 10000.0 if self.contact_model in ("ipc_cloth", "ipc") else 1000.0
         cloth_k_val = default_cloth_k if cloth_contact_stiffness is None else float(cloth_contact_stiffness)
         physics = PhysicsConfig(
             contact_model=self.contact_model,
@@ -159,9 +162,10 @@ class ClothFamilyAdapter:
             horizons=[1, 2, 4, 8, 16, 32, 64],
             horizon_caps={32: max(2, pool_size // 4), 64: max(2, pool_size // 4)},
             horizon_unlock_steps=2000,
-            contact_scale_start=1.0 if (self.cloth_dat or self.contact_model == "ipc_cloth" or self.contact_ramp_steps <= 0) else 1.0 / 300.0,
+            contact_scale_start=1.0 if (self.cloth_dat or self.contact_model in ("ipc_cloth", "ipc") or self.contact_ramp_steps <= 0) else 1.0 / 300.0,
             contact_ramp_steps=contact_ramp_steps,
             cloth_contact_prob=1.0,
+            clean_cloth_init=self.clean_cloth_init,
             material_ranges=mat_ranges,
         )
         tcfg = TrainingConfig(
@@ -737,6 +741,8 @@ class TetFamilyAdapter:
         seed: int,
         max_hetero_ratio: float = 10000.0,
         max_nu: float = 0.499,
+        loss_mode: str = "global",
+        bptt_unroll: bool = False,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
         sync_k_steps: bool = True,
@@ -749,6 +755,10 @@ class TetFamilyAdapter:
         self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
+        if loss_mode not in ("global", "precond_h025", "precond_h050"):
+            raise ValueError(f"Unknown tet loss_mode: {loss_mode!r}")
+        self.loss_mode = loss_mode
+        self.bptt_unroll = bool(bptt_unroll)
         self.rng = np.random.default_rng(seed)
 
         sampler = TetCurriculumSampler(
@@ -759,6 +769,7 @@ class TetFamilyAdapter:
         )
         self.pool = TetEpisodePool(
             sampler, network, device, pool_size=pool_size, budgets=iteration_budgets,
+            loss_mode=loss_mode,
         )
 
     def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
@@ -805,6 +816,11 @@ class TetFamilyAdapter:
         pinned = torch.cat([e.sample.pinned for e in group], dim=0)
         pin_mask = pinned[:, None]
         graph = join_graphs([e.graph for e in group])
+        preconditioner: torch.Tensor | None = None
+        if self.loss_mode in ("precond_h025", "precond_h050"):
+            preconditioner = torch.cat([
+                val for e in group if (val := e.frozen_preconditioner) is not None
+            ]).detach()[:, None]
 
         last_grad = torch.cat([e.history.last_gradient[0] for e in group]).detach()
         last_upd = torch.cat([e.history.last_update[0] for e in group]).detach()
@@ -867,20 +883,39 @@ class TetFamilyAdapter:
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
 
-            e_term = _TotalEnergyNormalized.apply(
-                proposal,
-                torch.where(step_ok, after, torch.zeros_like(after)),
-                _sanitize_episode_grad(proposal_grad, step_ok, node_ids),
+            sanitized_grad = _sanitize_episode_grad(proposal_grad, step_ok, node_ids)
+            if preconditioner is not None:
+                sanitized_grad = sanitized_grad * preconditioner
+            after_clean = torch.where(step_ok, after, torch.zeros_like(after))
+            local_proposal = cand.detach() + updates_free if self.bptt_unroll else proposal
+            e_local = _TotalEnergyNormalized.apply(
+                local_proposal,
+                after_clean,
+                sanitized_grad,
                 node_ids, lengths, tuple(sizes),
                 self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned,
             )
-            w_loss = weights[k] * _safe_masked_mean(e_term, episode_ok & step_ok)
+            e_loss_k = _safe_masked_mean(e_local, episode_ok & step_ok)
+            if self.bptt_unroll and k == k_steps - 1:
+                e_term = _TotalEnergyNormalized.apply(
+                    proposal,
+                    after_clean,
+                    sanitized_grad,
+                    node_ids, lengths, tuple(sizes),
+                    self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned,
+                )
+                w_loss = 0.5 * weights[k] * e_loss_k + 0.5 * _safe_masked_mean(e_term, episode_ok & step_ok)
+            else:
+                w_loss = (0.5 if self.bptt_unroll else 1.0) * weights[k] * e_loss_k
             total_loss = w_loss if total_loss is None else (total_loss + w_loss)
 
             episode_ok = episode_ok & step_ok
             ok_nodes = episode_ok[node_ids, None]
             actual_step = torch.where(ok_nodes & torch.isfinite(updates_free), updates_free.detach(), torch.zeros_like(cand))
-            cand = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), cand)
+            if self.bptt_unroll:
+                cand = torch.where(ok_nodes & torch.isfinite(proposal.detach()), proposal, cand.detach())
+            else:
+                cand = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), cand)
             grad = _sanitize_episode_grad(proposal_grad.detach(), episode_ok, node_ids)
             if next_hess6 is not None:
                 hess6 = torch.where(ok_nodes & torch.isfinite(next_hess6), next_hess6, hess6)

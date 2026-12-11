@@ -183,11 +183,15 @@ def main():
     p.add_argument("--no-wide-cloth-material", dest="wide_cloth_material", action="store_false")
     p.add_argument("--multi-dt-cloth", action="store_true", default=True)
     p.add_argument("--dat-ipc", action="store_true", help="Enable Stage 4B DAT-in-the-loop + IPC cloth barrier")
-    p.add_argument("--cloth-contact-model", type=str, default="", choices=["", "cubic", "ipc_cloth"])
+    p.add_argument("--cloth-contact-model", type=str, default="", choices=["", "cubic", "ipc_cloth", "ipc"])
     p.add_argument("--cloth-dat", type=str, default="auto", choices=["auto", "true", "false"])
     p.add_argument("--cloth-dat-ste", type=str, default="auto", choices=["auto", "tangent", "detach", "ste"])
     p.add_argument("--cloth-dat-unproj-weight", type=float, default=-1.0)
     p.add_argument("--cloth-contact-stiffness", type=float, default=-1.0)
+    p.add_argument("--clean-cloth-init", action="store_true", help="Relax & audit garment initial positions so iter-0 enters with zero body/self penetration")
+    p.add_argument("--tet-max-hetero-ratio", type=float, default=10000.0, help="Upper bound of TetCurriculumSampler stiffness_ratio_range")
+    p.add_argument("--tet-loss-mode", type=str, default="global", choices=["global", "precond_h025", "precond_h050"], help="Optional rest-Hessian diagonal preconditioning for heterogeneous Tet backward loss")
+    p.add_argument("--tet-bptt-unroll", action="store_true", help="Enable balanced local + terminal telescoping BPTT in TetFamilyAdapter")
     p.add_argument("--sync-k-steps", dest="sync_k_steps", action="store_true", default=True,
                    help="Broadcast rank-0 unroll k_steps across DDP ranks to reduce barrier wait")
     p.add_argument("--no-sync-k-steps", dest="sync_k_steps", action="store_false")
@@ -430,6 +434,7 @@ def main():
                 dat_unproj_weight=cloth_unproj_opt,
                 cloth_contact_stiffness=cloth_stiff_opt,
                 contact_ramp_steps=args.contact_ramp_steps,
+                clean_cloth_init=args.clean_cloth_init,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
                 sync_k_steps=args.sync_k_steps,
@@ -452,6 +457,9 @@ def main():
                 pool_size=pool_spec["tet"], batch_size=batch_spec["tet"],
                 unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                max_hetero_ratio=args.tet_max_hetero_ratio,
+                loss_mode=args.tet_loss_mode,
+                bptt_unroll=args.tet_bptt_unroll,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
                 sync_k_steps=args.sync_k_steps,

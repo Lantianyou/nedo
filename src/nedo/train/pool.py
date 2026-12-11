@@ -3,8 +3,12 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 
 import torch
 
+from ..collision import BodyContactQuery, Detector
 from ..data.dataset import GarmentDataset, Sequence
+from ..energy import Energy
+from ..energy.cloth_hessian import cloth_block_hessian6
 from ..model import Material, ModelBuilder
+from ..physics.abd.math import solve_sym3x3_blocks
 from ..solver.solver import Solver
 from ..state import Control, History, State
 from .batch import EpisodeCache, cache_episode_trajectory, prepare_batch
@@ -72,6 +76,8 @@ class EpisodePool:
         self._graph_cache = {}
         self._pin_cache = {}
         self._detector_pool = {}
+        self._clean_bq = None
+        self._clean_detectors = {}
         self._pending = []
         if saved is None:
             for _ in range(config.train.pool_size):
@@ -168,9 +174,7 @@ class EpisodePool:
             raise ValueError("no unlocked episode horizon has room for another slot")
         horizon = available[int(torch.randint(len(available), (), generator=self.generator))]
         subdivisions = config.dt_subdivisions
-        sequence = self.dataset.sample(
-            self.generator, steps=horizon,
-            factor=subdivisions[int(torch.randint(len(subdivisions), (), generator=self.generator))])
+        factor = subdivisions[int(torch.randint(len(subdivisions), (), generator=self.generator))]
 
         values = {}
         for name, (low, high) in config.material_ranges.items():
@@ -179,13 +183,119 @@ class EpisodePool:
                 values[name] = math.exp(math.log(low) + fraction * math.log(high / low))
             else:
                 values[name] = low + fraction * (high - low)
+        material = replace(self.config.material, **values)
         contact = float(torch.rand((), generator=self.generator)) < config.cloth_contact_prob
         iterations = self.config.solver.iterations
         if config.iteration_budgets is not None:
             budgets = config.iteration_budgets
             iterations = budgets[int(torch.randint(len(budgets), (), generator=self.generator))]
-        return self.build_episode(sequence, replace(self.config.material, **values), contact,
+
+        if config.clean_cloth_init:
+            sequence = self._sample_clean_sequence(horizon, factor, material)
+        else:
+            sequence = self.dataset.sample(self.generator, steps=horizon, factor=factor)
+        return self.build_episode(sequence, material, contact,
                                   iterations=iterations, replacing=replacing)
+
+    @torch.no_grad()
+    def _sample_clean_sequence(self, horizon: int, factor: int, material: Material) -> Sequence:
+        """Sample and relax a garment episode so iter-0 enters with zero body/self penetration."""
+        tcfg = self.config.train
+        min_clr = float(tcfg.clean_cloth_min_clearance)
+        relax_iters = max(1, int(tcfg.clean_cloth_relax_iters))
+        max_attempts = max(1, int(tcfg.clean_cloth_max_attempts))
+        solver_cfg = self.config.solver
+        best_seq: Sequence | None = None
+        best_score: tuple[int, int, float] | None = None
+
+        for _attempt in range(max_attempts):
+            seq = self.dataset.sample(self.generator, steps=horizon, factor=factor)
+            key = (seq.garment, seq.pin_frames is not None)
+            builder = self._builder_cache.get(key)
+            if builder is None:
+                builder = ModelBuilder(
+                    seq.rest.to(self.device), seq.faces.to(self.device), pinned=seq.pin_mask.to(self.device),
+                )
+                self._builder_cache[key] = builder
+
+            b0 = seq.body_at(0).to(self.device)
+            bf = seq.body_faces.to(self.device)
+            if self._clean_bq is None or len(self._clean_bq.faces) != len(bf):
+                self._clean_bq = BodyContactQuery(bf)
+            bq = self._clean_bq
+
+            phys_cub = replace(
+                self.config.physics,
+                dt=seq.dt,
+                contact_model="cubic",
+                body_contact_radius=max(min_clr, 0.0025),
+                cloth_contact_radius=0.0025,
+                body_contact_stiffness=2000.0,
+                cloth_contact_stiffness=1000.0,
+            )
+            m_cub = builder.build(material, phys_cub, filter_rings=solver_cfg.filter_rings)
+            det = self._clean_detectors.get(key)
+            if det is None:
+                det_cfg = replace(solver_cfg, vt_buffer_size=None, ee_buffer_size=None)
+                det = Detector(m_cub, det_cfg)
+                self._clean_detectors[key] = det
+            else:
+                det.model = m_cub
+            en_cub = Energy(m_cub, solver_cfg)
+
+            x = seq.initial_positions.to(self.device).clone()
+            pinned = seq.pin_mask.to(self.device)
+            pin_m = pinned[:, None]
+            for _ in range(relax_iters):
+                bc = bq.query(x, b0, b0)
+                pen = (min_clr - bc.clearance).clamp(0.0, 0.015)
+                if bool((pen > 0.0).any()):
+                    x = x + (pen[:, None] * bc.outward_normals).masked_fill(pin_m, 0.0)
+                bc = bq.query(x, b0, b0)
+                pairs = det.detect(x, solver_cfg.query_radius, capture=False)
+                g = en_cub.gradient(x, x, x, bc, cloth_pairs=pairs, cloth_stiffness=1000.0, body_stiffness=2000.0)
+                h6, _ = cloth_block_hessian6(
+                    m_cub, x, body_contact=bc, cloth_pairs=pairs, body_stiffness=2000.0, cloth_stiffness=1000.0,
+                )
+                dx = -0.5 * solve_sym3x3_blocks(h6, g, eps=1e-6, reg_rel=1e-2)
+                dn = dx.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                dx = dx * (0.005 / dn).clamp_max(1.0)
+                x = x + dx.masked_fill(pin_m, 0.0)
+
+            # Final strict clearance projection for any remaining unpinned vertices < min_clr.
+            bc_f = bq.query(x, b0, b0)
+            bad_u = (bc_f.clearance < min_clr) & (~pinned)
+            if bool(bad_u.any()):
+                x = torch.where(bad_u[:, None], bc_f.points + min_clr * bc_f.outward_normals, x)
+                bc_f = bq.query(x, b0, b0)
+
+            # Audit against the episode's actual physics contract (e.g., IPC body+cloth).
+            m_audit = builder.build(material, replace(self.config.physics, dt=seq.dt), filter_rings=solver_cfg.filter_rings)
+            det.model = m_audit
+            pairs_f = det.detect(x, solver_cfg.query_radius, capture=False)
+            en_audit = Energy(m_audit, solver_cfg)
+            _, terms_f = en_audit.evaluate(
+                x, x, x, bc_f, cloth_pairs=pairs_f,
+                cloth_stiffness=self.config.physics.cloth_contact_stiffness,
+                body_stiffness=self.config.physics.body_contact_stiffness,
+            )
+            n_body_neg = int((bc_f.clearance < 0.0002).sum().item())
+            cc_e = float(terms_f["cloth_contact"].item())
+            max_er = float(m_audit.edge_ratios(x).max().item())
+            clean_seq = replace(seq, initial_positions=x.detach().to(seq.initial_positions.device))
+            if n_body_neg == 0 and math.isfinite(cc_e) and cc_e < 0.25 and max_er < 3.5:
+                return clean_seq
+            score = (
+                n_body_neg,
+                0 if (math.isfinite(cc_e) and cc_e < 0.25 and max_er < 3.5) else 1,
+                (cc_e if math.isfinite(cc_e) else 1e9) + max(0.0, max_er - 3.5),
+            )
+            if best_score is None or score < best_score:
+                best_score = score
+                best_seq = clean_seq
+
+        assert best_seq is not None
+        return best_seq
 
     def reset(self, index, step):
         self.episodes[index] = self.new_episode(step, self.episodes[index])
