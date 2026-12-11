@@ -457,7 +457,7 @@ class CoupledFamilyAdapter:
                         sn_d = float((d_sqrt * s_prev_i).square().sum().sqrt().item())
                         yn_d = float((d_inv_sqrt * y_k_i).square().sum().sqrt().item())
                         sy_i = float((s_prev_i * y_k_i).sum().item())
-                        if sn_d > 1e-12 and yn_d > 1e-12 and sy_i > 1e-12 * sn_d * yn_d:
+                        if sn_d > 1e-12 and yn_d > 1e-12 and sy_i > 1e-4 * sn_d * yn_d:
                             S_m[ptr_m] = s_prev_i / sn_d
                             Y_m[ptr_m] = y_k_i / sn_d
                             valid_m[ptr_m] = True
@@ -471,7 +471,7 @@ class CoupledFamilyAdapter:
                         H_sub = 0.5 * (G_sy + G_sy.T)
                         evals, evecs = torch.linalg.eigh(H_sub)
                         ev_max = float(evals.amax().clamp_min(1e-12).item())
-                        ev_floor = max(1e-9 * ev_max, 1e-18)
+                        ev_floor = max(1e-6 * ev_max, 1e-12)
                         inv_ev = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
                         H_inv = (evecs * inv_ev[None, :]) @ evecs.T
                         g_flat = g_i.reshape(-1)

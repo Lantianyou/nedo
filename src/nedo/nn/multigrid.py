@@ -798,8 +798,8 @@ class MultigridOptimizer(nn.Module):
             a3 = S3 @ y_k.reshape(-1)
             b3 = Y3 @ s_prev.reshape(-1)
             s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm()).clamp_min(1e-18)
-            g_jump = has_prev & (g.square().sum() > 36.0 * g_prev.square().sum().clamp_min(1e-24))
-            sym_reset = (valid.sum() >= 3) & (s3_err > 0.82)
+            g_jump = has_prev & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
+            sym_reset = (valid.sum() >= 2) & (s3_err > 0.75)
             is_new_frame = (u_prev_max < 1e-14) | g_jump | sym_reset
 
         # Reset ring buffer cleanly on frame boundary (zero host syncs).
@@ -812,7 +812,7 @@ class MultigridOptimizer(nn.Module):
         sn_d = (d_sqrt * s_prev).square().sum().sqrt()
         yn_d = (d_inv_sqrt * y_k).square().sum().sqrt()
         sy = (s_prev * y_k).sum()
-        push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-12 * sn_d * yn_d)
+        push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d)
         slot_mask = self._krylov_slots == ptr
         write_mask = push_ok & slot_mask
         inv_sn = torch.where(push_ok, 1.0 / sn_d.clamp_min(1e-18), torch.zeros_like(sn_d))
@@ -835,7 +835,7 @@ class MultigridOptimizer(nn.Module):
         else:
             evals, evecs = torch.linalg.eigh(H_sub)
         ev_max = evals.amax().clamp_min(1e-12)
-        ev_floor = (1e-9 * ev_max).clamp_min(1e-18)
+        ev_floor = (1e-6 * ev_max).clamp_min(1e-12)
         inv_evals = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
         H_inv = (evecs * inv_evals[None, :]) @ evecs.T
 
