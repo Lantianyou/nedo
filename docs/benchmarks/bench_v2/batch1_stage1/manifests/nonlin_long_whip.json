@@ -1,0 +1,35 @@
+{
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "group": "nonlin_lowfreq",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "whip_jerk_stop",
+  "material_params": {
+    "k_bend": 0.2,
+    "k_stretch": 500000.0,
+    "mass_per_len": 0.15
+  },
+  "mesh_params": {
+    "length": 1.0,
+    "n_verts": 65
+  },
+  "num_frames": 40,
+  "ref_sha256": "",
+  "scene_id": "nonlin_long_whip",
+  "seed": 1203,
+  "snapshot_frames": [
+    0,
+    6,
+    12,
+    18,
+    24,
+    32
+  ],
+  "stress_axes": [
+    "spectral_radius",
+    "nonlinearity"
+  ],
+  "tier": 1
+}

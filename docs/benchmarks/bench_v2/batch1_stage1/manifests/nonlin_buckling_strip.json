@@ -1,0 +1,38 @@
+{
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "group": "nonlin_lowfreq",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "axial_end_compression_buckle",
+  "material_params": {
+    "density": 0.2,
+    "edge_ke": 0.002,
+    "tri_ka": 200.0,
+    "tri_ke": 100.0
+  },
+  "mesh_params": {
+    "length": 0.3,
+    "nx": 21,
+    "ny": 5,
+    "width": 0.06
+  },
+  "num_frames": 40,
+  "ref_sha256": "",
+  "scene_id": "nonlin_buckling_strip",
+  "seed": 1201,
+  "snapshot_frames": [
+    0,
+    8,
+    14,
+    20,
+    26,
+    34
+  ],
+  "stress_axes": [
+    "nonlinearity",
+    "spectral_radius"
+  ],
+  "tier": 1
+}

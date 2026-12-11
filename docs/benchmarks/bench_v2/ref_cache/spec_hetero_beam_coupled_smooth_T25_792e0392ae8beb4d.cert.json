@@ -1,0 +1,21 @@
+{
+  "bench_version": "bench_v2.0",
+  "converged": true,
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "energy_monotone_rate": 1.0,
+  "infeasible_jam": false,
+  "init_penetrations": 0,
+  "max_grad_inf": 0.003400146496798123,
+  "max_precond_grad": 8.0929687946331e-08,
+  "num_frames": 25,
+  "p95_grad_inf": 0.00027227153628289844,
+  "ref_sha256": "b5b9d04d37cfd52b1bf32d8a248b0a9385c1bf048266758acd19608b06d59bda",
+  "scene_id": "spec_hetero_beam",
+  "solver_name": "f64_newton_ccd_v1",
+  "spec_sha256": "792e0392ae8beb4d46a14bcc69c749609193c2bad5cbe089934aeb2201e169d8",
+  "status": "CERTIFIED",
+  "total_penetrations": 0,
+  "total_tunneling": 0
+}

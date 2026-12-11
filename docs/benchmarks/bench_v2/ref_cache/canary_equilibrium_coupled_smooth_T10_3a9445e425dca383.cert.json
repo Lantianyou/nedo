@@ -1,0 +1,21 @@
+{
+  "bench_version": "bench_v2.0",
+  "converged": true,
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "energy_monotone_rate": 1.0,
+  "infeasible_jam": false,
+  "init_penetrations": 0,
+  "max_grad_inf": 7.832142687185786e-11,
+  "max_precond_grad": 8.089372177183907e-14,
+  "num_frames": 10,
+  "p95_grad_inf": 7.670314919345237e-11,
+  "ref_sha256": "8aeaf46b7e1a017c6ad99d3ea016215a8aa29a47c9f72c01ebcb1e80d143c877",
+  "scene_id": "canary_equilibrium",
+  "solver_name": "f64_newton_ccd_v1",
+  "spec_sha256": "3a9445e425dca383ba49adda07704bec5adeb976cbf85b93ae0d74d89c094586",
+  "status": "CERTIFIED",
+  "total_penetrations": 0,
+  "total_tunneling": 0
+}

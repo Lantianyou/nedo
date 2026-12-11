@@ -1,0 +1,37 @@
+{
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "group": "manip",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "rl_jitter_probe_poke",
+  "material_params": {
+    "contact_k": 2500.0,
+    "d_hat": 0.002,
+    "friction": 0.2
+  },
+  "mesh_params": {
+    "nx": 15,
+    "ny": 15,
+    "side": 0.26
+  },
+  "num_frames": 120,
+  "ref_sha256": "",
+  "scene_id": "manip_adversarial_poke",
+  "seed": 2007,
+  "snapshot_frames": [
+    0,
+    20,
+    40,
+    60,
+    80,
+    100
+  ],
+  "stress_axes": [
+    "nonlinearity",
+    "dat_stress",
+    "temporal_regime"
+  ],
+  "tier": 2
+}
