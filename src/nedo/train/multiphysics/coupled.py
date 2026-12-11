@@ -26,6 +26,7 @@ from nedo.train.unroll import _unroll_weights
 
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
+from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 
 CoupledLossMode = Literal["global", "subdomain", "precond_h025", "precond_h050"]
 COUPLED_LOSS_MODES = ("global", "subdomain", "precond_h025", "precond_h050")
@@ -171,6 +172,7 @@ class CoupledFamilyAdapter:
         stiffness_max: float = 1e5,
         coupling_max: float = 1e6,
         mag_weight: bool = False,
+        sync_k_steps: bool = True,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -185,6 +187,7 @@ class CoupledFamilyAdapter:
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = int(unroll_steps)
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode: CoupledLossMode = loss_mode
@@ -393,6 +396,7 @@ class CoupledFamilyAdapter:
                         0,
                     ))
         k_steps = min(self.unroll_steps, min(max(1, ep.budget - ep.iteration) for ep in group))
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
         def eval_group(x_packed: torch.Tensor, need_h: bool):
@@ -479,16 +483,24 @@ class CoupledFamilyAdapter:
                         H_sub = 0.5 * (G_sy + G_sy.T)
                         evals, evecs = torch.linalg.eigh(H_sub)
                         ev_max = float(evals.amax().clamp_min(1e-12).item())
-                        ev_floor = max(1e-3 * ev_max, 1e-12)
+                        ev_neg = max(0.0, -float(evals.amin().item()))
+                        ev_floor = max(1e-3 * ev_max, ev_neg, 1e-12)
                         inv_ev = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
                         H_inv = (evecs * inv_ev[None, :]) @ evecs.T
                         g_flat = g_i.reshape(-1)
                         c_newt = H_inv @ (S_v @ g_flat)
                         u_sub = -(c_newt @ S_v).reshape_as(g_i)
+                        y_step = (c_newt @ Y_v).reshape_as(g_i).masked_fill(pin_i, 0.0)
+                        r0_d = d_inv_sqrt * g_i
+                        w_d = d_inv_sqrt * y_step
+                        gw_d = float((r0_d * w_d).sum().item())
+                        ww_d = float(w_d.square().sum().item())
+                        alpha_mr = min(1.0, max(0.0, gw_d / ww_d)) if ww_d > 1e-24 else 1.0
                         u_max = float((u_sub.norm(dim=-1).amax() if equiv_vec else u_sub.abs().amax()).item())
-                        scale_u = 0.04 / u_max if u_max > 0.04 else 1.0
+                        scale_cap = 0.04 / u_max if u_max > 0.04 else 1.0
+                        scale_u = min(scale_cap, alpha_mr)
                         u_sub = u_sub * scale_u
-                        g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g_i).masked_fill(pin_i, 0.0)
+                        g_rem = (g_i - scale_u * y_step).masked_fill(pin_i, 0.0)
                         g_sq_d = float((d_inv_sqrt * g_i).square().sum().item())
                         g_rem_sq_d = float((d_inv_sqrt * g_rem).square().sum().item())
                         pure_polish = g_rem_sq_d < 0.25 * g_sq_d

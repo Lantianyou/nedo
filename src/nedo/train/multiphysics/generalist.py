@@ -183,6 +183,14 @@ def main():
     p.add_argument("--no-wide-cloth-material", dest="wide_cloth_material", action="store_false")
     p.add_argument("--multi-dt-cloth", action="store_true", default=True)
     p.add_argument("--dat-ipc", action="store_true", help="Enable Stage 4B DAT-in-the-loop + IPC cloth barrier")
+    p.add_argument("--cloth-contact-model", type=str, default="", choices=["", "cubic", "ipc_cloth"])
+    p.add_argument("--cloth-dat", type=str, default="auto", choices=["auto", "true", "false"])
+    p.add_argument("--cloth-dat-ste", type=str, default="auto", choices=["auto", "tangent", "detach", "ste"])
+    p.add_argument("--cloth-dat-unproj-weight", type=float, default=-1.0)
+    p.add_argument("--cloth-contact-stiffness", type=float, default=-1.0)
+    p.add_argument("--sync-k-steps", dest="sync_k_steps", action="store_true", default=True,
+                   help="Broadcast rank-0 unroll k_steps across DDP ranks to reduce barrier wait")
+    p.add_argument("--no-sync-k-steps", dest="sync_k_steps", action="store_false")
     p.add_argument("--contact-ramp-steps", type=int, default=10000)
     p.add_argument(
         "--coupled-loss-mode",
@@ -405,6 +413,10 @@ def main():
         f_seed = args.seed + 1000 * rank + 97 * ALL_FAMILIES.index(f)
         f_gn = grad_norm_spec[f]
         if f == "cloth":
+            cloth_dat_opt = None if args.cloth_dat == "auto" else (args.cloth_dat == "true")
+            cloth_ste_opt = None if args.cloth_dat_ste == "auto" else args.cloth_dat_ste
+            cloth_unproj_opt = None if args.cloth_dat_unproj_weight < 0.0 else float(args.cloth_dat_unproj_weight)
+            cloth_stiff_opt = None if args.cloth_contact_stiffness < 0.0 else float(args.cloth_contact_stiffness)
             adapters[f] = ClothFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["cloth"], batch_size=batch_spec["cloth"],
@@ -412,9 +424,15 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 data_root=data_root, wide_material=args.wide_cloth_material,
                 multi_dt=args.multi_dt_cloth, dat_ipc=args.dat_ipc,
+                contact_model=args.cloth_contact_model or None,
+                cloth_dat=cloth_dat_opt,
+                dat_ste_mode=cloth_ste_opt,
+                dat_unproj_weight=cloth_unproj_opt,
+                cloth_contact_stiffness=cloth_stiff_opt,
                 contact_ramp_steps=args.contact_ramp_steps,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "proc_cloth":
             adapters[f] = ProcClothFamilyAdapter(
@@ -426,6 +444,7 @@ def main():
                 max_verts_mesh=args.proc_cloth_max_verts,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "tet":
             adapters[f] = TetFamilyAdapter(
@@ -435,6 +454,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "rod":
             adapters[f] = RodFamilyAdapter(
@@ -444,6 +464,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "abd":
             adapters[f] = ABDFamilyAdapter(
@@ -453,6 +474,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "coupled":
             adapters[f] = CoupledFamilyAdapter(
@@ -469,6 +491,7 @@ def main():
                 stiffness_max=args.coupled_stiff_max,
                 coupling_max=args.coupled_k_max,
                 mag_weight=args.coupled_mag_weight,
+                sync_k_steps=args.sync_k_steps,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)
@@ -517,7 +540,10 @@ def main():
     t0 = time.perf_counter()
     log_path = out_dir / "train.jsonl"
     conflict_path = out_dir / "grad_conflict.jsonl"
-    running = {f: {"rho_K": [], "monotone_rate": [], "loss": [], "resets": 0} for f in families}
+    running = {
+        f: {"rho_K": [], "monotone_rate": [], "loss": [], "resets": 0, "clip_frac": [], "dat_refreshes": [], "body_pen_verts": []}
+        for f in families
+    }
     skipped_steps = 0
 
     for step in range(1, args.steps + 1):
@@ -542,6 +568,10 @@ def main():
             running[f]["monotone_rate"].append(st["monotone_rate"])
             running[f]["loss"].append(st["loss"])
             running[f]["resets"] = st["resets"]
+            if "clip_frac" in st:
+                running[f]["clip_frac"].append(st["clip_frac"])
+                running[f]["dat_refreshes"].append(st["dat_refreshes"])
+                running[f]["body_pen_verts"].append(st["body_pen_verts"])
 
             if loss_f is None or not bool(torch.isfinite(loss_f)):
                 if need_separate_grads:
@@ -645,7 +675,19 @@ def main():
                         "monotone_rate": mono_m,
                         "resets": r["resets"],
                     }
-                    parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r['resets']}")
+                    extra_s = ""
+                    if r["clip_frac"]:
+                        cf_m = float(np.mean(r["clip_frac"]))
+                        dr_m = float(np.mean(r["dat_refreshes"]))
+                        bp_m = float(np.mean(r["body_pen_verts"]))
+                        rec["families"][f]["clip_frac"] = cf_m
+                        rec["families"][f]["dat_refreshes"] = dr_m
+                        rec["families"][f]["body_pen_verts"] = bp_m
+                        extra_s = f",cf={cf_m:.3f},dr={dr_m:.1f},bp={bp_m:.0f}"
+                        r["clip_frac"].clear()
+                        r["dat_refreshes"].clear()
+                        r["body_pen_verts"].clear()
+                    parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r['resets']}{extra_s}")
                     r["rho_K"].clear()
                     r["monotone_rate"].clear()
                     r["loss"].clear()
