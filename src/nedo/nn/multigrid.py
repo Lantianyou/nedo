@@ -637,6 +637,63 @@ class MultigridOptimizer(nn.Module):
         u_out = torch.where(did_bt, u_bt, u_desc)
         return u_out[None].to(u_total.dtype), did_bt
 
+    def _apply_krylov_trust_and_backtrack_single(
+        self,
+        u_total: torch.Tensor,
+        log_scale: torch.Tensor,
+        raw_gradient: torch.Tensor,
+        history: History,
+        pinned: torch.Tensor,
+        p_newton: torch.Tensor | None,
+        has_valid_krylov: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA-graph-safe posterior secant backtrack + scale-invariant Newton trust-region guard.
+
+        1. If the previous step increased trapezoidal energy with a >25% gradient spike
+           (e.g. IPC barrier impact or nonlinear overshoot), retract along ``(alpha* - 1) s_prev``
+           and halve ``log_scale`` (exact 1D secant monotone backtrack).
+        2. Otherwise, bound ``||u||_max <= C_trust * ||H_{3x3}^{-1} g||_max`` (``C_trust=16`` on
+           cold-start iter 0 before any secant exists, ``128`` once Krylov has valid secants),
+           clamped at ``0.08``, and sync ``log_scale`` down when cold-start scale exceeds the envelope.
+           Zero host syncs, 100% SO(3)-equivariant and stiffness/mass-scale-invariant.
+        """
+        pin_m = pinned[:, None]
+        g = raw_gradient[0].detach().float().masked_fill(pin_m, 0.0)
+        s_prev = history.last_update[0].detach().float().masked_fill(pin_m, 0.0)
+        g_prev = history.last_gradient[0].detach().float().masked_fill(pin_m, 0.0)
+        s_n2 = (s_prev * s_prev).sum()
+        gp_s = (g_prev * s_prev).sum()
+        gc_s = (g * s_prev).sum()
+        de_trap = 0.5 * (gp_s + gc_s)
+        gc_n2 = (g * g).sum()
+        gp_n2 = (g_prev * g_prev).sum()
+        did_bt = (s_n2 > 1e-20) & (de_trap > 0.0) & (gc_n2 > 1.5625 * gp_n2)
+        sy = gc_s - gp_s
+        alpha_star = torch.where(
+            (gp_s < 0.0) & (sy > 1e-12),
+            (-gp_s / sy.clamp_min(1e-12)).clamp(0.0, 0.5),
+            gp_s.new_zeros(()),
+        )
+        u_bt = ((alpha_star - 1.0) * s_prev).masked_fill(pin_m, 0.0)[None].to(u_total.dtype)
+        damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
+
+        u_cand = u_total
+        ls_cand = log_scale
+        if p_newton is not None:
+            p_max = p_newton.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+            u_max = u_total[0].float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+            c_trust = torch.where(has_valid_krylov, p_max.new_tensor(128.0), p_max.new_tensor(16.0))
+            cap = (c_trust * p_max).clamp_max(0.08)
+            need_cap = (u_max > cap) & (u_max > 1e-18)
+            scale = torch.where(need_cap, cap / u_max.clamp_min(1e-18), u_max.new_ones(()))
+            u_cand = u_total * scale.to(u_total.dtype)
+            max_ls = cap.clamp_min(1e-12).log().to(log_scale.dtype)
+            ls_cand = torch.where(need_cap, self._clamp_scale(torch.minimum(log_scale, max_ls)), log_scale)
+
+        u_out = torch.where(did_bt, u_bt, u_cand)
+        ls_out = torch.where(did_bt, damped_ls, ls_cand)
+        return u_out, ls_out
+
     def _apply_secant_backtrack_packed(
         self,
         u_total: torch.Tensor,
@@ -1163,6 +1220,12 @@ class MultigridOptimizer(nn.Module):
             next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt = krylov_state
             update = self._krylov_combine_single(
                 update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
+            )
+            p_trust = p_newton
+            if self.krylov_pre_residual and hessian6 is not None:
+                p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
+            update, log_scale = self._apply_krylov_trust_and_backtrack_single(
+                update, log_scale, raw_gradient, history, pinned, p_trust, next_krylov_valid.any(),
             )
         next_ext_force_seen = history.ext_force_seen
         if self.conserve_momentum:

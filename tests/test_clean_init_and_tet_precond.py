@@ -72,3 +72,70 @@ def test_tet_adapter_precond_h025_and_bptt_forward_backward() -> None:
             assert bool(torch.isfinite(p.grad).all())
     assert has_grad
     assert stats["valid_frac"] > 0.0
+
+
+def test_krylov_newton_trust_and_secant_backtrack() -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    net_cfg = NetworkConfig(
+        width=32,
+        depth=1,
+        multigrid=True,
+        coarse_depth=2,
+        coarse_levels=2,
+        hessian_features="diag3x3",
+        coarsen_mode="stiffness_twin_amg",
+        coarse_skip=True,
+        interface_features=True,
+        spectral_film=True,
+        secant_momentum=True,
+        hessian_frame=True,
+        stiff_msg=True,
+        rodrigues_coarse=True,
+        conserve_momentum=True,
+        geom_features=True,
+        zero_dir_bias=True,
+        krylov_dim=8,
+        krylov_res_encoder=True,
+    )
+    net = build_optimizer_from_config(net_cfg, device, train=False)
+    n = 12
+    idx = torch.arange(n, device=device)
+    edges = torch.stack((idx[:-1], idx[1:]), dim=0)
+    loops = torch.stack((idx, idx), dim=0)
+    adj = torch.cat((edges, edges.flip(0), loops), dim=1)
+    graph = net.build_graph(adj, n)
+    pinned = torch.zeros(n, dtype=torch.bool, device=device)
+    pinned[0] = True
+    pos = torch.randn(n, 3, device=device)
+    hist = net.initial_history(pos[None])
+
+    # 1. Near-equilibrium tiny gradient: step must stay bounded by 16 * ||H^-1 g||_max
+    h6 = torch.zeros(n, 6, device=device)
+    h6[:, :3] = 100.0
+    g_tiny = torch.full((1, n, 3), 1e-6, device=device)
+    g_tiny[0, 0] = 0.0
+    inert = torch.ones(n, device=device)
+    with torch.no_grad():
+        upd, hist1 = net(gradient=g_tiny, history=hist, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert)
+    p_max = (g_tiny[0].norm(dim=-1) / 100.0).amax().item()
+    u_max = upd[0].norm(dim=-1).amax().item()
+    assert u_max <= 16.0 * p_max + 1e-9
+
+    # 2. Uphill gradient spike after previous step: must retract opposite to last_update and halve log_scale
+    s_prev = torch.full((1, n, 3), 0.01, device=device)
+    s_prev[0, 0] = 0.0
+    g_prev = torch.full((1, n, 3), -1.0, device=device)
+    g_prev[0, 0] = 0.0
+    g_spike = torch.full((1, n, 3), 50.0, device=device)
+    g_spike[0, 0] = 0.0
+    from nedo.state import History
+
+    hist_spike = History(g_prev, s_prev, torch.full((1, 1, 3), -6.0, device=device), hist1.latent, positions=pos[None])
+    with torch.no_grad():
+        upd_bt, hist_bt = net(
+            gradient=g_spike, history=hist_spike, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert,
+        )
+    # Retraction must oppose s_prev and shrink log_scale by log(2)
+    assert float((upd_bt * s_prev).sum().item()) < 0.0
+    assert float(hist_bt.log_scale.mean().item()) < -6.5
+
