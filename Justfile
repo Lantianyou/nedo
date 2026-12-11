@@ -1,4 +1,4 @@
-# NeDO Unified Command Center (humans + Gemini 4 Neon Swarms)
+# NeDO Unified Command Center (T3 Code + Gemini 4 Neon)
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 py := ".venv/bin/python"
@@ -10,9 +10,15 @@ pytest := ".venv/bin/pytest"
 default:
     @just --list
 
+# Install repo git hooks (blocks accidental edits to locked eval/bench_v2 files across all worktrees)
+install-hooks:
+    chmod +x scripts/hooks/pre-commit
+    git config core.hooksPath scripts/hooks
+    @echo "[hooks] installed core.hooksPath=scripts/hooks"
+
 # Fast local pre-flight check (lint + typecheck + eval-v2 exam lock + CPU tests)
 check-fast:
-    {{ruff}} check src tests examples
+    {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
     {{pytest}} -q tests/test_cluster_submit.py
@@ -20,6 +26,17 @@ check-fast:
 # Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam lock, FD & canary suites)
 check:
     bash .auto/checks.sh
+
+# Pre-merge audit: confirm zero diff in locked exam paths vs base + run check-fast
+verify-diff base="nedo/unified":
+    @TOUCHED="$(git diff --name-only {{base}}...HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256 || true)"; \
+    if [ -n "$TOUCHED" ]; then \
+        echo "[verify-diff] FAIL: locked evaluation files modified vs {{base}}:" >&2; \
+        echo "$TOUCHED" >&2; \
+        exit 1; \
+    fi; \
+    echo "[verify-diff] PASS: zero edits to locked exam paths vs {{base}}"
+    just check-fast
 
 # Live 3-node GPU status + active NFS lane leases
 status:
@@ -41,7 +58,15 @@ kill-lane lane:
 kill-run name:
     {{py}} scripts/cluster/submit.py kill --name {{name}}
 
-# Run unified parallel cluster benchmark across the 6-GPU eval pool
+# Stage 1 Scout: fast 60-90s cluster benchmark gate across 6 eval GPUs
+scout name ckpt:
+    {{py}} scripts/cluster/submit.py bench --name {{name}} --profile fast --ckpt {{ckpt}}
+
+# Stage 2 Full Gate: standard protocol A+B + K-scaling benchmark across 6 eval GPUs
+gate name ckpt:
+    {{py}} scripts/cluster/submit.py bench --name {{name}} --profile standard --ckpt {{ckpt}}
+
+# Generic cluster benchmark wrapper
 bench name ckpt="" profile="standard":
     @if [ -n "{{ckpt}}" ]; then \
         {{py}} scripts/cluster/submit.py bench --name {{name}} --profile {{profile}} --ckpt {{ckpt}}; \
@@ -57,11 +82,15 @@ query sql:
 leaderboard:
     duckdb -c "SELECT ts, exp_id, decision, sha, lane, dev_gm, holdout_gm, p50_ms, note FROM read_json_auto('research/EXPERIMENTS.jsonl') ORDER BY ts DESC LIMIT 20;"
 
-# Append a structured experiment row via script (never hand-edit JSONL)
+# Query cluster unified benchmark ledger directly over SSH via DuckDB
+cluster-ledger:
+    ssh -o ConnectTimeout=10 gpu-130 'cat /data/shared/runs/unified/ledger.jsonl 2>/dev/null || true' | duckdb -c "SELECT ts, name, git_sha, profile, stage1_pass, tier0_pass, ipc_zero_pen_pass, non_freeze_pass, n_violations, wall_s FROM read_json_auto('/dev/stdin') ORDER BY ts DESC LIMIT 20;"
+
+# Append a structured experiment row via script (supports local or /data/... summary JSON)
 log-exp *args:
     {{py}} scripts/research/log_exp.py {{args}}
 
-# Create an isolated git worktree sharing the main .venv (zero duplicate 6GB venv)
+# Create an isolated CLI git worktree sharing the main .venv (zero duplicate 6GB venv)
 worktree-new name base="HEAD":
     @mkdir -p "$HOME/.t3/worktrees/nedo"
     @WT="$HOME/.t3/worktrees/nedo/{{name}}"; \
@@ -69,7 +98,7 @@ worktree-new name base="HEAD":
     ln -sfn "$(pwd)/.venv" "$WT/.venv" && \
     echo "[worktree] ready at $WT (branch exp/{{name}}, shared .venv)"
 
-# Remove an isolated worktree and its exp/ branch
+# Remove an isolated CLI worktree and its exp/ branch
 worktree-rm name:
     @WT="$HOME/.t3/worktrees/nedo/{{name}}"; \
     git worktree remove --force "$WT" 2>/dev/null || rm -rf "$WT"; \

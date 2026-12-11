@@ -109,3 +109,60 @@ def test_cmd_kill_terminates_process_group_and_releases_lock(monkeypatch: pytest
     assert rc == 0
     assert any(h == "gpu-130" and "kill -TERM -- -4242" in c for h, c in calls)
     assert any("rm -rf /data/shared/locks/lanes/lane1.lock" in c for _, c in calls)
+
+
+@pytest.mark.cpu
+def test_log_exp_ingests_unified_bench_summary_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log_path = Path(__file__).resolve().parents[1] / "scripts" / "research" / "log_exp.py"
+    spec = importlib.util.spec_from_file_location("nedo_log_exp", log_path)
+    assert spec and spec.loader
+    log_exp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(log_exp)
+
+    summary = {
+        "name": "exp_demo",
+        "git_sha": "abc1234deadbeef",
+        "ks": [15, 30],
+        "wall_s": 88.5,
+        "by_k": {
+            "30": {
+                "reports": {
+                    "exp_demo": {
+                        "stage1_pass": True,
+                        "tier0_pass": True,
+                        "ipc_zero_pen_pass": True,
+                        "non_freeze_pass": False,
+                        "violations": ["4way_freeze"],
+                        "group_gm_rel_energy_gap": {"coupled": 0.12, "contact": 0.08},
+                    }
+                }
+            }
+        },
+    }
+    summary_file = tmp_path / "bench_summary.json"
+    summary_file.write_text(json.dumps(summary), encoding="utf-8")
+    ledger_file = tmp_path / "EXPERIMENTS.jsonl"
+    monkeypatch.setattr(log_exp, "LEDGER", ledger_file)
+
+    rc = log_exp.main(
+        [
+            "--exp-id",
+            "exp_demo",
+            "--decision",
+            "SCOUT",
+            "--hypothesis",
+            "test auto-ingest",
+            "--lane",
+            "lane2",
+            "--metrics-json",
+            str(summary_file),
+        ]
+    )
+    assert rc == 0
+    row = json.loads(ledger_file.read_text(encoding="utf-8").strip())
+    assert row["sha"] == "abc1234"
+    assert row["dev_gm"] == pytest.approx(0.10)
+    assert row["stage1_pass"] is True
+    assert row["non_freeze_pass"] is False
+    assert row["n_violations"] == 1
+    assert row["wall_s"] == pytest.approx(88.5)

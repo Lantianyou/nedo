@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Pre-commit exam-lock guard for NeDO autoresearch loops.
+# Prevents accidental or unauthorized edits to locked eval/benchmark harnesses.
+# For intentional human-approved benchmark upgrades, run:
+#   NEDO_ALLOW_EXAM_EDIT=1 git commit ...
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [ "${NEDO_ALLOW_EXAM_EDIT:-0}" != "1" ]; then
+  BLOCKED="$(git diff --cached --name-only -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256 || true)"
+  if [ -n "$BLOCKED" ]; then
+    echo "[pre-commit] BLOCKED: locked evaluation/benchmark files staged during research loop:" >&2
+    echo "$BLOCKED" | sed 's/^/  - /' >&2
+    echo "[pre-commit] If this is an intentional human-approved exam upgrade, re-run with NEDO_ALLOW_EXAM_EDIT=1." >&2
+    exit 1
+  fi
+fi
+
+if [ -x "${REPO_ROOT}/.venv/bin/python" ] && [ -f "${REPO_ROOT}/.auto/eval_lock.py" ]; then
+  "${REPO_ROOT}/.venv/bin/python" "${REPO_ROOT}/.auto/eval_lock.py" --verify >/dev/null
+fi
