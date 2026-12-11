@@ -85,6 +85,7 @@ class History:
             like.new_full((*like.shape[:-2], 1, 3), math.log(initial_scale)),
             latent,
             positions=like.detach().clone(),
+            ext_force_seen=torch.zeros(3, dtype=torch.bool, device=like.device),
         )
 
     def detach(self) -> "History":

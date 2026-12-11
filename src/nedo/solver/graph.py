@@ -435,6 +435,9 @@ class IterationGraph:
         if self.state.history.latent is not None:
             targets.append(self.state.history.latent)
             sources.append(state.history.latent)
+        if self.state.history.ext_force_seen is not None and state.history.ext_force_seen is not None:
+            targets.append(self.state.history.ext_force_seen)
+            sources.append(state.history.ext_force_seen)
         if self.body is not None:
             contact = state.body_contact
             targets.extend((self.body.collision_points, self.body.collision_displacement, self.body.collision_normals))
@@ -541,6 +544,8 @@ class IterationGraph:
             "pinned": solver.model.pinned,
             "graph": solver.graph,
         }
+        if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False):
+            net_kwargs["positions"] = current
         if self.use_hess:
             if self.lag_hessian:
                 # Device-conditional node: the Warp Hessian kernels are genuinely not launched on
@@ -596,6 +601,8 @@ class IterationGraph:
             )
         if self.state.history.latent is not None and history.latent is not None:
             self.state.history.latent.copy_(history.latent)
+        if self.state.history.ext_force_seen is not None and history.ext_force_seen is not None:
+            self.state.history.ext_force_seen.copy_(history.ext_force_seen)
         if self.query is not None:
             wp.capture_if(wp.from_torch(refresh), self.refresh)
 
