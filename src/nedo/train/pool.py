@@ -219,6 +219,7 @@ class EpisodePool:
                 self._builder_cache[key] = builder
 
             b0 = seq.body_at(0).to(self.device)
+            b_tgt = seq.body_at(1).to(self.device) if seq.num_steps >= 1 else b0
             bf = seq.body_faces.to(self.device)
             if self._clean_bq is None or len(self._clean_bq.faces) != len(bf):
                 self._clean_bq = BodyContactQuery(bf)
@@ -247,11 +248,11 @@ class EpisodePool:
             pinned = seq.pin_mask.to(self.device)
             pin_m = pinned[:, None]
             for _ in range(relax_iters):
-                bc = bq.query(x, b0, b0)
+                bc = bq.query(x, b_tgt, b0)
                 pen = (min_clr - bc.clearance).clamp(0.0, 0.015)
                 if bool((pen > 0.0).any()):
                     x = x + (pen[:, None] * bc.outward_normals).masked_fill(pin_m, 0.0)
-                bc = bq.query(x, b0, b0)
+                bc = bq.query(x, b_tgt, b0)
                 pairs = det.detect(x, solver_cfg.query_radius, capture=False)
                 g = en_cub.gradient(x, x, x, bc, cloth_pairs=pairs, cloth_stiffness=1000.0, body_stiffness=2000.0)
                 h6, _ = cloth_block_hessian6(
@@ -262,12 +263,12 @@ class EpisodePool:
                 dx = dx * (0.005 / dn).clamp_max(1.0)
                 x = x + dx.masked_fill(pin_m, 0.0)
 
-            # Final strict clearance projection for any remaining unpinned vertices < min_clr.
-            bc_f = bq.query(x, b0, b0)
+            # Final strict clearance projection against frame-0 target body (body_next) so iter-0 has 0 penetration.
+            bc_f = bq.query(x, b_tgt, b0)
             bad_u = (bc_f.clearance < min_clr) & (~pinned)
             if bool(bad_u.any()):
                 x = torch.where(bad_u[:, None], bc_f.points + min_clr * bc_f.outward_normals, x)
-                bc_f = bq.query(x, b0, b0)
+                bc_f = bq.query(x, b_tgt, b0)
 
             # Audit against the episode's actual physics contract (e.g., IPC body+cloth).
             m_audit = builder.build(material, replace(self.config.physics, dt=seq.dt), filter_rings=solver_cfg.filter_rings)

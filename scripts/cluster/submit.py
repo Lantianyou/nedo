@@ -278,11 +278,12 @@ export CUDA_VISIBLE_DEVICES={devs}
   {extra_str}
 """
     setup_cmd = (
-        f"mkdir -p {shlex.quote(out_dir)} && "
+        f"set -e; "
+        f"mkdir -p {shlex.quote(out_dir)}; "
         f"cat > {shlex.quote(out_dir + '/run.sh')} <<'RUNEOF'\n{run_sh}RUNEOF\n"
-        f"chmod +x {shlex.quote(out_dir + '/run.sh')} && "
+        f"chmod +x {shlex.quote(out_dir + '/run.sh')}; "
         f"setsid bash {shlex.quote(out_dir + '/run.sh')} > {shlex.quote(out_dir + '/train.log')} 2>&1 < /dev/null & "
-        f"echo $! > {shlex.quote(out_dir + '/train.pid')} && cat {shlex.quote(out_dir + '/train.pid')}"
+        f"PID=$!; echo $PID > {shlex.quote(out_dir + '/train.pid')}; echo $PID"
     )
     try:
         pid = int(_ssh(host, setup_cmd, check=True).stdout.strip())
@@ -309,8 +310,9 @@ done
 """
         _ssh(
             "gpu-133",
+            f"set -e; "
             f"cat > {shlex.quote(out_dir + '/watch.sh')} <<'WEOF'\n{watch_sh}WEOF\n"
-            f"chmod +x {shlex.quote(out_dir + '/watch.sh')} && "
+            f"chmod +x {shlex.quote(out_dir + '/watch.sh')}; "
             f"setsid bash {shlex.quote(out_dir + '/watch.sh')} > {shlex.quote(out_dir + '/watch.log')} 2>&1 < /dev/null &",
             check=True,
         )
