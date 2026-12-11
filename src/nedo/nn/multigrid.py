@@ -214,13 +214,12 @@ class MultigridOptimizer(nn.Module):
             self.restrict_torque_proj: nn.Linear | None = nn.Linear(6, width)
             nn.init.zeros_(self.restrict_torque_proj.weight)
             nn.init.zeros_(self.restrict_torque_proj.bias)
-            # Outputs (omega_dir[3], t_dir[3], s_rigid_raw[1]) where s_rigid in [-4, +6] (init=0.0)
+            # Outputs (omega_dir[3], t_dir[3], s_rigid_raw[1]) where s_rigid in [-4, +8] (init=+2.0).
+            # Zero-init identity is preserved because omega_dir=t_dir=0 at init, while s_rigid=+2.0
+            # breaks the double saddle point so torque/rotation gradients immediately wake up.
             self.coarse_rot_head: nn.Linear | None = nn.Linear(width, 7)
             nn.init.zeros_(self.coarse_rot_head.weight)
             nn.init.zeros_(self.coarse_rot_head.bias)
-            with torch.no_grad():
-                # 1.0 + 5.0 * tanh(z0 / 5.0) = 0.0 -> z0 = -5.0 * atanh(0.2)
-                self.coarse_rot_head.bias[6].fill_(-5.0 * math.atanh(0.2))
         else:
             self.restrict_torque_proj = None
             self.coarse_rot_head = None
@@ -326,10 +325,10 @@ class MultigridOptimizer(nn.Module):
                 raw_twist = self.coarse_rot_head(coarse_normed)
                 omega_dir = torch.tanh(raw_twist[:, :3])
                 t_dir = torch.tanh(raw_twist[:, 3:6])
-                # Log-scale-coupled bounded coarse rigid step: s_rigid in [-4, +6] (init=0.0).
-                # Safe on cloth/rod (starts at fine log_scale ~1e-4 m) while allowing hinged ABD
-                # cliques to boost up to exp(+6) ~ 400x above fine log_scale with zero H_ortho leak.
-                s_rigid = 1.0 + 5.0 * torch.tanh(raw_twist[:, 6:7].float() / 5.0)
+                # Log-scale-coupled bounded coarse rigid step: s_rigid in [-4, +8] (init=+2.0).
+                # Safe on cloth/rod (zero-init omega_dir=t_dir=0) while allowing hinged ABD cliques
+                # to step up to exp(+8) above choked fine log_scale with zero H_ortho leak.
+                s_rigid = 2.0 + 6.0 * torch.tanh(raw_twist[:, 6:7].float() / 6.0)
                 if base_log_scale_per_vertex is not None:
                     base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
                 else:
@@ -450,16 +449,16 @@ class MultigridOptimizer(nn.Module):
         inertia_diag: torch.Tensor | None,
         pinned: torch.Tensor,
         history: History | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CUDA-graph-safe Newton's 3rd Law free-axis linear momentum conservation (zero .item() syncs).
 
         Uses the exact Newton's 3rd Law invariance check ``|sum(g - g_prev)| <= 1.05 * sum(I_i |s_prev_i|)``
-        to distinguish genuinely unforced free axes (zero pins, zero world joints, zero active contact along
-        the axis) from world-jointed ABD scenes where ``pinned`` is empty yet external joint reaction forces
-        violate ``|dG| <= dP_abs`` by 10x-1000x.
+        plus a persistent per-scene ``ext_force_seen`` latch in ``History`` so world-jointed ABD scenes
+        (where ``|dG|/dP_abs ~ 10-1000`` on step 0->1) never falsely trigger on any later step.
         """
+        prev_ext = None if history is None else history.ext_force_seen
         if inertia_diag is None or history is None:
-            return u_total
+            return u_total, prev_ext
         no_pins = ~pinned.any()
         g = raw_gradient[0].float().masked_fill(pinned[:, None], 0.0)
         u = u_total[0].float().masked_fill(pinned[:, None], 0.0)
@@ -469,7 +468,9 @@ class MultigridOptimizer(nn.Module):
         inert_sum = inert_w.sum().clamp_min(1e-12)
         dG = (g - g_prev).sum(dim=0).abs()
         dP_abs = (inert_w * s_prev.abs()).sum(dim=0)
-        no_ext_force = (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
+        ext_now = (dP_abs > 1e-6) & (dG > 1.5 * dP_abs)
+        next_ext = ext_now if prev_ext is None else (prev_ext | ext_now)
+        no_ext_force = (~next_ext) & (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
         g_sum = g.sum(dim=0)
         g_abs = g.abs().sum(dim=0)
         g_bar = g_sum / inert_sum
@@ -481,7 +482,7 @@ class MultigridOptimizer(nn.Module):
         )
         du_bar = ((inert_w * u).sum(dim=0) + g_sum) / inert_sum
         shift = torch.where(unforced, du_bar, torch.zeros_like(du_bar))[None, :]
-        return (u - shift).masked_fill(pinned[:, None], 0.0)[None].to(u_total.dtype)
+        return (u - shift).masked_fill(pinned[:, None], 0.0)[None].to(u_total.dtype), next_ext
 
     @staticmethod
     def _apply_momentum_conservation_packed(
@@ -643,8 +644,11 @@ class MultigridOptimizer(nn.Module):
             update, did_bt = self._apply_secant_backtrack_single(update, raw_gradient, history, pinned)
             damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
             log_scale = torch.where(did_bt, damped_ls, log_scale)
+        next_ext_force_seen = history.ext_force_seen
         if self.conserve_momentum:
-            update = self._apply_momentum_conservation_single(update, raw_gradient, inertia_diag, pinned, history)
+            update, next_ext_force_seen = self._apply_momentum_conservation_single(
+                update, raw_gradient, inertia_diag, pinned, history,
+            )
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
         return update, History(
             raw_gradient, update, log_scale, next_latent,
@@ -652,6 +656,7 @@ class MultigridOptimizer(nn.Module):
             evec_init=next_evec_init,
             evec_prev=next_evec_prev,
             evec_valid=next_evec_valid,
+            ext_force_seen=next_ext_force_seen,
         )
 
     def forward_packed(

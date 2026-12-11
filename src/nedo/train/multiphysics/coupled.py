@@ -7,6 +7,7 @@ training gradients; they are never network inputs or inference-time features.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
@@ -141,6 +142,8 @@ class _CoupledEpisode:
     iteration: int
     budget: int
     horizon: int
+    ref_x_traj: torch.Tensor | None = None
+    ref_v_traj: torch.Tensor | None = None
 
 
 class CoupledFamilyAdapter:
@@ -162,6 +165,8 @@ class CoupledFamilyAdapter:
         loss_mode: CoupledLossMode = "global",
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
+        ref_cache_dir: str | Path | None = None,
+        disp_weight: float = 0.0,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -169,6 +174,8 @@ class CoupledFamilyAdapter:
             raise ValueError(f"unknown coupled loss mode {loss_mode!r}")
         if grad_norm_mode not in ("l2", "asinh"):
             raise ValueError(f"unknown grad_norm_mode {grad_norm_mode!r}")
+        if not 0.0 <= disp_weight <= 1.0:
+            raise ValueError("disp_weight must lie in [0, 1]")
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
@@ -177,9 +184,27 @@ class CoupledFamilyAdapter:
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode: CoupledLossMode = loss_mode
+        self.disp_weight = float(disp_weight)
         self.rng = np.random.default_rng(seed)
         self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = CoupledCurriculumSampler(seed=seed, device=device)
+        self._ref_entries: list[dict] = []
+        self._ref_sampler: CoupledCurriculumSampler | None = None
+        if ref_cache_dir:
+            cache_paths = sorted(Path(ref_cache_dir).glob("scene_*.pt"))
+            if not cache_paths:
+                raise FileNotFoundError(f"no scene_*.pt files found in {ref_cache_dir}")
+            for cp in cache_paths:
+                self._ref_entries.append(torch.load(cp, map_location="cpu", weights_only=False))
+            first = self._ref_entries[0]
+            self._ref_sampler = CoupledCurriculumSampler(
+                seed=int(first["seed"]),
+                device=device,
+                stiffness_span_range=(1e2, float(first.get("stiffness_max", 1e5))),
+                mass_ratio_range=(1.0, 1e3),
+                coupling_stiffness_range=(1e2, float(first.get("coupling_max", 1e6))),
+            )
+            self.rng.shuffle(self._ref_entries)
         self._sample_counter = 0
         self.resets = 0
         self.episodes = [self._make_episode(0) for _ in range(pool_size)]
@@ -188,9 +213,21 @@ class CoupledFamilyAdapter:
     def _make_episode(self, step: int) -> _CoupledEpisode:
         index = self._sample_counter
         self._sample_counter += 1
-        system = self.sampler.sample(index)
-        positions = system.initial_positions.clone()
-        velocity = system.initial_velocity.clone()
+        ref_x_traj: torch.Tensor | None = None
+        ref_v_traj: torch.Tensor | None = None
+        if self._ref_entries and self._ref_sampler is not None:
+            entry = self._ref_entries[index % len(self._ref_entries)]
+            system = self._ref_sampler.sample(int(entry["index"]))
+            ref_x_traj = entry["x_traj"].to(self.device, dtype=torch.float32)
+            ref_v_traj = entry["v_traj"].to(self.device, dtype=torch.float32)
+            start_frame = int(self.rng.integers(0, max(1, len(ref_x_traj) - 1)))
+            positions = ref_x_traj[start_frame].clone()
+            velocity = ref_v_traj[start_frame].clone()
+        else:
+            system = self.sampler.sample(index)
+            start_frame = 0
+            positions = system.initial_positions.clone()
+            velocity = system.initial_velocity.clone()
         inertial = positions + system.dt * velocity
         if bool(system.pinned.any()):
             inertial[system.pinned] = positions[system.pinned]
@@ -218,9 +255,12 @@ class CoupledFamilyAdapter:
             # comes only from rest hess6 and never introduces a family feature.
             h_diag = h0[:, :3].mean(dim=-1).clamp_min(1e-6)
             preconditioner = (h_diag + 1e-6).pow(-alpha).detach()
-        horizons = (1, 2, 4, 8, 16)
-        count = min(1 + step // 2000, len(horizons))
-        horizon = horizons[int(self.rng.integers(0, count))]
+        if ref_x_traj is not None:
+            horizon = len(ref_x_traj) - 1
+        else:
+            horizons = (1, 2, 4, 8, 16)
+            count = min(1 + step // 2000, len(horizons))
+            horizon = horizons[int(self.rng.integers(0, count))]
         budget = self.iteration_budgets[int(self.rng.integers(0, len(self.iteration_budgets)))]
         return _CoupledEpisode(
             system=system,
@@ -231,10 +271,12 @@ class CoupledFamilyAdapter:
             inertial=inertial,
             history=self.network.initial_history(positions[None]),
             frozen_preconditioner=preconditioner,
-            frame=0,
+            frame=start_frame,
             iteration=0,
             budget=budget,
             horizon=horizon,
+            ref_x_traj=ref_x_traj,
+            ref_v_traj=ref_v_traj,
         )
 
     def _reset(self, slot: int, step: int) -> None:
@@ -274,6 +316,20 @@ class CoupledFamilyAdapter:
         subdomain_ids = torch.repeat_interleave(
             torch.arange(len(subdomain_sizes), dtype=torch.int64, device=self.device), subdomain_lengths,
             output_size=sum(sizes),
+        )
+        sub_ep_ids = torch.tensor(
+            [row for row, ep in enumerate(group) for _ in ep.system.slices.values()],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        has_ref_targets = (
+            self.disp_weight > 0.0
+            and all(ep.ref_x_traj is not None and ep.frame + 1 < len(ep.ref_x_traj) for ep in group)
+        )
+        x_star_packed = (
+            torch.cat([ep.ref_x_traj[ep.frame + 1] for ep in group if ep.ref_x_traj is not None]).detach()
+            if has_ref_targets
+            else None
         )
 
         candidate = torch.cat([ep.candidate for ep in group]).detach()
@@ -376,7 +432,19 @@ class CoupledFamilyAdapter:
                 self.grad_norm_mode, self.grad_asinh_scale,
                 preconditioner, pinned, self.loss_mode,
             )
-            weighted_loss = weights[k] * _safe_masked_mean(e_term, episode_ok & step_ok)
+            e_loss_k = _safe_masked_mean(e_term, episode_ok & step_ok)
+            if x_star_packed is not None and self.disp_weight > 0.0:
+                # Per-subdomain unit-gradient L2 distance to exact procedural float64 x*:
+                # kappa=1 supervision directly along the 6-DOF hinged rigid & stiff rod arc.
+                diff = (loss_proposal - x_star_packed).masked_fill(pin_mask, 0.0)
+                disp_sub = segment_reduce(
+                    diff.square().sum(dim=-1), "sum", lengths=subdomain_lengths, unsafe=True,
+                ).add(1e-10).sqrt()
+                disp_loss_k = _safe_masked_mean(disp_sub, (episode_ok & step_ok)[sub_ep_ids])
+                step_loss_k = (1.0 - self.disp_weight) * e_loss_k + self.disp_weight * disp_loss_k
+            else:
+                step_loss_k = e_loss_k
+            weighted_loss = weights[k] * step_loss_k
             total_loss = weighted_loss if total_loss is None else total_loss + weighted_loss
 
             episode_ok = episode_ok & step_ok
@@ -423,13 +491,20 @@ class CoupledFamilyAdapter:
                 )
                 ep.iteration += k_steps
                 if ep.iteration >= ep.budget:
-                    ep.velocity = (ep.candidate - ep.positions) / ep.system.dt
-                    ep.positions = ep.candidate.clone()
                     ep.frame += 1
                     ep.iteration = 0
                     if ep.frame >= ep.horizon:
                         self._reset(slot, step)
+                    elif ep.ref_x_traj is not None and ep.ref_v_traj is not None:
+                        ep.positions = ep.ref_x_traj[ep.frame].clone()
+                        ep.velocity = ep.ref_v_traj[ep.frame].clone()
+                        ep.inertial = ep.positions + ep.system.dt * ep.velocity
+                        if bool(ep.system.pinned.any()):
+                            ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]
+                        ep.candidate = ep.inertial.clone()
                     else:
+                        ep.velocity = (ep.candidate - ep.positions) / ep.system.dt
+                        ep.positions = ep.candidate.clone()
                         ep.inertial = ep.positions + ep.system.dt * ep.velocity
                         if bool(ep.system.pinned.any()):
                             ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]

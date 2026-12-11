@@ -74,6 +74,7 @@ class History:
     evec_init: torch.Tensor | None = None
     evec_prev: torch.Tensor | None = None
     evec_valid: torch.Tensor | None = None
+    ext_force_seen: torch.Tensor | None = None
 
     @classmethod
     def zeros(cls, like: torch.Tensor, initial_scale: float = 1e-4, *, latent_dim: int = 0) -> "History":
@@ -96,6 +97,7 @@ class History:
             None if self.evec_init is None else self.evec_init.detach(),
             None if self.evec_prev is None else self.evec_prev.detach(),
             None if self.evec_valid is None else self.evec_valid.detach(),
+            None if self.ext_force_seen is None else self.ext_force_seen.detach(),
         )
 
     def clone(self) -> "History":
@@ -108,6 +110,7 @@ class History:
             None if self.evec_init is None else self.evec_init.clone(),
             None if self.evec_prev is None else self.evec_prev.clone(),
             None if self.evec_valid is None else self.evec_valid.clone(),
+            None if self.ext_force_seen is None else self.ext_force_seen.clone(),
         )
 
 

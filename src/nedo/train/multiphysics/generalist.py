@@ -191,6 +191,23 @@ def main():
         choices=["global", "subdomain", "precond_h025", "precond_h050"],
         help="Coupled backward loss balancing; subdomain information is never exposed to the network.",
     )
+    p.add_argument(
+        "--coupled-ref-cache",
+        type=str,
+        default="",
+        help="Optional directory of pre-computed OOD-isolated procedural CoupledCurriculumSampler float64 trajectories.",
+    )
+    p.add_argument(
+        "--coupled-disp-weight",
+        type=float,
+        default=0.0,
+        help="Blend weight in [0, 1] for per-subdomain kappa=1 displacement supervision ||x - x*|| in coupled training.",
+    )
+    p.add_argument(
+        "--reset-rot-head-scale",
+        action="store_true",
+        help="Reset coarse_rot_head.bias[6] to 0.0 (s_rigid=+2.0) after loading --init-weights.",
+    )
 
     # Architecture knobs (Foundation V2 defaults)
     p.add_argument("--width", type=int, default=128)
@@ -327,6 +344,9 @@ def main():
         sd = ckpt.get("ema_network", ckpt.get("network", ckpt.get("model", ckpt)))
         sd, adapt_notes = adapt_optimizer_state_dict(network, sd)
         missing, unexpected = network.load_state_dict(sd, strict=False)
+        if args.reset_rot_head_scale and getattr(network, "coarse_rot_head", None) is not None:
+            with torch.no_grad():
+                network.coarse_rot_head.bias[6].zero_()
         if rank == 0:
             note_str = f" adapt={adapt_notes}" if adapt_notes else ""
             print(f"[init] loaded {args.init_weights} (missing={len(missing)}, unexpected={len(unexpected)}){note_str}", flush=True)
@@ -407,6 +427,8 @@ def main():
                 loss_mode=args.coupled_loss_mode,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                ref_cache_dir=args.coupled_ref_cache or None,
+                disp_weight=args.coupled_disp_weight,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)

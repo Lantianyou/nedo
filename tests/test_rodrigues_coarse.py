@@ -260,7 +260,7 @@ def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
     g_prev[0, :, 2] -= inert * s_prev[0, :, 2]
     hist_free = History(last_gradient=g_prev, last_update=s_prev, log_scale=torch.zeros(1, 1, 3))
     u = torch.tensor([[[0.05, 0.01, -0.02], [0.04, 0.02, -0.03], [0.06, 0.01, -0.01], [0.03, 0.03, -0.04]]])
-    u_s = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_free)
+    u_s, ext_free = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_free)
     lengths = torch.tensor([V], dtype=torch.long)
     node_ids = torch.zeros(V, dtype=torch.long)
     u_p = MultigridOptimizer._apply_momentum_conservation_packed(
@@ -271,10 +271,18 @@ def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
     mom = (inert[:, None] * u_s[0]).sum(dim=0)
     assert abs(float(mom[0])) < 1e-6 and abs(float(mom[2])) < 1e-6, f"Unforced momentum leaked: {mom}"
     assert float((u_s[0, :, 1] - u[0, :, 1]).abs().max()) < 1e-6, "Forced gravity axis y must remain untouched"
+    assert ext_free is not None and not bool(ext_free[0]) and not bool(ext_free[2])
 
-    # World-jointed ABD scene (no pins, yet external joint makes |dG| = 100x dP_abs): must NOT trigger!
+    # World-jointed ABD scene (no pins, yet external joint makes |dG| = 100x dP_abs): must NOT trigger,
+    # and the persistent ext_force_seen latch must block even a later calm step!
     g_prev_wj = g.clone()
     g_prev_wj[0, 0, :] -= 100.0 * (inert * s_prev[0, :, 0]).sum()
     hist_wj = History(last_gradient=g_prev_wj, last_update=s_prev, log_scale=torch.zeros(1, 1, 3))
-    u_wj = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_wj)
+    u_wj, ext_wj = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_wj)
     assert float((u_wj - u).abs().max()) == 0.0, "World-jointed scene must never trigger free-axis projection"
+    assert ext_wj is not None and bool(ext_wj.all()), "Persistent ext_force_seen latch must mark all forced axes"
+    hist_calm_after_wj = History(
+        last_gradient=g_prev, last_update=s_prev, log_scale=torch.zeros(1, 1, 3), ext_force_seen=ext_wj,
+    )
+    u_after, _ = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_calm_after_wj)
+    assert float((u_after - u).abs().max()) == 0.0, "Latched world-jointed scene must stay blocked on later steps"
