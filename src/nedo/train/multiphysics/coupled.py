@@ -363,6 +363,7 @@ class CoupledFamilyAdapter:
             ]).detach()
         need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
         krylov_dim = int(getattr(net, "krylov_dim", 0))
+        krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
         krylov_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] | None = None
         if krylov_dim > 0:
             krylov_bufs = []
@@ -426,37 +427,39 @@ class CoupledFamilyAdapter:
         episode_ok = torch.ones(len(group), dtype=torch.bool, device=self.device)
 
         for k in range(k_steps):
-            updates, next_log_scale, next_latent, raw_grad = _net_step_packed(
-                net, grad, last_grad, last_update, log_scale, latent,
-                pinned, lengths, node_ids, graph,
-                hess6 if need_hess else None,
-                inertia_diag if need_hess else None,
-                grad_scale=candidate.new_tensor(weights[k] / max(1, len(group))),
-                positions=candidate.detach(),
-            )
-            updates_free = updates.masked_fill(pin_mask, 0.0)
+            true_raw_grad = grad.masked_fill(pin_mask, 0.0)
+            # Pre-prepare D^{1/2}-metric Galerkin Krylov subspace so both Pre-Krylov (g_rem fed to net)
+            # and post-Krylov (g_raw fed to net) share exact O(m^2 N) subspace projections.
+            ep_krylov_prep: list[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None
+            ] | None = None
+            grad_for_net = grad
             if krylov_bufs is not None:
-                # Differentiable O(m^2 N) Galerkin Neural Krylov projection per coupled episode:
-                # gradients flow through z_orth = z - S H_sub^{-1} (Y^T z), training the network to
-                # generate diverse H-orthogonal global transport basis vectors.
-                proj_parts: list[torch.Tensor] = []
+                ep_krylov_prep = []
+                g_rem_parts: list[torch.Tensor] = []
                 offset = 0
                 for row, (ep, size) in enumerate(zip(group, sizes)):
                     sl = slice(offset, offset + size)
                     offset += size
                     S_m, Y_m, valid_m, ptr_m = krylov_bufs[row]
                     pin_i = pin_mask[sl]
-                    g_i = raw_grad[sl].detach().double().masked_fill(pin_i, 0.0)
-                    z_i = updates_free[sl]
+                    g_i = true_raw_grad[sl].detach().double()
+                    if hess6 is not None:
+                        h6_i = hess6[sl].detach().double()
+                        d_i = ((h6_i[:, 0].abs() + h6_i[:, 1].abs() + h6_i[:, 2].abs()) / 3.0).clamp_min(1e-6)
+                    else:
+                        d_i = torch.ones((size,), dtype=torch.float64, device=self.device)
+                    d_sqrt = d_i.sqrt()[:, None]
+                    d_inv_sqrt = 1.0 / d_sqrt
                     if k > 0 or ep.iteration > 0:
                         s_prev_i = last_update[sl].detach().double().masked_fill(pin_i, 0.0)
                         y_k_i = g_i - last_grad[sl].detach().double().masked_fill(pin_i, 0.0)
-                        sn_i = float(s_prev_i.square().sum().sqrt().item())
-                        yn_i = float(y_k_i.square().sum().sqrt().item())
+                        sn_d = float((d_sqrt * s_prev_i).square().sum().sqrt().item())
+                        yn_d = float((d_inv_sqrt * y_k_i).square().sum().sqrt().item())
                         sy_i = float((s_prev_i * y_k_i).sum().item())
-                        if sn_i > 1e-12 and yn_i > 1e-12 and sy_i > 1e-12 * sn_i * yn_i:
-                            S_m[ptr_m] = s_prev_i / sn_i
-                            Y_m[ptr_m] = y_k_i / sn_i
+                        if sn_d > 1e-12 and yn_d > 1e-12 and sy_i > 1e-12 * sn_d * yn_d:
+                            S_m[ptr_m] = s_prev_i / sn_d
+                            Y_m[ptr_m] = y_k_i / sn_d
                             valid_m[ptr_m] = True
                             ptr_m = (ptr_m + 1) % krylov_dim
                             krylov_bufs[row] = (S_m, Y_m, valid_m, ptr_m)
@@ -477,20 +480,52 @@ class CoupledFamilyAdapter:
                         u_max = float(u_sub.abs().amax().item())
                         scale_u = 0.03 / u_max if u_max > 0.03 else 1.0
                         u_sub = u_sub * scale_u
-                        g_rem = g_flat - scale_u * (c_newt @ Y_v)
-                        g_sq = float(g_flat.square().sum().item())
-                        g_rem_sq = float(g_rem.square().sum().item())
-                        # Differentiable projection of neural proposal z_i onto H-orthogonal complement.
+                        g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g_i).masked_fill(pin_i, 0.0)
+                        g_sq_d = float((d_inv_sqrt * g_i).square().sum().item())
+                        g_rem_sq_d = float((d_inv_sqrt * g_rem).square().sum().item())
+                        pure_polish = g_rem_sq_d < 0.25 * g_sq_d
+                        ep_krylov_prep.append((S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, pure_polish))
+                        g_rem_parts.append(g_rem.to(grad.dtype))
+                    else:
+                        ep_krylov_prep.append(None)
+                        g_rem_parts.append(grad[sl])
+                if krylov_pre_res:
+                    grad_for_net = torch.cat(g_rem_parts, dim=0)
+
+            updates, next_log_scale, next_latent, _ = _net_step_packed(
+                net, grad_for_net, last_grad, last_update, log_scale, latent,
+                pinned, lengths, node_ids, graph,
+                hess6 if need_hess else None,
+                inertia_diag if need_hess else None,
+                grad_scale=candidate.new_tensor(weights[k] / max(1, len(group))),
+                positions=candidate.detach(),
+            )
+            raw_grad = true_raw_grad
+            updates_free = updates.masked_fill(pin_mask, 0.0)
+            if ep_krylov_prep is not None:
+                # Differentiable O(m^2 N) Galerkin Neural Krylov projection per coupled episode:
+                # gradients flow through z_orth = z - S H_sub^{-1} (Y^T z), training the network to
+                # generate diverse H-orthogonal global transport basis vectors.
+                proj_parts: list[torch.Tensor] = []
+                offset = 0
+                for row, size in enumerate(sizes):
+                    sl = slice(offset, offset + size)
+                    offset += size
+                    pin_i = pin_mask[sl]
+                    z_i = updates_free[sl]
+                    prep = ep_krylov_prep[row]
+                    if prep is not None:
+                        S_v, Y_v, H_inv, u_sub, g_rem, _, pure_polish = prep
                         z_d = z_i.double().reshape(-1)
                         c_z = H_inv @ (Y_v @ z_d)
                         z_orth = (z_d - (c_z @ S_v)).reshape_as(z_i).to(z_i.dtype)
-                        zg = float((z_orth.detach().double().reshape(-1) * g_rem).sum().item())
+                        zg = float((z_orth.detach().double() * g_rem).sum().item())
                         if zg > 0.0:
                             z_orth = -z_orth
                         zo_max = float(z_orth.detach().abs().amax().item())
                         if zo_max > 0.03:
                             z_orth = z_orth * (0.03 / zo_max)
-                        if g_rem_sq < 0.25 * g_sq:
+                        if pure_polish:
                             p_i = u_sub.to(z_i.dtype) + 0.0 * z_orth
                         else:
                             p_i = u_sub.to(z_i.dtype) + z_orth

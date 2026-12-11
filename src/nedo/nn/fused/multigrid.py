@@ -83,6 +83,7 @@ class FusedMultigridOptimizer:
             or bool(getattr(network, "jacobi_smoother", False))
             or bool(getattr(network, "zero_dir_bias", False))
             or int(getattr(network, "krylov_dim", 0)) > 0
+            or bool(getattr(network, "krylov_pre_residual", False))
         ):
             return False
         interface_features = bool(getattr(network, "interface_features", False))

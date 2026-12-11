@@ -557,3 +557,67 @@ def test_krylov_cuda_graph_capture() -> None:
     torch.cuda.synchronize()
     assert bool(torch.isfinite(out_u).all()) and out_h.krylov_s is not None
 
+
+def test_krylov_pre_residual_and_dmetric_cuda_graph() -> None:
+    """Pre-Krylov residual feedback keeps true raw_gradient in History and captures inside CUDA Graph."""
+    from nedo.nn.multigrid import MultigridOptimizer
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(23)
+    V = 5
+    edges = torch.tensor([[i, i + 1] for i in range(V - 1)] + [[i + 1, i] for i in range(V - 1)], dtype=torch.long).t()
+    stiff = torch.tensor([1e6, 1e6, 1e6, 1e2, 1e2])
+    g = MultigridMeshGraph.build(edges.to(device), V, coarsen_mode="stiffness_amg", vertex_stiffness=stiff.to(device))
+    net = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_amg", coarse_skip=True,
+        stiff_msg=True, krylov_dim=16, krylov_pre_residual=True,
+    ).to(device).eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(net.direction_head[-1].weight, std=0.1)
+    R = torch.randn(3 * V, 3 * V, dtype=torch.float64)
+    Q, _ = torch.linalg.qr(R)
+    eigs = torch.logspace(0.0, 5.0, 3 * V, dtype=torch.float64)
+    H = ((Q * eigs[None, :]) @ Q.T).to(device)
+    h6 = torch.zeros(V, 6, device=device)
+    for i in range(V):
+        blk = H[3 * i:3 * i + 3, 3 * i:3 * i + 3].float()
+        h6[i] = torch.tensor([blk[0, 0], blk[1, 1], blk[2, 2], blk[0, 1], blk[0, 2], blk[1, 2]], device=device)
+    pinned = torch.zeros(V, dtype=torch.bool, device=device)
+    pinned[0] = True
+    inert = torch.ones(V, device=device) * 10.0
+    x_star = (torch.randn(V, 3, dtype=torch.float64, device=device) * 0.02)
+    x_star[0] = 0.0
+    x = torch.zeros(V, 3, dtype=torch.float64, device=device)
+    hist = net.initial_history(x.float()[None])
+    g0_norm = None
+    with torch.no_grad():
+        for k in range(18):
+            grad_k = (H @ (x - x_star).reshape(-1)).reshape(V, 3).float()
+            grad_k[0] = 0.0
+            if k == 0:
+                g0_norm = float(grad_k.norm())
+            upd, hist = net(
+                gradient=grad_k[None], history=hist, pinned=pinned, graph=g,
+                hessian6=h6, inertia_diag=inert, positions=x.float(),
+            )
+            assert float(upd[0, 0].abs().max()) == 0.0
+            # History must preserve true raw gradient (not g_rem) so next secant y_k = g - g_prev stays exact
+            assert float((hist.last_gradient[0] - grad_k).abs().max()) < 1e-6
+            x = x + upd[0].double()
+        g_end = (H @ (x - x_star).reshape(-1)).reshape(V, 3).float()
+        g_end[0] = 0.0
+        assert g0_norm is not None and float(g_end.norm()) < 1e-2 * g0_norm
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg):
+                out_u, _ = net(
+                    gradient=g_end[None], history=hist, pinned=pinned, graph=g,
+                    hessian6=h6, inertia_diag=inert, positions=x.float(),
+                )
+            cg.replay()
+            torch.cuda.synchronize()
+            assert bool(torch.isfinite(out_u).all())
+
+
