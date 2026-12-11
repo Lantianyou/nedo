@@ -1,0 +1,37 @@
+{
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "group": "spec_lock",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "corner_pinned_drape",
+  "material_params": {
+    "density": 0.2,
+    "edge_ke": 1e-05,
+    "tri_ka": 10000.0,
+    "tri_ke": 5000.0
+  },
+  "mesh_params": {
+    "nx": 25,
+    "ny": 25,
+    "side": 0.4
+  },
+  "num_frames": 40,
+  "ref_sha256": "",
+  "scene_id": "spec_membrane_lock",
+  "seed": 1102,
+  "snapshot_frames": [
+    0,
+    6,
+    12,
+    18,
+    24,
+    32
+  ],
+  "stress_axes": [
+    "spectral_radius",
+    "conditioning"
+  ],
+  "tier": 1
+}

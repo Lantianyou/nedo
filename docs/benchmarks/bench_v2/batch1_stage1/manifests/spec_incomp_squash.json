@@ -1,0 +1,39 @@
+{
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "group": "spec_lock",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "prescribed_top_compression",
+  "material_params": {
+    "compress_frac": 0.3,
+    "tet_density": 1000.0,
+    "tet_nu": 0.49,
+    "tet_young": 100000.0
+  },
+  "mesh_params": {
+    "tet_cell_size": 0.03,
+    "tet_cells": [
+      6,
+      6,
+      6
+    ]
+  },
+  "num_frames": 30,
+  "ref_sha256": "",
+  "scene_id": "spec_incomp_squash",
+  "seed": 1103,
+  "snapshot_frames": [
+    0,
+    5,
+    10,
+    15,
+    20,
+    25
+  ],
+  "stress_axes": [
+    "conditioning"
+  ],
+  "tier": 1
+}

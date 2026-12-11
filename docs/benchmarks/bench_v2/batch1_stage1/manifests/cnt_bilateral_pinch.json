@@ -1,0 +1,51 @@
+{
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "group": "contact_filter",
+  "implemented": true,
+  "infeasible_jam": false,
+  "kinematic_fn": "bilateral_plate_pinch_hold_release",
+  "material_params": {
+    "barrier_eps": 0.001,
+    "contact_k": 1500.0,
+    "d_hat": 0.002,
+    "dat_gamma": 0.85,
+    "density": 0.25,
+    "edge_ke": 0.004,
+    "friction": 0.25,
+    "gravity": 0.0,
+    "query_radius": 0.02,
+    "tri_ka": 60.0,
+    "tri_ke": 30.0
+  },
+  "mesh_params": {
+    "init_layer_gap": 0.006,
+    "init_plate_clearance": 0.006,
+    "layers": 3,
+    "min_total_gap": 0.009,
+    "nx": 7,
+    "ny": 7,
+    "plate_side": 0.26,
+    "plate_thickness": 0.02,
+    "side": 0.14
+  },
+  "num_frames": 30,
+  "ref_sha256": "",
+  "scene_id": "cnt_bilateral_pinch",
+  "seed": 1301,
+  "snapshot_frames": [
+    0,
+    5,
+    10,
+    14,
+    18,
+    23,
+    28
+  ],
+  "stress_axes": [
+    "contact_codim",
+    "dat_stress"
+  ],
+  "tier": 1
+}

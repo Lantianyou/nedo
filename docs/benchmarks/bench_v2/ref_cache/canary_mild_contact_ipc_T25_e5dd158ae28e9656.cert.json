@@ -1,0 +1,21 @@
+{
+  "bench_version": "bench_v2.0",
+  "converged": true,
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "energy_monotone_rate": 1.0,
+  "infeasible_jam": false,
+  "init_penetrations": 0,
+  "max_grad_inf": 6.700296196787594e-09,
+  "max_precond_grad": 1.9954144751852401e-10,
+  "num_frames": 25,
+  "p95_grad_inf": 4.661872232244113e-10,
+  "ref_sha256": "77613b5d60439ba452493d805392bdce562172b1e436d300f958ecf2f9357d6a",
+  "scene_id": "canary_mild_contact",
+  "solver_name": "f64_newton_ccd_v1",
+  "spec_sha256": "e5dd158ae28e96560f12e06d0392338b515b3834ea867126c992577e255f48c3",
+  "status": "CERTIFIED",
+  "total_penetrations": 0,
+  "total_tunneling": 0
+}

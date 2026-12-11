@@ -1,0 +1,50 @@
+{
+  "dat_enabled": false,
+  "dt": 0.016666666666666666,
+  "energy_contract": "coupled_smooth",
+  "group": "spec_lock",
+  "implemented": true,
+  "infeasible_jam": false,
+  "kinematic_fn": "cantilever_pinned_left",
+  "material_params": {
+    "band_young": [
+      1000.0,
+      1000000000.0,
+      10000.0,
+      100000000.0,
+      100000.0,
+      10000000.0
+    ],
+    "gravity": 9.81,
+    "tet_density": 1000.0,
+    "tet_nu": 0.42,
+    "tip_vel_y": -0.3
+  },
+  "mesh_params": {
+    "bands": 6,
+    "tet_cell_size": 0.04,
+    "tet_cells": [
+      12,
+      2,
+      2
+    ]
+  },
+  "num_frames": 25,
+  "ref_sha256": "",
+  "scene_id": "spec_hetero_beam",
+  "seed": 1101,
+  "snapshot_frames": [
+    0,
+    4,
+    8,
+    12,
+    16,
+    20,
+    24
+  ],
+  "stress_axes": [
+    "conditioning",
+    "spectral_radius"
+  ],
+  "tier": 1
+}

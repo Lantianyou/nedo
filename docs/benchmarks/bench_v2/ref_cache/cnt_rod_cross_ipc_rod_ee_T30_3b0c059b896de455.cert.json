@@ -1,0 +1,21 @@
+{
+  "bench_version": "bench_v2.0",
+  "converged": true,
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc_rod_ee",
+  "energy_monotone_rate": 1.0,
+  "infeasible_jam": false,
+  "init_penetrations": 0,
+  "max_grad_inf": 7.87677440694393e-07,
+  "max_precond_grad": 2.3362783075089683e-10,
+  "num_frames": 30,
+  "p95_grad_inf": 4.590027863952269e-08,
+  "ref_sha256": "24b01d5fc53e5887affa6165935a1cb3f6d7c77439c5f2251f19bf1cef6041e3",
+  "scene_id": "cnt_rod_cross",
+  "solver_name": "f64_newton_ccd_v1",
+  "spec_sha256": "3b0c059b896de455bd9f54bdcb7b9ad8599707ca0cb40da949a1dd7ce9f036ee",
+  "status": "CERTIFIED",
+  "total_penetrations": 0,
+  "total_tunneling": 0
+}

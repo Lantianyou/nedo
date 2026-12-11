@@ -1,0 +1,47 @@
+{
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "group": "canary",
+  "implemented": true,
+  "infeasible_jam": true,
+  "kinematic_fn": "rigid_dual_plate_infeasible_close",
+  "material_params": {
+    "barrier_eps": 0.001,
+    "contact_k": 2000.0,
+    "d_hat": 0.002,
+    "dat_gamma": 0.85,
+    "density": 0.25,
+    "edge_ke": 0.005,
+    "friction": 0.1,
+    "gravity": 0.0,
+    "query_radius": 0.02,
+    "tri_ka": 50.0,
+    "tri_ke": 25.0
+  },
+  "mesh_params": {
+    "init_half_gap": 0.006,
+    "nx": 5,
+    "ny": 5,
+    "plate_side": 0.24,
+    "plate_thickness": 0.02,
+    "side": 0.12,
+    "target_half_gap": 0.0002
+  },
+  "num_frames": 15,
+  "ref_sha256": "",
+  "scene_id": "canary_impossible_jam",
+  "seed": 1004,
+  "snapshot_frames": [
+    0,
+    3,
+    6,
+    9,
+    12
+  ],
+  "stress_axes": [
+    "dat_stress",
+    "contact_codim"
+  ],
+  "tier": 0
+}

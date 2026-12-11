@@ -1,0 +1,35 @@
+{
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc_rod_ee",
+  "group": "nonlin_lowfreq",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "counter_twist_ends",
+  "material_params": {
+    "k_bend": 0.5,
+    "k_stretch": 100000.0,
+    "turns": 4.0
+  },
+  "mesh_params": {
+    "length": 0.4,
+    "n_verts": 41
+  },
+  "num_frames": 40,
+  "ref_sha256": "",
+  "scene_id": "nonlin_rod_twist",
+  "seed": 1202,
+  "snapshot_frames": [
+    0,
+    8,
+    16,
+    24,
+    32,
+    38
+  ],
+  "stress_axes": [
+    "nonlinearity",
+    "spectral_radius"
+  ],
+  "tier": 1
+}

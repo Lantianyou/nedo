@@ -1,0 +1,21 @@
+{
+  "bench_version": "bench_v2.0",
+  "converged": true,
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "energy_monotone_rate": 1.0,
+  "infeasible_jam": true,
+  "init_penetrations": 0,
+  "max_grad_inf": 3.0473634516491715e-08,
+  "max_precond_grad": 9.22057475464668e-11,
+  "num_frames": 15,
+  "p95_grad_inf": 9.914428916813753e-09,
+  "ref_sha256": "f720ae8a030cd9d3feaf2f2b955a25c1cabd43536c5110a50ddf7120efcfa586",
+  "scene_id": "canary_impossible_jam",
+  "solver_name": "f64_newton_ccd_v1",
+  "spec_sha256": "fd473a08acd1aa0df774289d3027f35ab6514a73604b2305b6dec6cdf1e9cbec",
+  "status": "CERTIFIED",
+  "total_penetrations": 0,
+  "total_tunneling": 0
+}

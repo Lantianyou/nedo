@@ -1,0 +1,21 @@
+{
+  "bench_version": "bench_v2.0",
+  "converged": true,
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "energy_monotone_rate": 1.0,
+  "infeasible_jam": false,
+  "init_penetrations": 0,
+  "max_grad_inf": 1.4801004864881085e-09,
+  "max_precond_grad": 1.7923801119313376e-11,
+  "num_frames": 30,
+  "p95_grad_inf": 8.54930091777758e-10,
+  "ref_sha256": "bd051129b817f5242efc3ade27295b7774a0c005ae2ca824354ba9470c99f50d",
+  "scene_id": "cnt_narrow_slide",
+  "solver_name": "f64_newton_ccd_v1",
+  "spec_sha256": "50de6fc861dd2f17d9845a77e8a1f293530698b89944ee688a7af8bea12011e4",
+  "status": "CERTIFIED",
+  "total_penetrations": 0,
+  "total_tunneling": 0
+}

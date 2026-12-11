@@ -1,0 +1,37 @@
+{
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "group": "manip",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "table_cloth_fold_drag",
+  "material_params": {
+    "contact_k": 1500.0,
+    "d_hat": 0.002,
+    "friction": 0.3
+  },
+  "mesh_params": {
+    "nx": 21,
+    "ny": 21,
+    "side": 0.35
+  },
+  "num_frames": 150,
+  "ref_sha256": "",
+  "scene_id": "manip_cloth_fold_drag",
+  "seed": 2005,
+  "snapshot_frames": [
+    0,
+    25,
+    50,
+    75,
+    100,
+    125
+  ],
+  "stress_axes": [
+    "contact_codim",
+    "spectral_radius",
+    "friction_viscosity"
+  ],
+  "tier": 2
+}

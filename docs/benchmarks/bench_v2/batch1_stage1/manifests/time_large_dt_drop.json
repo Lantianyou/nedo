@@ -1,0 +1,37 @@
+{
+  "dat_enabled": true,
+  "dt": 0.016666666666666666,
+  "energy_contract": "ipc",
+  "group": "friction_time",
+  "implemented": false,
+  "infeasible_jam": false,
+  "kinematic_fn": "high_speed_rigid_wedge_impact",
+  "material_params": {
+    "contact_k": 2000.0,
+    "d_hat": 0.002,
+    "friction": 0.3
+  },
+  "mesh_params": {
+    "drop_speed": 2.0,
+    "nx": 13,
+    "ny": 13,
+    "side": 0.24
+  },
+  "num_frames": 40,
+  "ref_sha256": "",
+  "scene_id": "time_large_dt_drop",
+  "seed": 1402,
+  "snapshot_frames": [
+    0,
+    4,
+    8,
+    12,
+    20,
+    32
+  ],
+  "stress_axes": [
+    "temporal_regime",
+    "contact_codim"
+  ],
+  "tier": 1
+}
