@@ -147,9 +147,11 @@ class MultigridMeshGraph(MeshGraph):
 
         sources, destinations = edges
         agg_src, agg_dst = sources, destinations
-        is_clique_amg = coarsen_mode == "stiffness_clique_amg"
+        is_twin_amg = coarsen_mode == "stiffness_twin_amg"
+        is_clique_amg = coarsen_mode in ("stiffness_clique_amg", "stiffness_twin_amg")
         st_fine: torch.Tensor | None = None
-        if coarsen_mode in ("stiffness_amg", "stiffness_clique_amg") and vertex_stiffness is not None:
+        locked_fine: torch.Tensor | None = None
+        if coarsen_mode in ("stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg") and vertex_stiffness is not None:
             st_fine = vertex_stiffness.detach().float().clamp_min(1e-12)
             s_u = st_fine[sources]
             s_v = st_fine[destinations]
@@ -174,11 +176,39 @@ class MultigridMeshGraph(MeshGraph):
                 )
                 clique_strong = (common_cnt >= 2) & (ratio[ns_idx] <= 1000.0)
                 strong[ns_idx] = strong[ns_idx] | clique_strong
+                if is_twin_amg:
+                    # Pure graph-theoretic true-twin isolation: vertices sharing an identical closed
+                    # neighborhood N[u] = adj(u) U {u} of exact size 4 form atomic rigid-body cliques
+                    # that never weld across hinges or absorb attached soft cloth/tet/rod vertices.
+                    sig_groups: dict[tuple[int, ...], list[int]] = {}
+                    for v_idx in range(vertices):
+                        if adj_sets[v_idx]:
+                            sig = tuple(sorted(adj_sets[v_idx] | {v_idx}))
+                            sig_groups.setdefault(sig, []).append(v_idx)
+                    twin_id_list = [-1] * vertices
+                    next_tid = 0
+                    for grp in sig_groups.values():
+                        if len(grp) == 4:
+                            for v_idx in grp:
+                                twin_id_list[v_idx] = next_tid
+                            next_tid += 1
+                    if next_tid > 0:
+                        twin_id = torch.tensor(twin_id_list, dtype=torch.int64, device=edges.device)
+                        locked_fine = twin_id >= 0
+                        tu = twin_id[sources]
+                        tv = twin_id[destinations]
+                        same_twin = non_self & (tu >= 0) & (tu == tv)
+                        touches_twin = (tu >= 0) | (tv >= 0)
+                        strong = torch.where(touches_twin, same_twin, strong)
             agg_src, agg_dst = sources[strong], destinations[strong]
 
         f2c, n_coarse, c_src, c_dst = _coarsen_once(
             agg_src, agg_dst, vertices, vertex_stiffness=st_fine if is_clique_amg else None,
         )
+        locked_coarse: torch.Tensor | None = None
+        if locked_fine is not None and n_coarse > 0:
+            locked_coarse = torch.zeros(n_coarse, dtype=torch.bool, device=edges.device)
+            locked_coarse[f2c[locked_fine]] = True
         c_stiff: torch.Tensor | None = None
         if is_clique_amg and st_fine is not None and n_coarse > 0:
             c_cnt = torch.bincount(f2c, minlength=n_coarse).float().clamp_min(1.0)
@@ -186,11 +216,14 @@ class MultigridMeshGraph(MeshGraph):
         for _ in range(1, max(coarse_levels, 1)):
             if n_coarse <= 32:
                 break
-            if coarsen_mode in ("adaptive_ratio", "stiffness_amg", "stiffness_clique_amg") and (
+            if coarsen_mode in ("adaptive_ratio", "stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg") and (
                 vertices / max(n_coarse, 1)
             ) >= float(target_coarsen_ratio):
                 break
             pass_src, pass_dst = c_src, c_dst
+            if locked_coarse is not None and pass_src.numel() > 0:
+                unlk = (~locked_coarse[pass_src]) & (~locked_coarse[pass_dst])
+                pass_src, pass_dst = pass_src[unlk], pass_dst[unlk]
             if is_clique_amg and c_stiff is not None and pass_src.numel() > 0:
                 cr = torch.maximum(c_stiff[pass_src], c_stiff[pass_dst]) / torch.minimum(
                     c_stiff[pass_src], c_stiff[pass_dst],
@@ -202,8 +235,12 @@ class MultigridMeshGraph(MeshGraph):
             )
             if n_next >= n_coarse:
                 break
-            if coarsen_mode in ("adaptive_ratio", "stiffness_amg", "stiffness_clique_amg") and n_next < 16:
+            if coarsen_mode in ("adaptive_ratio", "stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg") and n_next < 16:
                 break
+            if locked_coarse is not None:
+                next_locked = torch.zeros(n_next, dtype=torch.bool, device=edges.device)
+                next_locked[m2c[locked_coarse]] = True
+                locked_coarse = next_locked
             f2c = m2c[f2c]
             n_coarse = n_next
             if is_clique_amg and st_fine is not None:

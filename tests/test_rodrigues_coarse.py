@@ -699,4 +699,33 @@ def test_krylov_hnorm_unit_diagonal_and_res_encoder_parity() -> None:
         assert float((res_s - res_p).abs().max()) < 1e-6, "krylov_res6 single vs packed mismatch"
 
 
+def test_stiffness_twin_amg_isolates_hinged_bodies_and_attachments() -> None:
+    """stiffness_twin_amg isolates 4-node true-twin rigid bodies from hinged neighbors and attached soft vertices."""
+    # Body 0 = {0,1,2,3}, Body 1 = {4,5,6,7} hinged via K_8, soft chain {8,9,10,11} attached to Body 1
+    edges_list: list[tuple[int, int]] = []
+    for a in range(8):
+        for b in range(8):
+            if a != b:
+                edges_list.append((a, b))
+    for a in range(4, 8):
+        edges_list.append((a, 8))
+        edges_list.append((8, a))
+    for u in range(8, 11):
+        edges_list.append((u, u + 1))
+        edges_list.append((u + 1, u))
+    edges = torch.tensor(edges_list, dtype=torch.long).t()
+    stiff = torch.tensor([1e8, 1e7, 1e6, 1e8, 1e7, 1e7, 1e6, 1e6, 1e6, 1e2, 1e2, 1e2])
+    g = MultigridMeshGraph.build(
+        edges, 12, coarse_levels=2, coarsen_mode="stiffness_twin_amg", vertex_stiffness=stiff,
+    )
+    assert g.fine_to_coarse is not None
+    f2c = g.fine_to_coarse.tolist()
+    c0, c1, c_soft = set(f2c[0:4]), set(f2c[4:8]), set(f2c[8:12])
+    assert len(c0) == 1, f"Body 0 must collapse to 1 cluster: {f2c[0:4]}"
+    assert len(c1) == 1, f"Body 1 must collapse to 1 cluster: {f2c[4:8]}"
+    assert c0 != c1, f"Hinged Body 0 and Body 1 must not weld: {f2c[0:8]}"
+    assert c0.isdisjoint(c_soft) and c1.isdisjoint(c_soft), f"Soft attachment absorbed into rigid cluster: {f2c}"
+
+
+
 

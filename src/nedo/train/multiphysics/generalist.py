@@ -224,7 +224,7 @@ def main():
     p.add_argument("--latent-dim", type=int, default=16)
     p.add_argument("--hessian-features", type=str, default="diag3x3", choices=["none", "scalar", "diag3x3"])
     p.add_argument("--step-anchor", type=str, default="none", choices=["none", "newton_scale", "newton_hybrid"])
-    p.add_argument("--coarsen-mode", type=str, default="stiffness_amg", choices=["fixed", "adaptive_ratio", "stiffness_amg", "stiffness_clique_amg"])
+    p.add_argument("--coarsen-mode", type=str, default="stiffness_amg", choices=["fixed", "adaptive_ratio", "stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg"])
     p.add_argument("--target-coarsen-ratio", type=float, default=10.0)
     p.add_argument("--amg-ratio-threshold", type=float, default=10.0)
     p.add_argument("--offset-min", type=float, default=-9.0)
