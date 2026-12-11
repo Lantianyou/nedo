@@ -24,10 +24,10 @@ from ..config import Material, PhysicsConfig, SolverConfig
 from ..energy.tet_hessian import HeterogeneousTetSystem
 from ..model import ModelBuilder
 from ..physics.abd import ABDSystem
-from ..physics.coupled import BodyVertexCoupling, CoupledSystem, solve_coupled_reference
+from ..physics.coupled import BodyVertexCoupling, CoupledSystem, VertexSpringCoupling, solve_coupled_reference
 from ..physics.rod import RodSystem
 from ..scenes import _cuboid_tets
-from .manifest import BATCH1_SCENE_IDS, SceneManifest, get_manifest
+from .manifest import BATCH1_SCENE_IDS, UNIFIED_CORE_SCENE_IDS, SceneManifest, get_manifest
 from .problem import BenchProblem, ClothIPCProblem, CoupledSmoothProblem, RodEEIPCProblem
 
 # ---------------------------------------------------------------------------
@@ -731,6 +731,314 @@ def _build_cnt_rod_cross(manifest: SceneManifest, device: torch.device) -> RodEE
     )
 
 
+def _build_spec_membrane_lock(manifest: SceneManifest, device: torch.device) -> CoupledSmoothProblem:
+    mp = manifest.mesh_params
+    mat = manifest.material_params
+    nx, ny = int(mp["nx"]), int(mp["ny"])
+    side = float(mp["side"])
+    v_np, f_np, _ = _make_cloth_layers_np(nx, ny, length_x=side, width_z=side, y_levels=[0.0])
+    # Pin two adjacent corners (0,0) and (nx-1, 0) so the cloth drapes under gravity with extreme membrane stretch/bend ratio
+    pinned = torch.zeros(len(v_np), dtype=torch.bool, device=device)
+    pinned[0] = True
+    pinned[(nx - 1) * ny] = True
+
+    rest = torch.as_tensor(v_np, dtype=torch.float32, device=device)
+    faces = torch.as_tensor(f_np, dtype=torch.long, device=device)
+    phys = PhysicsConfig(dt=manifest.dt, gravity=float(mat["gravity"]), body_contact_stiffness=0.0, cloth_contact_stiffness=0.0)
+    material = Material(
+        density=float(mat["density"]),
+        tri_ke=float(mat["tri_ke"]),
+        tri_ka=float(mat["tri_ka"]),
+        edge_ke=float(mat["edge_ke"]),
+        friction=0.0,
+    )
+    cloth_model = ModelBuilder(rest, faces, pinned=pinned).build(material, phys)
+    sys_c = CoupledSystem(
+        name=manifest.scene_id,
+        dt=manifest.dt,
+        device=device,
+        cloth_model=cloth_model,
+        cloth_x0=cloth_model.rest.clone(),
+        cloth_v0=torch.zeros_like(cloth_model.rest),
+        stiffness_span=float(mat["tri_ke"]) / max(float(mat["edge_ke"]), 1e-12),
+        mass_ratio=1.0,
+        combination="cloth",
+    )
+    return CoupledSmoothProblem(manifest=manifest, system=sys_c)
+
+
+def _build_spec_incomp_squash(manifest: SceneManifest, device: torch.device) -> CoupledSmoothProblem:
+    mp = manifest.mesh_params
+    mat = manifest.material_params
+    nx, ny, nz = mp["tet_cells"]
+    cell = float(mp["tet_cell_size"])
+    rest_np, tets_np = _cuboid_tets(nx, ny, nz, cell)
+    rest = torch.as_tensor(rest_np, dtype=torch.float32, device=device)
+    tets = torch.as_tensor(tets_np, dtype=torch.long, device=device)
+    h_total = ny * cell
+    bot_mask = rest[:, 1] <= 1e-6
+    top_mask = rest[:, 1] >= h_total - 1e-6
+    pinned = bot_mask | top_mask
+
+    young = float(mat["tet_young"])
+    nu = float(mat["tet_nu"])
+    mu = young / (2.0 * (1.0 + nu))
+    lam = young * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)) + mu
+    tet = HeterogeneousTetSystem(
+        rest=rest,
+        tets=tets,
+        tet_mu=torch.full((len(tets),), mu, dtype=torch.float32, device=device),
+        tet_lam=torch.full((len(tets),), lam, dtype=torch.float32, device=device),
+        tet_density=torch.full((len(tets),), float(mat["tet_density"]), dtype=torch.float32, device=device),
+        pinned=pinned,
+        dt=manifest.dt,
+        gravity=float(mat["gravity"]),
+    )
+    pin_rest = rest[pinned].clone()
+    top_in_pinned = top_mask[pinned]
+    max_disp = float(mat["compress_frac"]) * h_total
+    t_total = manifest.num_frames * manifest.dt
+
+    def pins_fn(t: float) -> torch.Tensor:
+        u = _smoothstep(t / max(t_total, 1e-6))
+        out = pin_rest.clone()
+        out[top_in_pinned, 1] = pin_rest[top_in_pinned, 1] - u * max_disp
+        return out
+
+    sys_c = CoupledSystem(
+        name=manifest.scene_id,
+        dt=manifest.dt,
+        device=device,
+        tet=tet,
+        tet_x0=rest.clone(),
+        tet_v0=torch.zeros_like(rest),
+        stiffness_span=float(lam / max(mu, 1e-8)),
+        mass_ratio=1.0,
+        combination="tet",
+    )
+    return CoupledSmoothProblem(manifest=manifest, system=sys_c, pins_fn=pins_fn)
+
+
+def _build_nonlin_long_whip(manifest: SceneManifest, device: torch.device) -> CoupledSmoothProblem:
+    mp = manifest.mesh_params
+    mat = manifest.material_params
+    n_verts = int(mp["n_verts"])
+    length = float(mp["length"])
+    xs = np.linspace(0.0, length, n_verts, dtype=np.float64)
+    rest_np = np.stack((xs, np.zeros_like(xs), np.zeros_like(xs)), axis=-1)
+    rest = torch.as_tensor(rest_np, dtype=torch.float32, device=device)
+
+    idx = torch.arange(n_verts, dtype=torch.long, device=device)
+    edges = torch.stack((idx[:-1], idx[1:]), dim=1)
+    hinges = torch.stack((idx[:-2], idx[1:-1], idx[2:]), dim=1)
+    seg_len = (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1)
+    mass = torch.zeros(n_verts, dtype=torch.float32, device=device)
+    mpl = float(mat["mass_per_len"])
+    mass.index_add_(0, edges[:, 0], 0.5 * mpl * seg_len)
+    mass.index_add_(0, edges[:, 1], 0.5 * mpl * seg_len)
+    pinned = torch.zeros(n_verts, dtype=torch.bool, device=device)
+    pinned[0] = True
+
+    rod = RodSystem(
+        rest=rest,
+        edges=edges,
+        hinges=hinges,
+        stretch_stiffness=torch.full((len(edges),), float(mat["k_stretch"]), dtype=torch.float32, device=device),
+        bend_stiffness=torch.full((len(hinges),), float(mat["k_bend"]), dtype=torch.float32, device=device),
+        mass=mass,
+        pinned=pinned,
+        dt=manifest.dt,
+        gravity=float(mat["gravity"]),
+    )
+    pin_rest = rest[pinned].clone()
+    amp = float(mat["whip_amp"])
+    t_jerk = 0.45 * manifest.num_frames * manifest.dt
+
+    def pins_fn(t: float) -> torch.Tensor:
+        out = pin_rest.clone()
+        if t <= t_jerk:
+            u = t / max(t_jerk, 1e-6)
+            out[0, 1] = pin_rest[0, 1] + amp * math.sin(math.pi * u)
+            out[0, 0] = pin_rest[0, 0] - 0.5 * amp * _smoothstep(u)
+        else:
+            out[0, 0] = pin_rest[0, 0] - 0.5 * amp
+        return out
+
+    sys_c = CoupledSystem(
+        name=manifest.scene_id,
+        dt=manifest.dt,
+        device=device,
+        rod=rod,
+        rod_x0=rest.clone(),
+        rod_v0=torch.zeros_like(rest),
+        stiffness_span=float(mat["k_stretch"]) / max(float(mat["k_bend"]), 1e-6),
+        mass_ratio=1.0,
+        combination="rod",
+    )
+    return CoupledSmoothProblem(manifest=manifest, system=sys_c, pins_fn=pins_fn)
+
+
+def _build_coupled_4way_swing(manifest: SceneManifest, device: torch.device) -> CoupledSmoothProblem:
+    """4-way ABD + Tet + Cloth + Rod coupled pendulum swing (shared by nonlin_coupled_4way & time_large_dt_coupled)."""
+    mp = manifest.mesh_params
+    mat = manifest.material_params
+
+    # 1. ABD rigid link suspended at y = -rod_length
+    rod_len = float(mp["rod_length"])
+    ext = np.asarray(mp["abd_extents"], dtype=np.float64)
+    abd_mass = float(mat["abd_density"]) * float(np.prod(ext))
+    abd_len = float(np.mean(ext))
+    abd = ABDSystem(
+        lengths=torch.tensor([abd_len], dtype=torch.float32, device=device),
+        masses=torch.tensor([abd_mass], dtype=torch.float32, device=device),
+        extents=torch.as_tensor(ext[None, :], dtype=torch.float32, device=device),
+        kappa=torch.tensor([float(mat["abd_ortho_k"])], dtype=torch.float32, device=device),
+        dt=manifest.dt,
+        gravity=float(mat["gravity"]),
+        dtype=torch.float32,
+        device=device,
+    )
+    abd_center = torch.tensor([[0.0, -rod_len - 0.5 * ext[1], 0.0]], dtype=torch.float32, device=device)
+    abd_x0 = abd.rest_positions(abd_center)  # (4, 3), slice [0:4]
+
+    # 2. Volumetric Tet payload attached under -y face of ABD body
+    nx_t, ny_t, nz_t = mp["tet_cells"]
+    cell = float(mp["tet_cell_size"])
+    tet_np, tets_np = _cuboid_tets(nx_t, ny_t, nz_t, cell)
+    tet_np[:, 0] -= 0.5 * nx_t * cell
+    tet_np[:, 1] += -rod_len - ext[1] - ny_t * cell - 0.004
+    tet_np[:, 2] -= 0.5 * nz_t * cell
+    tet_rest = torch.as_tensor(tet_np, dtype=torch.float32, device=device)
+    tets = torch.as_tensor(tets_np, dtype=torch.long, device=device)
+    young = float(mat["tet_young"])
+    nu = float(mat["tet_nu"])
+    mu = young / (2.0 * (1.0 + nu))
+    lam = young * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)) + mu
+    tet = HeterogeneousTetSystem(
+        rest=tet_rest,
+        tets=tets,
+        tet_mu=torch.full((len(tets),), mu, dtype=torch.float32, device=device),
+        tet_lam=torch.full((len(tets),), lam, dtype=torch.float32, device=device),
+        tet_density=torch.full((len(tets),), float(mat["tet_density"]), dtype=torch.float32, device=device),
+        pinned=torch.zeros(len(tet_rest), dtype=torch.bool, device=device),
+        dt=manifest.dt,
+        gravity=float(mat["gravity"]),
+    )
+
+    # 3. Trailing Cloth banner attached to +x face of ABD body
+    cnx, cny = int(mp["cloth_nx"]), int(mp["cloth_ny"])
+    clx, cwz = float(mp["cloth_lx"]), float(mp["cloth_wz"])
+    cv_np, cf_np, _ = _make_cloth_layers_np(cnx, cny, length_x=clx, width_z=cwz, y_levels=[0.0])
+    cv_np[:, 0] += 0.5 * ext[0] + 0.5 * clx + 0.004
+    cv_np[:, 1] += -rod_len - 0.5 * ext[1]
+    c_rest = torch.as_tensor(cv_np, dtype=torch.float32, device=device)
+    c_faces = torch.as_tensor(cf_np, dtype=torch.long, device=device)
+    phys = PhysicsConfig(dt=manifest.dt, gravity=float(mat["gravity"]), body_contact_stiffness=0.0, cloth_contact_stiffness=0.0)
+    cmaterial = Material(
+        density=float(mat["cloth_density"]),
+        tri_ke=float(mat["tri_ke"]),
+        tri_ka=float(mat["tri_ka"]),
+        edge_ke=float(mat["edge_ke"]),
+        friction=0.0,
+    )
+    cloth_model = ModelBuilder(c_rest, c_faces).build(cmaterial, phys)
+
+    # 4. Suspension 1D Rod from origin (0, 0, 0) [pinned] down to top of ABD body (0, -rod_len, 0)
+    n_rod = int(mp["rod_verts"])
+    ys = np.linspace(0.0, -rod_len, n_rod, dtype=np.float64)
+    rod_np = np.stack((np.zeros_like(ys), ys, np.zeros_like(ys)), axis=-1)
+    rod_rest = torch.as_tensor(rod_np, dtype=torch.float32, device=device)
+    r_idx = torch.arange(n_rod, dtype=torch.long, device=device)
+    r_edges = torch.stack((r_idx[:-1], r_idx[1:]), dim=1)
+    r_hinges = torch.stack((r_idx[:-2], r_idx[1:-1], r_idx[2:]), dim=1)
+    r_seglen = (rod_rest[r_edges[:, 1]] - rod_rest[r_edges[:, 0]]).norm(dim=-1)
+    r_mass = torch.zeros(n_rod, dtype=torch.float32, device=device)
+    mpl = float(mat["mass_per_len"])
+    r_mass.index_add_(0, r_edges[:, 0], 0.5 * mpl * r_seglen)
+    r_mass.index_add_(0, r_edges[:, 1], 0.5 * mpl * r_seglen)
+    r_pinned = torch.zeros(n_rod, dtype=torch.bool, device=device)
+    r_pinned[0] = True
+    rod = RodSystem(
+        rest=rod_rest,
+        edges=r_edges,
+        hinges=r_hinges,
+        stretch_stiffness=torch.full((len(r_edges),), float(mat["k_stretch"]), dtype=torch.float32, device=device),
+        bend_stiffness=torch.full((len(r_hinges),), float(mat["k_bend"]), dtype=torch.float32, device=device),
+        mass=r_mass,
+        pinned=r_pinned,
+        dt=manifest.dt,
+        gravity=float(mat["gravity"]),
+    )
+
+    # Initial swing velocity proportional to distance below pivot (y=0)
+    vx_tip = float(mat["init_swing_vx"])
+    scale_v = vx_tip / max(rod_len, 1e-6)
+    abd_v0 = torch.zeros_like(abd_x0)
+    abd_v0[:, 0] = (-abd_x0[:, 1]) * scale_v
+    tet_v0 = torch.zeros_like(tet_rest)
+    tet_v0[:, 0] = (-tet_rest[:, 1]) * scale_v
+    cloth_v0 = torch.zeros_like(cloth_model.rest)
+    cloth_v0[:, 0] = (-cloth_model.rest[:, 1]) * scale_v
+    rod_v0 = torch.zeros_like(rod_rest)
+    rod_v0[:, 0] = (-rod_rest[:, 1]) * scale_v
+    rod_v0[r_pinned] = 0.0
+
+    # Global offsets in CoupledSystem: [abd, tet, cloth, rod]
+    off_tet = 4
+    off_cloth = off_tet + len(tet_rest)
+    off_rod = off_cloth + len(cloth_model.rest)
+
+    # Couplings to ABD body (local coords = world - abd_center)
+    center_np = abd_center[0].cpu().numpy()
+    tet_top_ids = torch.as_tensor(tet_np[:, 1] >= tet_np[:, 1].max() - 1e-6, device=device).nonzero().flatten()
+    cloth_left_ids = torch.as_tensor(cv_np[:, 0] <= cv_np[:, 0].min() + 1e-6, device=device).nonzero().flatten()
+    rod_tip_id = torch.tensor([n_rod - 1], dtype=torch.long, device=device)
+
+    v_ids = torch.cat((off_tet + tet_top_ids, off_cloth + cloth_left_ids, off_rod + rod_tip_id), dim=0)
+    world_pts = torch.cat((tet_rest[tet_top_ids], cloth_model.rest[cloth_left_ids], rod_rest[rod_tip_id]), dim=0)
+    local_anchors = world_pts - torch.as_tensor(center_np, dtype=torch.float32, device=device)[None, :]
+    jk = float(mat["joint_k"])
+    bv_coupling = BodyVertexCoupling(
+        body_idx=torch.zeros(len(v_ids), dtype=torch.long, device=device),
+        local_a=local_anchors,
+        vertex_idx=v_ids,
+        stiffness=torch.full((len(v_ids),), jk, dtype=torch.float32, device=device),
+    )
+
+    # Also add a weak cross-domain cloth-to-tet tether so all 4 subdomains form a cyclic coupled graph
+    tet_side_id = int(torch.as_tensor(tet_np[:, 0]).argmax().item())
+    cloth_corner_id = int(cny - 1)
+    vs_coupling = VertexSpringCoupling(
+        vertex_a=torch.tensor([off_tet + tet_side_id], dtype=torch.long, device=device),
+        vertex_b=torch.tensor([off_cloth + cloth_corner_id], dtype=torch.long, device=device),
+        stiffness=torch.tensor([0.05 * jk], dtype=torch.float32, device=device),
+    )
+
+    sys_c = CoupledSystem(
+        name=manifest.scene_id,
+        dt=manifest.dt,
+        device=device,
+        abd=abd,
+        abd_x0=abd_x0,
+        abd_v0=abd_v0,
+        tet=tet,
+        tet_x0=tet_rest,
+        tet_v0=tet_v0,
+        cloth_model=cloth_model,
+        cloth_x0=cloth_model.rest.clone(),
+        cloth_v0=cloth_v0,
+        rod=rod,
+        rod_x0=rod_rest,
+        rod_v0=rod_v0,
+        body_vertex_couplings=[bv_coupling],
+        vertex_spring_couplings=[vs_coupling],
+        stiffness_span=float(mat["abd_ortho_k"]) / max(float(mat["edge_ke"]), 1e-3),
+        mass_ratio=max(abd_mass / float(cloth_model.vertex_mass.mean().item()), 1.0),
+        combination="4way",
+    )
+    return CoupledSmoothProblem(manifest=manifest, system=sys_c)
+
+
 # ---------------------------------------------------------------------------
 # Public Scene Factory
 # ---------------------------------------------------------------------------
@@ -742,9 +1050,14 @@ _BUILDERS = {
     "canary_mild_contact": _build_canary_mild_contact,
     "canary_impossible_jam": _build_canary_impossible_jam,
     "spec_hetero_beam": _build_spec_hetero_beam,
+    "spec_membrane_lock": _build_spec_membrane_lock,
+    "spec_incomp_squash": _build_spec_incomp_squash,
+    "nonlin_long_whip": _build_nonlin_long_whip,
+    "nonlin_coupled_4way": _build_coupled_4way_swing,
     "cnt_bilateral_pinch": _build_cnt_bilateral_pinch,
     "cnt_narrow_slide": _build_cnt_narrow_slide,
     "cnt_rod_cross": _build_cnt_rod_cross,
+    "time_large_dt_coupled": _build_coupled_4way_swing,
 }
 
 
@@ -757,8 +1070,8 @@ def build_scene(
     manifest = get_manifest(scene_id, allow_holdout=allow_holdout)
     if scene_id not in _BUILDERS:
         raise NotImplementedError(
-            f"Scene {scene_id!r} is registered in the 24-scene taxonomy (tier={manifest.tier}) "
-            f"but its procedural builder is scheduled after Batch 1 ({list(BATCH1_SCENE_IDS)})."
+            f"Scene {scene_id!r} is registered in the taxonomy (tier={manifest.tier}) "
+            f"but its procedural builder is not yet implemented ({list(UNIFIED_CORE_SCENE_IDS)})."
         )
     dev = torch.device(device)
     return _BUILDERS[scene_id](manifest, dev)

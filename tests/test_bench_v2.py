@@ -13,6 +13,7 @@ from nedo.bench_v2.manifest import (
     BATCH1_SCENE_IDS,
     CORE_SCENE_MANIFESTS,
     HOLDOUT_SCENE_MANIFESTS,
+    UNIFIED_CORE_SCENE_IDS,
     export_manifests,
     get_manifest,
     load_manifest,
@@ -30,10 +31,11 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def test_manifest_taxonomy_and_holdout_isolation(tmp_path: Path) -> None:
-    assert len(CORE_SCENE_MANIFESTS) == 24
+    assert len(CORE_SCENE_MANIFESTS) == 25
     assert len(HOLDOUT_SCENE_MANIFESTS) == 6
-    assert len(ALL_SCENE_MANIFESTS) == 30
+    assert len(ALL_SCENE_MANIFESTS) == 31
     assert len(BATCH1_SCENE_IDS) == 8
+    assert len(UNIFIED_CORE_SCENE_IDS) == 13
 
     # Holdout is strictly gated against accidental autoresearch reads
     with pytest.raises(PermissionError):
@@ -43,7 +45,7 @@ def test_manifest_taxonomy_and_holdout_isolation(tmp_path: Path) -> None:
 
     # Deterministic JSON round-trip & SHA256 stability
     written = export_manifests(tmp_path / "core", include_holdout=True, holdout_dir=tmp_path / "sealed_ho")
-    assert len(written) == 30
+    assert len(written) == 31
     reloaded = load_manifest(tmp_path / "core" / "cnt_narrow_slide.json")
     assert reloaded.spec_sha256() == get_manifest("cnt_narrow_slide").spec_sha256()
 

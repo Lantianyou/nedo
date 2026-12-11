@@ -666,7 +666,7 @@ class LearnedNeDOSolver:
                     (x_new - cand)[None],
                     log_scale,
                     next_hist.latent,
-                    positions=next_hist.positions,
+                    positions=x_new[None] if next_hist.positions is not None else None,
                     ext_force_seen=next_hist.ext_force_seen,
                     krylov_s=next_hist.krylov_s,
                     krylov_y=next_hist.krylov_y,
