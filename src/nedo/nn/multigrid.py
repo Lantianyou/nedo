@@ -905,11 +905,11 @@ class MultigridOptimizer(nn.Module):
             s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm()).clamp_min(1e-18)
             ratio = yn_d / sn_d.clamp_min(1e-18)
             cos = sy / (sn_d * yn_d).clamp_min(1e-18)
-            g_jump = has_prev & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
-            ratio_reset = has_prev & (ratio > 2.2)
+            g_jump = (sn_d > 1e-12) & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
+            ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
             orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
             sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
-            is_new_frame = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
+            is_new_frame = (u_prev_max < 1e-14) | ratio_reset | g_jump | orth_reset | sym_reset
 
         # Reset ring buffer cleanly on frame boundary (zero host syncs).
         valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
@@ -933,6 +933,7 @@ class MultigridOptimizer(nn.Module):
         Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
         G_sy = S_v @ Y_v.T
         H_sub = 0.5 * (G_sy + G_sy.T)
+        g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
         if g.is_cuda and torch.cuda.is_current_stream_capturing():
             p_r = self._krylov_p_rounds
             q_r = self._krylov_q_rounds
@@ -941,17 +942,32 @@ class MultigridOptimizer(nn.Module):
         else:
             evals, evecs = torch.linalg.eigh(H_sub)
         ev_max = evals.amax().clamp_min(1e-12)
-        ev_floor = (1e-3 * ev_max).clamp_min(1e-12)
+        ev_neg = (-evals.amin()).clamp_min(0.0)
+        # Weyl indefiniteness guard: when ring-buffer wraparound or nonlinear curvature shifts make
+        # H_sub indefinite (ev_min < 0), small positive eigenvalues below |ev_min| are noise.
+        ev_floor = torch.maximum((1e-3 * ev_max).clamp_min(1e-12), ev_neg)
         inv_evals = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
         H_inv = (evecs * inv_evals[None, :]) @ evecs.T
 
         g_flat = g.reshape(-1)
         c_newt = H_inv @ (S_v @ g_flat)
         u_sub = -(c_newt @ S_v).reshape_as(g)
+        y_step = (c_newt @ Y_v).reshape_as(g).masked_fill(pin_m, 0.0)
+        # Exact D^{-1}-metric minimum-residual step length alpha_mr in [0, 1] along u_sub:
+        # guarantees ||g_rem||_{D^{-1}} <= ||g||_{D^{-1}} under nonlinear/wraparound secant mismatch.
+        r0_d = d_inv_sqrt * g
+        w_d = d_inv_sqrt * y_step
+        gw_d = (r0_d * w_d).sum()
+        ww_d = w_d.square().sum()
+        alpha_mr = torch.where(ww_d > 1e-24, (gw_d / ww_d.clamp_min(1e-24)).clamp(0.0, 1.0), torch.ones_like(ww_d))
         u_sub_max = u_sub.abs().amax()
-        scale_u = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
+        scale_cap = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
+        scale_u = torch.minimum(scale_cap, alpha_mr)
+        # Reject corrupted asymmetric subspace steps (e.g. stale nonlinear secants) without host sync.
+        sub_bad = g_sy_asym > 0.65
+        scale_u = torch.where(sub_bad, torch.zeros_like(scale_u), scale_u)
         u_sub = u_sub * scale_u
-        g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g).masked_fill(pin_m, 0.0)
+        g_rem = (g - scale_u * y_step).masked_fill(pin_m, 0.0)
         return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt
 
     @staticmethod
