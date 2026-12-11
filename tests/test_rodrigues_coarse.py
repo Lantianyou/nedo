@@ -247,19 +247,34 @@ def test_monotone_guard_backtracks_overshoot_without_throttling_rigid():
 
 
 def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
-    """Exact Newton's 3rd Law free-axis projection zeroes unforced x/z drift while preserving gravity y."""
+    """Exact Newton's 3rd Law free-axis projection zeroes unforced x/z drift while rejecting world joints."""
     V = 4
     pinned = torch.zeros(V, dtype=torch.bool)
     inert = torch.tensor([2.0, 3.0, 5.0, 10.0])
     # Internal balanced x/z forces (sum=0) + net downward gravity on y (sum != 0)
     g = torch.tensor([[[1.0, -2.0, -3.0], [-1.0, -3.0, 3.0], [2.0, -5.0, 1.0], [-2.0, -10.0, -1.0]]])
+    s_prev = torch.tensor([[[0.01, 0.01, 0.01], [0.01, 0.01, 0.01], [0.01, 0.01, 0.01], [0.01, 0.01, 0.01]]])
+    # Free axes x, z satisfy |dG| <= sum(I |s_prev|); gravity axis y has net force g_sum != 0
+    g_prev = g.clone()
+    g_prev[0, :, 0] -= inert * s_prev[0, :, 0]
+    g_prev[0, :, 2] -= inert * s_prev[0, :, 2]
+    hist_free = History(last_gradient=g_prev, last_update=s_prev, log_scale=torch.zeros(1, 1, 3))
     u = torch.tensor([[[0.05, 0.01, -0.02], [0.04, 0.02, -0.03], [0.06, 0.01, -0.01], [0.03, 0.03, -0.04]]])
-    u_s = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned)
+    u_s = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_free)
     lengths = torch.tensor([V], dtype=torch.long)
     node_ids = torch.zeros(V, dtype=torch.long)
-    u_p = MultigridOptimizer._apply_momentum_conservation_packed(u[0], g[0], inert, pinned, lengths, node_ids)
+    u_p = MultigridOptimizer._apply_momentum_conservation_packed(
+        u[0], g[0], inert, pinned, lengths, node_ids, g_prev[0], s_prev[0],
+    )
     assert float((u_s[0] - u_p).abs().max()) < 1e-6, "Single vs packed momentum conservation mismatch"
     # Net momentum along unforced x and z must be 0; gravity axis y must be untouched
     mom = (inert[:, None] * u_s[0]).sum(dim=0)
     assert abs(float(mom[0])) < 1e-6 and abs(float(mom[2])) < 1e-6, f"Unforced momentum leaked: {mom}"
     assert float((u_s[0, :, 1] - u[0, :, 1]).abs().max()) < 1e-6, "Forced gravity axis y must remain untouched"
+
+    # World-jointed ABD scene (no pins, yet external joint makes |dG| = 100x dP_abs): must NOT trigger!
+    g_prev_wj = g.clone()
+    g_prev_wj[0, 0, :] -= 100.0 * (inert * s_prev[0, :, 0]).sum()
+    hist_wj = History(last_gradient=g_prev_wj, last_update=s_prev, log_scale=torch.zeros(1, 1, 3))
+    u_wj = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_wj)
+    assert float((u_wj - u).abs().max()) == 0.0, "World-jointed scene must never trigger free-axis projection"

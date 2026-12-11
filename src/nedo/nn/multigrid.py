@@ -449,18 +449,36 @@ class MultigridOptimizer(nn.Module):
         raw_gradient: torch.Tensor,
         inertia_diag: torch.Tensor | None,
         pinned: torch.Tensor,
+        history: History | None = None,
     ) -> torch.Tensor:
-        """CUDA-graph-safe Newton's 3rd Law free-axis linear momentum conservation (zero .item() syncs)."""
-        if inertia_diag is None:
+        """CUDA-graph-safe Newton's 3rd Law free-axis linear momentum conservation (zero .item() syncs).
+
+        Uses the exact Newton's 3rd Law invariance check ``|sum(g - g_prev)| <= 1.05 * sum(I_i |s_prev_i|)``
+        to distinguish genuinely unforced free axes (zero pins, zero world joints, zero active contact along
+        the axis) from world-jointed ABD scenes where ``pinned`` is empty yet external joint reaction forces
+        violate ``|dG| <= dP_abs`` by 10x-1000x.
+        """
+        if inertia_diag is None or history is None:
             return u_total
         no_pins = ~pinned.any()
         g = raw_gradient[0].float().masked_fill(pinned[:, None], 0.0)
         u = u_total[0].float().masked_fill(pinned[:, None], 0.0)
+        g_prev = history.last_gradient[0].detach().float().masked_fill(pinned[:, None], 0.0)
+        s_prev = history.last_update[0].detach().float().masked_fill(pinned[:, None], 0.0)
         inert_w = inertia_diag.detach().float().clamp_min(1e-12)[:, None]
         inert_sum = inert_w.sum().clamp_min(1e-12)
+        dG = (g - g_prev).sum(dim=0).abs()
+        dP_abs = (inert_w * s_prev.abs()).sum(dim=0)
+        no_ext_force = (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
         g_sum = g.sum(dim=0)
         g_abs = g.abs().sum(dim=0)
-        unforced = no_pins & (g_sum.abs() <= 0.10 * g_abs.clamp_min(1e-6))
+        g_bar = g_sum / inert_sum
+        unforced = (
+            no_pins
+            & no_ext_force
+            & (g_sum.abs() <= 0.10 * g_abs.clamp_min(1e-6))
+            & (g_bar.abs() <= 0.02)
+        )
         du_bar = ((inert_w * u).sum(dim=0) + g_sum) / inert_sum
         shift = torch.where(unforced, du_bar, torch.zeros_like(du_bar))[None, :]
         return (u - shift).masked_fill(pinned[:, None], 0.0)[None].to(u_total.dtype)
@@ -473,25 +491,40 @@ class MultigridOptimizer(nn.Module):
         pinned: torch.Tensor | None,
         lengths: torch.Tensor,
         node_ids: torch.Tensor,
+        previous_gradient: torch.Tensor | None = None,
+        previous_update: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if inertia_diag is None:
+        if inertia_diag is None or previous_gradient is None or previous_update is None:
             return u_total
         from .network import segment_reduce
 
         g = raw_gradient.detach().float()
         u = u_total.float()
+        g_prev = previous_gradient.detach().float()
+        s_prev = previous_update.detach().float()
         if pinned is not None:
             g = g.masked_fill(pinned[:, None], 0.0)
             u = u.masked_fill(pinned[:, None], 0.0)
+            g_prev = g_prev.masked_fill(pinned[:, None], 0.0)
+            s_prev = s_prev.masked_fill(pinned[:, None], 0.0)
             pin_cnt = segment_reduce(pinned.float(), "sum", lengths=lengths, unsafe=True)
             no_pins = (pin_cnt < 0.5)[:, None]
         else:
             no_pins = torch.ones((lengths.shape[0], 1), dtype=torch.bool, device=u.device)
         inert_w = inertia_diag.detach().float().clamp_min(1e-12)[:, None]
         inert_sum = segment_reduce(inert_w, "sum", lengths=lengths, unsafe=True).clamp_min(1e-12)
+        dG = segment_reduce(g - g_prev, "sum", lengths=lengths, unsafe=True).abs()
+        dP_abs = segment_reduce(inert_w * s_prev.abs(), "sum", lengths=lengths, unsafe=True)
+        no_ext_force = (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
         g_sum = segment_reduce(g, "sum", lengths=lengths, unsafe=True)
         g_abs = segment_reduce(g.abs(), "sum", lengths=lengths, unsafe=True)
-        unforced = no_pins & (g_sum.abs() <= 0.10 * g_abs.clamp_min(1e-6))
+        g_bar = g_sum / inert_sum
+        unforced = (
+            no_pins
+            & no_ext_force
+            & (g_sum.abs() <= 0.10 * g_abs.clamp_min(1e-6))
+            & (g_bar.abs() <= 0.02)
+        )
         u_mom = segment_reduce(inert_w * u, "sum", lengths=lengths, unsafe=True)
         du_bar = (u_mom + g_sum) / inert_sum
         shift = torch.where(unforced, du_bar, torch.zeros_like(du_bar))[node_ids]
@@ -611,7 +644,7 @@ class MultigridOptimizer(nn.Module):
             damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
             log_scale = torch.where(did_bt, damped_ls, log_scale)
         if self.conserve_momentum:
-            update = self._apply_momentum_conservation_single(update, raw_gradient, inertia_diag, pinned)
+            update = self._apply_momentum_conservation_single(update, raw_gradient, inertia_diag, pinned, history)
         next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
         return update, History(
             raw_gradient, update, log_scale, next_latent,
@@ -721,6 +754,7 @@ class MultigridOptimizer(nn.Module):
         if self.conserve_momentum and raw_gradient is not None:
             update = self._apply_momentum_conservation_packed(
                 update, raw_gradient, inertia_diag, pinned, lengths, node_ids,
+                previous_gradient, previous_update,
             )
         next_latent = self._update_latent(hidden, previous_latent, pinned)
         return update, log_scale, next_latent
