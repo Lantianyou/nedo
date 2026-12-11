@@ -646,12 +646,15 @@ class MultigridOptimizer(nn.Module):
         pinned: torch.Tensor,
         p_newton: torch.Tensor | None,
         has_valid_krylov: torch.Tensor,
+        is_frame_boundary: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """CUDA-graph-safe posterior secant backtrack + scale-invariant Newton trust-region guard.
 
-        1. If the previous step increased trapezoidal energy with a >25% gradient spike
+        1. If the previous same-frame step increased trapezoidal energy with a >25% gradient spike
            (e.g. IPC barrier impact or nonlinear overshoot), retract along ``(alpha* - 1) s_prev``
-           and halve ``log_scale`` (exact 1D secant monotone backtrack).
+           and halve ``log_scale`` (exact 1D secant monotone backtrack). Gated by
+           ``~is_frame_boundary`` so true frame transitions never backtrack along the previous
+           frame's final step.
         2. Otherwise, bound ``||u||_max <= C_trust * ||H_{3x3}^{-1} g||_max`` (``C_trust=16`` on
            cold-start iter 0 before any secant exists, ``128`` once Krylov has valid secants),
            clamped at ``0.08``, and sync ``log_scale`` down when cold-start scale exceeds the envelope.
@@ -668,6 +671,8 @@ class MultigridOptimizer(nn.Module):
         gc_n2 = (g * g).sum()
         gp_n2 = (g_prev * g_prev).sum()
         did_bt = (s_n2 > 1e-20) & (de_trap > 0.0) & (gc_n2 > 1.5625 * gp_n2)
+        if is_frame_boundary is not None:
+            did_bt = did_bt & (~is_frame_boundary)
         sy = gc_s - gp_s
         alpha_star = torch.where(
             (gp_s < 0.0) & (sy > 1e-12),
@@ -900,14 +905,32 @@ class MultigridOptimizer(nn.Module):
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         torch.Tensor, torch.Tensor,
     ]:
-        """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state, subspace Newton step u_sub, and residual g_rem.
+        """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state, subspace Newton step u_sub, and residual g_rem."""
+        return self._krylov_prepare_single_with_flag(
+            raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
+        )[:10]
+
+    def _krylov_prepare_single_with_flag(
+        self,
+        raw_gradient: torch.Tensor,
+        pinned: torch.Tensor,
+        history: History,
+        positions: torch.Tensor | None = None,
+        hessian6: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state plus frame-boundary indicator.
 
         Zero host syncs, 100% CUDA-graph safe, zero K/family info:
         - Normalizes secant pairs by exact H-energy norm ``sqrt(s^T y)`` so ``diag(H_sub) = 1.0`` across
           all 10 orders of magnitude of stiffness (from 1e-1 cloth to 1e8 ABD ortho + 1e2 rigid swing).
         - Detects frame boundaries via ``positions`` when provided, or via Gershgorin bound
-          ``||D^{-1/2} y|| / ||D^{1/2} s|| > 2.2``, orthogonal curvature + symmetry/jump, and recent-3-slot
-          symmetry ``s3_err > 0.80`` when ``positions is None``.
+          ``||D^{-1/2} y|| / ||D^{1/2} s|| > 2.2``, orthogonal curvature + symmetry/jump, and
+          H-scale-normalized recent-3-slot symmetry ``s3_err > 0.80`` (immune to 0/0 noise when
+          ``s_prev`` is H-orthogonal to ``S_3``) when ``positions is None``.
         """
         m = self.krylov_dim
         pin_m = pinned[:, None]
@@ -953,6 +976,7 @@ class MultigridOptimizer(nn.Module):
             diff_pos = x_cur - (x_prev + s_prev)
             pos_mismatch = (diff_pos.norm(dim=-1).amax() if self.equivariant_vec else diff_pos.abs().amax()) > 1e-4
             is_new_frame = pos_mismatch | (u_prev_max < 1e-14)
+            is_frame_boundary = is_new_frame
         else:
             rec_off = self._krylov_rec_offsets
             assert isinstance(rec_off, torch.Tensor)
@@ -962,14 +986,18 @@ class MultigridOptimizer(nn.Module):
             Y3 = Y_m[rec_idx].reshape(3, -1) * rec_v[:, None]
             a3 = S3 @ y_k.reshape(-1)
             b3 = Y3 @ s_prev.reshape(-1)
-            s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm()).clamp_min(1e-18)
+            # Include 0.5 * sqrt(||s||_D * ||y||_{D^{-1}}) in the denominator so H-orthogonal
+            # steps (where both a3 = S3 y_k and b3 = Y3 s_prev are ~0) never trigger 0/0 false resets.
+            scale_h = (sn_d * yn_d).sqrt()
+            s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm() + 0.5 * scale_h).clamp_min(1e-18)
             ratio = yn_d / sn_d.clamp_min(1e-18)
             cos = sy / (sn_d * yn_d).clamp_min(1e-18)
             g_jump = (sn_d > 1e-12) & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
             ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
             orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
             sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
-            is_new_frame = (u_prev_max < 1e-14) | ratio_reset | g_jump | orth_reset | sym_reset
+            is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
+            is_new_frame = is_frame_boundary | g_jump
 
         # Reset ring buffer cleanly on frame boundary (zero host syncs).
         valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
@@ -1028,7 +1056,7 @@ class MultigridOptimizer(nn.Module):
         scale_u = torch.where(sub_bad, torch.zeros_like(scale_u), scale_u)
         u_sub = u_sub * scale_u
         g_rem = (g - scale_u * y_step).masked_fill(pin_m, 0.0)
-        return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt
+        return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary
 
     def _krylov_combine_single(
         self,
@@ -1087,12 +1115,12 @@ class MultigridOptimizer(nn.Module):
         krylov_state: tuple[
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-            torch.Tensor, torch.Tensor,
+            torch.Tensor, torch.Tensor, torch.Tensor,
         ] | None = None
         net_gradient = gradient
         krylov_res6: torch.Tensor | None = None
         if self.krylov_dim > 0:
-            krylov_state = self._krylov_prepare_single(
+            krylov_state = self._krylov_prepare_single_with_flag(
                 true_raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
             )
             has_v = krylov_state[2].any()
@@ -1217,7 +1245,7 @@ class MultigridOptimizer(nn.Module):
         next_krylov_valid = history.krylov_valid
         next_krylov_ptr = history.krylov_ptr
         if krylov_state is not None:
-            next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt = krylov_state
+            next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
             update = self._krylov_combine_single(
                 update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
             )
@@ -1225,7 +1253,14 @@ class MultigridOptimizer(nn.Module):
             if self.krylov_pre_residual and hessian6 is not None:
                 p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
             update, log_scale = self._apply_krylov_trust_and_backtrack_single(
-                update, log_scale, raw_gradient, history, pinned, p_trust, next_krylov_valid.any(),
+                update,
+                log_scale,
+                raw_gradient,
+                history,
+                pinned,
+                p_trust,
+                next_krylov_valid.any(),
+                is_frame_boundary=is_frame_boundary,
             )
         next_ext_force_seen = history.ext_force_seen
         if self.conserve_momentum:

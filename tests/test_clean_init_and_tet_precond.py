@@ -121,21 +121,114 @@ def test_krylov_newton_trust_and_secant_backtrack() -> None:
     u_max = upd[0].norm(dim=-1).amax().item()
     assert u_max <= 16.0 * p_max + 1e-9
 
-    # 2. Uphill gradient spike after previous step: must retract opposite to last_update and halve log_scale
+    # 2. Uphill gradient spike after previous same-frame step (e.g. IPC barrier contact where
+    # post-step H_3x3 rises consistently with y/s): must retract opposite to last_update and halve log_scale.
     s_prev = torch.full((1, n, 3), 0.01, device=device)
     s_prev[0, 0] = 0.0
     g_prev = torch.full((1, n, 3), -1.0, device=device)
     g_prev[0, 0] = 0.0
     g_spike = torch.full((1, n, 3), 50.0, device=device)
     g_spike[0, 0] = 0.0
+    h6_spike = torch.zeros(n, 6, device=device)
+    h6_spike[:, :3] = 5000.0
     from nedo.state import History
 
     hist_spike = History(g_prev, s_prev, torch.full((1, 1, 3), -6.0, device=device), hist1.latent, positions=pos[None])
     with torch.no_grad():
         upd_bt, hist_bt = net(
-            gradient=g_spike, history=hist_spike, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert,
+            gradient=g_spike, history=hist_spike, pinned=pinned, graph=graph, hessian6=h6_spike, inertia_diag=inert,
         )
     # Retraction must oppose s_prev and shrink log_scale by log(2)
     assert float((upd_bt * s_prev).sum().item()) < 0.0
     assert float(hist_bt.log_scale.mean().item()) < -6.5
+
+    # 3. True frame boundary (positions jump): must NOT trigger spurious backtrack along previous frame's s_prev
+    with torch.no_grad():
+        _, hist_nf = net(
+            gradient=g_spike,
+            history=hist_spike,
+            pinned=pinned,
+            graph=graph,
+            hessian6=h6_spike,
+            inertia_diag=inert,
+            positions=(pos + 0.25),
+        )
+    assert float(hist_nf.log_scale.mean().item()) > -6.5
+
+
+def test_krylov_h_orthogonal_step_does_not_false_reset() -> None:
+    """An H-orthogonal step (S_3^T y_k ≈ 0, Y_3^T s_prev ≈ 0 with fp32 noise) must NOT trigger sym_reset."""
+    device = torch.device("cpu")
+    net_cfg = NetworkConfig(
+        width=16,
+        depth=1,
+        multigrid=True,
+        coarse_depth=1,
+        coarse_levels=1,
+        hessian_features="diag3x3",
+        coarsen_mode="stiffness_twin_amg",
+        secant_momentum=True,
+        hessian_frame=True,
+        stiff_msg=True,
+        rodrigues_coarse=True,
+        conserve_momentum=True,
+        geom_features=True,
+        zero_dir_bias=True,
+        krylov_dim=8,
+        krylov_res_encoder=True,
+    )
+    net = build_optimizer_from_config(net_cfg, device, train=False)
+    n = 12
+    pinned = torch.zeros(n, dtype=torch.bool, device=device)
+    pinned[0] = True
+    # Diagonal SPD Hessian spanning 6 orders of magnitude (like spec_hetero_beam)
+    diag_h = torch.logspace(3, 9, n, dtype=torch.float64, device=device)
+    h6 = torch.zeros(n, 6, dtype=torch.float32, device=device)
+    h6[:, :3] = diag_h.float()[:, None]
+
+    # Populate 3 mutually H-orthogonal basis vectors on nodes 1, 2, 3
+    m = net.krylov_dim
+    S_m = torch.zeros((m, n, 3), dtype=torch.float64, device=device)
+    Y_m = torch.zeros((m, n, 3), dtype=torch.float64, device=device)
+    valid = torch.zeros((m,), dtype=torch.bool, device=device)
+    for k in range(3):
+        v = k + 1
+        s = torch.zeros((n, 3), dtype=torch.float64, device=device)
+        s[v, 0] = 1.0
+        y = diag_h[:, None] * s
+        inv_h = 1.0 / (s * y).sum().sqrt()
+        S_m[k] = s * inv_h
+        Y_m[k] = y * inv_h
+        valid[k] = True
+    ptr = torch.tensor([3], dtype=torch.long, device=device)
+
+    # Next step on node 4 (strictly H-orthogonal to nodes 1..3) + realistic fp32 rounding noise on nodes 1..3
+    s_prev = torch.zeros((1, n, 3), dtype=torch.float32, device=device)
+    s_prev[0, 4, 0] = 1e-3
+    g_prev = torch.zeros((1, n, 3), dtype=torch.float32, device=device)
+    g_prev[0, 4, 0] = -(diag_h[4].item() * 2e-3)
+    g_cur = g_prev.clone()
+    g_cur[0, 4, 0] += float(diag_h[4].item() * 1e-3)
+    # Inject small fp32 noise on nodes 1..3 so a3 != b3 while both are ~0
+    g_cur[0, 1:4, 0] = torch.tensor([1e-3, -2e-3, 1e-3], dtype=torch.float32, device=device)
+
+    from nedo.state import History
+
+    hist = History(
+        g_prev,
+        s_prev,
+        torch.full((1, 1, 3), -6.0, device=device),
+        None,
+        krylov_s=S_m,
+        krylov_y=Y_m,
+        krylov_valid=valid,
+        krylov_ptr=ptr,
+    )
+    with torch.no_grad():
+        _, _, next_valid, _, _, _, _, _, _, _, is_fb = net._krylov_prepare_single_with_flag(
+            g_cur, pinned, hist, positions=None, hessian6=h6,
+        )
+    assert not bool(is_fb.item())
+    assert int(next_valid.sum().item()) == 4
+
 
