@@ -26,9 +26,9 @@ An experiment is `KEEP` if and only if:
 Otherwise the experiment is `DISCARD`:
 - Append the script-measured row to `research/EXPERIMENTS.jsonl` via `just log-exp --metrics-json ...`.
 - Record the physical failure mode in `research/HYPOTHESES.md` under **Falsified / Discarded**.
-- Delete the discarded branch / worktree immediately (no `wip/*` or `git stash` residue).
+- Abandon the discarded change (`jj abandon <rev>`) and delete the workspace / worktree immediately (no `wip/*` or stale anonymous heads).
 
-## 4. Forbidden Write Scope During Loops (Enforced by `scripts/hooks/pre-commit`)
+## 4. Forbidden Write Scope During Loops (Enforced by `just verify-diff` & `scripts/hooks/pre-commit`)
 - `src/nedo/eval/*` (SHA256-locked in `.auto/eval_v2_lock.sha256`)
 - `src/nedo/bench_v2/*`
 - Manual edits to numerical columns in `research/EXPERIMENTS.jsonl`

@@ -20,10 +20,57 @@ DEFAULT_SSH_HOST = "gpu-130"
 
 
 def _git_short_sha(ref: str = "HEAD") -> str:
+    if (REPO_ROOT / ".jj").exists():
+        try:
+            target = ref
+            if ref == "HEAD":
+                empty = subprocess.check_output(
+                    ["jj", "--no-pager", "-R", str(REPO_ROOT), "log", "--no-graph", "-r", "@", "-T", "empty"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+                desc = subprocess.check_output(
+                    [
+                        "jj",
+                        "--no-pager",
+                        "-R",
+                        str(REPO_ROOT),
+                        "log",
+                        "--no-graph",
+                        "-r",
+                        "@",
+                        "-T",
+                        "description.first_line()",
+                    ],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+                target = "@-" if (empty == "true" and not desc) else "@"
+            sha = subprocess.check_output(
+                [
+                    "jj",
+                    "--no-pager",
+                    "-R",
+                    str(REPO_ROOT),
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    target,
+                    "-T",
+                    "commit_id.short(7)",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if sha:
+                return sha
+        except Exception:
+            pass
     try:
         return subprocess.check_output(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "--short=7", ref],
             text=True,
+            stderr=subprocess.DEVNULL,
         ).strip()
     except Exception:
         return "unknown"

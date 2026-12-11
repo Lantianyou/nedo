@@ -1,28 +1,65 @@
 #!/usr/bin/env bash
-# sync_sha.sh [commit-ish]
-# Pushes current commit to the NFS bare mirror (/data/shared/nedo-mirror.git)
+# sync_sha.sh [--resolve-only] [jj-revset-or-git-ref]
+# Resolves a jj revision (or git ref) to an immutable 40-char commit SHA,
+# pushes it to the NFS bare mirror (/data/shared/nedo-mirror.git),
 # and materializes an immutable checkout at /data/shared/checkouts/<short_sha>.
-# Prints the remote checkout path on stdout.
+# Prints the remote checkout path (or resolved FULL_SHA with --resolve-only) on stdout.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+RESOLVE_ONLY=0
+if [ "${1:-}" = "--resolve-only" ]; then
+  RESOLVE_ONLY=1
+  shift
+fi
 REF="${1:-HEAD}"
 HOST="${NEDO_SYNC_HOST:-gpu-130}"
 MIRROR="/data/shared/nedo-mirror.git"
 CHECKOUT_BASE="/data/shared/checkouts"
 
 cd "$REPO_ROOT"
-FULL_SHA="$(git rev-parse "$REF")"
-SHORT_SHA="$(git rev-parse --short=10 "$FULL_SHA")"
 
-if ! git diff-index --quiet HEAD --; then
-  echo "WARNING: working tree has uncommitted changes; syncing committed SHA $SHORT_SHA" >&2
+GIT_DIR_ARG=()
+if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then
+  JJ_GIT_ROOT="$(jj --no-pager git root)"
+  GIT_DIR_ARG=(--git-dir="$JJ_GIT_ROOT")
+  TARGET_REV="$REF"
+  if [ "$REF" = "HEAD" ]; then
+    AT_EMPTY="$(jj --no-pager log --no-graph -r '@' -T 'empty')"
+    AT_DESC="$(jj --no-pager log --no-graph -r '@' -T 'description.first_line()')"
+    if [ "$AT_EMPTY" = "true" ] && [ -z "$AT_DESC" ]; then
+      TARGET_REV="@-"
+    else
+      TARGET_REV="@"
+      if [ -z "$AT_DESC" ]; then
+        AT_CHG="$(jj --no-pager log --no-graph -r '@' -T 'change_id.short(8)')"
+        echo "NOTE: jj working copy @ ($AT_CHG) has no description; syncing snapshot" >&2
+      fi
+    fi
+  fi
+  FULL_SHA="$(jj --no-pager log --no-graph -r "$TARGET_REV" -T 'commit_id' 2>/dev/null || git "${GIT_DIR_ARG[@]}" rev-parse "$REF")"
+  if ! [[ "$FULL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: revision '$REF' (target '$TARGET_REV') did not resolve to a single 40-char commit SHA: $FULL_SHA" >&2
+    exit 1
+  fi
+  SHORT_SHA="${FULL_SHA:0:10}"
+else
+  FULL_SHA="$(git rev-parse "$REF")"
+  SHORT_SHA="$(git rev-parse --short=10 "$FULL_SHA")"
+  if ! git diff-index --quiet HEAD --; then
+    echo "WARNING: working tree has uncommitted changes; syncing committed SHA $SHORT_SHA" >&2
+  fi
+fi
+
+if [ "$RESOLVE_ONLY" -eq 1 ]; then
+  echo "$FULL_SHA"
+  exit 0
 fi
 
 ssh -o ConnectTimeout=10 "$HOST" "mkdir -p '$CHECKOUT_BASE' && if [ ! -d '$MIRROR' ]; then git init --bare '$MIRROR' >/dev/null; fi"
 
 # Push exact commit object to NFS bare mirror over SSH
-git push --force "ssh://${HOST}${MIRROR}" "${FULL_SHA}:refs/heads/sha-${SHORT_SHA}" >/dev/null 2>&1
+git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} push --force "ssh://${HOST}${MIRROR}" "${FULL_SHA}:refs/heads/sha-${SHORT_SHA}" >/dev/null 2>&1
 
 DEST="${CHECKOUT_BASE}/${SHORT_SHA}"
 ssh -o ConnectTimeout=10 "$HOST" bash -s -- "$MIRROR" "$DEST" "$FULL_SHA" <<'REMOTE'

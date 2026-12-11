@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -166,3 +167,84 @@ def test_log_exp_ingests_unified_bench_summary_json(tmp_path: Path, monkeypatch:
     assert row["non_freeze_pass"] is False
     assert row["n_violations"] == 1
     assert row["wall_s"] == pytest.approx(88.5)
+
+
+@pytest.mark.cpu
+def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if shutil.which("jj") is None:
+        pytest.skip("jj not installed")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["jj", "--no-pager", "git", "init", "--colocate", str(repo)], check=True)
+    subprocess.run(["jj", "--no-pager", "-R", str(repo), "config", "set", "--repo", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["jj", "--no-pager", "-R", str(repo), "config", "set", "--repo", "user.email", "test@example.com"], check=True
+    )
+
+    # Copy sync_sha.sh into repo so REPO_ROOT inside sync_sha.sh points at the temp repo
+    sync_src = Path(__file__).resolve().parents[1] / "scripts" / "cluster" / "sync_sha.sh"
+    sync_dst = repo / "scripts" / "cluster" / "sync_sha.sh"
+    sync_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sync_src, sync_dst)
+    (repo / "hello.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["jj", "--no-pager", "-R", str(repo), "commit", "-m", "initial commit"], check=True)
+
+    parent_sha = subprocess.check_output(
+        ["jj", "--no-pager", "-R", str(repo), "log", "--no-graph", "-r", "@-", "-T", "commit_id"],
+        text=True,
+    ).strip()
+
+    # 1. Clean empty @ -> HEAD resolves to @-
+    resolved = subprocess.check_output(["bash", str(sync_dst), "--resolve-only", "HEAD"], text=True).strip()
+    assert resolved == parent_sha
+
+    # 2. Secondary jj workspace resolves both sync_sha.sh and log_exp._git_short_sha
+    ws = tmp_path / "ws_secondary"
+    subprocess.run(
+        ["jj", "--no-pager", "-R", str(repo), "workspace", "add", str(ws), "--name", "sec", "-r", "@-"],
+        check=True,
+    )
+    assert (ws / ".jj").exists()
+    ws_sync = ws / "scripts" / "cluster" / "sync_sha.sh"
+    resolved_ws = subprocess.check_output(["bash", str(ws_sync), "--resolve-only", "HEAD"], text=True).strip()
+    assert resolved_ws == parent_sha
+
+    # Modify file in secondary workspace -> HEAD resolves to @ snapshot commit ID
+    (ws / "hello.txt").write_text("v2\n", encoding="utf-8")
+    resolved_dirty = subprocess.check_output(["bash", str(ws_sync), "--resolve-only", "HEAD"], text=True).strip()
+    dirty_sha = subprocess.check_output(
+        ["jj", "--no-pager", "-R", str(ws), "log", "--no-graph", "-r", "@", "-T", "commit_id"],
+        text=True,
+    ).strip()
+    assert resolved_dirty == dirty_sha
+    assert dirty_sha != parent_sha
+
+    # log_exp._git_short_sha works in secondary jj workspace
+    log_path = Path(__file__).resolve().parents[1] / "scripts" / "research" / "log_exp.py"
+    spec = importlib.util.spec_from_file_location("nedo_log_exp_jj", log_path)
+    assert spec and spec.loader
+    log_exp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(log_exp)
+    monkeypatch.setattr(log_exp, "REPO_ROOT", ws)
+    assert log_exp._git_short_sha("HEAD") == dirty_sha[:7]
+    assert log_exp._git_short_sha("@-") == parent_sha[:7]
+
+    # 3. Non-colocated jj repo (no .git directory at all) also resolves via jj git root
+    nocol = tmp_path / "nocol"
+    nocol.mkdir()
+    subprocess.run(["jj", "--no-pager", "git", "init", "--no-colocate", str(nocol)], check=True)
+    assert not (nocol / ".git").exists()
+    nocol_sync = nocol / "scripts" / "cluster" / "sync_sha.sh"
+    nocol_sync.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sync_src, nocol_sync)
+    subprocess.run(["jj", "--no-pager", "-R", str(nocol), "commit", "-m", "nocol init"], check=True)
+    nocol_sha = subprocess.check_output(
+        ["jj", "--no-pager", "-R", str(nocol), "log", "--no-graph", "-r", "@-", "-T", "commit_id"],
+        text=True,
+    ).strip()
+    assert subprocess.check_output(["bash", str(nocol_sync), "--resolve-only", "HEAD"], text=True).strip() == nocol_sha
+    monkeypatch.setattr(log_exp, "REPO_ROOT", nocol)
+    assert log_exp._git_short_sha("HEAD") == nocol_sha[:7]
