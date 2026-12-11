@@ -44,6 +44,7 @@ from .abd import PackedBatch as ABDPackedBatch
 from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
+from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 from .tet import TetEpisodePool
 
 
@@ -85,12 +86,14 @@ class ClothFamilyAdapter:
         contact_ramp_steps: int = 10000,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
+        sync_k_steps: bool = True,
     ):
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = unroll_steps
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.contact_model = contact_model if contact_model else ("ipc_cloth" if dat_ipc else "cubic")
@@ -221,6 +224,7 @@ class ClothFamilyAdapter:
             self.unroll_steps,
             min(max(1, e.solver.config.iterations - e.state.iteration) for e in group),
         )
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
         pin_mask = pinned[:, None] if pins is not None else None
         has_dat = self.dat_ipc and any(e.solver.dat is not None for e in group)
@@ -465,12 +469,14 @@ class ProcClothFamilyAdapter:
         max_verts_mesh: int = 2000,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
+        sync_k_steps: bool = True,
     ):
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = unroll_steps
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
@@ -569,6 +575,7 @@ class ProcClothFamilyAdapter:
         need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
 
         k_steps = min(self.unroll_steps, min(max(1, e.budget - e.iteration) for e in group))
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
         def eval_group(x_cat: torch.Tensor, need_h: bool):
@@ -732,12 +739,14 @@ class TetFamilyAdapter:
         max_nu: float = 0.499,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
+        sync_k_steps: bool = True,
     ):
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = unroll_steps
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
@@ -808,6 +817,7 @@ class TetFamilyAdapter:
             self.unroll_steps,
             min(max(1, e.budget - e.iteration) for e in group),
         )
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
         with torch.no_grad():
@@ -970,12 +980,14 @@ class RodFamilyAdapter:
         seed: int,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
+        sync_k_steps: bool = True,
     ):
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = unroll_steps
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
@@ -1047,6 +1059,7 @@ class RodFamilyAdapter:
         need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
 
         k_steps = min(self.unroll_steps, min(max(1, e.budget - e.iteration) for e in group))
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
         def eval_group(x_cat: torch.Tensor, need_h: bool):
@@ -1203,12 +1216,14 @@ class ABDFamilyAdapter:
         seed: int,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
+        sync_k_steps: bool = True,
     ):
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = unroll_steps
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
@@ -1253,6 +1268,7 @@ class ABDFamilyAdapter:
         need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
 
         k_steps = min(self.unroll_steps, min(max(1, e.budget - e.iteration) for e in group))
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
         with torch.no_grad():

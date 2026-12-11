@@ -188,6 +188,9 @@ def main():
     p.add_argument("--cloth-dat-ste", type=str, default="auto", choices=["auto", "tangent", "detach", "ste"])
     p.add_argument("--cloth-dat-unproj-weight", type=float, default=-1.0)
     p.add_argument("--cloth-contact-stiffness", type=float, default=-1.0)
+    p.add_argument("--sync-k-steps", dest="sync_k_steps", action="store_true", default=True,
+                   help="Broadcast rank-0 unroll k_steps across DDP ranks to reduce barrier wait")
+    p.add_argument("--no-sync-k-steps", dest="sync_k_steps", action="store_false")
     p.add_argument("--contact-ramp-steps", type=int, default=10000)
     p.add_argument(
         "--coupled-loss-mode",
@@ -422,6 +425,7 @@ def main():
                 contact_ramp_steps=args.contact_ramp_steps,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "proc_cloth":
             adapters[f] = ProcClothFamilyAdapter(
@@ -433,6 +437,7 @@ def main():
                 max_verts_mesh=args.proc_cloth_max_verts,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "tet":
             adapters[f] = TetFamilyAdapter(
@@ -442,6 +447,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "rod":
             adapters[f] = RodFamilyAdapter(
@@ -451,6 +457,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "abd":
             adapters[f] = ABDFamilyAdapter(
@@ -460,6 +467,7 @@ def main():
                 grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sync_k_steps=args.sync_k_steps,
             )
         elif f == "coupled":
             adapters[f] = CoupledFamilyAdapter(
@@ -475,6 +483,7 @@ def main():
                 bptt_unroll=args.bptt_unroll,
                 stiffness_max=args.coupled_stiff_max,
                 coupling_max=args.coupled_k_max,
+                sync_k_steps=args.sync_k_steps,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)

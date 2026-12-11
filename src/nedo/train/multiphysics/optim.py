@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from ...nn import MeshGraph, OptimizerNetwork, extract_packed_features, forward_packed_step
 from ...state import History
@@ -53,6 +54,15 @@ class ModelEMA:
         ema_model = copy.deepcopy(model)
         ema_model.load_state_dict(self.shadow, strict=True)
         return ema_model
+
+
+def sync_ddp_k_steps(k_local: int, device: torch.device, enabled: bool = True) -> int:
+    """Broadcast rank 0's sampled unroll length ``k_steps`` to all DDP ranks to eliminate barrier idle wait."""
+    if enabled and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        t = torch.tensor([int(k_local)], dtype=torch.int64, device=device)
+        dist.broadcast(t, src=0)
+        return int(t.item())
+    return int(k_local)
 
 
 def select_episode_indices(

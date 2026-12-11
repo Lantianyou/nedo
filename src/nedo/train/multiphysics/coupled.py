@@ -26,6 +26,7 @@ from nedo.train.unroll import _unroll_weights
 
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
+from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 
 CoupledLossMode = Literal["global", "subdomain", "precond_h025", "precond_h050"]
 COUPLED_LOSS_MODES = ("global", "subdomain", "precond_h025", "precond_h050")
@@ -170,6 +171,7 @@ class CoupledFamilyAdapter:
         bptt_unroll: bool = False,
         stiffness_max: float = 1e5,
         coupling_max: float = 1e6,
+        sync_k_steps: bool = True,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -184,6 +186,7 @@ class CoupledFamilyAdapter:
         self.batch_size = min(batch_size, pool_size)
         self.max_verts = int(max_verts)
         self.unroll_steps = int(unroll_steps)
+        self.sync_k_steps = bool(sync_k_steps)
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode: CoupledLossMode = loss_mode
@@ -391,6 +394,7 @@ class CoupledFamilyAdapter:
                         0,
                     ))
         k_steps = min(self.unroll_steps, min(max(1, ep.budget - ep.iteration) for ep in group))
+        k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
         def eval_group(x_packed: torch.Tensor, need_h: bool):
