@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ..physics.abd.math import solve_sym3x3_blocks
 from ..state import History
 from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs, rodrigues_displacement
 from .features import (
@@ -105,6 +106,8 @@ class MultigridOptimizer(nn.Module):
         coarse_local_scale: bool = False,
         conserve_momentum: bool = False,
         geom_features: bool = False,
+        jacobi_smoother: bool = False,
+        zero_dir_bias: bool = False,
     ):
         super().__init__()
         self.width = width
@@ -143,6 +146,8 @@ class MultigridOptimizer(nn.Module):
         self.coarse_local_scale = bool(coarse_local_scale)
         self.conserve_momentum = bool(conserve_momentum)
         self.geom_features = bool(geom_features)
+        self.jacobi_smoother = bool(jacobi_smoother)
+        self.zero_dir_bias = bool(zero_dir_bias)
         if self.interface_features and self.hessian_features == "none":
             raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
         if self.hessian_frame and self.hessian_features == "none":
@@ -238,6 +243,15 @@ class MultigridOptimizer(nn.Module):
         else:
             self.geom_enc_proj = None
             self.geom_post_proj = None
+        if self.jacobi_smoother:
+            if self.hessian_features == "none":
+                raise ValueError("jacobi_smoother=True requires hessian_features in ('scalar', 'diag3x3')")
+            # Strictly contractive damped block-Jacobi smoother weight w in (0, 0.85), init ~0.064.
+            self.jacobi_head: nn.Linear | None = nn.Linear(width, 1)
+            nn.init.zeros_(self.jacobi_head.weight)
+            nn.init.constant_(self.jacobi_head.bias, -2.5)
+        else:
+            self.jacobi_head = None
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -266,7 +280,12 @@ class MultigridOptimizer(nn.Module):
         self, normalized: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         out = self.direction_head(normalized)
-        direction = torch.tanh(out[..., :3])
+        dir_raw = out[..., :3]
+        if self.zero_dir_bias:
+            dir_last = self.direction_head[-1]
+            assert isinstance(dir_last, nn.Linear)
+            dir_raw = dir_raw - dir_last.bias[:3]
+        direction = torch.tanh(dir_raw)
         if self.per_vertex_scale:
             mid = 0.5 * (self.offset_min + self.offset_max)
             half = 0.5 * (self.offset_max - self.offset_min)
@@ -343,7 +362,12 @@ class MultigridOptimizer(nn.Module):
                 coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
             coarse_normed = self.coarse_out_norm(coarse)
             if self.coarse_update_head is not None:
-                coarse_dir = graph.prolongate(torch.tanh(self.coarse_update_head(coarse_normed)))
+                c_raw = F.linear(
+                    coarse_normed,
+                    self.coarse_update_head.weight,
+                    None if self.zero_dir_bias else self.coarse_update_head.bias,
+                )
+                coarse_dir = graph.prolongate(torch.tanh(c_raw))
             if (
                 self.rodrigues_coarse
                 and self.coarse_rot_head is not None
@@ -351,8 +375,14 @@ class MultigridOptimizer(nn.Module):
                 and sigma_c is not None
             ):
                 raw_twist = self.coarse_rot_head(coarse_normed)
-                omega_dir = torch.tanh(raw_twist[:, :3])
-                t_dir = torch.tanh(raw_twist[:, 3:6])
+                if self.zero_dir_bias:
+                    omega_raw = raw_twist[:, :3] - self.coarse_rot_head.bias[:3]
+                    t_raw = raw_twist[:, 3:6] - self.coarse_rot_head.bias[3:6]
+                else:
+                    omega_raw = raw_twist[:, :3]
+                    t_raw = raw_twist[:, 3:6]
+                omega_dir = torch.tanh(omega_raw)
+                t_dir = torch.tanh(t_raw)
                 # Log-scale-coupled bounded coarse rigid step: s_rigid in [-4, +8] (init=+2.0).
                 # Safe on cloth/rod (zero-init omega_dir=t_dir=0) while allowing hinged ABD cliques
                 # to step up to exp(+8) above choked fine log_scale with zero H_ortho leak.
@@ -439,7 +469,7 @@ class MultigridOptimizer(nn.Module):
         pinned: torch.Tensor | None,
         lengths: torch.Tensor,
         node_ids: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         from .network import segment_reduce
 
         g = raw_gradient.detach().float()
@@ -454,7 +484,7 @@ class MultigridOptimizer(nn.Module):
         u_desc = u - proj_coeff[node_ids, None] * g
 
         if previous_update is None or previous_gradient is None:
-            return u_desc.to(u_total.dtype)
+            return u_desc.to(u_total.dtype), torch.zeros(lengths.shape[0], dtype=torch.bool, device=u.device)
         s_prev = previous_update.detach().float()
         g_prev = previous_gradient.detach().float()
         if pinned is not None:
@@ -470,7 +500,7 @@ class MultigridOptimizer(nn.Module):
         valid_secant = (gp_s < 0.0) & (sy > 1e-12)
         alpha_star = torch.where(valid_secant, (-gp_s / sy.clamp_min(1e-12)).clamp(0.0, 0.5), torch.zeros_like(gp_s))
         u_bt = (alpha_star - 1.0)[node_ids, None] * s_prev
-        return torch.where(bt[node_ids, None], u_bt, u_desc).to(u_total.dtype)
+        return torch.where(bt[node_ids, None], u_bt, u_desc).to(u_total.dtype), bt
 
     @staticmethod
     def _apply_momentum_conservation_single(
@@ -499,7 +529,10 @@ class MultigridOptimizer(nn.Module):
         dG = (g - g_prev).sum(dim=0).abs()
         dP_abs = (inert_w * s_prev.abs()).sum(dim=0)
         ext_now = (dP_abs > 1e-6) & (dG > 5.0 * dP_abs)
-        next_ext = ext_now if prev_ext is None else (prev_ext | ext_now)
+        # Only permanently latch bilateral multi-axis world constraints (>=2 axes simultaneously);
+        # unilateral 1-axis ground contact (e.g. y-plane) is guarded per-step by dG <= 1.05*dP_abs.
+        multi_latch = ext_now & (ext_now.sum() >= 2)
+        next_ext = multi_latch if prev_ext is None else (prev_ext | multi_latch)
         no_ext_force = (~next_ext) & (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
         g_sum = g.sum(dim=0)
         g_abs = g.abs().sum(dim=0)
@@ -662,6 +695,14 @@ class MultigridOptimizer(nn.Module):
             if pinned is not None:
                 r_dx = r_dx.masked_fill(pinned[None, :, None], 0.0)
             update = update + g_gate * r_dx.to(update.dtype)
+        if self.jacobi_head is not None and hessian6 is not None:
+            raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(normalized))
+            jw_s = NormalizeBackward.apply(raw_jw.reshape(batch, vertices, 1))
+            assert isinstance(jw_s, torch.Tensor)
+            p_jac = solve_sym3x3_blocks(hessian6.float(), raw_gradient[0].float(), eps=1e-9, reg_rel=1e-4)
+            if pinned is not None:
+                p_jac = p_jac.masked_fill(pinned[:, None], 0.0)
+            update = update - jw_s.to(update.dtype) * p_jac[None].to(update.dtype)
         if self.momentum_head is not None:
             raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
             beta = NormalizeBackward.apply(raw_beta.reshape(batch, vertices, 1))
@@ -772,6 +813,16 @@ class MultigridOptimizer(nn.Module):
             if pinned is not None:
                 r_dx = r_dx.masked_fill(pinned[:, None], 0.0)
             update = update + (r_dx.to(update.dtype) if g_gate is None else g_gate * r_dx.to(update.dtype))
+        if self.jacobi_head is not None and hessian6 is not None and raw_gradient is not None:
+            raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(hidden))
+            if grad_scale is not None:
+                raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
+            jw_s = NormalizePackedBackward.apply(raw_jw, lengths, node_ids)
+            assert isinstance(jw_s, torch.Tensor)
+            p_jac = solve_sym3x3_blocks(hessian6.float(), raw_gradient.float(), eps=1e-9, reg_rel=1e-4)
+            if pinned is not None:
+                p_jac = p_jac.masked_fill(pinned[:, None], 0.0)
+            update = update - jw_s.to(update.dtype) * p_jac.to(update.dtype)
         if self.momentum_head is not None and previous_update is not None:
             raw_beta = 0.95 * torch.tanh(self.momentum_head(hidden))
             if grad_scale is not None:
@@ -783,9 +834,11 @@ class MultigridOptimizer(nn.Module):
                 s_prev = s_prev.masked_fill(pinned[:, None], 0.0)
             update = update + ((beta * g_gate) * s_prev if g_gate is not None else beta * s_prev)
         if self.monotone_guard and raw_gradient is not None:
-            update = self._apply_secant_backtrack_packed(
+            update, did_bt = self._apply_secant_backtrack_packed(
                 update, raw_gradient, previous_update, previous_gradient, pinned, lengths, node_ids,
             )
+            damped_ls = self._clamp_scale(previous_log_scale - math.log(2.0))
+            log_scale = torch.where(did_bt[:, None, None], damped_ls, log_scale)
         if self.conserve_momentum and raw_gradient is not None:
             update = self._apply_momentum_conservation_packed(
                 update, raw_gradient, inertia_diag, pinned, lengths, node_ids,

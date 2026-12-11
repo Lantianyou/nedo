@@ -342,3 +342,79 @@ def test_geom_features_single_packed_parity_and_zero_init():
             raw_gradient=raw_g, positions=pos[0], inertia_diag=inert,
         )
         assert float((u_s[0] - u_p).abs().max()) < 1e-5, "geom_features single vs packed mismatch"
+
+
+def test_jacobi_smoother_and_zero_dir_bias_parity() -> None:
+    """Bounded damped Jacobi smoother + zero_dir_bias match between forward() and forward_packed()."""
+    from nedo.nn import forward_packed_step, join_multigrid_graphs, packed_multigrid_node_features
+    from nedo.nn.multigrid import MultigridOptimizer
+    from nedo.state import History
+
+    torch.manual_seed(11)
+    net = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True,
+        monotone_guard=True, conserve_momentum=True, jacobi_smoother=True, zero_dir_bias=True,
+    ).eval()
+    assert net.jacobi_head is not None
+    # Verify zero_dir_bias makes output invariant to vector readout biases
+    pos = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]])
+    edges = torch.tensor([[i, j] for i in range(4) for j in range(4) if i != j], dtype=torch.long).t()
+    stiff = torch.tensor([1e8, 1e6, 1e6, 1e6])
+    g = MultigridMeshGraph.build(edges, 4, coarsen_mode="stiffness_clique_amg", vertex_stiffness=stiff)
+    pinned = torch.tensor([True, False, False, False])
+    grad = torch.randn(1, 4, 3) * 100.0
+    h6 = torch.tensor([[1e8, 1e8, 1e8, 0, 0, 0], [1e6, 1e6, 1e6, 0, 0, 0], [1e6, 1e6, 1e6, 0, 0, 0], [1e6, 1e6, 1e6, 0, 0, 0]])
+    inert = torch.ones(4) * 100.0
+    hist = net.initial_history(pos)
+    with torch.no_grad():
+        u1, _ = net(gradient=grad, history=hist, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        assert float(u1[0, 0].abs().max()) == 0.0, "Pinned vertex must remain strictly zero"
+        net.direction_head[-1].bias[:3].fill_(5.0)
+        assert net.coarse_update_head is not None and net.coarse_rot_head is not None
+        net.coarse_update_head.bias.fill_(-3.0)
+        net.coarse_rot_head.bias[:6].fill_(2.0)
+        u2, ls2 = net(gradient=grad, history=hist, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        assert float((u1 - u2).abs().max()) < 1e-6, "zero_dir_bias must eliminate vector readout bias sensitivity"
+
+        # Single vs packed parity including jacobi_smoother + damped_ls
+        lengths = torch.tensor([4], dtype=torch.long)
+        node_ids = torch.zeros(4, dtype=torch.long)
+        hist_p = History(hist.last_gradient[0], hist.last_update[0], hist.log_scale, hist.latent[0])
+        feats, raw_g = packed_multigrid_node_features(
+            gradient=grad[0], history=hist_p, pinned=pinned, lengths=lengths, node_ids=node_ids,
+            graph=g, local_features=True, latent_dim=4, hessian6=h6, inertia_diag=inert,
+            hessian_features="diag3x3", interface_features=True, secant_momentum=True, hessian_frame=True,
+        )
+        u_p, ls_p, _ = forward_packed_step(
+            net, feats, join_multigrid_graphs([g]), hist.log_scale, lengths, node_ids,
+            previous_latent=hist.latent[0], pinned=pinned, previous_update=hist.last_update[0],
+            raw_gradient=raw_g, positions=pos[0], hessian6=h6, inertia_diag=inert,
+            previous_gradient=hist.last_gradient[0],
+        )
+        assert float((u2[0] - u_p).abs().max()) < 1e-5, "jacobi_smoother single vs packed mismatch"
+        assert float((ls2.log_scale - ls_p).abs().max()) < 1e-5, "log_scale single vs packed mismatch"
+
+
+def test_multiaxis_n3l_latch() -> None:
+    """Bilateral multi-axis world constraints latch permanently; 1-axis ground contact does not."""
+    from nedo.nn.multigrid import MultigridOptimizer
+    from nedo.state import History
+
+    pinned = torch.zeros(4, dtype=torch.bool)
+    inert = torch.ones(4) * 10.0
+    s_prev = torch.ones(1, 4, 3) * 0.01
+    g_prev = torch.zeros(1, 4, 3)
+    hist = History(g_prev, s_prev, torch.zeros(1, 1, 3), None)
+    u = torch.zeros(1, 4, 3)
+    # 1-axis ground impact on y only: dG_y >> 5*dP_abs_y, x & z free -> must NOT latch
+    g_ground = torch.zeros(1, 4, 3)
+    g_ground[0, :, 1] = 100.0
+    _, ext1 = MultigridOptimizer._apply_momentum_conservation_single(u, g_ground, inert, pinned, hist)
+    assert ext1 is not None and not bool(ext1.any()), f"1-axis ground force must not latch: {ext1}"
+    # 3-axis world ball joint: all 3 axes exceed 5*dP_abs -> must latch all 3 axes
+    g_joint = torch.ones(1, 4, 3) * 100.0
+    _, ext3 = MultigridOptimizer._apply_momentum_conservation_single(u, g_joint, inert, pinned, hist)
+    assert ext3 is not None and bool(ext3.all()), f"3-axis world joint must latch: {ext3}"

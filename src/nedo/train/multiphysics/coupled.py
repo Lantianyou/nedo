@@ -431,29 +431,49 @@ class CoupledFamilyAdapter:
             # Invalid proposals never enter the backward graph, preventing 0 * NaN
             # from contaminating otherwise valid packed episodes.
             valid_nodes = step_ok[node_ids, None] & torch.isfinite(proposal)
-            loss_proposal = torch.where(valid_nodes, proposal, candidate.detach())
-            e_term = _CoupledEnergyNormalized.apply(
-                loss_proposal,
-                torch.where(step_ok, after, torch.zeros_like(after)),
-                _sanitize_episode_grad(proposal_grad, step_ok, node_ids),
+            sanitized_grad = _sanitize_episode_grad(proposal_grad, step_ok, node_ids)
+            after_clean = torch.where(step_ok, after, torch.zeros_like(after))
+            local_proposal = candidate.detach() + updates_free
+            local_proposal_safe = torch.where(valid_nodes, local_proposal, candidate.detach())
+            e_local = _CoupledEnergyNormalized.apply(
+                local_proposal_safe,
+                after_clean,
+                sanitized_grad,
                 node_ids, lengths, subdomain_ids, subdomain_lengths,
                 tuple(sizes), tuple(subdomain_sizes),
                 self.grad_norm_mode, self.grad_asinh_scale,
                 preconditioner, pinned, self.loss_mode,
             )
-            e_loss_k = _safe_masked_mean(e_term, episode_ok & step_ok)
+            e_loss_k = _safe_masked_mean(e_local, episode_ok & step_ok)
+            if self.bptt_unroll and k == k_steps - 1:
+                # Balanced local + terminal telescoping BPTT: every step k receives local
+                # manifold-preserving gradient (keeping H_ortho<=0.01), while the final state x_M
+                # passes exactly 1x telescoping multi-step gradient through u_0..u_{M-1} (zero
+                # 8x imbalance on u_0 and zero extra Warp evaluations).
+                term_proposal = torch.where(valid_nodes, proposal, candidate.detach())
+                e_term = _CoupledEnergyNormalized.apply(
+                    term_proposal,
+                    after_clean,
+                    sanitized_grad,
+                    node_ids, lengths, subdomain_ids, subdomain_lengths,
+                    tuple(sizes), tuple(subdomain_sizes),
+                    self.grad_norm_mode, self.grad_asinh_scale,
+                    preconditioner, pinned, self.loss_mode,
+                )
+                e_term_loss = _safe_masked_mean(e_term, episode_ok & step_ok)
+                step_loss_k = 0.5 * weights[k] * e_loss_k + 0.5 * e_term_loss
+            else:
+                step_loss_k = (0.5 if self.bptt_unroll else 1.0) * weights[k] * e_loss_k
             if x_star_packed is not None and self.disp_weight > 0.0:
-                # Per-subdomain unit-gradient L2 distance to exact procedural float64 x*:
-                # kappa=1 supervision directly along the 6-DOF hinged rigid & stiff rod arc.
+                loss_proposal = torch.where(valid_nodes, proposal, candidate.detach())
                 diff = (loss_proposal - x_star_packed).masked_fill(pin_mask, 0.0)
                 disp_sub = segment_reduce(
                     diff.square().sum(dim=-1), "sum", lengths=subdomain_lengths, unsafe=True,
                 ).add(1e-10).sqrt()
                 disp_loss_k = _safe_masked_mean(disp_sub, (episode_ok & step_ok)[sub_ep_ids])
-                step_loss_k = (1.0 - self.disp_weight) * e_loss_k + self.disp_weight * disp_loss_k
+                weighted_loss = (1.0 - self.disp_weight) * step_loss_k + self.disp_weight * weights[k] * disp_loss_k
             else:
-                step_loss_k = e_loss_k
-            weighted_loss = weights[k] * step_loss_k
+                weighted_loss = step_loss_k
             total_loss = weighted_loss if total_loss is None else total_loss + weighted_loss
 
             episode_ok = episode_ok & step_ok

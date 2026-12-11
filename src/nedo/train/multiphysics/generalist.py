@@ -242,6 +242,8 @@ def main():
     p.add_argument("--coarse-local-scale", action="store_true", help="Scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale")
     p.add_argument("--conserve-momentum", action="store_true", help="Enable exact Newton's 3rd Law free-axis linear momentum conservation projection")
     p.add_argument("--geom-features", action="store_true", help="Enable co-rotational lever-arm geometric features in fine & post-prolongation blocks")
+    p.add_argument("--jacobi-smoother", action="store_true", help="Enable strictly contractive learned per-vertex damped block-Jacobi residual smoother (w in (0, 0.85))")
+    p.add_argument("--zero-dir-bias", action="store_true", help="Zero vector-direction readout biases for reflection symmetry on unforced axes")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -345,6 +347,8 @@ def main():
         coarse_local_scale=args.coarse_local_scale,
         conserve_momentum=args.conserve_momentum,
         geom_features=args.geom_features,
+        jacobi_smoother=args.jacobi_smoother,
+        zero_dir_bias=args.zero_dir_bias,
     )
     network = build_from_config(net_cfg, device, train=True)
 

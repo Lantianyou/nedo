@@ -37,6 +37,8 @@ class NetworkConfig:
     coarse_local_scale: bool = False  # scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale
     conserve_momentum: bool = False   # exact Newton's 3rd Law free-axis linear momentum conservation projection
     geom_features: bool = False       # co-rotational lever-arm & aggregate-scale geometric features in fine & post-prolong blocks
+    jacobi_smoother: bool = False     # strictly contractive learned per-vertex damped block-Jacobi smoother -w*H_3x3^-1*g (w in (0, 0.85))
+    zero_dir_bias: bool = False       # zero vector-direction readout biases to preserve reflection/translation symmetry on unforced axes
 
 
 @dataclass(frozen=True)

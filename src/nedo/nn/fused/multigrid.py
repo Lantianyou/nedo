@@ -80,6 +80,8 @@ class FusedMultigridOptimizer:
             or bool(getattr(network, "coarse_local_scale", False))
             or bool(getattr(network, "conserve_momentum", False))
             or bool(getattr(network, "geom_features", False))
+            or bool(getattr(network, "jacobi_smoother", False))
+            or bool(getattr(network, "zero_dir_bias", False))
         ):
             return False
         interface_features = bool(getattr(network, "interface_features", False))
