@@ -82,6 +82,7 @@ class FusedMultigridOptimizer:
             or bool(getattr(network, "geom_features", False))
             or bool(getattr(network, "jacobi_smoother", False))
             or bool(getattr(network, "zero_dir_bias", False))
+            or bool(getattr(network, "equivariant_vec", False))
             or int(getattr(network, "krylov_dim", 0)) > 0
             or bool(getattr(network, "krylov_pre_residual", False))
             or bool(getattr(network, "krylov_res_encoder", False))

@@ -215,6 +215,7 @@ def main():
     )
     p.add_argument("--coupled-stiff-max", type=float, default=1e5, help="Upper bound of coupled stiffness_span_range.")
     p.add_argument("--coupled-k-max", type=float, default=1e6, help="Upper bound of coupled coupling_stiffness_range.")
+    p.add_argument("--coupled-mag-weight", action="store_true", help="Weight coupled episode losses by log(1 + ||g_k||/||g_0||) to penalize k=0 blowups and terminal gradient spikes.")
 
     # Architecture knobs (Foundation V2 defaults)
     p.add_argument("--width", type=int, default=128)
@@ -247,6 +248,9 @@ def main():
     p.add_argument("--krylov-dim", type=int, default=0, help="O(m^2 N) Galerkin Neural Krylov subspace dimension (0=disabled, >=2 enabled)")
     p.add_argument("--krylov-pre-residual", action="store_true", help="Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer")
     p.add_argument("--krylov-res-encoder", action="store_true", help="Clean zero-init, zero-bias g_rem residual + coarse-torque encoder")
+    p.add_argument("--equivariant-vec", action="store_true", help="Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling")
+    p.add_argument("--equiv-rigid-scale", action="store_true", help="Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8]")
+    p.add_argument("--equiv-scale-gap", action="store_true", help="Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -355,6 +359,9 @@ def main():
         krylov_dim=args.krylov_dim,
         krylov_pre_residual=args.krylov_pre_residual,
         krylov_res_encoder=args.krylov_res_encoder,
+        equivariant_vec=args.equivariant_vec,
+        equiv_rigid_scale=args.equiv_rigid_scale,
+        equiv_scale_gap=args.equiv_scale_gap,
     )
     network = build_from_config(net_cfg, device, train=True)
 
@@ -461,6 +468,7 @@ def main():
                 bptt_unroll=args.bptt_unroll,
                 stiffness_max=args.coupled_stiff_max,
                 coupling_max=args.coupled_k_max,
+                mag_weight=args.coupled_mag_weight,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)

@@ -170,6 +170,7 @@ class CoupledFamilyAdapter:
         bptt_unroll: bool = False,
         stiffness_max: float = 1e5,
         coupling_max: float = 1e6,
+        mag_weight: bool = False,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -189,6 +190,7 @@ class CoupledFamilyAdapter:
         self.loss_mode: CoupledLossMode = loss_mode
         self.disp_weight = float(disp_weight)
         self.bptt_unroll = bool(bptt_unroll)
+        self.mag_weight = bool(mag_weight)
         self.rng = np.random.default_rng(seed)
         self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = CoupledCurriculumSampler(
@@ -416,6 +418,9 @@ class CoupledFamilyAdapter:
 
         with torch.no_grad():
             e_start, grad, hess6 = eval_group(candidate, need_hess)
+            g0_pre = (grad if preconditioner is None else grad * preconditioner).masked_fill(pin_mask, 0.0)
+            g0_ep_norm = segment_reduce(g0_pre.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True).sqrt().clamp_min(1e-8)
+        equiv_vec = bool(getattr(net, "equivariant_vec", False))
         e_previous = e_start
         monotone_hits = 0
         monotone_total = 0
@@ -480,7 +485,7 @@ class CoupledFamilyAdapter:
                         g_flat = g_i.reshape(-1)
                         c_newt = H_inv @ (S_v @ g_flat)
                         u_sub = -(c_newt @ S_v).reshape_as(g_i)
-                        u_max = float(u_sub.abs().amax().item())
+                        u_max = float((u_sub.norm(dim=-1).amax() if equiv_vec else u_sub.abs().amax()).item())
                         scale_u = 0.04 / u_max if u_max > 0.04 else 1.0
                         u_sub = u_sub * scale_u
                         g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g_i).masked_fill(pin_i, 0.0)
@@ -536,7 +541,7 @@ class CoupledFamilyAdapter:
                         zg = float((z_orth.detach().double() * g_rem).sum().item())
                         if zg > 0.0:
                             z_orth = -z_orth
-                        zo_max = float(z_orth.detach().abs().amax().item())
+                        zo_max = float((z_orth.detach().norm(dim=-1).amax() if equiv_vec else z_orth.detach().abs().amax()).item())
                         if zo_max > 0.04:
                             z_orth = z_orth * (0.04 / zo_max)
                         if pure_polish:
@@ -545,7 +550,7 @@ class CoupledFamilyAdapter:
                             p_i = u_sub.to(z_i.dtype) + z_orth
                     else:
                         p_i = z_i
-                    p_max = float(p_i.detach().abs().amax().item())
+                    p_max = float((p_i.detach().norm(dim=-1).amax() if equiv_vec else p_i.detach().abs().amax()).item())
                     if p_max > 0.08:
                         p_i = p_i * (0.08 / p_max)
                     proj_parts.append(p_i.masked_fill(pin_i, 0.0))
@@ -585,7 +590,17 @@ class CoupledFamilyAdapter:
                 self.grad_norm_mode, self.grad_asinh_scale,
                 preconditioner, pinned, self.loss_mode,
             )
-            e_loss_k = _safe_masked_mean(e_local, episode_ok & step_ok)
+            if self.mag_weight:
+                with torch.no_grad():
+                    gk_pre = (sanitized_grad if preconditioner is None else sanitized_grad * preconditioner).masked_fill(pin_mask, 0.0)
+                    gk_ep_norm = segment_reduce(gk_pre.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True).sqrt()
+                    # Smooth detached magnitude weight: penalizes k=0 blowups & terminal gradient spikes proportionally
+                    # while keeping exact frozen-gradient surrogate linearity.
+                    ep_mag_w = torch.log1p((gk_ep_norm / g0_ep_norm).clamp(0.0, 1e4)).clamp(0.25, 8.0).to(e_local.dtype)
+                e_loss_k = _safe_masked_mean(e_local * ep_mag_w, episode_ok & step_ok)
+            else:
+                ep_mag_w = None
+                e_loss_k = _safe_masked_mean(e_local, episode_ok & step_ok)
             if self.bptt_unroll and k == k_steps - 1:
                 # Balanced local + terminal telescoping BPTT: every step k receives local
                 # manifold-preserving gradient (keeping H_ortho<=0.01), while the final state x_M
@@ -601,7 +616,7 @@ class CoupledFamilyAdapter:
                     self.grad_norm_mode, self.grad_asinh_scale,
                     preconditioner, pinned, self.loss_mode,
                 )
-                e_term_loss = _safe_masked_mean(e_term, episode_ok & step_ok)
+                e_term_loss = _safe_masked_mean(e_term * ep_mag_w if ep_mag_w is not None else e_term, episode_ok & step_ok)
                 step_loss_k = 0.5 * weights[k] * e_loss_k + 0.5 * e_term_loss
             else:
                 step_loss_k = (0.5 if self.bptt_unroll else 1.0) * weights[k] * e_loss_k

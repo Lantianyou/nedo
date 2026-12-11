@@ -112,7 +112,7 @@ def build_optimizers(
     momentum_head = getattr(network, "momentum_head", None)
     if isinstance(momentum_head, torch.nn.Module):
         output_heads.append(momentum_head)
-    for extra_head_name in ("restrict_torque_proj", "coarse_rot_head"):
+    for extra_head_name in ("restrict_torque_proj", "coarse_rot_head", "coarse_rigid_scale_head", "scale_gap_in_proj", "scale_gap_out_proj"):
         extra_head = getattr(network, extra_head_name, None)
         if isinstance(extra_head, torch.nn.Module):
             output_heads.append(extra_head)

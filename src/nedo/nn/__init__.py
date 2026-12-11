@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from .coarsening import MultigridMeshGraph, join_multigrid_graphs
+from .equivariant import EquivariantMultigridOptimizer
 from .features import (
     INTERFACE_DIM,
     REGIME_DIM,
@@ -30,6 +31,11 @@ def build_optimizer(
     **kwargs: Any,
 ) -> OptimizerNetwork:
     if multigrid:
+        if kwargs.get("equivariant_vec", False):
+            return EquivariantMultigridOptimizer(width=width, depth=depth, initial_scale=initial_scale, **kwargs)
+        kwargs.pop("equivariant_vec", None)
+        kwargs.pop("equiv_rigid_scale", None)
+        kwargs.pop("equiv_scale_gap", None)
         return MultigridOptimizer(width=width, depth=depth, initial_scale=initial_scale, **kwargs)
     return LearnedOptimizer(width=width, depth=depth, initial_scale=initial_scale)
 
@@ -105,6 +111,7 @@ def forward_packed_step(
 
 
 __all__ = [
+    "EquivariantMultigridOptimizer",
     "FILM_HIDDEN",
     "FusedMultigridOptimizer",
     "FusedOptimizer",

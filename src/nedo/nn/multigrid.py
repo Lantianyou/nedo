@@ -269,6 +269,7 @@ class MultigridOptimizer(nn.Module):
         self.geom_features = bool(geom_features)
         self.jacobi_smoother = bool(jacobi_smoother)
         self.zero_dir_bias = bool(zero_dir_bias)
+        self.equivariant_vec = False
         self.krylov_dim = int(krylov_dim)
         self.krylov_pre_residual = bool(krylov_pre_residual)
         self.krylov_res_encoder = bool(krylov_res_encoder)
@@ -859,7 +860,7 @@ class MultigridOptimizer(nn.Module):
             valid = torch.zeros((m,), dtype=torch.bool, device=g.device)
             ptr = torch.zeros((1,), dtype=torch.long, device=g.device)
 
-        u_prev_max = s_prev.abs().amax()
+        u_prev_max = s_prev.norm(dim=-1).amax() if self.equivariant_vec else s_prev.abs().amax()
         y_k = g - g_prev
         sn_d = (d_sqrt * s_prev).square().sum().sqrt()
         yn_d = (d_inv_sqrt * y_k).square().sum().sqrt()
@@ -869,7 +870,8 @@ class MultigridOptimizer(nn.Module):
         if positions is not None and history.positions is not None:
             x_cur = (positions[0] if positions.ndim == 3 else positions).detach().double()
             x_prev = history.positions[0].detach().double()
-            pos_mismatch = (x_cur - (x_prev + s_prev)).abs().amax() > 1e-4
+            diff_pos = x_cur - (x_prev + s_prev)
+            pos_mismatch = (diff_pos.norm(dim=-1).amax() if self.equivariant_vec else diff_pos.abs().amax()) > 1e-4
             is_new_frame = pos_mismatch | (u_prev_max < 1e-14)
         else:
             rec_off = self._krylov_rec_offsets
@@ -926,14 +928,14 @@ class MultigridOptimizer(nn.Module):
         g_flat = g.reshape(-1)
         c_newt = H_inv @ (S_v @ g_flat)
         u_sub = -(c_newt @ S_v).reshape_as(g)
-        u_sub_max = u_sub.abs().amax()
+        u_sub_max = u_sub.norm(dim=-1).amax() if self.equivariant_vec else u_sub.abs().amax()
         scale_u = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
         u_sub = u_sub * scale_u
         g_rem = (g_flat - scale_u * (c_newt @ Y_v)).reshape_as(g).masked_fill(pin_m, 0.0)
         return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt
 
-    @staticmethod
     def _krylov_combine_single(
+        self,
         u_total: torch.Tensor,
         raw_gradient: torch.Tensor,
         pinned: torch.Tensor,
@@ -959,7 +961,7 @@ class MultigridOptimizer(nn.Module):
         z_orth = z_orth * amp_cap
         zg = (z_orth * g_rem).sum()
         z_orth = torch.where(zg > 0.0, -z_orth, z_orth)
-        zo_max = z_orth.abs().amax()
+        zo_max = z_orth.norm(dim=-1).amax() if self.equivariant_vec else z_orth.abs().amax()
         scale_z = torch.where(zo_max > 0.04, 0.04 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max))
         z_orth = z_orth * scale_z
 
@@ -968,7 +970,7 @@ class MultigridOptimizer(nn.Module):
         g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
         pure_polish = has_valid & (g_rem_sq_d < 0.25 * g_sq_d)
         p = torch.where(has_valid, torch.where(pure_polish, u_sub, u_sub + z_orth), z)
-        p_max = p.abs().amax()
+        p_max = p.norm(dim=-1).amax() if self.equivariant_vec else p.abs().amax()
         scale_p = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
         p = (p * scale_p).masked_fill(pin_m, 0.0)
         return p[None].to(u_total.dtype)
