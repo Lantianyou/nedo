@@ -10,6 +10,7 @@ from torch import nn
 from ..physics.abd.math import solve_sym3x3_blocks
 from ..state import History
 from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs, rodrigues_displacement
+from .fused.jacobi import jacobi_eigh_triton
 from .features import (
     HESS_FRAME_DIM,
     INTERFACE_DIM,
@@ -90,18 +91,43 @@ def _round_robin_pairs(m: int) -> tuple[list[list[int]], list[list[int]]]:
     return p_rounds, q_rounds
 
 
+_ROUND_ROBIN_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_round_robin_tensors(m: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (m, device)
+    cached = _ROUND_ROBIN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pr, qr = _round_robin_pairs(m)
+    pair = (
+        torch.tensor(pr, dtype=torch.long, device=device),
+        torch.tensor(qr, dtype=torch.long, device=device),
+    )
+    _ROUND_ROBIN_CACHE[key] = pair
+    return pair
+
+
 def _jacobi_eigh_small(
     A: torch.Tensor,
-    sweeps: int = 5,
+    sweeps: int = 8,
     p_rounds: torch.Tensor | None = None,
     q_rounds: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CUDA-graph-capturable parallel cyclic Jacobi eigensolver for small symmetric float64 matrices.
 
-    Avoids cuSOLVER (which raises CUDA error 901 during graph capture) while achieving machine-precision
-    eigenvalues/eigenvectors on m <= 32 symmetric (possibly indefinite) matrices with zero host syncs.
+    Uses a single-block fused Triton kernel on CUDA (m <= 64, float64) with zero host syncs and
+    falls back to the pure-PyTorch cyclic Jacobi loop on CPU or unsupported dtypes/sizes.
     """
     m = int(A.shape[0])
+    if m == 1:
+        return A.reshape(1).clone(), torch.ones((1, 1), dtype=A.dtype, device=A.device)
+    if p_rounds is None or q_rounds is None:
+        p_rounds, q_rounds = _get_round_robin_tensors(m, A.device)
+    fused = jacobi_eigh_triton(A, p_rounds, q_rounds, sweeps=sweeps)
+    if fused is not None:
+        return fused
+
     pad = m % 2
     if pad:
         M = m + 1
@@ -111,10 +137,6 @@ def _jacobi_eigh_small(
         M = m
         B = A.clone()
     V = torch.eye(M, dtype=A.dtype, device=A.device)
-    if p_rounds is None or q_rounds is None:
-        pr, qr = _round_robin_pairs(m)
-        p_rounds = torch.tensor(pr, dtype=torch.long, device=A.device)
-        q_rounds = torch.tensor(qr, dtype=torch.long, device=A.device)
     n_rounds = int(p_rounds.shape[0])
     for _ in range(sweeps):
         for r in range(n_rounds):
@@ -915,7 +937,7 @@ class MultigridOptimizer(nn.Module):
             p_r = self._krylov_p_rounds
             q_r = self._krylov_q_rounds
             assert isinstance(p_r, torch.Tensor) and isinstance(q_r, torch.Tensor)
-            evals, evecs = _jacobi_eigh_small(H_sub, sweeps=5, p_rounds=p_r, q_rounds=q_r)
+            evals, evecs = _jacobi_eigh_small(H_sub, sweeps=8, p_rounds=p_r, q_rounds=q_r)
         else:
             evals, evecs = torch.linalg.eigh(H_sub)
         ev_max = evals.amax().clamp_min(1e-12)
