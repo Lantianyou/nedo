@@ -167,6 +167,9 @@ class CoupledFamilyAdapter:
         max_verts: int = 0,
         ref_cache_dir: str | Path | None = None,
         disp_weight: float = 0.0,
+        bptt_unroll: bool = False,
+        stiffness_max: float = 1e5,
+        coupling_max: float = 1e6,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -185,9 +188,15 @@ class CoupledFamilyAdapter:
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode: CoupledLossMode = loss_mode
         self.disp_weight = float(disp_weight)
+        self.bptt_unroll = bool(bptt_unroll)
         self.rng = np.random.default_rng(seed)
         self.iteration_budgets = tuple(iteration_budgets)
-        self.sampler = CoupledCurriculumSampler(seed=seed, device=device)
+        self.sampler = CoupledCurriculumSampler(
+            seed=seed,
+            device=device,
+            stiffness_span_range=(1e2, float(stiffness_max)),
+            coupling_stiffness_range=(1e2, float(coupling_max)),
+        )
         self._ref_entries: list[dict] = []
         self._ref_sampler: CoupledCurriculumSampler | None = None
         if ref_cache_dir:
@@ -452,7 +461,8 @@ class CoupledFamilyAdapter:
             actual_step = torch.where(
                 ok_nodes & torch.isfinite(updates_free), updates_free.detach(), torch.zeros_like(candidate),
             )
-            candidate = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), candidate)
+            next_cand = proposal if self.bptt_unroll else proposal.detach()
+            candidate = torch.where(ok_nodes & torch.isfinite(proposal), next_cand, candidate.detach())
             grad = _sanitize_episode_grad(proposal_grad.detach(), episode_ok, node_ids)
             if next_hess6 is not None:
                 assert hess6 is not None

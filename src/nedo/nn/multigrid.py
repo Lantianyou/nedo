@@ -104,6 +104,7 @@ class MultigridOptimizer(nn.Module):
         monotone_guard: bool = False,
         coarse_local_scale: bool = False,
         conserve_momentum: bool = False,
+        geom_features: bool = False,
     ):
         super().__init__()
         self.width = width
@@ -141,6 +142,7 @@ class MultigridOptimizer(nn.Module):
         self.monotone_guard = bool(monotone_guard)
         self.coarse_local_scale = bool(coarse_local_scale)
         self.conserve_momentum = bool(conserve_momentum)
+        self.geom_features = bool(geom_features)
         if self.interface_features and self.hessian_features == "none":
             raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
         if self.hessian_frame and self.hessian_features == "none":
@@ -210,7 +212,7 @@ class MultigridOptimizer(nn.Module):
             nn.init.zeros_(self.momentum_head.bias)
         else:
             self.momentum_head = None
-        if self.rodrigues_coarse:
+        if self.rodrigues_coarse or self.geom_features:
             self.restrict_torque_proj: nn.Linear | None = nn.Linear(6, width)
             nn.init.zeros_(self.restrict_torque_proj.weight)
             nn.init.zeros_(self.restrict_torque_proj.bias)
@@ -223,6 +225,19 @@ class MultigridOptimizer(nn.Module):
         else:
             self.restrict_torque_proj = None
             self.coarse_rot_head = None
+        if self.geom_features:
+            # Zero-init geometric co-rotational lever-arm projections: [r_hat (3), log(sigma_c) (1)].
+            # Preserves exact step-0 identity on warm-start while giving fine and post-prolongation
+            # blocks exact 3D vertex offsets inside each coarse aggregate (e.g. ABD q0..q3).
+            self.geom_enc_proj: nn.Linear | None = nn.Linear(4, width)
+            self.geom_post_proj: nn.Linear | None = nn.Linear(4, width)
+            nn.init.zeros_(self.geom_enc_proj.weight)
+            nn.init.zeros_(self.geom_enc_proj.bias)
+            nn.init.zeros_(self.geom_post_proj.weight)
+            nn.init.zeros_(self.geom_post_proj.bias)
+        else:
+            self.geom_enc_proj = None
+            self.geom_post_proj = None
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -273,6 +288,26 @@ class MultigridOptimizer(nn.Module):
         enc0 = self.input_encoder[0]
         assert isinstance(enc0, nn.Linear)
         hidden = self.input_encoder(features.to(enc0.weight.dtype))
+        r_phys: torch.Tensor | None = None
+        r_hat: torch.Tensor | None = None
+        sigma_c: torch.Tensor | None = None
+        geom_4: torch.Tensor | None = None
+        if (
+            (self.rodrigues_coarse or self.geom_features)
+            and isinstance(graph, MultigridMeshGraph)
+            and graph.coarse is not None
+            and (lever_triple is not None or live_positions is not None)
+        ):
+            if lever_triple is not None:
+                r_phys, r_hat, sigma_c = lever_triple
+            else:
+                assert live_positions is not None
+                r_phys, r_hat, sigma_c = graph.compute_live_lever_arms(live_positions)
+            if self.geom_features:
+                log_sig_v = graph.prolongate(sigma_c.float().clamp_min(1e-3).log())
+                geom_4 = torch.cat((r_hat.float(), log_sig_v), dim=-1).to(hidden.dtype)
+                if self.geom_enc_proj is not None:
+                    hidden = hidden + self.geom_enc_proj(geom_4)
         w_fine = (
             torch.exp(0.5 * features[:, self.cond_start : self.cond_start + 1].float().clamp(-10.0, 10.0))
             if self.stiff_msg
@@ -289,18 +324,11 @@ class MultigridOptimizer(nn.Module):
                 else None
             )
             coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
-            r_phys: torch.Tensor | None = None
-            sigma_c: torch.Tensor | None = None
             if (
                 self.rodrigues_coarse
                 and self.restrict_torque_proj is not None
-                and (lever_triple is not None or live_positions is not None)
+                and r_hat is not None
             ):
-                if lever_triple is not None:
-                    r_phys, r_hat, sigma_c = lever_triple
-                else:
-                    assert live_positions is not None
-                    r_phys, r_hat, sigma_c = graph.compute_live_lever_arms(live_positions)
                 f_g = features[:, 0:3]
                 tau_g = graph.restrict_torque(f_g, r_hat)
                 if self.hessian_features != "none":
@@ -342,6 +370,8 @@ class MultigridOptimizer(nn.Module):
                 )
             prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
             hidden = hidden + self.prolong_proj(prolongated)
+            if self.geom_post_proj is not None and geom_4 is not None:
+                hidden = hidden + self.geom_post_proj(geom_4)
             if self.post_block is not None:
                 hidden = self.post_block(hidden, graph, w_fine)
         return self._modulate(self.output_norm(hidden), features), coarse_dir, rigid_dx
@@ -468,7 +498,7 @@ class MultigridOptimizer(nn.Module):
         inert_sum = inert_w.sum().clamp_min(1e-12)
         dG = (g - g_prev).sum(dim=0).abs()
         dP_abs = (inert_w * s_prev.abs()).sum(dim=0)
-        ext_now = (dP_abs > 1e-6) & (dG > 1.5 * dP_abs)
+        ext_now = (dP_abs > 1e-6) & (dG > 5.0 * dP_abs)
         next_ext = ext_now if prev_ext is None else (prev_ext | ext_now)
         no_ext_force = (~next_ext) & (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
         g_sum = g.sum(dim=0)
@@ -566,7 +596,7 @@ class MultigridOptimizer(nn.Module):
         next_evec_init = history.evec_init
         next_evec_prev = history.evec_prev
         next_evec_valid = history.evec_valid
-        if self.rodrigues_coarse:
+        if self.rodrigues_coarse or self.geom_features:
             if positions is not None:
                 pos = positions.detach()
                 live_pos = pos[None] if pos.ndim == 2 else pos

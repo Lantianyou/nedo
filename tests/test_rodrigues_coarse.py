@@ -273,6 +273,13 @@ def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
     assert float((u_s[0, :, 1] - u[0, :, 1]).abs().max()) < 1e-6, "Forced gravity axis y must remain untouched"
     assert ext_free is not None and not bool(ext_free[0]) and not bool(ext_free[2])
 
+    # Transient 3x impact (< 5x threshold) must NOT permanently latch the axis
+    g_prev_imp = g.clone()
+    g_prev_imp[0, 0, :] -= 3.0 * (inert * s_prev[0, :, 0]).sum()
+    hist_imp = History(last_gradient=g_prev_imp, last_update=s_prev, log_scale=torch.zeros(1, 1, 3))
+    _, ext_imp = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_imp)
+    assert ext_imp is not None and not bool(ext_imp.any()), "Transient 3x impact must not permanently latch"
+
     # World-jointed ABD scene (no pins, yet external joint makes |dG| = 100x dP_abs): must NOT trigger,
     # and the persistent ext_force_seen latch must block even a later calm step!
     g_prev_wj = g.clone()
@@ -286,3 +293,52 @@ def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
     )
     u_after, _ = MultigridOptimizer._apply_momentum_conservation_single(u, g, inert, pinned, hist_calm_after_wj)
     assert float((u_after - u).abs().max()) == 0.0, "Latched world-jointed scene must stay blocked on later steps"
+
+
+def test_geom_features_single_packed_parity_and_zero_init():
+    """geom_features=True preserves exact zero-init identity and single-vs-packed numerical parity."""
+    torch.manual_seed(7)
+    base = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True,
+    ).eval()
+    geo = MultigridOptimizer(
+        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
+        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
+        interface_features=True, spectral_film=True, secant_momentum=True,
+        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True, geom_features=True,
+    ).eval()
+    geo.load_state_dict(base.state_dict(), strict=False)
+    pos = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]])
+    edges = torch.tensor([[i, j] for i in range(4) for j in range(4) if i != j], dtype=torch.long).t()
+    stiff = torch.tensor([1e8, 1e6, 1e6, 1e6])
+    g = MultigridMeshGraph.build(edges, 4, coarsen_mode="stiffness_clique_amg", vertex_stiffness=stiff)
+    pinned = torch.zeros(4, dtype=torch.bool)
+    grad = torch.randn(1, 4, 3)
+    h6 = torch.tensor([[1e8, 1e8, 1e8, 0, 0, 0], [1e6, 1e6, 1e6, 0, 0, 0], [1e6, 1e6, 1e6, 0, 0, 0], [1e6, 1e6, 1e6, 0, 0, 0]])
+    inert = torch.ones(4) * 100.0
+    hist = base.initial_history(pos)
+    with torch.no_grad():
+        u_base, _ = base(gradient=grad, history=hist, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        u_geo0, _ = geo(gradient=grad, history=hist, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        assert float((u_base - u_geo0).abs().max()) < 1e-6, "Zero-init geom_features must match base identically"
+        assert geo.geom_enc_proj is not None and geo.geom_post_proj is not None
+        torch.nn.init.normal_(geo.geom_enc_proj.weight, std=0.2)
+        torch.nn.init.normal_(geo.geom_post_proj.weight, std=0.2)
+        u_s, _ = geo(gradient=grad, history=hist, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=pos[0])
+        lengths = torch.tensor([4], dtype=torch.long)
+        node_ids = torch.zeros(4, dtype=torch.long)
+        hist_p = History(hist.last_gradient[0], hist.last_update[0], hist.log_scale, hist.latent[0])
+        feats, raw_g = packed_multigrid_node_features(
+            gradient=grad[0], history=hist_p, pinned=pinned, lengths=lengths, node_ids=node_ids,
+            graph=g, local_features=True, latent_dim=4, hessian6=h6, inertia_diag=inert,
+            hessian_features="diag3x3", interface_features=True, secant_momentum=True, hessian_frame=True,
+        )
+        u_p, _, _ = forward_packed_step(
+            geo, feats, join_multigrid_graphs([g]), hist.log_scale, lengths, node_ids,
+            previous_latent=hist.latent[0], pinned=pinned, previous_update=hist.last_update[0],
+            raw_gradient=raw_g, positions=pos[0], inertia_diag=inert,
+        )
+        assert float((u_s[0] - u_p).abs().max()) < 1e-5, "geom_features single vs packed mismatch"

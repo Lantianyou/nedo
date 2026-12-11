@@ -36,6 +36,7 @@ class NetworkConfig:
     monotone_guard: bool = False      # posterior secant monotone backtrack + descent projection gate
     coarse_local_scale: bool = False  # scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale
     conserve_momentum: bool = False   # exact Newton's 3rd Law free-axis linear momentum conservation projection
+    geom_features: bool = False       # co-rotational lever-arm & aggregate-scale geometric features in fine & post-prolong blocks
 
 
 @dataclass(frozen=True)

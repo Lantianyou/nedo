@@ -208,6 +208,13 @@ def main():
         action="store_true",
         help="Reset coarse_rot_head.bias[6] to 0.0 (s_rigid=+2.0) after loading --init-weights.",
     )
+    p.add_argument(
+        "--bptt-unroll",
+        action="store_true",
+        help="Keep telescoping candidate sum attached across unroll steps in CoupledFamilyAdapter (multi-step variational BPTT).",
+    )
+    p.add_argument("--coupled-stiff-max", type=float, default=1e5, help="Upper bound of coupled stiffness_span_range.")
+    p.add_argument("--coupled-k-max", type=float, default=1e6, help="Upper bound of coupled coupling_stiffness_range.")
 
     # Architecture knobs (Foundation V2 defaults)
     p.add_argument("--width", type=int, default=128)
@@ -234,6 +241,7 @@ def main():
     p.add_argument("--monotone-guard", action="store_true", help="Enable posterior secant monotone backtrack + descent projection gate")
     p.add_argument("--coarse-local-scale", action="store_true", help="Scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale")
     p.add_argument("--conserve-momentum", action="store_true", help="Enable exact Newton's 3rd Law free-axis linear momentum conservation projection")
+    p.add_argument("--geom-features", action="store_true", help="Enable co-rotational lever-arm geometric features in fine & post-prolongation blocks")
 
     # Optimization & logging knobs
     p.add_argument("--steps", type=int, default=40000)
@@ -336,6 +344,7 @@ def main():
         monotone_guard=args.monotone_guard,
         coarse_local_scale=args.coarse_local_scale,
         conserve_momentum=args.conserve_momentum,
+        geom_features=args.geom_features,
     )
     network = build_from_config(net_cfg, device, train=True)
 
@@ -344,6 +353,16 @@ def main():
         sd = ckpt.get("ema_network", ckpt.get("network", ckpt.get("model", ckpt)))
         sd, adapt_notes = adapt_optimizer_state_dict(network, sd)
         missing, unexpected = network.load_state_dict(sd, strict=False)
+        # If warm-starting a deeper model (e.g. depth=2 from depth=1), zero-init the output
+        # projections of newly added residual fine blocks so step-0 outputs stay bit-identical.
+        if hasattr(network, "blocks"):
+            for bi, blk in enumerate(network.blocks):
+                if f"blocks.{bi}.projection.weight" in missing:
+                    with torch.no_grad():
+                        blk.projection.weight.zero_()
+                        blk.projection.bias.zero_()
+                        blk.mlp[2].weight.zero_()
+                        blk.mlp[2].bias.zero_()
         if args.reset_rot_head_scale and getattr(network, "coarse_rot_head", None) is not None:
             with torch.no_grad():
                 network.coarse_rot_head.bias[6].zero_()
@@ -429,6 +448,9 @@ def main():
                 max_verts=args.max_verts_per_family,
                 ref_cache_dir=args.coupled_ref_cache or None,
                 disp_weight=args.coupled_disp_weight,
+                bptt_unroll=args.bptt_unroll,
+                stiffness_max=args.coupled_stiff_max,
+                coupling_max=args.coupled_k_max,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)
