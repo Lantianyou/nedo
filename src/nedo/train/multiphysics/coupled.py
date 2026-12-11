@@ -481,6 +481,7 @@ class CoupledFamilyAdapter:
                         Y_v = Y_m.reshape(krylov_dim, -1) * v_mask[:, None]
                         G_sy = S_v @ Y_v.T
                         H_sub = 0.5 * (G_sy + G_sy.T)
+                        g_sy_asym = float(((G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)).item())
                         evals, evecs = torch.linalg.eigh(H_sub)
                         ev_max = float(evals.amax().clamp_min(1e-12).item())
                         ev_neg = max(0.0, -float(evals.amin().item()))
@@ -498,9 +499,18 @@ class CoupledFamilyAdapter:
                         alpha_mr = min(1.0, max(0.0, gw_d / ww_d)) if ww_d > 1e-24 else 1.0
                         u_max = float((u_sub.norm(dim=-1).amax() if equiv_vec else u_sub.abs().amax()).item())
                         scale_cap = 0.04 / u_max if u_max > 0.04 else 1.0
-                        scale_u = min(scale_cap, alpha_mr)
+                        scale_mr = min(scale_cap, alpha_mr)
+                        if g_sy_asym > 0.65:
+                            scale_u = 0.0
+                            scale_grem = 0.0
+                        elif g_sy_asym <= 0.35 and ev_neg <= 0.05 * ev_max:
+                            scale_u = scale_cap
+                            scale_grem = scale_mr
+                        else:
+                            scale_u = scale_mr
+                            scale_grem = scale_mr
                         u_sub = u_sub * scale_u
-                        g_rem = (g_i - scale_u * y_step).masked_fill(pin_i, 0.0)
+                        g_rem = (g_i - scale_grem * y_step).masked_fill(pin_i, 0.0)
                         g_sq_d = float((d_inv_sqrt * g_i).square().sum().item())
                         g_rem_sq_d = float((d_inv_sqrt * g_rem).square().sum().item())
                         pure_polish = g_rem_sq_d < 0.25 * g_sq_d

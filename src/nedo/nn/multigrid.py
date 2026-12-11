@@ -1050,12 +1050,16 @@ class MultigridOptimizer(nn.Module):
         alpha_mr = torch.where(ww_d > 1e-24, (gw_d / ww_d.clamp_min(1e-24)).clamp(0.0, 1.0), torch.ones_like(ww_d))
         u_sub_max = u_sub.norm(dim=-1).amax() if self.equivariant_vec else u_sub.abs().amax()
         scale_cap = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
-        scale_u = torch.minimum(scale_cap, alpha_mr)
-        # Reject corrupted asymmetric subspace steps (e.g. stale nonlinear secants) without host sync.
+        # Exact Galerkin step minimizes quadratic energy (guaranteed descent -g^T u_sub >= 0) even
+        # when cross-stiffness coupling makes g^T D^{-1} y_step < 0. Use scale_cap when H_sub is
+        # clean & SPD; fall back to D^{-1} min-res damping alpha_mr under nonlinear/wraparound skew.
+        sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
         sub_bad = g_sy_asym > 0.65
-        scale_u = torch.where(sub_bad, torch.zeros_like(scale_u), scale_u)
+        scale_mr = torch.minimum(scale_cap, alpha_mr)
+        scale_u = torch.where(sub_bad, torch.zeros_like(scale_cap), torch.where(sub_clean, scale_cap, scale_mr))
+        scale_grem = torch.where(sub_bad, torch.zeros_like(scale_mr), scale_mr)
         u_sub = u_sub * scale_u
-        g_rem = (g - scale_u * y_step).masked_fill(pin_m, 0.0)
+        g_rem = (g - scale_grem * y_step).masked_fill(pin_m, 0.0)
         return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary
 
     def _krylov_combine_single(
