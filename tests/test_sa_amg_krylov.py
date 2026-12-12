@@ -291,3 +291,67 @@ def test_sa_amg_cuda_graph_capture():
     assert torch.isfinite(u_cap).all()
     assert torch.isfinite(hist_cap.last_update).all()
     assert float(u_cap[0, pinned].abs().max()) == 0.0
+
+
+def test_sa_amg_nn_residual_config_and_cooldown():
+    """Verify NetworkConfig/CLI exposure of --sa-amg-nn-residual and 2-frame planar contact cooldown."""
+    from nedo.checkpoint import build_optimizer_from_config
+    from nedo.config import NetworkConfig
+    from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_lbfgs_step
+
+    cfg_default = NetworkConfig()
+    assert cfg_default.sa_amg_nn_residual == 0.0
+    cfg_res = NetworkConfig(
+        width=32, depth=1, coarse_depth=1, multigrid=True, hessian_features="diag3x3",
+        krylov_dim=8, sa_amg_precond=True, sa_amg_nn_residual=0.2,
+    )
+    net = build_optimizer_from_config(cfg_res, torch.device("cpu"), train=False)
+    assert getattr(net, "sa_amg_precond", False) is True
+    assert abs(float(getattr(net, "sa_amg_nn_residual", 0.0)) - 0.2) < 1e-12
+
+    # Planar 5x5 sheet: trigger normal barrier spike on step 1, verify 2-frame hysteresis release
+    side = 5
+    n = side * side
+    u, v = [], []
+    for r in range(side):
+        for c in range(side):
+            i = r * side + c
+            if c + 1 < side:
+                u.extend((i, i + 1))
+                v.extend((i + 1, i))
+            if r + 1 < side:
+                u.extend((i, i + side))
+                v.extend((i + side, i))
+    edges = torch.tensor([u, v], dtype=torch.long)
+    gx = torch.arange(side, dtype=torch.float32)
+    yy, xx = torch.meshgrid(gx, gx, indexing="ij")
+    x_rest = torch.stack((xx.reshape(-1) * 0.05, torch.zeros(n), yy.reshape(-1) * 0.05), dim=-1)
+    v_stiff = torch.full((n,), 100.0)
+    graph = build_graph(edges, n, multigrid=True, coarsen_mode="stiffness_twin_amg", vertex_stiffness=v_stiff)
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[0] = True
+    m_diag = torch.ones(n)
+    h6_smooth = torch.tensor([[100.0, 2.0, 100.0, 0.0, 0.0, 0.0]]).expand(n, 6).clone()
+    h6_pinch = h6_smooth.clone()
+    h6_pinch[12, 1] = 2000.0
+    g = torch.randn(n, 3)
+    g[pinned] = 0.0
+    S_m = torch.zeros(4, n, 3, dtype=torch.float64)
+    Y_m = torch.zeros(4, n, 3, dtype=torch.float64)
+    valid = torch.zeros(4, dtype=torch.bool)
+    ptr = torch.zeros(1, dtype=torch.long)
+    cache = SAAMGStateCache()
+
+    def step(h6, fb):
+        _, ca = sa_amg_lbfgs_step(
+            raw_gradient=g, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+            S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=torch.tensor(fb), cache=cache,
+        )
+        return bool(ca.item())
+
+    assert step(h6_smooth, True) is False   # frame 0: no contact
+    assert step(h6_pinch, False) is True    # barrier engages -> cd=60
+    for _ in range(59):
+        assert step(h6_smooth, True) is True  # stays True for 59 contact-free iters (immune to mid-frame resets)
+    assert step(h6_smooth, False) is False  # 60th contact-free iter -> cd=0 (smoothly releases!)
+

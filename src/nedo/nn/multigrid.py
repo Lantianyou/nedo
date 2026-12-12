@@ -1033,8 +1033,8 @@ class MultigridOptimizer(nn.Module):
                     & (g_sq_cur < 64.0 * g_sq_prev)
                     & (ratio < 8.0)
                 )
-                is_frame_boundary = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset | g_jump) & (~same_frame_overshoot))
-                is_new_frame = is_frame_boundary
+                is_frame_boundary = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset) & (~same_frame_overshoot))
+                is_new_frame = is_frame_boundary | g_jump
             else:
                 is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
                 is_new_frame = is_frame_boundary | g_jump
@@ -1407,7 +1407,7 @@ class MultigridOptimizer(nn.Module):
                 u_bt = ((alpha_bt - 1.0) * s_prev_bt).masked_fill(pin_m, 0.0)[None].to(u_amg.dtype)
                 damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
                 u_amg = torch.where(did_bt, u_bt, u_amg)
-                ls_amg = torch.where(did_bt, damped_ls, log_scale)
+                ls_amg = torch.where(did_bt, damped_ls, ls_krylov)
                 # Seamless zero-sync handoff to Neural Krylov + DAT when IPC contact barrier spikes engage,
                 # or exact Galerkin polish ONLY when H_sub is strictly symmetric quadratic and spans >99.99% of residual.
                 if history.ext_force_seen is not None:

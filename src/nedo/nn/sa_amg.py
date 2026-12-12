@@ -531,6 +531,7 @@ class SAAMGSceneState:
     k_rest_init: torch.Tensor      # () bool whether k_rest_tr has been initialized
     prev_axes: torch.Tensor        # (B, 3, 3) float64 live ABD axes tracker
     step_in_frame: torch.Tensor    # () int64 within-frame step counter
+    contact_cooldown: torch.Tensor # () int64 per-frame planar contact hysteresis latch
     x_rest_ptr: int = 0            # data_ptr of initial x_rest
     x_rest_ref: torch.Tensor | None = None  # exact snapshot for cold-start validation (prevents allocator reuse hits)
 
@@ -571,6 +572,10 @@ class SAAMGStateCache:
                 )
             )
             if same_pose:
+                if is_cold_start and (not torch.cuda.is_current_stream_capturing()):
+                    state.step_in_frame.zero_()
+                    state.contact_cooldown.zero_()
+                    state.prev_axes.copy_(state.topo.clique_r0_axes)
                 self._cache.move_to_end(full_key)
                 self._by_graph[g_key] = state
                 self._by_graph.move_to_end(g_key)
@@ -594,12 +599,14 @@ class SAAMGStateCache:
             k_rest_init = torch.ones((), dtype=torch.bool, device=dev)
         prev_axes = topo.clique_r0_axes.clone()
         step_in_frame = torch.zeros((), dtype=torch.long, device=dev)
+        contact_cooldown = torch.zeros((), dtype=torch.long, device=dev)
         state = SAAMGSceneState(
             topo=topo,
             k_rest_tr=k_rest_tr,
             k_rest_init=k_rest_init,
             prev_axes=prev_axes,
             step_in_frame=step_in_frame,
+            contact_cooldown=contact_cooldown,
             x_rest_ptr=x_ptr,
             x_rest_ref=None if x_rest is None else x_rest.detach().clone(),
         )
@@ -620,7 +627,7 @@ def build_exact_coupled_surrogate(
     prev_axes: torch.Tensor,
     *,
     scale_gamma: float = 0.98,
-    contact_mult: float = 20.0,
+    contact_mult: float = 50.0,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -708,13 +715,16 @@ def build_exact_coupled_surrogate(
     k_contact = k33_non_clq - k_el
     contact_active = is_contact_v.any()
     # Rotation-invariant O(3) planar-shell contact barrier detector:
-    # A 2D cloth membrane (rank 2: [0, k, k]) has ||K||_F^2 / tr(K)^2 <= 0.56 at ANY 3D rotation (0..360 deg),
-    # whereas an external normal plate barrier (rank 1: [k, k, 100*k]) has ||K||_F^2 / tr(K)^2 > 0.72!
+    # For a smooth 2D cloth membrane, tr(K_elastic) is SO(3)-invariant (k_el_tr / k_rest_tr <= 1.01)
+    # and ||K||_F^2 / tr(K)^2 <= 0.50 at ANY 3D rotation. An external normal plate or inter-layer IPC
+    # barrier adds strictly PSD normal stiffness, either raising k_el_tr > 1.10 * k_rest_tr (new contact)
+    # or pushing ||K||_F^2 / tr(K)^2 > 0.58 when already pinched at frame 0 (e.g. narrow slot).
     if topo.any_planar:
         tr_k = (k33_non_clq[:, 0, 0] + k33_non_clq[:, 1, 1] + k33_non_clq[:, 2, 2]).clamp_min(1e-12)
         frob2_k = (k33_non_clq * k33_non_clq).sum(dim=(-1, -2))
-        rank1_spike = frob2_k > 0.72 * (tr_k * tr_k)
-        planar_barrier = topo.has_normal_space & rank1_spike & (tr_k > 15.0 * m_d)
+        rank1_spike = (frob2_k > 0.58 * (tr_k * tr_k)) & (tr_k > 15.0 * m_d)
+        trace_spike = k_el_tr > 1.10 * k_rest_tr
+        planar_barrier = topo.has_normal_space & (trace_spike | rank1_spike)
         contact_active = contact_active | planar_barrier.any()
     if topo.num_cliques > 0:
         clq_contact = (k_tr > k_cap) & topo.in_clique
@@ -817,13 +827,13 @@ class SAAMGSolver:
             cm_l = sum_x / cnt_c.clamp_min(1.0)[:, None]
             r_live = x_l - cm_l[topo.f2c_top]
             if topo.num_cliques > 0:
-                r_live[topo.clique_nodes[:, 0]] = 0.0
+                r_live.index_fill_(0, topo.clique_nodes[:, 0], 0.0)
                 for k in range(3):
                     r_live[topo.clique_nodes[:, k + 1]] = x_l[topo.clique_nodes[:, k + 1]] - x_l[topo.clique_nodes[:, 0]]
         else:
             r_live = topo.r_rest.clone()
             if a_orth is not None and topo.num_cliques > 0:
-                r_live[topo.clique_nodes[:, 0]] = 0.0
+                r_live.index_fill_(0, topo.clique_nodes[:, 0], 0.0)
                 for k in range(3):
                     r_live[topo.clique_nodes[:, k + 1]] = topo.clique_r0_lens[:, k : k + 1] * a_orth[:, k, :]
         b_i = torch.zeros((n, 3, 6), dtype=torch.float64, device=dev)
@@ -1013,6 +1023,13 @@ def sa_amg_lbfgs_step(
     w_e, k_contact, joint_k, abd_h12, a_orth, a_signed, contact_active = build_exact_coupled_surrogate(
         hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes,
     )
+    # 60-iteration contact hysteresis latch (2 frames @ K=30 / 4 frames @ K=15): immune to mid-frame
+    # DAT/Krylov resets, prevents barrier chatter when a pinched planar sheet momentarily separates by ~1e-5m,
+    # and smoothly releases back to SA-AMG after 60 consecutive contact-free iterations (100% pure physics).
+    cd_prev = state.contact_cooldown
+    cd_next = torch.where(contact_active, torch.full_like(cd_prev, 60), (cd_prev - 1).clamp_min(0))
+    state.contact_cooldown.copy_(cd_next)
+    contact_active = cd_next > 0
     if a_signed is not None and topo.num_cliques > 0 and live_positions is None:
         # Track live axes continuously after iter 0 (avoids initial sheared inertial prediction biasing axes)
         update_ax = state.step_in_frame >= 1
@@ -1046,10 +1063,9 @@ def sa_amg_lbfgs_step(
         alphas[i] = a_i
         q = q - a_i * y_w[i]
 
-    # Batch [q, y_last, g] (plus optional inertial-scale neural residual forcing M_d * u_nn) into ONE
-    # zero-sync batched SA-AMG PCG solve! Passing M_d * u_nn through H_surr^{-1} attenuates any stiff-mode
-    # leak by M_d / lambda_stiff (~1e-7 on ABD ortho / joints / rods) while passing soft-mode neural
-    # corrections through at full strength with clean gradient flow for training.
+    # Batch [q, y_last] (plus optional inertial-scale neural residual forcing M_d * u_nn) into ONE
+    # zero-sync batched SA-AMG PCG solve! Dropping the redundant 3rd `g` column cuts PCG bandwidth by 33%
+    # while Nocedal-Wright Theorem 7.2 guarantees p^T g < 0 (with SPD block-diagonal fallback if roundoff hits).
     y_last = y_w[-1]
     has_last = ok_w[-1]
     use_nn_filt = (u_nn is not None) and (nn_residual_scale > 0.0)
@@ -1057,18 +1073,16 @@ def sa_amg_lbfgs_step(
         assert u_nn is not None
         m_d = inertia_diag.detach().double().clamp_min(1e-12)[:, None]
         f_nn = (m_d * u_nn.double()).masked_fill(pin_m, 0.0)
-        rhs = torch.stack((q, y_last, g, f_nn), dim=-1)  # (N, 3, 4)
+        rhs = torch.stack((q, y_last, f_nn), dim=-1)  # (N, 3, 3)
         sol = solver.solve_batched(rhs, n_cg=n_cg)
         r = sol[:, :, 0]
         hy_last = sol[:, :, 1]
-        hg = sol[:, :, 2]
-        u_nn_filt = sol[:, :, 3]
+        u_nn_filt = sol[:, :, 2]
     else:
-        rhs = torch.stack((q, y_last, g), dim=-1)  # (N, 3, 3)
+        rhs = torch.stack((q, y_last), dim=-1)  # (N, 3, 2)
         sol = solver.solve_batched(rhs, n_cg=n_cg)
         r = sol[:, :, 0]
         hy_last = sol[:, :, 1]
-        hg = sol[:, :, 2]
         u_nn_filt = None
 
     yhy = (y_last * hy_last).sum()
@@ -1086,10 +1100,10 @@ def sa_amg_lbfgs_step(
         r = r + s_w[i] * (alphas[i] - b_i)
 
     p = -r
-    # Zero-sync mathematical descent guard: fall back to -init_step * H_0^-1 g if roundoff turns uphill.
+    # Zero-sync mathematical descent guard: fall back to -init_step * D_v^{-1} g if roundoff turns uphill.
     pg = (p * g).sum()
     uphill = pg >= 0.0
-    p_fb = -init_step * hg
+    p_fb = -init_step * torch.bmm(solver.d_v_inv, g[:, :, None])[:, :, 0]
     p = torch.where(uphill, p_fb, p)
 
     # Add strictly descent-aligned, stiff-mode-filtered neural residual correction when enabled

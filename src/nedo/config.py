@@ -42,6 +42,8 @@ class NetworkConfig:
     krylov_dim: int = 0               # O(m^2 N) Galerkin Neural Krylov subspace projection inside forward() (0=disabled, >=2 enabled)
     krylov_pre_residual: bool = False # Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer while keeping true g in History
     krylov_res_encoder: bool = False  # Clean zero-init, zero-bias g_rem residual + coarse-torque encoder (no secant_momentum corruption)
+    sa_amg_precond: bool | None = None  # O(N+E) 2-level 6-DOF SA-AMG preconditioner (None=auto when krylov_dim > 0)
+    sa_amg_nn_residual: float = 0.0   # Stiff-mode-filtered neural residual weight inside SA-AMG (0.0 = pure SA-AMG)
     equivariant_vec: bool = False     # Exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling
     equiv_rigid_scale: bool = False   # Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8] (init 0.0)
     equiv_scale_gap: bool = False     # Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features [log(p_rms)-ls, log(||p_i||)-ls, log(pr_rms)-ls]

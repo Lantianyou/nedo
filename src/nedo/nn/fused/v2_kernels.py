@@ -549,12 +549,15 @@ def v2_krylov_stats_kernel(
             y2 = tl.load(Y_M + base + 2, valid, 0.0) * v_ok
             tl.store(KSTAT + (7 + k) * PARTS + pid, tl.sum(s0 * yx + s1 * yy + s2 * yz, 0))
             tl.store(KSTAT + (10 + k) * PARTS + pid, tl.sum(y0 * sx + y1 * sy + y2 * sz, 0))
+    tl.store(KSTAT + 13 * PARTS + pid, tl.sum(gpx * sx + gpy * sy + gpz * sz, 0))
+    tl.store(KSTAT + 14 * PARTS + pid, tl.sum(gx * sx + gy * sy + gz * sz, 0))
 
 
 @triton.jit
 def v2_krylov_decide_kernel(
     KSTAT, VALID, PTR, KSCALAR, NPARTS,
     M: tl.constexpr, M_PAD: tl.constexpr, PARTS: tl.constexpr, HAS_POS: tl.constexpr,
+    HAS_SA_AMG: tl.constexpr = False,
 ):
     """Single-block reduction of Krylov frame-boundary / push decisions + ring metadata update.
 
@@ -601,8 +604,21 @@ def v2_krylov_decide_kernel(
         ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
         orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
         sym_reset = (v_sum >= 2) & (s3_err > 0.80)
-        is_fb = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
-        is_nf = is_fb | g_jump
+        if HAS_SA_AMG:
+            gp_s_fb = tl.sum(tl.load(KSTAT + 13 * PARTS + p, pm, 0.0), 0)
+            gc_s_fb = tl.sum(tl.load(KSTAT + 14 * PARTS + p, pm, 0.0), 0)
+            same_frame_overshoot = (
+                (gp_s_fb < 0.0)
+                & (gc_s_fb > 0.0)
+                & (0.5 * (gp_s_fb + gc_s_fb) > 0.0)
+                & (g_sq < 64.0 * tl.maximum(gp_sq, 1e-24))
+                & (ratio < 8.0)
+            )
+            is_fb = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset) & (~same_frame_overshoot))
+            is_nf = is_fb | g_jump
+        else:
+            is_fb = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
+            is_nf = is_fb | g_jump
 
     ptr_v = tl.load(PTR)
     zero_i64 = tl.zeros((), tl.int64)

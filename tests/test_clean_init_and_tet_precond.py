@@ -96,6 +96,8 @@ def test_krylov_newton_trust_and_secant_backtrack() -> None:
         zero_dir_bias=True,
         krylov_dim=8,
         krylov_res_encoder=True,
+        # Pure non-SA-AMG Neural Krylov local 16 * ||H_diag^-1 g|| trust-region test
+        sa_amg_precond=False,
     )
     net = build_optimizer_from_config(net_cfg, device, train=False)
     n = 12

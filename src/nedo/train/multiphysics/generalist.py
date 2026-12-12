@@ -260,6 +260,12 @@ def main():
     p.add_argument("--krylov-dim", type=int, default=0, help="O(m^2 N) Galerkin Neural Krylov subspace dimension (0=disabled, >=2 enabled)")
     p.add_argument("--krylov-pre-residual", action="store_true", help="Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer")
     p.add_argument("--krylov-res-encoder", action="store_true", help="Clean zero-init, zero-bias g_rem residual + coarse-torque encoder")
+    p.add_argument(
+        "--sa-amg-nn-residual",
+        type=float,
+        default=0.0,
+        help="Opt-in stiff-mode-filtered neural residual weight inside SA-AMG (default 0.0).",
+    )
     p.add_argument("--equivariant-vec", action="store_true", help="Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling")
     p.add_argument("--equiv-rigid-scale", action="store_true", help="Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8]")
     p.add_argument("--equiv-scale-gap", action="store_true", help="Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features")
@@ -376,6 +382,7 @@ def main():
         krylov_dim=args.krylov_dim,
         krylov_pre_residual=args.krylov_pre_residual,
         krylov_res_encoder=args.krylov_res_encoder,
+        sa_amg_nn_residual=args.sa_amg_nn_residual,
         equivariant_vec=args.equivariant_vec,
         equiv_rigid_scale=args.equiv_rigid_scale,
         equiv_scale_gap=args.equiv_scale_gap,

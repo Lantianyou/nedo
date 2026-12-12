@@ -362,6 +362,8 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
         krylov_dim: int = 0,
         krylov_pre_residual: bool = False,
         krylov_res_encoder: bool = False,
+        sa_amg_precond: bool | None = None,
+        sa_amg_nn_residual: float = 0.0,
         equivariant_vec: bool = True,
         equiv_rigid_scale: bool = False,
         equiv_scale_gap: bool = False,
@@ -401,6 +403,8 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
             krylov_dim=krylov_dim,
             krylov_pre_residual=krylov_pre_residual,
             krylov_res_encoder=krylov_res_encoder,
+            sa_amg_precond=sa_amg_precond,
+            sa_amg_nn_residual=sa_amg_nn_residual,
         )
         self.equivariant_vec = True
         self.equiv_rigid_scale = bool(equiv_rigid_scale)

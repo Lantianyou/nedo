@@ -272,6 +272,109 @@ class TestFusedV2CUDA(unittest.TestCase):
         fused.replay()
         self.assertTrue(torch.isfinite(fused.update).all())
 
+    def test_sa_amg_coupled_abd_parity_and_planar_handoff(self):
+        """Verify FusedMultigridV2Engine + SA-AMG exact parity on coupled ABD+joint+tet and planar IPC handoff."""
+        dev = self.device
+        x_rest = torch.tensor(
+            [
+                [0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.2],
+                [0.0, 0.25, 0.0], [0.0, 0.45, 0.0], [0.0, 0.65, 0.0], [0.0, 0.85, 0.0],
+                [0.0, -0.25, 0.0], [0.15, -0.40, 0.0], [0.0, -0.40, 0.15], [-0.15, -0.40, -0.10],
+            ],
+            dtype=torch.float32,
+            device=dev,
+        )
+        eu, ev = [], []
+        for a in range(4):
+            for b in range(a + 1, 4):
+                eu.extend((a, b))
+                ev.extend((b, a))
+        for q in range(4):
+            eu.extend((q, 4, q, 8))
+            ev.extend((4, q, 8, q))
+        for r in (4, 5, 6):
+            eu.extend((r, r + 1))
+            ev.extend((r + 1, r))
+        for a in range(8, 12):
+            for b in range(a + 1, 12):
+                eu.extend((a, b))
+                ev.extend((b, a))
+        edges = torch.tensor([eu, ev], dtype=torch.long, device=dev)
+        n = len(x_rest)
+        inert = torch.full((n,), 10.0, dtype=torch.float32, device=dev)
+        eye3 = torch.eye(3, dtype=torch.float64, device=dev)
+        h33 = inert.double()[:, None, None] * eye3[None]
+        for k in range(3):
+            ek = eye3[k]
+            blk = 2.0e6 * (eye3 + ek[:, None] * ek[None, :])
+            h33[k + 1] += blk
+            h33[0] += blk
+        b_mat = torch.stack([x_rest[k + 1].double() - x_rest[0].double() for k in range(3)], dim=1)
+        for v_j in (4, 8):
+            w123 = torch.linalg.solve(b_mat, x_rest[v_j].double() - x_rest[0].double())
+            w4 = torch.cat(((1.0 - w123.sum())[None], w123))
+            h33[v_j] += 5.0e5 * eye3
+            for s in range(4):
+                h33[s] += 5.0e5 * (w4[s] ** 2) * eye3
+        rod_blk = 5.0e5 * (eye3[1][:, None] * eye3[1][None, :])
+        for r in (4, 5, 6):
+            h33[r] += rod_blk
+            h33[r + 1] += rod_blk
+        h33[8:12] += 2.0e4 * eye3[None]
+        h6 = torch.stack(
+            (h33[:, 0, 0], h33[:, 1, 1], h33[:, 2, 2], h33[:, 0, 1], h33[:, 0, 2], h33[:, 1, 2]), dim=-1,
+        ).float()
+        v_stiff = ((h6[:, 0] + h6[:, 1] + h6[:, 2]) / 3.0).clamp_min(1.0)
+        graph = build_graph(edges, n, multigrid=True, coarsen_mode="stiffness_twin_amg", vertex_stiffness=v_stiff)
+        pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+        pinned[7] = True
+        gen = torch.Generator(device=dev).manual_seed(2026)
+
+        for nn_res, tol in ((0.0, 2e-5), (0.15, 1e-4)):
+            net = _v2_network(self.device, sa_amg_precond=True, sa_amg_nn_residual=nn_res)
+            fused = FusedMultigridOptimizer(net, graph, n, dtype=torch.float32)
+            h_ref = net.initial_history(x_rest[None])
+            h_fus = net.initial_history(x_rest[None])
+            x_ref = x_rest.clone()
+            x_fus = x_rest.clone()
+            with torch.no_grad():
+                for step in range(8):
+                    g = (0.05 * torch.randn(1, n, 3, device=self.device, generator=gen)).masked_fill(
+                        pinned[None, :, None], 0.0,
+                    )
+                    u_r, h_ref = net(
+                        gradient=g, history=h_ref, pinned=pinned, graph=graph,
+                        hessian6=h6, inertia_diag=inert, positions=x_ref,
+                    )
+                    u_f, h_fus = fused(
+                        gradient=g, history=h_fus, pinned=pinned, graph=graph,
+                        hessian6=h6, inertia_diag=inert, positions=x_fus,
+                    )
+                    diff = float((u_r - u_f).abs().max().item())
+                    self.assertTrue(torch.isfinite(u_f).all())
+                    self.assertLess(diff, tol, f"nn_res={nn_res} step={step}: max_diff={diff}")
+                    x_ref = x_ref + u_r[0]
+                    x_fus = x_fus + u_f[0]
+
+        # Planar cloth IPC contact barrier handoff + 2-frame cooldown parity
+        rest, p_graph, p_pin, p_h6, p_inert = self._scene(8)
+        pn = len(rest)
+        p_net = _v2_network(self.device, sa_amg_precond=True)
+        p_fus = FusedMultigridOptimizer(p_net, p_graph, pn, dtype=torch.float32)
+        h6_smooth = torch.tensor([[100.0, 2.0, 100.0, 0.0, 0.0, 0.0]], device=self.device).expand(pn, 6).clone()
+        h6_pinch = h6_smooth.clone()
+        h6_pinch[20:25, 1] = 20000.0
+        hr = p_net.initial_history(rest[None])
+        hf = p_net.initial_history(rest[None])
+        with torch.no_grad():
+            for idx, h_cur in enumerate((h6_smooth, h6_pinch, h6_smooth, h6_smooth)):
+                g = (0.02 * torch.randn(1, pn, 3, device=self.device, generator=gen)).masked_fill(
+                    p_pin[None, :, None], 0.0,
+                )
+                ur, hr = p_net(gradient=g, history=hr, pinned=p_pin, graph=p_graph, hessian6=h_cur, inertia_diag=p_inert)
+                uf, hf = p_fus(gradient=g, history=hf, pinned=p_pin, graph=p_graph, hessian6=h_cur, inertia_diag=p_inert)
+                self.assertLess(float((ur - uf).abs().max().item()), 1e-5, f"planar step={idx}")
+
 
 if __name__ == "__main__":
     unittest.main()
