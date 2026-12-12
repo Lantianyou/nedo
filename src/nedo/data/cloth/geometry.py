@@ -305,7 +305,8 @@ class ClothGeometry:
 
     @property
     def num_components(self) -> int:
-        return int(self.component.max()) + 1 if len(self.component) else 0
+        component = self.component
+        return int(component.max()) + 1 if component is not None and len(component) else 0
 
     def boundary(self) -> np.ndarray:
         """``(V,)`` bool mask of the boundary vertices."""
@@ -398,6 +399,7 @@ def _pin_pattern(geometry: ClothGeometry, pattern: str, *, points: np.ndarray | 
 def _stack_pin_pattern(geometry: ClothGeometry, pattern: str, tol: float = 1e-3) -> np.ndarray:
     """Pin patterns that act per layer (``none``, ``edge``, ``corners``, ``top_layer``)."""
     rest, component = geometry.rest, geometry.component
+    assert component is not None
     count = len(rest)
     if pattern in (None, "none"):
         return np.zeros(count, dtype=bool)

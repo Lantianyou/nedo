@@ -376,5 +376,12 @@ def test_clean_pending_body_sweep_projects_penetrating_frame_gt0() -> None:
     assert abs(float(ep.state.velocity[2, 1].item()) - (-0.5)) < 1e-6
 
 
+def test_clean_cloth_init_relaxes_against_body_next_not_body0() -> None:
+    """Guardrail: _sample_clean_sequence must target seq.body_at(1) (body_next) to prevent step-1 penetrations."""
+    import inspect
 
+    from nedo.train.pool import EpisodePool
 
+    src = inspect.getsource(EpisodePool._sample_clean_sequence)
+    assert "seq.body_at(1)" in src
+    assert "bq.query(x, b_tgt, b0, refit=True)" in src

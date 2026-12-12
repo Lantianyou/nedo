@@ -208,7 +208,7 @@ def test_coupled_nan_explosion_reset_and_zero_family_id_inputs(monkeypatch: pyte
     assert calls
     for args, kwargs in calls:
         assert len(args) == 12  # standard packed optimizer schema only
-        assert set(kwargs) == {"grad_scale"}
+        assert set(kwargs) == {"grad_scale", "positions", "krylov_g_rem"}
         assert not any("family" in key.lower() for key in kwargs)
 
     exploded = adapter.episodes[0]

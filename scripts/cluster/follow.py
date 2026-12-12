@@ -55,7 +55,7 @@ def collect(name):
     if report["name"] != name or report["status"] not in {"complete", "error"}:
         raise ValueError("Wrong training outcome")
     job = digest({"training": name})
-    board.finish(job, report["status"], events + "/outcome.json")
+    board.finish(job, report["status"], events + "/outcome.json", name=name, prefix="train")
     kick_queue()
     return report
 

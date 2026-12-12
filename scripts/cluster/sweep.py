@@ -304,7 +304,15 @@ def stage(job, action):
             )
         report = json.loads(summary.read_text())
         if action == "finish":
-            board.finish(job, "cancelled" if report["status"] == "cancelled" else "complete", str(summary))
+            board.finish(
+                job,
+                "cancelled" if report["status"] == "cancelled" else "complete",
+                str(summary),
+                task_id=spec.get("board_task"),
+                parent_task=spec.get("parent_task"),
+                name=spec["name"],
+                prefix="sweep",
+            )
         return {**{k: v for k, v in report.items() if k != "results"}, "summary": str(summary)}
 
 
@@ -328,9 +336,19 @@ def launch(args):
             previous = json.loads(path.read_text())
             if any(previous[k] != spec[k] for k in ("stop_on_pass", "review", "pool", "max_gpus", "timeout")):
                 raise ValueError("Existing job has different execution options. Reuse its plan or set --replicate")
-        board.register(job, spec["name"], args.claim)
+        task_id = board.register(job, spec["name"], args.task, prefix="sweep")
         if not path.exists():
-            write(path, {**spec, "setup_s": time.monotonic() - start, "submitted": time.time(), "job": job})
+            write(
+                path,
+                {
+                    **spec,
+                    "setup_s": time.monotonic() - start,
+                    "submitted": time.time(),
+                    "job": job,
+                    "board_task": task_id,
+                    "parent_task": args.task,
+                },
+            )
     print(f"[sweep] {job} -> {out}", file=sys.stderr, flush=True)
     if args.direct:
         stage(job, "execute")
@@ -362,7 +380,7 @@ def main():
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--pool", choices=["auto", "ddp", "eval"], default="auto")
     p.add_argument("--backend", choices=["fused", "eager"], default="eager")
-    p.add_argument("--claim")
+    p.add_argument("--task", help="Optional parent Vercel Board task ID to link updates to")
     for flag in ("stop-on-pass", "plan", "direct", "review"):
         p.add_argument("--" + flag, action="store_true")
     print(json.dumps(launch(p.parse_args()), indent=2))

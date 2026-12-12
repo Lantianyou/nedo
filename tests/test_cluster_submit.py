@@ -251,6 +251,86 @@ def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
 
 
 @pytest.mark.cpu
+def test_cmd_bench_precreates_remote_shards_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    ssh_calls: list[tuple[str, str]] = []
+    bench_cmds: list[list[str]] = []
+
+    def fake_check_output(cmd: list[str], text: bool = True) -> str:
+        return "/data/shared/checkouts/abc1234567\n"
+
+    def fake_ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        ssh_calls.append((host, cmd))
+        return _ok()
+
+    def fake_call(cmd: list[str]) -> int:
+        bench_cmds.append(cmd)
+        return 0
+
+    monkeypatch.setattr(submit.subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(submit, "_ssh", fake_ssh)
+    monkeypatch.setattr(submit.subprocess, "call", fake_call)
+
+    rc = submit.cmd_bench(
+        SimpleNamespace(
+            name="exp_shards",
+            profile="standard",
+            ckpt="/data/shared/ckpt.pt",
+            build_baselines=False,
+            out=None,
+            ref="HEAD",
+        )
+    )
+    assert rc == 0
+    assert any(
+        host == submit.LOCK_HOST and "mkdir -p /data/shared/runs/unified/bench/exp_shards_standard/shards" in cmd
+        for host, cmd in ssh_calls
+    )
+    assert len(bench_cmds) == 1
+    assert "--cluster" in bench_cmds[0]
+
+
+@pytest.mark.cpu
+def test_log_exp_rejects_manual_transcription_and_metric_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = Path(__file__).resolve().parents[1] / "scripts" / "research" / "log_exp.py"
+    spec = importlib.util.spec_from_file_location("nedo_log_exp_strict", log_path)
+    assert spec and spec.loader
+    log_exp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(log_exp)
+
+    ledger_file = tmp_path / "EXPERIMENTS.jsonl"
+    monkeypatch.setattr(log_exp, "LEDGER", ledger_file)
+
+    # 1. KEEP without --metrics-json must be rejected
+    rc_missing = log_exp.main(
+        ["--exp-id", "hand_typed", "--decision", "KEEP", "--hypothesis", "no json", "--dev-gm", "0.01"]
+    )
+    assert rc_missing == 2
+    assert not ledger_file.exists()
+
+    # 2. Combining --metrics-json with manual --dev-gm override must be rejected
+    summary_file = tmp_path / "summary.json"
+    summary_file.write_text(json.dumps({"dev_gm": 0.123, "git_sha": "deadbee"}), encoding="utf-8")
+    rc_override = log_exp.main(
+        [
+            "--exp-id",
+            "override_attempt",
+            "--decision",
+            "DISCARD",
+            "--hypothesis",
+            "manual override",
+            "--metrics-json",
+            str(summary_file),
+            "--dev-gm",
+            "0.001",
+        ]
+    )
+    assert rc_override == 2
+    assert not ledger_file.exists()
+
+
+@pytest.mark.cpu
 def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
     seen: set[str] = set()
     for lname, (host, devs, _port) in submit.ALL_LANES.items():

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import torch
 import triton
 
+from ... import profile as _prof
 from ...state import History
 from ..features import INTERFACE_DIM, REGIME_DIM
 from ..multigrid import FILM_HIDDEN, SpectralFiLM
@@ -642,7 +643,11 @@ class FusedMultigridOptimizer:
             return self._v2.replay()
         if self.cuda_graph is None:
             raise RuntimeError("call capture() before replay()")
-        self.cuda_graph.replay()
+        if _prof.ENABLED:
+            with _prof.nvtx_range("fused_mg.replay"):
+                self.cuda_graph.replay()
+        else:
+            self.cuda_graph.replay()
         return self.history
 
     def _run_static(self) -> None:
@@ -670,81 +675,114 @@ class FusedMultigridOptimizer:
         parts, partsp = self.parts, self.parts_p2
         eps, prec, unroll = self.eps, self.precision, self.unroll
 
-        mg_reduce_a[(parts,)](
-            G, PIN, hess, self.raw, self.pn, self.vstat, self.logh, self.stat, self.pool, LS, self.ls_in, n,
-            W=w, ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=has_iface, num_warps=4,
-            enable_fp_fusion=False,
-        )
-        mg_reduce_b[(parts,)](
-            self.raw, self.pn, self.vstat, PIN, self.stat, self.sums, n, parts,
-            ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=has_iface, num_warps=4,
-        )
-        mg_encode[self.e_grid](
-            self.raw, self.pn, self.vstat, self.logh, hess, inert, LG, LU, LS, LAT, PIN, self.stat, self.sums,
-            self.e_nbr, self.e_bdeg, self.e_invdeg,
-            self.w1_scalar, self.w1_lat, self.b1, self.w2, self.b2, self.b0_gamma, self.b0_beta,
-            self.h_f0, self.v_f0, INV, self.cond, n, parts,
-            W=w, HMODE=hmode, HAS_INERT=has_inert, PADDED=self.f_padded, BM=self.e_block, EPS=eps,
-            PARTS=partsp, PREC=prec, HAS_IFACE=has_iface, COND_DIM=self.cond_dim,
-            num_warps=self.e_warps, num_stages=1,
-        )
-        self._block(
-            self.v_f0, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0, self.block0,
-            self.r_gamma, self.r_beta, self.h_f1, self.v_f1, n, self.f_padded, self.f_block, self.f_warps, 4 * w,
-        )
-        self._gather(
-            self.v_f1, self.r_nbr, self.r_bdeg, self.r_invdeg, None, self.r_w, self.r_b,
-            self.c0_gamma, self.c0_beta, self.h_c0, self.v_c0, nc, self.c_padded, self.c_block, self.c_warps,
-            self.f_padded,
-        )
-        h_in, v_in, h_out, v_out = self.h_c0, self.v_c0, self.h_c1, self.v_c1
-        for step_idx in range(self.coarse_depth):
-            is_last = step_idx == self.coarse_depth - 1
-            with_skip = is_last and self.coarse_skip
+        _p = _prof.ENABLED
+        _pushed = False
+        try:
+            if _p:
+                _prof.push("fused_mg.reduce")
+                _pushed = True
+            mg_reduce_a[(parts,)](
+                G, PIN, hess, self.raw, self.pn, self.vstat, self.logh, self.stat, self.pool, LS, self.ls_in, n,
+                W=w, ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=has_iface, num_warps=4,
+                enable_fp_fusion=False,
+            )
+            mg_reduce_b[(parts,)](
+                self.raw, self.pn, self.vstat, PIN, self.stat, self.sums, n, parts,
+                ROWS=self.stat_rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=has_iface, num_warps=4,
+            )
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.encode")
+            mg_encode[self.e_grid](
+                self.raw, self.pn, self.vstat, self.logh, hess, inert, LG, LU, LS, LAT, PIN, self.stat, self.sums,
+                self.e_nbr, self.e_bdeg, self.e_invdeg,
+                self.w1_scalar, self.w1_lat, self.b1, self.w2, self.b2, self.b0_gamma, self.b0_beta,
+                self.h_f0, self.v_f0, INV, self.cond, n, parts,
+                W=w, HMODE=hmode, HAS_INERT=has_inert, PADDED=self.f_padded, BM=self.e_block, EPS=eps,
+                PARTS=partsp, PREC=prec, HAS_IFACE=has_iface, COND_DIM=self.cond_dim,
+                num_warps=self.e_warps, num_stages=1,
+            )
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.fine")
             self._block(
-                v_in, self.c_nbr, self.c_bdeg, self.c_invdeg, h_in, self.coarse_block,
-                self.cout_gamma if is_last else self.c0_gamma,
-                self.cout_beta if is_last else self.c0_beta,
-                h_out, v_out, nc, self.c_padded, self.c_block, self.c_warps, 2 * w,
-                skip=(self.skip_w, self.skip_b, self.cdir) if with_skip else None,
+                self.v_f0, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0, self.block0,
+                self.r_gamma, self.r_beta, self.h_f1, self.v_f1, n, self.f_padded, self.f_block, self.f_warps, 4 * w,
             )
-            h_in, v_in, h_out, v_out = h_out, v_out, h_in, v_in
-        self._gather(
-            v_in, self.p_nbr, self.f_bdeg, self.f_invdeg, self.h_f1, self.p_w, self.p_b,
-            self.post_gamma, self.post_beta, self.h_f0, self.v_f0, n, self.f_padded, self.f_block, self.f_warps,
-            self.c_padded,
-        )
-        mid, half = self.offset
-        if self.post_block is not None:
-            pb = self.post_block
-            block_args = (
-                self.v_f0, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
-                pb["p"], pb["bp"], pb["w3"], pb["b3"], pb["w4"], pb["b4"],
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.restrict")
+            self._gather(
+                self.v_f1, self.r_nbr, self.r_bdeg, self.r_invdeg, None, self.r_w, self.r_b,
+                self.c0_gamma, self.c0_beta, self.h_c0, self.v_c0, nc, self.c_padded, self.c_block, self.c_warps,
+                self.f_padded,
             )
-            has_block, mlp_chunks, mlp_out = True, _column_chunks(2 * w), 2 * w
-        else:
-            block_args = (
-                self._dummy_h, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
-                self._dummy_h, self._dummy, self._dummy_h, self._dummy, self._dummy_h, self._dummy,
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.coarse")
+            h_in, v_in, h_out, v_out = self.h_c0, self.v_c0, self.h_c1, self.v_c1
+            for step_idx in range(self.coarse_depth):
+                is_last = step_idx == self.coarse_depth - 1
+                with_skip = is_last and self.coarse_skip
+                self._block(
+                    v_in, self.c_nbr, self.c_bdeg, self.c_invdeg, h_in, self.coarse_block,
+                    self.cout_gamma if is_last else self.c0_gamma,
+                    self.cout_beta if is_last else self.c0_beta,
+                    h_out, v_out, nc, self.c_padded, self.c_block, self.c_warps, 2 * w,
+                    skip=(self.skip_w, self.skip_b, self.cdir) if with_skip else None,
+                )
+                h_in, v_in, h_out, v_out = h_out, v_out, h_in, v_in
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.prolong")
+            self._gather(
+                v_in, self.p_nbr, self.f_bdeg, self.f_invdeg, self.h_f1, self.p_w, self.p_b,
+                self.post_gamma, self.post_beta, self.h_f0, self.v_f0, n, self.f_padded, self.f_block, self.f_warps,
+                self.c_padded,
             )
-            has_block, mlp_chunks, mlp_out = False, 1, 64
-        mg_post_heads[self.f_grid](
-            *block_args,
-            self.d1, self.bd1, self.d2, self.bd2, self.lat_w, self.lat_b, LAT, PIN,
-            self.pool, self.head_out, self.latent, n,
-            self.cond, self.w_norm, self.b_norm, self.f1_w, self.f1_b, self.f2_w, self.f2_b,
-            self.f1_w2, self.f2_w2,
-            W=w, PADDED=self.f_padded, SENTINEL=self.f_padded, UNROLL=unroll, BM=self.f_block, EPS=eps,
-            MLP_CHUNKS=mlp_chunks, MLP_OUT=mlp_out, HAS_BLOCK=has_block,
-            OFFSET_MID=mid, OFFSET_HALF=half, PREC=prec, HAS_FILM=self.has_film, COND_DIM=self.cond_dim,
-            FILM_PREC=FILM_PRECISION, FILM_MODE=FILM_MODE,
-            num_warps=self.f_warps, num_stages=self.stages,
-        )
-        mg_finish[(triton.cdiv(n, 512),)](
-            self.pool, self.head_out, self.ls_in, self.raw, self.last_gradient, self.cdir, self.f2c,
-            self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale, n, self.max_log_scale,
-            W=w, HAS_SKIP=self.coarse_skip, ROWS=512, num_warps=4,
-        )
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.post_heads")
+            mid, half = self.offset
+            if self.post_block is not None:
+                pb = self.post_block
+                block_args = (
+                    self.v_f0, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
+                    pb["p"], pb["bp"], pb["w3"], pb["b3"], pb["w4"], pb["b4"],
+                )
+                has_block, mlp_chunks, mlp_out = True, _column_chunks(2 * w), 2 * w
+            else:
+                block_args = (
+                    self._dummy_h, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
+                    self._dummy_h, self._dummy, self._dummy_h, self._dummy, self._dummy_h, self._dummy,
+                )
+                has_block, mlp_chunks, mlp_out = False, 1, 64
+            mg_post_heads[self.f_grid](
+                *block_args,
+                self.d1, self.bd1, self.d2, self.bd2, self.lat_w, self.lat_b, LAT, PIN,
+                self.pool, self.head_out, self.latent, n,
+                self.cond, self.w_norm, self.b_norm, self.f1_w, self.f1_b, self.f2_w, self.f2_b,
+                self.f1_w2, self.f2_w2,
+                W=w, PADDED=self.f_padded, SENTINEL=self.f_padded, UNROLL=unroll, BM=self.f_block, EPS=eps,
+                MLP_CHUNKS=mlp_chunks, MLP_OUT=mlp_out, HAS_BLOCK=has_block,
+                OFFSET_MID=mid, OFFSET_HALF=half, PREC=prec, HAS_FILM=self.has_film, COND_DIM=self.cond_dim,
+                FILM_PREC=FILM_PRECISION, FILM_MODE=FILM_MODE,
+                num_warps=self.f_warps, num_stages=self.stages,
+            )
+            if _p:
+                _prof.pop()
+                _prof.push("fused_mg.finish")
+            mg_finish[(triton.cdiv(n, 512),)](
+                self.pool, self.head_out, self.ls_in, self.raw, self.last_gradient, self.cdir, self.f2c,
+                self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale, n, self.max_log_scale,
+                W=w, HAS_SKIP=self.coarse_skip, ROWS=512, num_warps=4,
+            )
+            if _p:
+                _prof.pop()
+                _pushed = False
+        finally:
+            if _pushed:
+                _prof.pop()
 
     def _block(
         self, v_in, nbr, bdeg, invdeg, h_in, blk, gamma, beta, h_out, v_out, n, padded, bm, warps, mlp_out, skip=None,

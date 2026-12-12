@@ -1,0 +1,52 @@
+# Example Optuna sweep spec targeting Wave-2 coupled rotation & K=15 convergence.
+# Dry-run locally first:
+#   just optuna-run --spec research/sweeps/example_u2_coupled_disp.yaml --storage /tmp/u2_sweep.journal --n-trials 8 --dry-run
+# Cluster 4-lane run (start 1 worker per lane against shared NFS JournalStorage):
+#   just optuna-run --spec research/sweeps/example_u2_coupled_disp.yaml --storage /data/shared/optuna/u2_coupled_disp.journal --lane lane0 --n-trials 4
+study_name: u2_coupled_disp_tuning
+objective_mode: single
+metric: stage1_penalty_gm
+eval_profile: fast
+checkpoints: [500, 1000, 2000]
+pruner: median
+seed: 42
+
+base_config:
+  families: cloth,tet,rod,abd,coupled
+  dat_ipc: true
+  clean_cloth_init: true
+  tet_max_hetero_ratio: 1000000.0
+  tet_bptt_unroll: true
+  bptt_unroll: true
+  coarse_depth: 6
+  coarsen_mode: stiffness_twin_amg
+  interface_features: true
+  spectral_film: true
+  secant_momentum: true
+  conserve_momentum: true
+  iter_budgets: "15,20,30"
+
+search_space:
+  coupled_disp_weight:
+    type: float
+    low: 0.10
+    high: 0.60
+    step: 0.05
+  weight_spec.coupled:
+    type: float
+    low: 1.0
+    high: 3.0
+    step: 0.25
+  weight_spec.tet:
+    type: float
+    low: 1.0
+    high: 2.0
+    step: 0.25
+  tet_loss_mode:
+    type: categorical
+    choices: [precond_h025, precond_h050]
+  lr_max:
+    type: float
+    low: 3.0e-5
+    high: 2.0e-4
+    log: true

@@ -1,176 +1,273 @@
-"""Shared research tasks on the T3 server. SQLite stays off the NFS mount."""
+"""Thin adapter for official Vercel Board (`vb` from `@vercel/board`).
+
+No custom database or task-state implementation lives here: all tasks, threads,
+leases, dependencies, and claims are managed by Vercel Board (`vb`).
+"""
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
-import secrets
-import sqlite3
-import time
-from contextlib import contextmanager
+import shutil
+import subprocess
+import sys
 from pathlib import Path
-
-from preflight import valid_name
+from typing import Any
 
 HOME = Path(os.environ.get("NEDO_HOME", Path.home() / ".local/share/nedo"))
+CONFIG_PATH = HOME / "board.json"
+DEFAULT_CHANNEL = "nedo"
+EXECUTOR_PROFILE = "nedo-executor"
+
+_GLOBAL_BOARD_FLAGS = frozenset({"--url", "--scope", "--team"})
+_NO_BOARD_COMMANDS = frozenset({"help", "--help", "-h", "--version", "-v", "serve"})
 
 
-@contextmanager
-def transaction():
-    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
-    db = sqlite3.connect(HOME / "board.sqlite", timeout=30)
-    db.row_factory = sqlite3.Row
-    try:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("""CREATE TABLE IF NOT EXISTS tasks(
-                id TEXT PRIMARY KEY, brief TEXT NOT NULL, state TEXT NOT NULL, owner TEXT,
-                token TEXT UNIQUE, expires REAL, evidence TEXT, job TEXT UNIQUE)""")
-            db.execute("CREATE TABLE IF NOT EXISTS needs(id TEXT, dep TEXT, PRIMARY KEY(id,dep))")
-            db.execute("CREATE TABLE IF NOT EXISTS events(at REAL, id TEXT, action TEXT, actor TEXT, detail TEXT)")
-            db.execute("""CREATE VIEW IF NOT EXISTS ready AS SELECT id FROM tasks t
-                WHERE (state='open' OR (state='claimed' AND expires<=unixepoch()))
-                AND NOT EXISTS (SELECT 1 FROM needs n JOIN tasks p ON p.id=n.dep
-                                WHERE n.id=t.id AND p.state!='done')""")
-            yield db
-    finally:
-        db.close()
+def _load_config() -> dict[str, str]:
+    if CONFIG_PATH.is_file():
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if v is not None}
+    return {}
 
 
-def record(db, key, action, actor, detail=""):
-    db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (time.time(), key, action, actor, detail))
+def channel() -> str:
+    return os.environ.get("NEDO_BOARD_CHANNEL") or _load_config().get("channel") or DEFAULT_CHANNEL
 
 
-def create(db, key, brief, needs=()):
-    valid_name(key)
-    old = db.execute("SELECT brief FROM tasks WHERE id=?", (key,)).fetchone()
-    deps = set(needs)
-    if old:
-        if old[0] != brief or deps != {r[0] for r in db.execute("SELECT dep FROM needs WHERE id=?", (key,))}:
-            raise ValueError(f"Conflicting task {key}")
-        return
-    for dep in deps:
-        if not db.execute("SELECT 1 FROM tasks WHERE id=?", (dep,)).fetchone():
-            raise ValueError(f"Missing prerequisite {dep}")
-    db.execute("INSERT INTO tasks(id,brief,state) VALUES(?,?,'open')", (key, brief))
-    db.executemany("INSERT INTO needs VALUES(?,?)", [(key, d) for d in deps])
-    record(db, key, "create", "planner", brief)
+def _vb_executable() -> tuple[str, dict[str, str]]:
+    env = dict(os.environ)
+    mise_shims = Path.home() / ".local/share/mise/shims"
+    mise_node_bin = Path.home() / ".local/share/mise/installs/node/22/bin"
+    extra_dirs = [str(p) for p in (mise_shims, mise_node_bin) if p.is_dir()]
+    if extra_dirs:
+        cur_path = env.get("PATH", "")
+        parts = cur_path.split(os.pathsep) if cur_path else []
+        missing = [d for d in extra_dirs if d not in parts]
+        if missing:
+            env["PATH"] = os.pathsep.join([*missing, *parts])
+
+    override = env.get("NEDO_BOARD_BIN")
+    if override:
+        return override, env
+    found = shutil.which("vb", path=env.get("PATH"))
+    if found:
+        return found, env
+    raise FileNotFoundError(
+        "Vercel Board CLI 'vb' not found. Install with: npm i -g vercel @vercel/board && vercel login"
+    )
 
 
-def claim(db, owner, key=None, seconds=300):
-    if not owner or not 1 <= seconds <= 3600:
-        raise ValueError("Expected an owner and lease of 1–3600 seconds")
-    row = db.execute(
-        """SELECT id,brief FROM tasks WHERE id IN ready AND (? IS NULL OR id=?)
-                       ORDER BY rowid LIMIT 1""",
-        (key, key),
-    ).fetchone()
-    if not row:
-        raise ValueError("No ready task")
-    token = secrets.token_urlsafe(24)
-    end = time.time() + seconds
-    db.execute("UPDATE tasks SET state='claimed',owner=?,token=?,expires=? WHERE id=?", (owner, token, end, row["id"]))
-    record(db, row["id"], "claim", owner)
-    return {**dict(row), "token": token, "expires": end}
+def _board_routing_args(argv: list[str]) -> list[str]:
+    if os.environ.get("BOARD_URL"):
+        return []
+    if argv and argv[0] in _NO_BOARD_COMMANDS:
+        return []
+    for tok in argv:
+        flag = tok.split("=", 1)[0]
+        if flag in _GLOBAL_BOARD_FLAGS:
+            return []
+    cfg = _load_config()
+    if cfg.get("url"):
+        return ["--url", cfg["url"]]
+    scope = os.environ.get("NEDO_BOARD_SCOPE") or cfg.get("scope")
+    if scope:
+        return ["--scope", scope]
+    return []
 
 
-def settle(db, token, action, detail=""):
-    row = db.execute(
-        "SELECT * FROM tasks WHERE token=? AND state='claimed' AND expires>?", (token, time.time())
-    ).fetchone()
-    if not row:
-        raise ValueError("Claim lost")
-    if action == "renew":
-        db.execute("UPDATE tasks SET expires=? WHERE id=?", (time.time() + 300, row["id"]))
-    else:
-        state = {"release": "open", "complete": "done", "block": "blocked", "submit": "running"}[action]
-        if action != "release" and not detail.strip():
-            raise ValueError("Evidence, blocker or job ID required")
-        db.execute(
-            """UPDATE tasks SET token=NULL,expires=NULL,state=?,evidence=?,job=?,
-                        owner=CASE WHEN ?='open' THEN NULL ELSE owner END WHERE id=?""",
-            (state, detail, detail if action == "submit" else None, state, row["id"]),
-        )
-    record(db, row["id"], action, row["owner"], detail)
-    return row["id"]
+def run_vb(argv: list[str], *, capture_json: bool = True) -> Any:
+    exe, env = _vb_executable()
+    prefix = [*_board_routing_args(argv)]
+    if capture_json and "--json" not in argv:
+        prefix.append("--json")
+    cmd = [exe, *prefix, *argv]
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"vb {' '.join(argv[:3])} failed (exit {proc.returncode}): {detail}")
+    if not capture_json:
+        return proc.stdout
+    return json.loads(proc.stdout)
 
 
-def register(job, name, token, prefix="sweep"):
-    with transaction() as db:
-        existing = db.execute("SELECT id FROM tasks WHERE job=?", (job,)).fetchone()
-        if existing:
-            if token:
-                raise ValueError(f"Already submitted under {existing[0]}. Release the redundant claim.")
-            return
-        if not token:
-            key = prefix + "-" + job
-            create(db, key, name)
-            token = claim(db, prefix, key)["token"]
-        settle(db, token, "submit", job)
+def _normalize_task_id(task_id: str | None) -> str | None:
+    if task_id is None:
+        return None
+    cleaned = task_id.strip().lstrip("#")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"Invalid Vercel Board task ID: {task_id!r}")
+    return cleaned
 
 
-def finish(job, outcome, evidence):
-    with transaction() as db:
-        row = db.execute("SELECT id,state FROM tasks WHERE job=?", (job,)).fetchone()
-        if not row or (row["state"] != "running" and not (row["state"] == "blocked" and outcome == "complete")):
-            return
-        key = row["id"]
-        state = "done" if outcome == "complete" else "blocked"
-        db.execute("UPDATE tasks SET state=?,evidence=? WHERE id=?", (state, evidence, key))
-        record(db, key, outcome, "executor", evidence)
-        if state == "done":
-            create(db, "review-" + job, "Review diagnostic results and record next decision: " + evidence, [key])
+def _job_label(job: str) -> str:
+    return job[:16]
 
 
-def commands(args):
-    with transaction() as db:
-        cmd = args.command
-        if cmd == "add":
-            create(db, args.id, args.brief, args.needs)
-        elif cmd == "claim":
-            return claim(db, args.owner, args.id, args.seconds)
-        elif cmd in {"complete", "release", "block", "renew"}:
-            return settle(db, args.token, cmd, args.detail)
-        elif cmd == "reopen":
-            if not db.execute(
-                """UPDATE tasks SET state='open',owner=NULL,job=NULL WHERE id=? AND state='blocked'""", (args.id,)
-            ).rowcount:
-                raise ValueError("Only a blocked task can be reopened")
-            record(db, args.id, cmd, "planner")
-        elif cmd == "history":
-            return [dict(r) for r in db.execute("SELECT * FROM events WHERE id=? ORDER BY rowid", (args.id,))]
-        else:
-            return [
-                dict(r)
-                for r in db.execute("""SELECT id,brief,CASE WHEN id IN ready THEN 'ready'
-                WHEN state='open' THEN 'waiting' ELSE state END AS status,
-                CASE WHEN id NOT IN ready THEN owner END AS owner,job,evidence,
-                (SELECT group_concat(dep) FROM needs WHERE id=t.id) AS needs
-                FROM tasks t ORDER BY rowid DESC""")
+def register(job: str, name: str, parent_task: str | None = None, prefix: str = "sweep") -> str:
+    """Create (idempotently) and hold a cluster execution task on Vercel Board."""
+    parent = _normalize_task_id(parent_task)
+    ch = channel()
+    args = [
+        "tasks",
+        "create",
+        ch,
+        f"{prefix}: {name} (job {job[:12]})",
+        "--label",
+        f"kind={prefix}",
+        "--label",
+        f"job={_job_label(job)}",
+        "--label",
+        f"run={name}",
+        "--idempotency-key",
+        f"{prefix}-{job}",
+        "--as",
+        EXECUTOR_PROFILE,
+    ]
+    if parent:
+        args.extend(["--label", f"parent={parent}"])
+    created = run_vb(args)
+    task = created["task"]
+    task_id = str(task["id"])
+    state = task["task"]["state"]
+    if state == "ready":
+        run_vb(
+            [
+                "tasks",
+                "block",
+                task_id,
+                f"Running on cluster (job {job[:12]})",
+                "--kind",
+                "running",
+                "--as",
+                EXECUTOR_PROFILE,
             ]
+        )
+    if parent:
+        run_vb(
+            [
+                "reply",
+                parent,
+                f"Dispatched {prefix} #{task_id} ({name}, job {job[:12]})",
+                "--idempotency-key",
+                f"link-{prefix}-{job}",
+                "--as",
+                EXECUTOR_PROFILE,
+            ]
+        )
+    return task_id
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("list")
-    for action in ("add", "history", "reopen"):
-        q = sub.add_parser(action)
-        q.add_argument("id")
-        if action == "add":
-            q.add_argument("brief")
-            q.add_argument("--needs", action="append", default=[])
-    q = sub.add_parser("claim")
-    q.add_argument("owner")
-    q.add_argument("id", nargs="?")
-    q.add_argument("--seconds", type=int, default=300)
-    for action in ("release", "renew", "complete", "block"):
-        q = sub.add_parser(action)
-        q.add_argument("token")
-        q.add_argument("detail", nargs="?", default="")
-    print(json.dumps(commands(p.parse_args()), ensure_ascii=False, indent=2))
+def _find_job_task(job: str, prefix: str | None = None) -> dict[str, Any] | None:
+    ch = channel()
+    args = ["tasks", ch, "--label", f"job={_job_label(job)}", "--state", "all"]
+    if prefix:
+        args.extend(["--label", f"kind={prefix}"])
+    listing = run_vb(args)
+    for entry in listing.get("tasks", []):
+        msg = entry["message"]
+        if msg.get("labels", {}).get("kind") != "review":
+            return msg
+    return None
+
+
+def finish(
+    job: str,
+    outcome: str,
+    evidence: str,
+    *,
+    task_id: str | None = None,
+    parent_task: str | None = None,
+    name: str = "",
+    prefix: str = "sweep",
+) -> dict[str, str | None]:
+    """Settle a cluster execution task on Vercel Board and queue a review task on completion."""
+    tid = _normalize_task_id(task_id)
+    msg: dict[str, Any] | None = None
+    if tid:
+        msg = run_vb(["read", tid])["message"]
+    else:
+        msg = _find_job_task(job, prefix=prefix) or _find_job_task(job, prefix=None)
+        if not msg:
+            return {"task_id": None, "review_id": None}
+        tid = str(msg["id"])
+
+    state = msg["task"]["state"]
+    parent = _normalize_task_id(parent_task) or msg.get("labels", {}).get("parent")
+    run_label = name or msg.get("labels", {}).get("run") or job[:12]
+
+    if outcome == "complete":
+        if state == "blocked":
+            run_vb(["tasks", "unblock", tid, "--as", EXECUTOR_PROFILE])
+            state = "ready"
+        elif state == "failed":
+            run_vb(["tasks", "reopen", tid, "--as", EXECUTOR_PROFILE])
+            state = "ready"
+        if state == "ready":
+            run_vb(["tasks", "claim", tid, "--as", EXECUTOR_PROFILE])
+            run_vb(["tasks", "complete", tid, evidence, "--as", EXECUTOR_PROFILE])
+    elif outcome == "cancelled":
+        if state not in {"completed", "canceled"}:
+            run_vb(["tasks", "cancel", tid, evidence, "--as", EXECUTOR_PROFILE])
+    else:
+        if state == "blocked":
+            run_vb(["tasks", "unblock", tid, "--as", EXECUTOR_PROFILE])
+            state = "ready"
+        if state == "ready":
+            run_vb(["tasks", "claim", tid, "--as", EXECUTOR_PROFILE])
+            run_vb(["tasks", "fail", tid, evidence, "--as", EXECUTOR_PROFILE])
+
+    review_id: str | None = None
+    if outcome == "complete":
+        review = run_vb(
+            [
+                "tasks",
+                "create",
+                channel(),
+                f"Review {prefix} {run_label}: {evidence}",
+                "--label",
+                "kind=review",
+                "--label",
+                f"job={_job_label(job)}",
+                "--label",
+                f"run={run_label}",
+                "--needs",
+                tid,
+                "--idempotency-key",
+                f"review-{job}",
+                "--as",
+                EXECUTOR_PROFILE,
+            ]
+        )
+        review_id = str(review["task"]["id"])
+
+    if parent:
+        note = f"Finished {prefix} #{tid} ({outcome}): {evidence}"
+        if review_id:
+            note += f" · review #{review_id}"
+        run_vb(
+            [
+                "reply",
+                parent,
+                note,
+                "--idempotency-key",
+                f"done-{prefix}-{job}",
+                "--as",
+                EXECUTOR_PROFILE,
+            ]
+        )
+
+    return {"task_id": tid, "review_id": review_id}
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw:
+        raw = ["tasks", channel()]
+    exe, env = _vb_executable()
+    cmd = [exe, *_board_routing_args(raw), *raw]
+    return subprocess.run(cmd, env=env, check=False).returncode
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

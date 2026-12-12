@@ -1,31 +1,47 @@
-import math
-from dataclasses import dataclass, field
+from dataclasses import field
 from pathlib import Path
+from typing import Annotated, Literal
 
 import torch
 import yaml
+from pydantic import ConfigDict, Field, StrictInt, model_validator
+from pydantic.dataclasses import dataclass
+
+_STRICT_CONFIG = ConfigDict(extra="forbid")
+
+type _PositiveInt = Annotated[StrictInt, Field(ge=1)]
+type _NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
+type _FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+type _PositiveFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+type _NonNegativeFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class NetworkConfig:
-    width: int = 96
-    depth: int = 1
-    initial_scale: float = 1e-4
+    width: _PositiveInt = 96
+    depth: _PositiveInt = 1
+    initial_scale: _PositiveFloat = 1e-4
     multigrid: bool = False
-    coarse_depth: int = 2
-    coarse_levels: int = 2
+    coarse_depth: _PositiveInt = 2
+    coarse_levels: _PositiveInt = 2
     post_smooth: bool = True
     per_vertex_scale: bool = True
     local_features: bool = True
-    latent_dim: int = 16
-    max_log_scale: float | None = 0.0
-    hessian_features: str = "none"  # "none", "scalar", "diag3x3"
-    step_anchor: str = "none"       # "none", "newton_scale", "newton_hybrid"
-    coarsen_mode: str = "fixed"     # "fixed", "adaptive_ratio", "stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg"
-    target_coarsen_ratio: float = 10.0
-    amg_ratio_threshold: float = 10.0
-    offset_min: float = -5.0
-    offset_max: float = 1.0
+    latent_dim: _NonNegativeInt = 16
+    max_log_scale: _FiniteFloat | None = 0.0
+    hessian_features: Literal["none", "scalar", "diag3x3"] = "none"
+    step_anchor: Literal["none", "newton_scale", "newton_hybrid"] = "none"
+    coarsen_mode: Literal[
+        "fixed",
+        "adaptive_ratio",
+        "stiffness_amg",
+        "stiffness_clique_amg",
+        "stiffness_twin_amg",
+    ] = "fixed"
+    target_coarsen_ratio: Annotated[float, Field(gt=1.0, allow_inf_nan=False)] = 10.0
+    amg_ratio_threshold: _PositiveFloat = 10.0
+    offset_min: _FiniteFloat = -5.0
+    offset_max: _FiniteFloat = 1.0
     coarse_skip: bool = False
     interface_features: bool = False  # 3 cross-interface stiffness-jump channels (needs hessian_features)
     spectral_film: bool = False       # per-vertex FiLM conditioning of the output hidden state
@@ -39,7 +55,7 @@ class NetworkConfig:
     geom_features: bool = False       # co-rotational lever-arm & aggregate-scale geometric features in fine & post-prolong blocks
     jacobi_smoother: bool = False     # strictly contractive learned per-vertex damped block-Jacobi smoother -w*H_3x3^-1*g (w in (0, 0.85))
     zero_dir_bias: bool = False       # zero vector-direction readout biases to preserve reflection/translation symmetry on unforced axes
-    krylov_dim: int = 0               # O(m^2 N) Galerkin Neural Krylov subspace projection inside forward() (0=disabled, >=2 enabled)
+    krylov_dim: _NonNegativeInt = 0   # O(m^2 N) Galerkin Neural Krylov subspace projection inside forward() (0=disabled, >=2 enabled)
     krylov_pre_residual: bool = False # Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer while keeping true g in History
     krylov_res_encoder: bool = False  # Clean zero-init, zero-bias g_rem residual + coarse-torque encoder (no secant_momentum corruption)
     sa_amg_precond: bool | None = None  # O(N+E) 2-level 6-DOF SA-AMG preconditioner (None=auto when krylov_dim > 0)
@@ -48,24 +64,34 @@ class NetworkConfig:
     equiv_rigid_scale: bool = False   # Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8] (init 0.0)
     equiv_scale_gap: bool = False     # Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features [log(p_rms)-ls, log(||p_i||)-ls, log(pr_rms)-ls]
 
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> "NetworkConfig":
+        if self.offset_max <= self.offset_min:
+            raise ValueError(
+                f"offset_max ({self.offset_max}) must be strictly greater than offset_min ({self.offset_min})"
+            )
+        if self.krylov_dim != 0 and self.krylov_dim < 2:
+            raise ValueError(f"krylov_dim must be 0 (disabled) or >= 2, got {self.krylov_dim}")
+        return self
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class Material:
-    density: float = 0.2
-    tri_ke: float = 10.0  # N/m (includes thickness)
-    tri_ka: float = 20.0
-    edge_ke: float = 1e-3  # 0.5 * edge_ke * rest_length * angle^2
-    friction: float = 0.6
-    cloth_friction: float | None = None
+    density: _PositiveFloat = 0.2
+    tri_ke: _NonNegativeFloat = 10.0  # N/m (includes thickness)
+    tri_ka: _NonNegativeFloat = 20.0
+    edge_ke: _NonNegativeFloat = 1e-3  # 0.5 * edge_ke * rest_length * angle^2
+    friction: _NonNegativeFloat = 0.6
+    cloth_friction: _NonNegativeFloat | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class TetMaterial:
-    density: float = 1000.0
-    young_modulus: float = 100000.0
-    poisson_ratio: float = 0.4
-    friction: float = 0.6
-    cloth_friction: float | None = None
+    density: _PositiveFloat = 1000.0
+    young_modulus: _PositiveFloat = 100000.0
+    poisson_ratio: Annotated[float, Field(gt=-1.0, lt=0.5, allow_inf_nan=False)] = 0.4
+    friction: _NonNegativeFloat = 0.6
+    cloth_friction: _NonNegativeFloat | None = None
     lame_shift: bool = True
 
     @property
@@ -76,61 +102,44 @@ class TetMaterial:
         return mu, (lam + mu if self.lame_shift else lam)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class PhysicsConfig:
-    dt: float = 1 / 300
-    gravity: float = 9.81
-    damping_rate: float = 0.0
-    body_contact_radius: float = 0.002
-    body_contact_stiffness: float = 1000.0
-    cloth_contact_radius: float = 0.002
-    cloth_contact_stiffness: float = 1000.0
-    friction_eps: float = 0.01
-    contact_model: str = "cubic"
-    barrier_eps: float = 1e-3
-
-    def __post_init__(self):
-        if self.contact_model not in ("cubic", "ipc", "ipc_cloth"):
-            raise ValueError(f"Unknown contact_model: {self.contact_model!r}")
-        if not (math.isfinite(self.barrier_eps) and 0.0 < self.barrier_eps < 1.0):
-            raise ValueError(f"barrier_eps must be finite and lie in (0, 1), got {self.barrier_eps!r}")
+    dt: _PositiveFloat = 1 / 300
+    gravity: _FiniteFloat = 9.81
+    damping_rate: _NonNegativeFloat = 0.0
+    body_contact_radius: _NonNegativeFloat = 0.002
+    body_contact_stiffness: _NonNegativeFloat = 1000.0
+    cloth_contact_radius: _NonNegativeFloat = 0.002
+    cloth_contact_stiffness: _NonNegativeFloat = 1000.0
+    friction_eps: _PositiveFloat = 0.01
+    # Manifests supply a string. Validate the same closed set at the config boundary.
+    contact_model: Annotated[str, Field(pattern=r"^(cubic|ipc|ipc_cloth)$")] = "cubic"
+    barrier_eps: Annotated[float, Field(gt=0.0, lt=1.0, allow_inf_nan=False)] = 1e-3
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class SolverConfig:
-    iterations: int = 30
+    iterations: _PositiveInt = 30
     cuda_graph: bool = True
     reuse_contacts: bool = False
     # Lagged Hessian: recompute the 3x3 block Hessian only every ``hessian_interval`` iterations
     # (1 = exact, every iteration).  A contact refresh (DAT / new frame) always forces a recompute.
-    hessian_interval: int = 1
+    hessian_interval: _PositiveInt = 1
     dat: bool = False
     dat_clamp_log_scale: bool = True
-    query_radius: float = 0.02
-    dat_gamma: float = 0.85
-    initialization: str = "adaptive"
-    rest_exclusion_radius: float = 0.0
-    filter_rings: int = 2
-    edge_eps: float = 1e-5
-    vt_buffer_size: int | None = None
-    ee_buffer_size: int | None = None
-    grid_row_reserve: tuple[int, int] | None = None
-    graph_pair_reserve: tuple[int, int] | None = None
-
-    def __post_init__(self):
-        if self.initialization not in ("inertial", "adaptive", "gravity"):
-            raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
-        if isinstance(self.hessian_interval, bool) or not isinstance(self.hessian_interval, int):
-            raise ValueError(f"hessian_interval must be an int, got {self.hessian_interval!r}")
-        if self.hessian_interval < 1:
-            raise ValueError(f"hessian_interval must be >= 1, got {self.hessian_interval!r}")
-        if self.grid_row_reserve is not None:
-            object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
-        if self.graph_pair_reserve is not None:
-            object.__setattr__(self, "graph_pair_reserve", tuple(self.graph_pair_reserve))
+    query_radius: _NonNegativeFloat = 0.02
+    dat_gamma: Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)] = 0.85
+    initialization: Literal["inertial", "adaptive", "gravity"] = "adaptive"
+    rest_exclusion_radius: _NonNegativeFloat = 0.0
+    filter_rings: _NonNegativeInt = 2
+    edge_eps: _NonNegativeFloat = 1e-5
+    vt_buffer_size: _PositiveInt | None = None
+    ee_buffer_size: _PositiveInt | None = None
+    grid_row_reserve: tuple[_NonNegativeInt, _NonNegativeInt] | None = None
+    graph_pair_reserve: tuple[_NonNegativeInt, _NonNegativeInt] | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class Config:
     network: NetworkConfig = field(default_factory=NetworkConfig)
     material: Material = field(default_factory=Material)

@@ -23,32 +23,43 @@ def digest(value: object) -> str:
     ).hexdigest()
 
 
+def _is_json_network_config(options: list[str]) -> Path | None:
+    if len(options) != 2 or options[0] not in {"--network-config", "--config"}:
+        return None
+    p = Path(options[1])
+    if options[0] == "--network-config" or p.suffix.lower() == ".json":
+        return p
+    return None
+
+
 def check(options: list[str], mode: str | None = None, *, allow_eager: bool = False) -> dict:
     import torch
 
     from nedo.checkpoint import build_optimizer_from_config
     from nedo.config import NetworkConfig
     from nedo.nn import fused_backend
-    from nedo.train.multiphysics.generalist import (
+    from nedo.train.multiphysics.config import (
         ALL_FAMILIES,
         _parse_kv_float,
         _parse_kv_int,
         _parse_kv_str,
-        network_config,
-        parse_options,
+        parse_generalist_config,
     )
 
     while options[:1] == ["--"]:
         options = options[1:]
-    if options[:1] == ["--config"] and len(options) == 2:
-        cfg = NetworkConfig(**json.loads(Path(options[1]).read_text())["network_config"])
-        settings = vars(cfg)
+    json_cfg_path = _is_json_network_config(options)
+    if json_cfg_path is not None:
+        raw = json.loads(json_cfg_path.read_text(encoding="utf-8"))
+        net_data = raw["network_config"] if "network_config" in raw else raw
+        cfg = NetworkConfig(**net_data)
+        settings = cfg.model_dump() if hasattr(cfg, "model_dump") else vars(cfg)
     else:
         if any(a.split("=")[0] in {"--out", "--auto-bench"} for a in options):
             raise ValueError("Use the submission command to choose output and automatic evaluation")
-        args = parse_options(["--out", "preflight", *options, *(["--auto-bench", mode] if mode else [])])
-        families = [f.strip() for f in args.families.split(",") if f.strip()]
-        if not families or set(families) - set(ALL_FAMILIES) or len(set(families)) != len(families):
+        args = parse_generalist_config(["--out", "preflight", *options, *(["--auto-bench", mode] if mode else [])])
+        families = args.parsed_families()
+        if len(set(families)) != len(families):
             raise ValueError("Expected unique, known training families")
         for spec in (args.batch_spec, args.pool_spec):
             sizes = _parse_kv_int(spec, {})
@@ -59,19 +70,19 @@ def check(options: list[str], mode: str | None = None, *, allow_eager: bool = Fa
         if (set(weights) | set(norms)) - set(ALL_FAMILIES) or set(norms.values()) - {"l2", "asinh"}:
             raise ValueError("Invalid per-family weight or norm")
         if any(not math.isfinite(w) or w < 0 for w in weights.values()) or not any(
-            weights.get(f, 1) > 0 for f in families
+            weights.get(f, 1.0) > 0 for f in families
         ):
             raise ValueError("Expected positive training weight")
         if args.sa_amg_cotrain and (
             "proc_cloth" not in families
-            or not weights.get("proc_cloth", 1)
+            or not weights.get("proc_cloth", 1.0)
             or args.krylov_dim <= 0
             or args.sa_amg_nn_residual <= 0
         ):
             raise ValueError("Inactive co-training: require proc_cloth, Krylov and a positive neural residual")
-        settings = vars(args).copy()
-        settings.pop("out")
-        cfg = network_config(args)
+        settings = args.to_args_dict()
+        settings.pop("out", None)
+        cfg = args.to_network_config()
     if min(cfg.depth, cfg.coarse_depth, cfg.width) < 1 or cfg.offset_min >= cfg.offset_max:
         raise ValueError("Invalid network dimensions or scale interval")
     network = build_optimizer_from_config(cfg, torch.device("cpu"), train=False)

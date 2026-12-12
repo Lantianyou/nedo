@@ -279,7 +279,7 @@ def _render_run_sh(
 
     if n_gpus > 1:
         launch_line = (
-            f"{REMOTE_PYTHON} -u -m torch.distributed.run --standalone "
+            f'"${{TRAIN_PYTHON[@]}}" -u -m torch.distributed.run --standalone '
             f"--nproc_per_node={n_gpus} --master_port={port} \\\n"
             f"  -m nedo.train.multiphysics.generalist \\\n"
             f"  --out {shlex.quote(out_dir)} \\\n"
@@ -287,7 +287,7 @@ def _render_run_sh(
         )
     else:
         launch_line = (
-            f"{REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist \\\n"
+            f'"${{TRAIN_PYTHON[@]}}" -u -m nedo.train.multiphysics.generalist \\\n'
             f"  --out {shlex.quote(out_dir)} \\\n"
             f"  {extra_str}"
         )
@@ -361,6 +361,13 @@ export OMP_NUM_THREADS=4
 export TORCHINDUCTOR_FX_GRAPH_CACHE=1
 export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
 export CUDA_VISIBLE_DEVICES={devs}
+TRAIN_PYTHON=({REMOTE_PYTHON})
+if ! {REMOTE_PYTHON} -c "import tyro" 2>/dev/null; then
+    # Older shared environments lack Tyro. Overlay the locked CLI version
+    # for this job only, preserving the existing Torch and CUDA installation.
+    UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
+    TRAIN_PYTHON=("$UV" run --no-project --python {REMOTE_PYTHON} --with tyro==1.0.17 python)
+fi
 {launch_line}
 """
 
@@ -588,8 +595,8 @@ def _check_training(args: argparse.Namespace) -> None:
     valid_name(args.name)
     while args.train_args[:1] == ["--"]:
         args.train_args = args.train_args[1:]
-    if "--config" in args.train_args:
-        raise ValueError("Use --config only with just preflight")
+    if "--network-config" in args.train_args:
+        raise ValueError("Use --network-config only with just preflight")
     args.preflight = check(args.train_args, args.auto_bench, allow_eager=os.environ.get("NEDO_ALLOW_EAGER") == "1")
 
 

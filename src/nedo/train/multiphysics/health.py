@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -90,7 +91,7 @@ class UpdateGuard:
         return None
 
 
-def gradient_norm(params: list[torch.Tensor]) -> float:
+def gradient_norm(params: Sequence[torch.Tensor]) -> float:
     """One scalar transfer covers both L2 measurement and finiteness."""
     gs = [p.grad for p in params if p.grad is not None]
     if not gs:

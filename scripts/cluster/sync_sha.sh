@@ -56,6 +56,19 @@ if [ "$RESOLVE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
+if [ "$REF" = "HEAD" ] && [ "${NEDO_ALLOW_STALE_MAIN:-0}" != "1" ]; then
+  for BASE_REF in main refs/remotes/origin/main; do
+    if BASE_SHA="$(git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} rev-parse --verify --quiet "${BASE_REF}^{commit}" 2>/dev/null)"; then
+      if ! git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} merge-base --is-ancestor "$BASE_SHA" "$FULL_SHA" 2>/dev/null; then
+        BEHIND="$(git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} rev-list --count "${FULL_SHA}..${BASE_SHA}" 2>/dev/null || echo "?")"
+        echo "ERROR: HEAD (${SHORT_SHA}) is behind ${BASE_REF} (${BASE_SHA:0:7}) by ${BEHIND} commit(s)." >&2
+        echo "       Rebase onto or merge ${BASE_REF} first (e.g. 'git fetch origin main && git rebase main'), or set NEDO_ALLOW_STALE_MAIN=1 for intentional historical runs." >&2
+        exit 1
+      fi
+    fi
+  done
+fi
+
 ssh -o ConnectTimeout=10 "$HOST" "mkdir -p '$CHECKOUT_BASE' && if [ ! -d '$MIRROR' ]; then git init --bare '$MIRROR' >/dev/null; fi"
 
 # Push exact commit object to NFS bare mirror over SSH

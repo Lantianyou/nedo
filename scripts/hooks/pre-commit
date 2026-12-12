@@ -9,7 +9,7 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 if [ "${NEDO_ALLOW_EXAM_EDIT:-0}" != "1" ]; then
-  BLOCKED="$(git diff --cached --name-only -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256 || true)"
+  BLOCKED="$( { git diff --cached --name-only -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --cached --diff-filter=MD --name-only -- .auto/bench_v2_lock.sha256; } | sort -u || true )"
   if [ -n "$BLOCKED" ]; then
     echo "[pre-commit] BLOCKED: locked evaluation/benchmark files staged during research loop:" >&2
     echo "$BLOCKED" | sed 's/^/  - /' >&2
@@ -20,4 +20,7 @@ fi
 
 if [ -x "${REPO_ROOT}/.venv/bin/python" ] && [ -f "${REPO_ROOT}/.auto/eval_lock.py" ]; then
   "${REPO_ROOT}/.venv/bin/python" "${REPO_ROOT}/.auto/eval_lock.py" --verify >/dev/null
+fi
+if [ -x "${REPO_ROOT}/.venv/bin/python" ] && [ -f "${REPO_ROOT}/.auto/repo_lint.py" ]; then
+  "${REPO_ROOT}/.venv/bin/python" "${REPO_ROOT}/.auto/repo_lint.py" --check-docs >/dev/null
 fi

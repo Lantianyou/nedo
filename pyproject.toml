@@ -17,6 +17,9 @@ dependencies = [
     "warp-lang>=1.10",
     "trimesh>=5.1",
     "typer>=0.15",
+    "pydantic>=2.10",
+    "tyro>=0.9",
+    "optuna>=4.0",
 ]
 
 [project.optional-dependencies]
@@ -25,10 +28,14 @@ render = ["pyvista", "imageio-ffmpeg"]
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.120",
     "pytest>=8.0",
     "ruff>=0.11",
     "ty>=0.0.1a0",
 ]
+
+[tool.uv]
+default-groups = ["dev"]
 
 [project.scripts]
 nedo = "nedo.cli:app"
@@ -59,11 +66,12 @@ known-first-party = ["nedo", "examples"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["src", "."]
 addopts = ["-ra"]
 markers = [
     "cpu: tests that run without a CUDA GPU",
     "cuda: tests requiring a CUDA GPU (Warp / Triton)",
+    "slow: slow end-to-end / reference-generation tests (>15s)",
 ]
 
 [tool.ty.environment]
@@ -71,7 +79,7 @@ python-version = "3.12"
 root = ["src", "."]
 
 [tool.ty.src]
-include = ["src", "tests", "examples"]
+include = ["src", "tests", "examples", "scripts/research/log_exp.py", "scripts/research/aim_sync.py", "scripts/research/optuna_sweep.py"]
 exclude = [
     "**/.venv",
     "**/__pycache__",
@@ -87,9 +95,6 @@ exclude = [
 # Gradual typing: tighten these modules over time while keeping strict ty checks on core APIs & CLI.
 [[tool.ty.overrides]]
 include = [
-    "src/nedo/data/cloth/**",
-    "src/nedo/data/tet/**",
-    "src/nedo/data/smpl.py",
     "src/nedo/physics/**",
     "src/nedo/eval/abd_benchmarks.py",
     "src/nedo/eval/cloth_suite.py",
@@ -98,7 +103,6 @@ include = [
     "src/nedo/eval/tet_benchmarks.py",
     "src/nedo/train/multiphysics/abd/**",
     "src/nedo/train/multiphysics/adapters.py",
-    "src/nedo/train/multiphysics/generalist.py",
     "src/nedo/train/multiphysics/rod.py",
     "src/nedo/train/multiphysics/tet.py",
     "tests/**",
@@ -106,3 +110,13 @@ include = [
 
 [tool.ty.overrides.rules]
 all = "ignore"
+
+# Locked immutable exam files pass `str` into strictly-typed `PhysicsConfig.contact_model: Literal[...]`.
+[[tool.ty.overrides]]
+include = [
+    "src/nedo/bench_v2/scenes_batch1.py",
+    "src/nedo/eval/phase0_gate.py",
+]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
