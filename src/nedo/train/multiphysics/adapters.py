@@ -41,6 +41,7 @@ from nedo.train.pool import EpisodePool
 from .abd import ABDCurriculumSampler, ABDEpisodePool
 from .abd import PackedBatch as ABDPackedBatch
 from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
+from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
@@ -107,7 +108,12 @@ class ClothFamilyAdapter:
         cloth_dat: bool | None = None,
         dat_ste_mode: str | None = None,
         dat_unproj_weight: float | None = None,
+        dat_waste_weight: float = 0.0,
+        dat_gamma: float | None = None,
         cloth_contact_stiffness: float | None = None,
+        loss_mode: str = "global",
+        krylov_cotrain: bool = False,
+        bptt_unroll: bool = False,
         contact_ramp_steps: int = 10000,
         clean_cloth_init: bool = False,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
@@ -132,6 +138,14 @@ class ClothFamilyAdapter:
             self.dat_unproj_weight = 0.1 if (self.cloth_dat and self.dat_ste_mode == "tangent") else 0.0
         else:
             self.dat_unproj_weight = float(dat_unproj_weight)
+        self.dat_waste_weight = float(dat_waste_weight)
+        self.dat_gamma = 0.5 if (dat_gamma is None or float(dat_gamma) <= 0.0) else float(dat_gamma)
+        valid_loss_modes = ("global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050")
+        if loss_mode not in valid_loss_modes:
+            raise ValueError(f"Unknown cloth loss_mode: {loss_mode!r}")
+        self.loss_mode = loss_mode
+        self.krylov_cotrain = bool(krylov_cotrain)
+        self.bptt_unroll = bool(bptt_unroll)
         self.contact_ramp_steps = contact_ramp_steps
         self.clean_cloth_init = bool(clean_cloth_init)
         self.rng = np.random.default_rng(seed)
@@ -170,7 +184,7 @@ class ClothFamilyAdapter:
         solver_cfg = SolverConfig(
             iterations=15,
             dat=self.cloth_dat,
-            dat_gamma=0.5,
+            dat_gamma=self.dat_gamma,
             dat_clamp_log_scale=True,
             cuda_graph=False,
         )
@@ -243,11 +257,28 @@ class ClothFamilyAdapter:
         net = self.network
         has_latent = getattr(net, "latent_dim", 0) > 0
         need_hess = getattr(net, "hessian_features", "none") != "none"
+        krylov_dim = int(getattr(net, "krylov_dim", 0))
+        krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
+        krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
+        use_krylov_cotrain = self.krylov_cotrain and krylov_dim > 0
+        need_loss_hess = self.loss_mode != "global"
+        need_any_hess = need_hess or need_loss_hess or use_krylov_cotrain
 
         last_grad = torch.cat([s.history.last_gradient[0] for s in states]).detach()
         last_upd = torch.cat([s.history.last_update[0] for s in states]).detach()
         log_scale = torch.cat([s.history.log_scale for s in states]).detach()
         latent = torch.cat([s.history.latent[0] for s in states]).detach() if has_latent else None
+        krylov_ring = (
+            KrylovRingBatch(
+                sizes,
+                krylov_dim,
+                self.device,
+                histories=[s.history for s in states],
+                has_hist_flags=[e.state.iteration > 0 for e in group],
+            )
+            if use_krylov_cotrain
+            else None
+        )
 
         k_steps = min(
             self.unroll_steps,
@@ -256,6 +287,7 @@ class ClothFamilyAdapter:
         k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
         pin_mask = pinned[:, None] if pins is not None else None
+        pinned_opt = pinned if pins is not None else None
         has_dat = self.dat_ipc and any(e.solver.dat is not None for e in group)
         dat_max_ls = None
         if has_dat:
@@ -263,7 +295,41 @@ class ClothFamilyAdapter:
             if caps:
                 dat_max_ls = min(caps)
 
+        def _eval_cloth_hess(x_cat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h_list, i_list = [], []
+            off_h = 0
+            for ep, sz in zip(group, sizes):
+                h_ep, i_ep = cloth_block_hessian6(
+                    ep.solver.model,
+                    x_cat[off_h:off_h + sz],
+                    body_contact=ep.state.body_contact,
+                    cloth_pairs=ep.state.collision_snapshot.contacts if ep.cloth_contact else None,
+                    body_stiffness=body_k,
+                    cloth_stiffness=cloth_k if ep.cloth_contact else 0.0,
+                )
+                h_list.append(h_ep)
+                i_list.append(i_ep)
+                off_h += sz
+            return torch.cat(h_list, dim=0), torch.cat(i_list, dim=0)
+
+        def _precond_cloth_grad(g_in: torch.Tensor, h6_in: torch.Tensor | None) -> torch.Tensor:
+            if self.loss_mode == "global" or h6_in is None:
+                return g_in
+            if self.loss_mode == "precond_h025":
+                return precond_grad_scalar(g_in, h6_in, 0.25, pinned=pinned_opt)
+            if self.loss_mode == "precond_h050":
+                return precond_grad_scalar(g_in, h6_in, 0.50, pinned=pinned_opt)
+            if self.loss_mode == "precond_3x3_h025":
+                return precond_grad_sym3x3(g_in, h6_in, 0.25, pinned=pinned_opt)
+            return precond_grad_sym3x3(g_in, h6_in, 0.50, pinned=pinned_opt)
+
         cand = candidate.detach()
+        hess6: torch.Tensor | None = None
+        inertia_diag: torch.Tensor | None = None
+        if need_any_hess:
+            with torch.no_grad():
+                hess6, inertia_diag = _eval_cloth_hess(cand)
+
         e_prev = e_start
         monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
@@ -282,49 +348,68 @@ class ClothFamilyAdapter:
         free_cnt_f = (~pinned).sum().clamp_min(1).float()
 
         for k in range(k_steps):
-            hess6 = None
-            inertia_diag = None
-            if need_hess:
-                h_list, i_list = [], []
-                off_h = 0
-                for ep, sz in zip(group, sizes):
-                    h_ep, i_ep = cloth_block_hessian6(
-                        ep.solver.model,
-                        cand[off_h:off_h + sz],
-                        body_contact=ep.state.body_contact,
-                        cloth_pairs=ep.state.collision_snapshot.contacts if ep.cloth_contact else None,
-                        body_stiffness=body_k,
-                        cloth_stiffness=cloth_k if ep.cloth_contact else 0.0,
-                    )
-                    h_list.append(h_ep)
-                    i_list.append(i_ep)
-                    off_h += sz
-                hess6 = torch.cat(h_list, dim=0)
-                inertia_diag = torch.cat(i_list, dim=0)
-            updates, next_log_scale, next_latent, raw_grad = _net_step_packed(
-                net, grad, last_grad, last_upd, log_scale, latent,
+            true_raw_grad = grad.masked_fill(pin_mask, 0.0) if pin_mask is not None else grad
+            grad_for_net = grad
+            krylov_g_rem_packed: torch.Tensor | None = None
+            k_state = None
+            if krylov_ring is not None:
+                grad_for_net, krylov_g_rem_packed, k_state = krylov_ring.prepare_step(
+                    k,
+                    true_raw_grad,
+                    last_grad,
+                    last_upd,
+                    hess6,
+                    pin_mask,
+                    node_ids,
+                    krylov_pre_res=krylov_pre_res,
+                    krylov_res_enc=krylov_res_enc,
+                )
+            updates, next_log_scale, next_latent, _raw_net_grad = _net_step_packed(
+                net, grad_for_net, last_grad, last_upd, log_scale, latent,
                 pinned, lengths, node_ids, graph,
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
                 grad_scale=cand.new_tensor(weights[k] / max(1, len(selected))),
                 positions=cand.detach(),
+                krylov_g_rem=krylov_g_rem_packed,
             )
+            raw_grad = true_raw_grad if krylov_ring is not None else _raw_net_grad
             if dat_max_ls is not None:
                 next_log_scale = next_log_scale.clamp_max(dat_max_ls)
             updates_free = updates.masked_fill(pin_mask, 0.0) if pin_mask is not None else updates
+            if krylov_ring is not None and k_state is not None:
+                updates_free = krylov_ring.combine_step(
+                    updates_free,
+                    true_raw_grad,
+                    hess6,
+                    lengths,
+                    pin_mask,
+                    k_state,
+                    contact_trust_cap=True,
+                    flip_uphill=False,
+                )
+            cand_det_k = cand.detach()
             if pins is not None:
                 pin_base = cand.clone()
                 pin_base[pins] = targets
                 proposed = pin_base + updates_free
+                if self.bptt_unroll:
+                    pin_base_det = cand_det_k.clone()
+                    pin_base_det[pins] = targets
+                    local_proposed = pin_base_det + updates_free
+                else:
+                    local_proposed = proposed
             else:
                 proposed = cand + updates_free
+                local_proposed = (cand_det_k + updates_free) if self.bptt_unroll else proposed
 
             wall_dir = None
-            unproj_loss = None
+            waste_grad = None
+            u_after = None
+            u_grad = None
             if has_dat:
                 with torch.no_grad():
                     prop_det = proposed.detach()
-                    cand_det_k = cand.detach()
                     proj_slices = []
                     refresh_tensors = []
                     dat_rows = []
@@ -357,21 +442,28 @@ class ClothFamilyAdapter:
                     clip_frac_cnt += 1
                     if self.dat_ste_mode == "tangent":
                         wall_dir = torch.where(dnorm > 1e-9, diff / dnorm.clamp_min(1e-9), torch.zeros_like(diff))
+                    if self.dat_waste_weight > 0.0:
+                        prop_step = prop_det - cand_det_k
+                        if pin_mask is not None:
+                            prop_step = prop_step.masked_fill(pin_mask, 0.0)
+                        ep_prop_norm = torch.segment_reduce(
+                            prop_step.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                        ).sqrt().clamp_min(1e-6)
+                        wg = self.dat_waste_weight * diff / ep_prop_norm[node_ids, None]
+                        waste_grad = wg.masked_fill(pin_mask, 0.0) if pin_mask is not None else wg
                     if any_refreshed:
                         energy = BatchedEnergy(group, body_k, cloth_k)
-                if self.dat_unproj_weight > 0.0:
-                    with torch.no_grad():
-                        u_after, u_grad = energy.total_and_gradient(proposed.detach(), inertial, current)
-                    unproj_loss = _TotalEnergyNormalized.apply(
-                        proposed, u_after, u_grad, node_ids, lengths, tuple(sizes),
-                        self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned if pins is not None else None,
-                    )
+                    if self.dat_unproj_weight > 0.0:
+                        u_after, u_grad = energy.total_and_gradient(prop_det, inertial, current)
                 if self.dat_ste_mode == "detach":
                     proposal = torch.where(trunc_mask[:, None], proj_det, proposed)
+                    local_proposal = torch.where(trunc_mask[:, None], proj_det, local_proposed) if self.bptt_unroll else proposal
                 else:
                     proposal = proposed + (proj_det - proposed.detach())
+                    local_proposal = (local_proposed + (proj_det - local_proposed.detach())) if self.bptt_unroll else proposal
             else:
                 proposal = proposed
+                local_proposal = local_proposed
 
             with torch.no_grad():
                 after, proposal_grad = energy.total_and_gradient(proposal.detach(), inertial, current)
@@ -384,28 +476,86 @@ class ClothFamilyAdapter:
                 step_ok = torch.isfinite(after) & prop_ok & grad_ok
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
-                e_prev = after
+                e_prev = torch.where(step_ok, after, e_prev)
+                next_hess6: torch.Tensor | None = None
+                next_inertia_diag: torch.Tensor | None = None
+                if need_any_hess and (need_loss_hess or k + 1 < k_steps):
+                    next_hess6, next_inertia_diag = _eval_cloth_hess(proposal.detach())
 
-            e_term = _TotalEnergyNormalized.apply(
-                proposal,
-                torch.where(step_ok, after, torch.zeros_like(after)),
-                _sanitize_episode_grad(proposal_grad, step_ok, node_ids),
-                node_ids, lengths, tuple(sizes),
-                self.grad_norm_mode, self.grad_asinh_scale, None, wall_dir, pinned if pins is not None else None,
+            loss_hess6 = next_hess6 if next_hess6 is not None else hess6
+            clean_prop_grad = _precond_cloth_grad(_sanitize_episode_grad(proposal_grad, step_ok, node_ids), loss_hess6)
+            clean_waste_grad = (
+                _sanitize_episode_grad(waste_grad, step_ok, node_ids)
+                if waste_grad is not None
+                else None
             )
-            if unproj_loss is None:
-                step_loss = e_term
+            after_clean = torch.where(step_ok, after, torch.zeros_like(after))
+            u_clean = (
+                _precond_cloth_grad(_sanitize_episode_grad(u_grad, step_ok, node_ids), loss_hess6)
+                if (self.dat_unproj_weight > 0.0 and u_after is not None and u_grad is not None)
+                else None
+            )
+            u_after_clean = (
+                torch.where(step_ok, u_after, torch.zeros_like(u_after))
+                if (u_clean is not None and u_after is not None)
+                else None
+            )
+
+            e_local = _TotalEnergyNormalized.apply(
+                local_proposal,
+                after_clean,
+                clean_prop_grad,
+                node_ids, lengths, tuple(sizes),
+                self.grad_norm_mode, self.grad_asinh_scale, clean_waste_grad, wall_dir, pinned_opt,
+            )
+            if u_clean is not None and u_after_clean is not None:
+                u_local = _TotalEnergyNormalized.apply(
+                    local_proposed,
+                    u_after_clean,
+                    u_clean,
+                    node_ids, lengths, tuple(sizes),
+                    self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned_opt,
+                )
+                local_step_loss = (1.0 - self.dat_unproj_weight) * e_local + self.dat_unproj_weight * u_local
             else:
-                step_loss = (1.0 - self.dat_unproj_weight) * e_term + self.dat_unproj_weight * unproj_loss
-            w_k = weights[k]
-            w_loss = w_k * _safe_masked_mean(step_loss, episode_ok & step_ok)
+                local_step_loss = e_local
+            local_mean = _safe_masked_mean(local_step_loss, episode_ok & step_ok)
+            if self.bptt_unroll and k == k_steps - 1:
+                e_term = _TotalEnergyNormalized.apply(
+                    proposal,
+                    after_clean,
+                    clean_prop_grad,
+                    node_ids, lengths, tuple(sizes),
+                    self.grad_norm_mode, self.grad_asinh_scale, clean_waste_grad, wall_dir, pinned_opt,
+                )
+                if u_clean is not None and u_after_clean is not None:
+                    u_term = _TotalEnergyNormalized.apply(
+                        proposed,
+                        u_after_clean,
+                        u_clean,
+                        node_ids, lengths, tuple(sizes),
+                        self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned_opt,
+                    )
+                    term_step_loss = (1.0 - self.dat_unproj_weight) * e_term + self.dat_unproj_weight * u_term
+                else:
+                    term_step_loss = e_term
+                w_loss = 0.5 * weights[k] * local_mean + 0.5 * _safe_masked_mean(term_step_loss, episode_ok & step_ok)
+            else:
+                w_loss = (0.5 if self.bptt_unroll else 1.0) * weights[k] * local_mean
             total_loss = w_loss if total_loss is None else (total_loss + w_loss)
 
             episode_ok = episode_ok & step_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
             ok_nodes = episode_ok[node_ids, None]
-            actual_step = torch.where(ok_nodes & torch.isfinite(proposal - cand), (proposal - cand).detach(), torch.zeros_like(cand))
-            cand = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), cand)
+            actual_step = torch.where(ok_nodes & torch.isfinite(proposal.detach() - cand_det_k), (proposal.detach() - cand_det_k), torch.zeros_like(cand_det_k))
+            if self.bptt_unroll:
+                cand = torch.where(ok_nodes & torch.isfinite(proposal.detach()), proposal, cand_det_k)
+            else:
+                cand = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), cand_det_k)
             grad = _sanitize_episode_grad(proposal_grad.detach(), episode_ok, node_ids)
+            if next_hess6 is not None:
+                hess6 = torch.where(ok_nodes & torch.isfinite(next_hess6), next_hess6, hess6) if hess6 is not None else next_hess6
+            if next_inertia_diag is not None:
+                inertia_diag = next_inertia_diag
             last_grad = _sanitize_episode_grad(raw_grad.detach(), episode_ok, node_ids)
             last_upd = actual_step
             log_scale = torch.where(episode_ok[:, None, None], next_log_scale, log_scale.detach())
@@ -423,6 +573,7 @@ class ClothFamilyAdapter:
             # Advance episodes in pool
             completed = []
             offset = 0
+            cand_det_final = cand.detach()
             for idx_i, (slot, ep, sz) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + sz)
                 offset += sz
@@ -430,14 +581,22 @@ class ClothFamilyAdapter:
                     pool.reset(slot, step)
                     continue
                 lat_i = next_latent[sl][None].detach() if next_latent is not None else None
+                ks_i = ky_i = kv_i = kp_i = None
+                if krylov_ring is not None:
+                    ks_i, ky_i, kv_i, kp_i = krylov_ring.extract_episode_state(idx_i, sz)
                 hist = History(
                     raw_grad[sl][None].detach(),
                     actual_step[sl][None].detach(),
                     next_log_scale[idx_i:idx_i + 1].detach(),
                     lat_i,
+                    positions=cand_det_final[sl][None].detach() if krylov_ring is not None else None,
+                    krylov_s=ks_i,
+                    krylov_y=ky_i,
+                    krylov_valid=kv_i,
+                    krylov_ptr=kp_i,
                 )
                 ep._cache.pending_grad = (keys[idx_i], proposal_grad[sl].detach())
-                completed.append((slot, StepResult(cand[sl].detach(), hist, after[idx_i].detach(), steps=k_steps)))
+                completed.append((slot, StepResult(cand_det_final[sl], hist, after[idx_i].detach(), steps=k_steps)))
             if completed:
                 pool.accept_many(completed, step)
             pool.prepare_pending()
