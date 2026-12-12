@@ -1409,11 +1409,18 @@ class MultigridOptimizer(nn.Module):
                     g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
                     G_sy_chk = S_v @ Y_v.T
                     g_sy_asym_chk = (G_sy_chk - G_sy_chk.T).norm() / G_sy_chk.norm().clamp_min(1e-18)
+                    h6_chk = hessian6.detach().double()
+                    h_tr_chk = ((h6_chk[:, 0].abs() + h6_chk[:, 1].abs() + h6_chk[:, 2].abs()) / 3.0).clamp_min(1e-12)
+                    secant_f32_lim = (
+                        h_tr_chk.masked_fill(pinned, 0.0).amax()
+                        / h_tr_chk.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+                    ) > 1e7
                     exact_polish = (
                         (next_krylov_valid.sum() >= 2)
                         & (g_sy_asym_chk < 1e-2)
                         & (g_rem_sq_d < 1e-4 * g_sq_d)
                         & (g_sq_d > 1e-24)
+                        & (~secant_f32_lim)
                     )
                     use_krylov = contact_active | exact_polish
                     update = torch.where(use_krylov, u_krylov, u_amg)
