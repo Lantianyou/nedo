@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 from nedo.nn import MultigridMeshGraph, MultigridOptimizer, forward_packed_step, join_multigrid_graphs
@@ -398,6 +399,7 @@ def test_jacobi_smoother_and_zero_dir_bias_parity() -> None:
         assert float((ls2.log_scale - ls_p).abs().max()) < 1e-5, "log_scale single vs packed mismatch"
 
 
+@pytest.mark.cpu
 def test_multiaxis_n3l_latch() -> None:
     """Bilateral multi-axis world constraints latch permanently; 1-axis ground contact does not."""
     from nedo.nn.multigrid import MultigridOptimizer
@@ -418,6 +420,127 @@ def test_multiaxis_n3l_latch() -> None:
     g_joint = torch.ones(1, 4, 3) * 100.0
     _, ext3 = MultigridOptimizer._apply_momentum_conservation_single(u, g_joint, inert, pinned, hist)
     assert ext3 is not None and bool(ext3.all()), f"3-axis world joint must latch: {ext3}"
+
+
+@pytest.mark.cpu
+def test_n3l_latch_rejects_tiny_noise_and_preserves_free_axis_conservation() -> None:
+    """Tiny ~1e-5 noise when dP_abs is slightly above 1e-6 must never latch or break free-axis conservation."""
+    pinned = torch.zeros(4, dtype=torch.bool)
+    inert = torch.tensor([2.0, 3.0, 5.0, 10.0])  # inert_sum = 20.0
+    u_zero = torch.zeros(1, 4, 3)
+
+    # (a1) Multi-axis ~1e-5 noise on all 3 axes with dP_abs = 2e-6 (slightly above 1e-6):
+    # dG = 2e-5 > 5 * dP_abs = 1e-5, yet far below the real-force noise floor -> must NOT latch.
+    s_tiny = torch.full((1, 4, 3), 1e-7)  # dP_abs = 20.0 * 1e-7 = 2e-6
+    g_prev_tiny = torch.zeros(1, 4, 3)
+    g_noisy_all = torch.zeros(1, 4, 3)
+    g_noisy_all[0, 0, :] = 2e-5  # dG = [2e-5, 2e-5, 2e-5]
+    hist_tiny = History(g_prev_tiny, s_tiny, torch.zeros(1, 1, 3), None)
+    _, ext_tiny_all = MultigridOptimizer._apply_momentum_conservation_single(
+        u_zero, g_noisy_all, inert, pinned, hist_tiny,
+    )
+    assert ext_tiny_all is not None and not bool(ext_tiny_all.any()), (
+        f"Tiny ~1e-5 multi-axis noise must not latch ext_force_seen: {ext_tiny_all}"
+    )
+
+    # (a2) Bilateral contact pinch regime: real strong external plate force on y combined with
+    # tiny ~1e-5 edge/body-advance noise on unforced x & z (dP_abs slightly above 1e-6) -> must NOT latch.
+    s_pinch = torch.tensor([[[1e-7, 1e-2, 1e-7]]] * 4).transpose(0, 1)  # (1, 4, 3): dP_abs = [2e-6, 0.2, 2e-6]
+    g_pinch_prev = torch.zeros(1, 4, 3)
+    g_pinch = torch.zeros(1, 4, 3)
+    g_pinch[0, 0, 0] = 2e-5
+    g_pinch[0, 0, 1] = 50.0  # strong bilateral plate contact on y
+    g_pinch[0, 0, 2] = 2e-5
+    hist_pinch = History(g_pinch_prev, s_pinch, torch.zeros(1, 1, 3), None, ext_force_seen=ext_tiny_all)
+    _, ext_after_pinch = MultigridOptimizer._apply_momentum_conservation_single(
+        u_zero, g_pinch, inert, pinned, hist_pinch,
+    )
+    assert ext_after_pinch is not None and not bool(ext_after_pinch.any()), (
+        f"Bilateral y contact + tiny lateral x/z noise must not latch ext_force_seen: {ext_after_pinch}"
+    )
+
+    # (d) Subsequent intra-frame step carrying ext_force_seen after tiny noise must still zero
+    # lateral (x, z) drift via free-axis linear momentum conservation while leaving forced y untouched.
+    g_calm = torch.tensor([[[1.0, -2.0, -3.0], [-1.0, -3.0, 3.0], [2.0, -5.0, 1.0], [-2.0, -10.0, -1.0]]])
+    s_calm = torch.full((1, 4, 3), 0.01)
+    g_calm_prev = g_calm.clone()
+    g_calm_prev[0, :, 0] -= inert * s_calm[0, :, 0]
+    g_calm_prev[0, :, 2] -= inert * s_calm[0, :, 2]
+    hist_after_noise = History(
+        g_calm_prev, s_calm, torch.zeros(1, 1, 3), None, ext_force_seen=ext_after_pinch,
+    )
+    u_drift = torch.tensor([[[0.05, 0.01, -0.02], [0.04, 0.02, -0.03], [0.06, 0.01, -0.01], [0.03, 0.03, -0.04]]])
+    u_proj, ext_post = MultigridOptimizer._apply_momentum_conservation_single(
+        u_drift, g_calm, inert, pinned, hist_after_noise,
+    )
+    assert ext_post is not None and not bool(ext_post.any()), f"Calm step must remain unlatched: {ext_post}"
+    mom = (inert[:, None] * u_proj[0]).sum(dim=0)
+    assert abs(float(mom[0])) < 1e-6 and abs(float(mom[2])) < 1e-6, (
+        f"Free-axis momentum conservation failed to zero lateral drift after tiny noise: {mom}"
+    )
+    assert float((u_proj[0, :, 1] - u_drift[0, :, 1]).abs().max()) < 1e-6, (
+        "Forced y-axis must remain untouched"
+    )
+
+
+@pytest.mark.cpu
+def test_n3l_latch_world_joint_persistence_and_frame_boundary_gating() -> None:
+    """Real multi-axis world joints latch persistently; is_frame_boundary=True prevents false latching."""
+    pinned = torch.zeros(4, dtype=torch.bool)
+    inert = torch.tensor([2.0, 3.0, 5.0, 10.0])  # inert_sum = 20.0
+    g_calm = torch.tensor([[[1.0, -2.0, -3.0], [-1.0, -3.0, 3.0], [2.0, -5.0, 1.0], [-2.0, -10.0, -1.0]]])
+    s_prev = torch.full((1, 4, 3), 0.01)  # dP_abs = [0.2, 0.2, 0.2]
+    u_drift = torch.tensor([[[0.05, 0.01, -0.02], [0.04, 0.02, -0.03], [0.06, 0.01, -0.01], [0.03, 0.03, -0.04]]])
+
+    # (c) Frame-boundary gating: even a huge multi-axis gradient jump across a frame boundary
+    # must NOT latch ext_force_seen (tested for both Python bool True and 0-d Tensor True).
+    g_jump_prev = g_calm.clone()
+    g_jump_prev[0, 0, :] -= 100.0 * (inert * s_prev[0, :, 0]).sum()  # dG = [20.0, 20.0, 20.0]
+    hist_fb = History(g_jump_prev, s_prev, torch.zeros(1, 1, 3), None)
+    for fb_val in (True, torch.tensor(True)):
+        u_fb, ext_fb = MultigridOptimizer._apply_momentum_conservation_single(
+            u_drift, g_calm, inert, pinned, hist_fb, is_frame_boundary=fb_val,
+        )
+        assert ext_fb is not None and ext_fb.dtype == torch.bool and not bool(ext_fb.any()), (
+            f"is_frame_boundary={fb_val!r} must prevent false latching: {ext_fb}"
+        )
+        assert float((u_fb - u_drift).abs().max()) == 0.0, (
+            f"is_frame_boundary={fb_val!r} must not apply momentum projection on boundary step"
+        )
+
+    # (b) Real multi-axis bilateral world-joint force on an intra-frame step (is_frame_boundary=False)
+    # latches persistently and continues blocking free-axis projection on later calm steps.
+    u_wj, ext_wj = MultigridOptimizer._apply_momentum_conservation_single(
+        u_drift, g_calm, inert, pinned, hist_fb, is_frame_boundary=torch.tensor(False),
+    )
+    assert ext_wj is not None and bool(ext_wj.all()), f"Real 3-axis world joint must latch: {ext_wj}"
+    assert float((u_wj - u_drift).abs().max()) == 0.0
+
+    # Later calm step with latched ext_force_seen must stay latched and skip projection.
+    g_calm_prev = g_calm.clone()
+    g_calm_prev[0, :, 0] -= inert * s_prev[0, :, 0]
+    g_calm_prev[0, :, 2] -= inert * s_prev[0, :, 2]
+    hist_after_wj = History(g_calm_prev, s_prev, torch.zeros(1, 1, 3), None, ext_force_seen=ext_wj)
+    u_after_wj, ext_after_wj = MultigridOptimizer._apply_momentum_conservation_single(
+        u_drift, g_calm, inert, pinned, hist_after_wj, is_frame_boundary=torch.tensor(False),
+    )
+    assert ext_after_wj is not None and bool(ext_after_wj.all()), "World-joint latch must persist across calm steps"
+    assert float((u_after_wj - u_drift).abs().max()) == 0.0, "Latched axes must remain blocked from projection"
+
+    # Real 2-axis world constraint (x & y latched, z free) on a small step (dP_abs=5e-5, dG=0.1)
+    # still latches only x & y persistently while keeping z free.
+    s_small = torch.full((1, 4, 3), 2.5e-6)  # dP_abs = 20.0 * 2.5e-6 = 5e-5
+    g_2ax_prev = torch.zeros(1, 4, 3)
+    g_2ax = torch.zeros(1, 4, 3)
+    g_2ax[0, 0, 0] = 0.1
+    g_2ax[0, 0, 1] = 0.1
+    hist_2ax = History(g_2ax_prev, s_small, torch.zeros(1, 1, 3), None)
+    _, ext_2ax = MultigridOptimizer._apply_momentum_conservation_single(
+        u_drift, g_2ax, inert, pinned, hist_2ax,
+    )
+    assert ext_2ax is not None and bool(ext_2ax[0]) and bool(ext_2ax[1]) and not bool(ext_2ax[2]), (
+        f"2-axis world joint must latch x & y while leaving z free: {ext_2ax}"
+    )
 
 
 def test_jacobi_eigh_small_parity() -> None:

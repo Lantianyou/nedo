@@ -961,8 +961,9 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
 
             next_ext = history.ext_force_seen
             if self.conserve_momentum:
+                fb_flag = None if krylov_state is None else krylov_state[10]
                 update, next_ext = self._apply_momentum_conservation_single(
-                    update, true_raw_gradient, inertia_diag, pinned, history,
+                    update, true_raw_gradient, inertia_diag, pinned, history, is_frame_boundary=fb_flag,
                 )
             update = update.masked_fill(pinned[None, :, None], 0.0)
             next_latent = self._update_latent(hidden, history.latent, pinned[None])

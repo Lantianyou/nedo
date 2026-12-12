@@ -772,14 +772,17 @@ class MultigridOptimizer(nn.Module):
         inertia_diag: torch.Tensor | None,
         pinned: torch.Tensor,
         history: History | None = None,
-        is_frame_boundary: torch.Tensor | None = None,
+        is_frame_boundary: torch.Tensor | bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CUDA-graph-safe Newton's 3rd Law free-axis linear momentum conservation (zero .item() syncs).
 
         Uses the exact Newton's 3rd Law invariance check ``|sum(g - g_prev)| <= 1.05 * sum(I_i |s_prev_i|)``
         plus a persistent per-scene ``ext_force_seen`` latch in ``History`` so world-jointed ABD scenes
         (where ``|dG|/dP_abs ~ 10-1000`` on step 0->1) never falsely trigger on any later step.
-        Gated by ``~is_frame_boundary`` so cross-frame jumps never falsely latch ``ext_force_seen``.
+        The latch requires ``dG`` to exceed both ``5.0 * dP_abs`` and a noise floor
+        ``max(1e-3, 1e-6 * sum(|g| + |g_prev|))`` so tiny ~1e-5 edge/body-advance noise when
+        ``dP_abs`` is barely above ``1e-6`` never latches unforced axes, and is gated by
+        ``~is_frame_boundary`` so cross-frame jumps never falsely latch ``ext_force_seen``.
         """
         prev_ext = None if history is None else history.ext_force_seen
         if inertia_diag is None or history is None:
@@ -791,20 +794,24 @@ class MultigridOptimizer(nn.Module):
         s_prev = history.last_update[0].detach().float().masked_fill(pinned[:, None], 0.0)
         inert_w = inertia_diag.detach().float().clamp_min(1e-12)[:, None]
         inert_sum = inert_w.sum().clamp_min(1e-12)
+        g_sum = g.sum(dim=0)
+        g_abs = g.abs().sum(dim=0)
+        g_prev_abs = g_prev.abs().sum(dim=0)
         dG = (g - g_prev).sum(dim=0).abs()
         dP_abs = (inert_w * s_prev.abs()).sum(dim=0)
-        ext_now = (dP_abs > 1e-6) & (dG > 5.0 * dP_abs)
+        dG_floor = (1e-6 * (g_abs + g_prev_abs)).clamp_min(1e-3)
+        ext_now = (dP_abs > 1e-6) & (dG > 5.0 * dP_abs) & (dG > dG_floor)
+        not_fb: torch.Tensor | bool | None = None
         if is_frame_boundary is not None:
-            ext_now = ext_now & (~is_frame_boundary)
+            not_fb = ~is_frame_boundary if isinstance(is_frame_boundary, torch.Tensor) else (not is_frame_boundary)
+            ext_now = ext_now & not_fb
         # Only permanently latch bilateral multi-axis world constraints (>=2 axes simultaneously);
         # unilateral 1-axis ground contact (e.g. y-plane) is guarded per-step by dG <= 1.05*dP_abs.
         multi_latch = ext_now & (ext_now.sum() >= 2)
         next_ext = multi_latch if prev_ext is None else (prev_ext | multi_latch)
         no_ext_force = (~next_ext) & (dP_abs > 1e-6) & (dG <= 1.05 * dP_abs)
-        if is_frame_boundary is not None:
-            no_ext_force = no_ext_force & (~is_frame_boundary)
-        g_sum = g.sum(dim=0)
-        g_abs = g.abs().sum(dim=0)
+        if not_fb is not None:
+            no_ext_force = no_ext_force & not_fb
         g_bar = g_sum / inert_sum
         unforced = (
             no_pins
