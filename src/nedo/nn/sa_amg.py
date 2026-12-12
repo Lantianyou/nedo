@@ -656,6 +656,7 @@ class ExactCliqueTopology:
         self.has_geometry = has_x0
         self.r_rest = torch.zeros((n, 3), dtype=torch.float64, device=dev)
         self.normal_proj = torch.zeros((n, 3, 3), dtype=torch.float64, device=dev)
+        self.n_rest = torch.zeros((n, 3), dtype=torch.float64, device=dev)
         self.has_normal_space = torch.zeros(n, dtype=torch.bool, device=dev)
         self.any_planar = False
         if x0 is not None:
@@ -739,6 +740,7 @@ class ExactCliqueTopology:
         # Update per-vertex planar edge-span normal projector in-place (zero cuSOLVER on CUDA!)
         # 1D rods have max non-clique vertex degree <= 2 (not 2D surfaces), so exclude them via has_surface_deg.
         self.normal_proj.zero_()
+        self.n_rest.zero_()
         self.has_normal_space.zero_()
         if self.has_surface_deg and int(self.u_e.numel()) > 0:
             de = x0_d[self.v_e] - x0_d[self.u_e]
@@ -768,6 +770,7 @@ class ExactCliqueTopology:
             self.normal_proj.copy_(
                 torch.where(is_planar[:, None, None], n_vec[:, :, None] * n_vec[:, None, :], self.normal_proj)
             )
+            self.n_rest.copy_(torch.where(is_planar[:, None], n_vec, self.n_rest))
             self.has_normal_space.copy_(is_planar)
         self.any_planar = bool(self.has_normal_space.any())
         self.has_geometry = True
@@ -903,6 +906,17 @@ class SAAMGStateCache:
         return state
 
 
+def _min_rot_apply(a: torch.Tensor, b: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Minimal SO(3) rotation mapping unit vector ``a`` to sign-aligned unit ``b`` applied to ``v``."""
+    dot = (a * b).sum(dim=-1, keepdim=True)
+    b_al = torch.where(dot < 0.0, -b, b)
+    c = dot.abs().clamp(-1.0, 1.0)
+    k = torch.linalg.cross(a, b_al, dim=-1)
+    kv = torch.linalg.cross(k, v, dim=-1)
+    kkv = torch.linalg.cross(k, kv, dim=-1)
+    return v + kv + kkv / (1.0 + c).clamp_min(1e-6)
+
+
 def build_exact_coupled_surrogate(
     h6: torch.Tensor,
     k_rest_tr: torch.Tensor,
@@ -910,11 +924,16 @@ def build_exact_coupled_surrogate(
     topo: ExactCliqueTopology,
     prev_axes: torch.Tensor,
     *,
+    pos_ref: torch.Tensor | None = None,
+    pinned: torch.Tensor | None = None,
     scale_gamma: float = 0.98,
     contact_mult: float = 50.0,
-    shell_normal_alpha: float = 0.07,
+    shell_normal_alpha: float = 1.0,
     shell_cond_beta: float = 1e-3,
     shell_min_ratio: float = 1000.0,
+    shell_edge_beta_n: float = 0.02,
+    shell_edge_beta_t: float = 0.02,
+    shell_edge_l1_ratio: float = 1000.0,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1000,26 +1019,44 @@ def build_exact_coupled_surrogate(
 
     u_e, v_e = topo.u_e, topo.v_e
     if u_e.numel() > 0:
-        if topo.any_planar and shell_normal_alpha < 1.0:
-            # Thin-shell Gauss-Newton normal de-locking (100% O(3)-equivariant, zero family IDs):
-            # Cloth GN stretching blocks include an artificial out-of-plane normal stiffness
-            # c_GN * n_hat n_hat^T along the smallest eigenvector v_0 of K_el. Projecting it down
-            # to max(alpha_n * l0, min(l0, beta_cond * k_scene_max)) restores soft out-of-plane
-            # bending/buckling modes while strictly preserving global multi-physics conditioning.
-            k_scene_max = k_tr.amax()
+        any_pin_t = (
+            pinned.any()
+            if pinned is not None
+            else torch.tensor(True, dtype=torch.bool, device=dev)
+        )
+        use_edge_delock = topo.any_planar and (pos_ref is not None) and (shell_edge_beta_n < 1.0 or shell_edge_beta_t < 1.0)
+        base_alpha = shell_normal_alpha if pos_ref is not None else min(shell_normal_alpha, 0.07)
+        n_live: torch.Tensor | None = None
+        v_shell: torch.Tensor | None = None
+        if topo.any_planar and (base_alpha < 1.0 or use_edge_delock):
             ev_el, vec_el = _eigh3x3_fast(k_el)
             l0 = ev_el[:, 0].clamp_min(0.0)
             l1 = ev_el[:, 1].clamp_min(0.0)
             v0 = vec_el[:, :, 0]
-            shell_mask = (
+            n_live = v0
+            v_shell = (
                 topo.has_normal_space
+                & (~topo.is_joint_v)
+                & (~topo.in_clique)
+                & (~is_contact_v)
+                & (l1 > 1.05 * l0)
+                & (l1 > shell_edge_l1_ratio * m_d)
+            )
+            # Apply edge-aligned de-locking on anchored (pinned) shells; keep classical 0.07 normal
+            # de-locking on unpinned free-floating shells so pre-contact rigid/hinge modes stay anchored.
+            eff_alpha_t = torch.where(any_pin_t, l0.new_full((), base_alpha), l0.new_full((), min(base_alpha, 0.07)))
+            do_alpha_t = eff_alpha_t < 1.0
+            k_scene_max = k_tr.amax()
+            shell_mask = (
+                do_alpha_t
+                & topo.has_normal_space
                 & (~topo.is_joint_v)
                 & (~is_contact_v)
                 & (l1 > 1.05 * l0)
                 & (l0 > shell_min_ratio * m_d)
             )
             l0_floor = torch.minimum(l0, shell_cond_beta * k_scene_max)
-            l0_new = torch.where(shell_mask, torch.maximum(shell_normal_alpha * l0, l0_floor), l0)
+            l0_new = torch.where(shell_mask, torch.maximum(eff_alpha_t * l0, l0_floor), l0)
             k_el_eff = k_el - (l0 - l0_new)[:, None, None] * (v0[:, :, None] * v0[:, None, :])
             k_el_c = ((k_el_eff[:, 0, 0] + k_el_eff[:, 1, 1] + k_el_eff[:, 2, 2]) / 3.0).clamp_min(0.0)
             reg_i = torch.where(shell_mask, (1e-5 * l0_new).clamp_min(1e-12), (1e-5 * k_el_c).clamp_min(1e-12))
@@ -1035,6 +1072,56 @@ def build_exact_coupled_surrogate(
         s_u = (scale_gamma * k_el_c[u_e]) / deg_w[u_e].clamp_min(1e-12)
         s_v = (scale_gamma * k_el_c[v_e]) / deg_w[v_e].clamp_min(1e-12)
         w_e = w_raw * torch.minimum(s_u, s_v).clamp_max(1.0)[:, None, None]
+
+        # Co-rotational Edge-Aligned Shell De-Locking (O(3)-equivariant, strictly SPD, O(E), zero syncs):
+        # Harmonic 3x3 edge springs W_uv couple full in-plane membrane stretch into transverse/normal directions,
+        # locking thin-shell bending & buckling modes. Decompose W_uv in the live orthonormal edge frame
+        # [e1 (axial), e2 (in-plane transverse), n_mid (live surface normal)], transporting rest edges via
+        # minimal SO(3) Rodrigues rotation R(n_rest -> n_live) whenever pos_ref is stale rest geometry.
+        if use_edge_delock and n_live is not None and v_shell is not None and pos_ref is not None:
+            x_d = pos_ref.detach().double()
+            de = x_d[v_e] - x_d[u_e]
+            d_len = de.norm(dim=-1, keepdim=True)
+            ok_e = any_pin_t & v_shell[u_e] & v_shell[v_e] & (d_len.squeeze(-1) > 1e-12)
+            eh = de / d_len.clamp_min(1e-12)
+
+            nu, nv = n_live[u_e], n_live[v_e]
+            nv_al = torch.where((nu * nv).sum(dim=-1, keepdim=True) < 0.0, -nv, nv)
+            n_mid = nu + nv_al
+            n_mid = n_mid / n_mid.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+            nru, nrv = topo.n_rest[u_e], topo.n_rest[v_e]
+            nrv_al = torch.where((nru * nrv).sum(dim=-1, keepdim=True) < 0.0, -nrv, nrv)
+            nr_mid = nru + nrv_al
+            nr_mid = nr_mid / nr_mid.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+            is_already_live = (eh * n_mid).sum(dim=-1).abs() < 0.03
+            eh_rot = _min_rot_apply(nr_mid, n_mid, eh)
+            eh_rot = eh_rot / eh_rot.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            e1_raw = torch.where(is_already_live[:, None], eh, eh_rot)
+            e1 = e1_raw - (e1_raw * n_mid).sum(dim=-1, keepdim=True) * n_mid
+            e1 = e1 / e1.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            e2 = torch.linalg.cross(n_mid, e1, dim=-1)
+            e2 = e2 / e2.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+            w11 = (e1 * torch.bmm(w_e, e1[:, :, None])[:, :, 0]).sum(dim=-1).clamp_min(0.0)
+            w22 = (e2 * torch.bmm(w_e, e2[:, :, None])[:, :, 0]).sum(dim=-1).clamp_min(0.0)
+            wnn = (n_mid * torch.bmm(w_e, n_mid[:, :, None])[:, :, 0]).sum(dim=-1).clamp_min(0.0)
+
+            nd = (nr_mid * n_mid).sum(dim=-1).abs()
+            trust = torch.where(is_already_live, torch.ones_like(nd), ((nd - 0.15) / 0.40).clamp(0.0, 1.0))
+            eff_bt = shell_edge_beta_t * trust + 1.0 * (1.0 - trust)
+            eff_bn = shell_edge_beta_n * trust + 0.07 * (1.0 - trust)
+
+            w_proj = (
+                w11[:, None, None] * (e1[:, :, None] * e1[:, None, :])
+                + (eff_bt * w22)[:, None, None] * (e2[:, :, None] * e2[:, None, :])
+                + (eff_bn * wnn)[:, None, None] * (n_mid[:, :, None] * n_mid[:, None, :])
+            )
+            tr_old = (w_e[:, 0, 0] + w_e[:, 1, 1] + w_e[:, 2, 2]).clamp_min(0.0)
+            tr_new = (w_proj[:, 0, 0] + w_proj[:, 1, 1] + w_proj[:, 2, 2]).clamp_min(1e-12)
+            w_proj = w_proj * (tr_old / tr_new).clamp_max(3.0)[:, None, None]
+            w_e = torch.where(ok_e[:, None, None], w_proj, w_e)
     else:
         w_e = torch.empty((0, 3, 3), dtype=torch.float64, device=dev)
 
@@ -1341,8 +1428,9 @@ def sa_amg_lbfgs_step(
             ax_list.append(dv / dv.norm(dim=-1, keepdim=True).clamp_min(1e-12))
         ref_axes = torch.stack(ax_list, dim=1)  # (B, 3, 3)
 
+    pos_ref = live_positions if live_positions is not None else x_rest
     w_e, k_contact, joint_k, abd_h12, a_orth, a_signed, contact_active = build_exact_coupled_surrogate(
-        hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes,
+        hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, pos_ref=pos_ref, pinned=pinned,
     )
     # 60-iteration contact hysteresis latch (2 frames @ K=30 / 4 frames @ K=15): immune to mid-frame
     # DAT/Krylov resets, prevents barrier chatter when a pinched planar sheet momentarily separates by ~1e-5m,
@@ -1586,8 +1674,9 @@ def sa_amg_cotrain_step(
                 dv = x_l[topo.clique_nodes[:, k + 1]] - q0_l
                 ax_list.append(dv / dv.norm(dim=-1, keepdim=True).clamp_min(1e-12))
             ref_axes = torch.stack(ax_list, dim=1)
+        pos_ref_ct = live_positions if live_positions is not None else x_rest
         w_e, k_contact, joint_k, abd_h12, a_orth, a_signed, contact_active = build_exact_coupled_surrogate(
-            hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes,
+            hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, pos_ref=pos_ref_ct, pinned=pinned,
         )
         cd_next = torch.where(contact_active, torch.full_like(state.contact_cooldown, 60), (state.contact_cooldown - 1).clamp_min(0))
         state.contact_cooldown.copy_(cd_next)

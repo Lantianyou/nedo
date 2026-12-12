@@ -1,6 +1,8 @@
 """Unit tests for strictly O(N+E) 2-level 6-DOF SA-AMG preconditioner and Neural Krylov integration."""
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -750,3 +752,119 @@ def test_contact_krylov_spd_cap_fused_parity():
             assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
                 f"asym={asym} ov={ov} max diff {(u_e - u_f).abs().max().item()}"
             )
+
+
+def _pack_sym3x3(m: torch.Tensor) -> torch.Tensor:
+    return torch.stack((m[:, 0, 0], m[:, 1, 1], m[:, 2, 2], m[:, 0, 1], m[:, 0, 2], m[:, 1, 2]), dim=-1)
+
+
+def _make_buckled_shell_case(dev: torch.device, tilt_deg: float = 40.0):
+    """Build a 4x4 planar shell with membrane-stiff Hessian rotated by ``tilt_deg`` around Y."""
+    nx, ny = 4, 4
+    n = nx * ny
+    xs, ys = torch.meshgrid(
+        torch.linspace(0.0, 0.3, nx, device=dev),
+        torch.linspace(0.0, 0.3, ny, device=dev),
+        indexing="ij",
+    )
+    x_rest = torch.stack((xs.reshape(-1), ys.reshape(-1), torch.zeros(n, device=dev)), dim=-1)
+    edges = []
+    for i in range(nx):
+        for j in range(ny):
+            u = i * ny + j
+            if i + 1 < nx:
+                v = (i + 1) * ny + j
+                edges.extend([(u, v), (v, u)])
+            if j + 1 < ny:
+                v = i * ny + j + 1
+                edges.extend([(u, v), (v, u)])
+    e_t = torch.tensor(edges, dtype=torch.long, device=dev).T.contiguous()
+    graph = MultigridOptimizer().build_graph(e_t, n)
+    pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+    pinned[0] = True
+    m_diag = torch.ones(n, dtype=torch.float32, device=dev)
+    th = math.radians(tilt_deg)
+    c, s = math.cos(th), math.sin(th)
+    r_y = torch.tensor([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=torch.float64, device=dev)
+    k_loc = torch.diag(torch.tensor([1e4, 1e4, 2e3], dtype=torch.float64, device=dev))
+    k_rot = (r_y @ k_loc @ r_y.T)[None].expand(n, 3, 3) + torch.eye(3, dtype=torch.float64, device=dev)[None]
+    h6 = _pack_sym3x3(k_rot).float()
+    return graph, x_rest, r_y, h6, m_diag, pinned
+
+
+def test_edge_aligned_shell_delocking_so3_equivariant_and_spd():
+    """Co-rotational edge-aligned shell de-locking is strictly SPD, de-locks transverse/normal modes,
+    and is strictly SO(3)-equivariant under arbitrary 3D rotations."""
+    dev = torch.device("cpu")
+    graph, x_rest, r_y, h6, m_diag, _ = _make_buckled_shell_case(dev, tilt_deg=35.0)
+    topo = ExactCliqueTopology(graph, x_rest)
+    k_rest_tr = torch.full((x_rest.shape[0],), (1e4 + 1e4 + 2e3) / 3.0, dtype=torch.float64, device=dev)
+    empty_ax = torch.empty((0, 3, 3), dtype=torch.float64, device=dev)
+
+    w_e, _, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6, k_rest_tr, m_diag, topo, empty_ax, pos_ref=x_rest,
+    )
+    ev_w = torch.linalg.eigvalsh(0.5 * (w_e + w_e.transpose(-1, -2)))
+    assert float(ev_w.min().item()) > 0.0, "de-locked edge blocks must remain strictly SPD"
+    # Axial eigenvalue should dominate transverse/normal eigenvalues by >10x on shell edges
+    assert float((ev_w[:, 2] / ev_w[:, 1].clamp_min(1e-12)).median().item()) > 10.0
+
+    # Verify exact SO(3) equivariance under random 3D rotation Q
+    torch.manual_seed(7)
+    q_mat, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64, device=dev))
+    if float(torch.linalg.det(q_mat)) < 0.0:
+        q_mat[:, 0] = -q_mat[:, 0]
+    x_rot = (x_rest.double() @ q_mat.T).float()
+    topo_q = ExactCliqueTopology(graph, x_rot)
+    h33 = torch.zeros((x_rest.shape[0], 3, 3), dtype=torch.float64, device=dev)
+    h33[:, 0, 0], h33[:, 1, 1], h33[:, 2, 2] = h6[:, 0], h6[:, 1], h6[:, 2]
+    h33[:, 0, 1] = h33[:, 1, 0] = h6[:, 3]
+    h33[:, 0, 2] = h33[:, 2, 0] = h6[:, 4]
+    h33[:, 1, 2] = h33[:, 2, 1] = h6[:, 5]
+    h6_q = _pack_sym3x3(q_mat[None] @ h33 @ q_mat.T[None]).float()
+    w_q, _, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6_q, k_rest_tr, m_diag, topo_q, empty_ax, pos_ref=x_rot,
+    )
+    w_expected = q_mat[None] @ w_e @ q_mat.T[None]
+    assert torch.allclose(w_q, w_expected, atol=1e-7, rtol=1e-6), (
+        f"SO(3) equivariance error {(w_q - w_expected).abs().max().item()}"
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+def test_edge_aligned_shell_delocking_fused_parity():
+    """Verify exact eager vs FusedMultigridV2Engine parity for co-rotational edge-aligned shell de-locking
+    (both stale-rest Rodrigues transport and live positions, pinned and unpinned)."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(11)
+    graph, x_rest, r_y, h6, m_diag, pinned = _make_buckled_shell_case(dev, tilt_deg=40.0)
+    x_live = (x_rest.double() @ r_y.T).float()
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+    ).to(dev).eval()
+    for pass_live in [False, True]:
+        for use_pins in [True, False]:
+            pin_cur = pinned if use_pins else torch.zeros_like(pinned)
+            fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+            assert fused._sa_bufs is not None and (not fused._sa_bufs.use_f32_pcg)
+            fused._exact_parity_mode = True
+            hist_e = net.initial_history(x_rest[None])
+            hist_f = net.initial_history(x_rest[None])
+            with torch.no_grad():
+                for step in range(3):
+                    g = torch.randn_like(x_rest)[None] * 10.0
+                    g[:, pin_cur] = 0.0
+                    pos_arg = x_live[None] if pass_live else None
+                    u_e, hist_e = net(
+                        gradient=g, history=hist_e, pinned=pin_cur, graph=graph,
+                        hessian6=h6, inertia_diag=m_diag, positions=pos_arg,
+                    )
+                    u_f, hist_f = fused(
+                        gradient=g, history=hist_f, pinned=pin_cur, graph=graph,
+                        hessian6=h6, inertia_diag=m_diag, positions=pos_arg,
+                    )
+                    assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
+                        f"pass_live={pass_live} use_pins={use_pins} step={step} max diff {(u_e - u_f).abs().max().item()}"
+                    )

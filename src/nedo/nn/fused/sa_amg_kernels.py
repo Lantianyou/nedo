@@ -46,7 +46,7 @@ def sa_eigh3x3_sym_kernel(MAT33, EVALS, EVECS, M, ROWS: tl.constexpr):
 
 @triton.jit
 def sa_planar_normal_kernel(
-    POS, SA_NBR, SA_EID, SA_BDEG, IN_CLIQUE, HAS_NORMAL_OUT,
+    POS, SA_NBR, SA_EID, SA_BDEG, IN_CLIQUE, HAS_NORMAL_OUT, N_REST_OUT,
     N, F_PAD, E_SENT, BM: tl.constexpr,
 ):
     """Zero-allocation vertex-centric planar edge-span detection in float64 registers."""
@@ -87,10 +87,13 @@ def sa_planar_normal_kernel(
         c02 += ux * uz
         c12 += uy * uz
 
-    e0, e1, e2, _v00, _v10, _v20, _v01, _v11, _v21, _v02, _v12, _v22 = _eigh3x3_f64(c00, c11, c22, c01, c02, c12)
+    e0, e1, e2, v00, v10, v20, _v01, _v11, _v21, _v02, _v12, _v22 = _eigh3x3_f64(c00, c11, c22, c01, c02, c12)
     in_clq = tl.load(IN_CLIQUE + rows, valid, 0) != 0
     is_planar = valid & (~in_clq) & (e2 > 1e-6) & (e1 > 0.05 * e2) & (e0 < 1e-4 * e2)
     tl.store(HAS_NORMAL_OUT + rows, is_planar.to(tl.uint8), valid)
+    tl.store(N_REST_OUT + rows * 3 + 0, tl.where(is_planar, v00, 0.0), valid)
+    tl.store(N_REST_OUT + rows * 3 + 1, tl.where(is_planar, v10, 0.0), valid)
+    tl.store(N_REST_OUT + rows * 3 + 2, tl.where(is_planar, v20, 0.0), valid)
 
 
 # ---------------------------------------------------------------------------
@@ -345,11 +348,11 @@ def sa_surr_vert_kernel(
 
 @triton.jit
 def sa_surr_planar_delock_kernel(
-    K_EL6, INERT, HAS_NORMAL, IS_JOINT_U8, IS_CONTACT_U8, K_TR_MAX_PARTS,
-    K_EL_C, K_INV6, N, NPARTS, SHELL_ALPHA, SHELL_BETA, SHELL_MIN_RATIO,
+    K_EL6, INERT, HAS_NORMAL, IS_JOINT_U8, IN_CLIQUE_U8, IS_CONTACT_U8, K_TR_MAX_PARTS, BLEND_META,
+    K_EL_C, K_INV6, N_LIVE_OUT, V_SHELL_OUT, N, NPARTS, SHELL_ALPHA, SHELL_BETA, SHELL_MIN_RATIO, SHELL_L1_RATIO,
     PARTS: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Thin-shell Gauss-Newton normal de-locking + ``k_inv6`` (exact O(3)-equivariant parity with sa_amg.py)."""
+    """Thin-shell live normal extraction, shell mask, optional GN normal de-locking, and ``k_inv6``."""
     p = tl.arange(0, PARTS)
     pm = p < NPARTS
     k_scene_max = tl.max(tl.load(K_TR_MAX_PARTS + p, pm, 0.0), 0)
@@ -373,10 +376,20 @@ def sa_surr_planar_delock_kernel(
     l1 = tl.maximum(l1_raw, 0.0)
     has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
     is_jv = valid & (tl.load(IS_JOINT_U8 + rows, valid, 0) != 0)
+    is_clq = valid & (tl.load(IN_CLIQUE_U8 + rows, valid, 0) != 0)
     is_ct = valid & (tl.load(IS_CONTACT_U8 + rows, valid, 0) != 0)
-    sm = has_n & (~is_jv) & (~is_ct) & (l1 > 1.05 * l0) & (l0 > SHELL_MIN_RATIO * m_d)
+    v_shell = has_n & (~is_jv) & (~is_clq) & (~is_ct) & (l1 > 1.05 * l0) & (l1 > SHELL_L1_RATIO * m_d)
+    tl.store(N_LIVE_OUT + rows * 3 + 0, v0x, valid)
+    tl.store(N_LIVE_OUT + rows * 3 + 1, v0y, valid)
+    tl.store(N_LIVE_OUT + rows * 3 + 2, v0z, valid)
+    tl.store(V_SHELL_OUT + rows, v_shell.to(tl.uint8), valid)
+
+    any_pin_d = tl.load(BLEND_META + 0) > 0.5
+    eff_alpha = tl.where(any_pin_d, SHELL_ALPHA, tl.minimum(SHELL_ALPHA, 0.07))
+    do_alpha = eff_alpha < 1.0
+    sm = do_alpha & has_n & (~is_jv) & (~is_ct) & (l1 > 1.05 * l0) & (l0 > SHELL_MIN_RATIO * m_d)
     l0_floor = tl.minimum(l0, SHELL_BETA * k_scene_max)
-    l0_new = tl.where(sm, tl.maximum(SHELL_ALPHA * l0, l0_floor), l0)
+    l0_new = tl.where(sm, tl.maximum(eff_alpha * l0, l0_floor), l0)
     dl = l0 - l0_new
 
     f00 = e00 - dl * v0x * v0x
@@ -566,9 +579,11 @@ def sa_rlive_sub_kernel(POS, F2C, CM_SUM, R_LIVE, N, ROWS: tl.constexpr):
 @triton.jit
 def sa_surr_edge_scale_ac_kernel(
     U_E, V_E, W_RAW6, S_VERT, W_E6, R_LIVE, PIN, F2C, EDGE_SAME_CMASK, A_BLK,
-    E, C_CNT, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
+    POS_REF, N_REST, N_LIVE, V_SHELL_U8, BLEND_META,
+    E, C_CNT, BETA_N, BETA_T, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
+    EDGE_DELOCK: tl.constexpr = False,
 ):
-    """Scale ``w_e = w_raw * min(s_u, s_v, 1)`` and accumulate edge Galerkin blocks into ``A_BLK``.
+    """Scale ``w_e = w_raw * min(s_u, s_v, 1)``, apply co-rotational edge-aligned shell de-locking, and accumulate ``A_BLK``.
 
     Edges are sorted by ``(cu != cv, cu)`` once at topology build time so intra-cluster blocks reduce
     the 6 unique symmetric rotation entries in-block (~256x fewer global double atomics).
@@ -588,6 +603,114 @@ def sa_surr_edge_scale_ac_kernel(
     w01 = tl.load(W_RAW6 + e * 6 + 3, valid, 0.0) * sc
     w02 = tl.load(W_RAW6 + e * 6 + 4, valid, 0.0) * sc
     w12 = tl.load(W_RAW6 + e * 6 + 5, valid, 0.0) * sc
+
+    if EDGE_DELOCK:
+        any_pin_ed = tl.load(BLEND_META + 0) > 0.5
+        vs_u = tl.load(V_SHELL_U8 + u, valid, 0) != 0
+        vs_v = tl.load(V_SHELL_U8 + v, valid, 0) != 0
+        xu = tl.load(POS_REF + u * 3 + 0, valid, 0.0).to(tl.float64)
+        yu = tl.load(POS_REF + u * 3 + 1, valid, 0.0).to(tl.float64)
+        zu = tl.load(POS_REF + u * 3 + 2, valid, 0.0).to(tl.float64)
+        xv = tl.load(POS_REF + v * 3 + 0, valid, 0.0).to(tl.float64)
+        yv = tl.load(POS_REF + v * 3 + 1, valid, 0.0).to(tl.float64)
+        zv = tl.load(POS_REF + v * 3 + 2, valid, 0.0).to(tl.float64)
+        dx = xv - xu
+        dy = yv - yu
+        dz = zv - zu
+        d_len = tl.sqrt(dx * dx + dy * dy + dz * dz)
+        ok_e = valid & any_pin_ed & vs_u & vs_v & (d_len > 1e-12)
+        inv_dl = 1.0 / tl.maximum(d_len, 1e-12)
+        ehx, ehy, ehz = dx * inv_dl, dy * inv_dl, dz * inv_dl
+
+        nux = tl.load(N_LIVE + u * 3 + 0, valid, 0.0)
+        nuy = tl.load(N_LIVE + u * 3 + 1, valid, 0.0)
+        nuz = tl.load(N_LIVE + u * 3 + 2, valid, 0.0)
+        nvx = tl.load(N_LIVE + v * 3 + 0, valid, 0.0)
+        nvy = tl.load(N_LIVE + v * 3 + 1, valid, 0.0)
+        nvz = tl.load(N_LIVE + v * 3 + 2, valid, 0.0)
+        nsg = tl.where((nux * nvx + nuy * nvy + nuz * nvz) < 0.0, -1.0, 1.0)
+        nmx, nmy, nmz = nux + nsg * nvx, nuy + nsg * nvy, nuz + nsg * nvz
+        inv_nm = 1.0 / tl.maximum(tl.sqrt(nmx * nmx + nmy * nmy + nmz * nmz), 1e-12)
+        nmx, nmy, nmz = nmx * inv_nm, nmy * inv_nm, nmz * inv_nm
+
+        rux = tl.load(N_REST + u * 3 + 0, valid, 0.0)
+        ruy = tl.load(N_REST + u * 3 + 1, valid, 0.0)
+        ruz = tl.load(N_REST + u * 3 + 2, valid, 0.0)
+        rvx = tl.load(N_REST + v * 3 + 0, valid, 0.0)
+        rvy = tl.load(N_REST + v * 3 + 1, valid, 0.0)
+        rvz = tl.load(N_REST + v * 3 + 2, valid, 0.0)
+        rsg = tl.where((rux * rvx + ruy * rvy + ruz * rvz) < 0.0, -1.0, 1.0)
+        rmx, rmy, rmz = rux + rsg * rvx, ruy + rsg * rvy, ruz + rsg * rvz
+        inv_rm = 1.0 / tl.maximum(tl.sqrt(rmx * rmx + rmy * rmy + rmz * rmz), 1e-12)
+        rmx, rmy, rmz = rmx * inv_rm, rmy * inv_rm, rmz * inv_rm
+
+        eh_dot_n = ehx * nmx + ehy * nmy + ehz * nmz
+        is_live = tl.abs(eh_dot_n) < 0.03
+        rdot = rmx * nmx + rmy * nmy + rmz * nmz
+        bsg = tl.where(rdot < 0.0, -1.0, 1.0)
+        bx, by, bz = bsg * nmx, bsg * nmy, bsg * nmz
+        nd = tl.minimum(tl.abs(rdot), 1.0)
+        kx = rmy * bz - rmz * by
+        ky = rmz * bx - rmx * bz
+        kz = rmx * by - rmy * bx
+        kvx = ky * ehz - kz * ehy
+        kvy = kz * ehx - kx * ehz
+        kvz = kx * ehy - ky * ehx
+        kkvx = ky * kvz - kz * kvy
+        kkvy = kz * kvx - kx * kvz
+        kkvz = kx * kvy - ky * kvx
+        inv_1c = 1.0 / tl.maximum(1.0 + nd, 1e-6)
+        erx = ehx + kvx + kkvx * inv_1c
+        ery = ehy + kvy + kkvy * inv_1c
+        erz = ehz + kvz + kkvz * inv_1c
+        inv_er = 1.0 / tl.maximum(tl.sqrt(erx * erx + ery * ery + erz * erz), 1e-12)
+        erx, ery, erz = erx * inv_er, ery * inv_er, erz * inv_er
+
+        e1x = tl.where(is_live, ehx, erx)
+        e1y = tl.where(is_live, ehy, ery)
+        e1z = tl.where(is_live, ehz, erz)
+        e1n = e1x * nmx + e1y * nmy + e1z * nmz
+        e1x = e1x - e1n * nmx
+        e1y = e1y - e1n * nmy
+        e1z = e1z - e1n * nmz
+        inv_e1 = 1.0 / tl.maximum(tl.sqrt(e1x * e1x + e1y * e1y + e1z * e1z), 1e-12)
+        e1x, e1y, e1z = e1x * inv_e1, e1y * inv_e1, e1z * inv_e1
+
+        e2x = nmy * e1z - nmz * e1y
+        e2y = nmz * e1x - nmx * e1z
+        e2z = nmx * e1y - nmy * e1x
+        inv_e2 = 1.0 / tl.maximum(tl.sqrt(e2x * e2x + e2y * e2y + e2z * e2z), 1e-12)
+        e2x, e2y, e2z = e2x * inv_e2, e2y * inv_e2, e2z * inv_e2
+
+        q1x, q1y, q1z = _mv_sym3x3(w00, w11, w22, w01, w02, w12, e1x, e1y, e1z)
+        q2x, q2y, q2z = _mv_sym3x3(w00, w11, w22, w01, w02, w12, e2x, e2y, e2z)
+        qnx, qny, qnz = _mv_sym3x3(w00, w11, w22, w01, w02, w12, nmx, nmy, nmz)
+        a1 = tl.maximum(e1x * q1x + e1y * q1y + e1z * q1z, 0.0)
+        a2 = tl.maximum(e2x * q2x + e2y * q2y + e2z * q2z, 0.0)
+        an = tl.maximum(nmx * qnx + nmy * qny + nmz * qnz, 0.0)
+
+        trust = tl.where(is_live, 1.0, tl.minimum(tl.maximum((nd - 0.15) / 0.40, 0.0), 1.0))
+        ebt = BETA_T * trust + 1.0 * (1.0 - trust)
+        ebn = BETA_N * trust + 0.07 * (1.0 - trust)
+        s2 = ebt * a2
+        sn = ebn * an
+
+        p00 = a1 * e1x * e1x + s2 * e2x * e2x + sn * nmx * nmx
+        p11 = a1 * e1y * e1y + s2 * e2y * e2y + sn * nmy * nmy
+        p22 = a1 * e1z * e1z + s2 * e2z * e2z + sn * nmz * nmz
+        p01 = a1 * e1x * e1y + s2 * e2x * e2y + sn * nmx * nmy
+        p02 = a1 * e1x * e1z + s2 * e2x * e2z + sn * nmx * nmz
+        p12 = a1 * e1y * e1z + s2 * e2y * e2z + sn * nmy * nmz
+
+        tr_old = tl.maximum(w00 + w11 + w22, 0.0)
+        tr_new = tl.maximum(p00 + p11 + p22, 1e-12)
+        r_sc = tl.minimum(tr_old / tr_new, 3.0)
+        w00 = tl.where(ok_e, p00 * r_sc, w00)
+        w11 = tl.where(ok_e, p11 * r_sc, w11)
+        w22 = tl.where(ok_e, p22 * r_sc, w22)
+        w01 = tl.where(ok_e, p01 * r_sc, w01)
+        w02 = tl.where(ok_e, p02 * r_sc, w02)
+        w12 = tl.where(ok_e, p12 * r_sc, w12)
 
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     tl.store(W_E6 + e * 6 + 0, w00.to(PTYPE), valid)
