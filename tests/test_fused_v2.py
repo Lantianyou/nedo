@@ -375,6 +375,37 @@ class TestFusedV2CUDA(unittest.TestCase):
                 uf, hf = p_fus(gradient=g, history=hf, pinned=p_pin, graph=p_graph, hessian6=h_cur, inertia_diag=p_inert)
                 self.assertLess(float((ur - uf).abs().max().item()), 1e-5, f"planar step={idx}")
 
+    def test_stream_pool_wraparound_graph_isolation(self):
+        """Ensure private capture stream survives >32 external torch.cuda.Stream graph captures."""
+        rest, graph, pinned, h6, inert = self._scene(8)
+        n = len(rest)
+        net = _v2_network(self.device, sa_amg_precond=True, sa_amg_nn_residual=0.55)
+        fused = FusedMultigridOptimizer(net, graph, n)
+        hist = net.initial_history(rest[None])
+        gen = torch.Generator(device=self.device).manual_seed(99)
+        scratch = torch.zeros(128, dtype=torch.float64, device=self.device)
+        with torch.no_grad():
+            for frame in range(40):
+                # Simulate per-frame external Detector/BodyDAT graph capture & GC wrapping PyTorch's 32-stream pool
+                ext_s = torch.cuda.Stream(device=self.device)
+                ext_s.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(ext_s):
+                    scratch.zero_()
+                torch.cuda.current_stream(self.device).wait_stream(ext_s)
+                ext_g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(ext_g, stream=ext_s):
+                    scratch.zero_()
+                    scratch.add_(1.0)
+                ext_g.replay()
+                del ext_g
+
+                g = (0.02 * torch.randn(1, n, 3, device=self.device, generator=gen)).masked_fill(
+                    pinned[None, :, None], 0.0,
+                )
+                upd, hist = fused(gradient=g, history=hist, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert)
+                self.assertTrue(torch.isfinite(upd).all(), f"non-finite update at frame {frame}")
+            torch.cuda.synchronize(self.device)
+
 
 if __name__ == "__main__":
     unittest.main()

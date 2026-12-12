@@ -670,6 +670,73 @@ def v2_krylov_ring_update_kernel(
 
 
 @triton.jit
+def v2_krylov_gram_sg_kernel(
+    S_M, Y_M, G64, G_RAW, SG_RAW, N3, M: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Workspace-free deterministic float64 ``G_RAW = S @ Y^T`` and ``SG_RAW = S @ g`` in one launch.
+
+    Grid: ``(M, M + 1)``. Column ``j < M`` computes ``G_RAW[i, j]``; column ``j == M`` computes ``SG_RAW[i]``.
+    Eliminates cuBLAS per-stream workspace allocations inside captured CUDA graphs.
+    """
+    i = tl.program_id(0).to(tl.int64)
+    j = tl.program_id(1).to(tl.int64)
+    s_base = S_M + i * N3
+    acc = tl.zeros((BLOCK_K,), tl.float64)
+    offs = tl.arange(0, BLOCK_K)
+    if j == M:
+        for k0 in range(0, N3, BLOCK_K):
+            k = k0 + offs
+            m = k < N3
+            acc += tl.load(s_base + k, m, 0.0) * tl.load(G64 + k, m, 0.0)
+        tl.store(SG_RAW + i, tl.sum(acc, 0))
+    else:
+        y_base = Y_M + j * N3
+        for k0 in range(0, N3, BLOCK_K):
+            k = k0 + offs
+            m = k < N3
+            acc += tl.load(s_base + k, m, 0.0) * tl.load(y_base + k, m, 0.0)
+        tl.store(G_RAW + i * M + j, tl.sum(acc, 0))
+
+
+@triton.jit
+def v2_krylov_mv_kernel(
+    A_M, X, OUT, N3, M: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Workspace-free deterministic float64 ``OUT[i] = sum_k A_M[i, k] * X[k]``. Grid: ``(M,)``."""
+    i = tl.program_id(0).to(tl.int64)
+    a_base = A_M + i * N3
+    acc = tl.zeros((BLOCK_K,), tl.float64)
+    offs = tl.arange(0, BLOCK_K)
+    for k0 in range(0, N3, BLOCK_K):
+        k = k0 + offs
+        m = k < N3
+        acc += tl.load(a_base + k, m, 0.0) * tl.load(X + k, m, 0.0)
+    tl.store(OUT + i, tl.sum(acc, 0))
+
+
+@triton.jit
+def v2_krylov_mtv_kernel(
+    S_M, Y_M, C, U_OUT, Y_OUT, N3,
+    M: tl.constexpr, ROWS: tl.constexpr, HAS_Y: tl.constexpr,
+):
+    """Workspace-free deterministic float64 ``U_OUT = S^T @ C`` (and optionally ``Y_OUT = Y^T @ C``)."""
+    pid = tl.program_id(0).to(tl.int64)
+    idx = pid * ROWS + tl.arange(0, ROWS)
+    valid = idx < N3
+    acc_u = tl.zeros((ROWS,), tl.float64)
+    if HAS_Y:
+        acc_y = tl.zeros((ROWS,), tl.float64)
+    for slot in tl.static_range(0, M):
+        c_val = tl.load(C + slot)
+        acc_u += c_val * tl.load(S_M + slot * N3 + idx, valid, 0.0)
+        if HAS_Y:
+            acc_y += c_val * tl.load(Y_M + slot * N3 + idx, valid, 0.0)
+    tl.store(U_OUT + idx, acc_u, valid)
+    if HAS_Y:
+        tl.store(Y_OUT + idx, acc_y, valid)
+
+
+@triton.jit
 def v2_krylov_trim_hsub_kernel(
     G_RAW, VALID, PTR, H_SUB, KMETA,
     M: tl.constexpr, M_PAD: tl.constexpr, WIN_W: tl.constexpr,

@@ -10,7 +10,6 @@ import warp as wp
 
 from ...physics.abd.math import unpack_sym3x3
 from ...state import History
-from ...warp_utils import stream_from_torch
 from ..features import HESS_FRAME_DIM, INTERFACE_DIM, REGIME_DIM, SECANT_DIM
 from ..multigrid import FILM_HIDDEN, SpectralFiLM, _round_robin_pairs
 from ..sa_amg import (
@@ -76,7 +75,10 @@ from .v2_kernels import (
     v2_krylov_combine_reduce_kernel,
     v2_krylov_cz_kernel,
     v2_krylov_decide_kernel,
+    v2_krylov_gram_sg_kernel,
     v2_krylov_hinv_cnewt_kernel,
+    v2_krylov_mtv_kernel,
+    v2_krylov_mv_kernel,
     v2_krylov_prep_z_kernel,
     v2_krylov_ring_update_kernel,
     v2_krylov_stats_kernel,
@@ -465,6 +467,8 @@ class FusedMultigridV2Engine:
         self._has_pos_static = False
         self._has_hist_pos_static = True
         self._capture_pool = torch.cuda.MemPool()
+        self._private_wp_stream: wp.Stream | None = None
+        self._private_torch_stream: torch.cuda.ExternalStream | None = None
 
         # Pre-capture the default graph outside solve_step timers (matches bench_v2 & eval_v2).
         # For SA-AMG, build static graph topology immediately (in-place GPU pose update happens
@@ -998,6 +1002,9 @@ class FusedMultigridV2Engine:
             a_blk=torch.zeros(c_cnt * c_cnt, 6, 6, dtype=torch.float64, device=device),
             ac=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
             ac_inv=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
+            ac_inv_tmp=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
+            info_ac_tmp=torch.zeros((), dtype=torch.int32, device=device),
+            info_ac_bad=torch.zeros((), dtype=torch.bool, device=device),
             # Batched PCG workspace (layout: (K, sa_f_pad + 1, 3), last row stays 0.0 sentinel)
             x_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
             r_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
@@ -1276,15 +1283,27 @@ class FusedMultigridV2Engine:
             krylov_ptr=next_kp,
         )
 
+    def _get_capture_stream(self) -> tuple[torch.cuda.ExternalStream, wp.Stream]:
+        """Return a private CUDA stream outside PyTorch's 32-stream round-robin pool.
+
+        External per-frame CUDA graph captures (e.g. spatial-hash contact detectors) allocate from
+        PyTorch's 32-stream pool; capturing on a dedicated Warp CUDA stream prevents stream aliasing
+        and capture-state corruption when that pool wraps around.
+        """
+        if self._private_wp_stream is None or self._private_torch_stream is None:
+            ws = wp.Stream(wp.device_from_torch(self.device))
+            self._private_wp_stream = ws
+            self._private_torch_stream = torch.cuda.ExternalStream(ws.cuda_stream, device=self.device)
+        return self._private_torch_stream, self._private_wp_stream
+
     def _ensure_auto_graph(self, has_pos: bool, has_hist_pos: bool, has_inertia: bool) -> torch.cuda.CUDAGraph:
         key = (has_pos, has_hist_pos, has_inertia)
         cg = self._auto_graphs.get(key)
         if cg is not None:
             return cg
         with torch.cuda.device(self.device):
-            stream = torch.cuda.Stream(device=self.device)
+            stream, ws = self._get_capture_stream()
             stream.wait_stream(torch.cuda.current_stream(self.device))
-            ws = stream_from_torch(stream)
             # Warmup outside capture so all Triton/Warp kernels in every conditional branch compile cleanly.
             self._is_warmup = True
             try:
@@ -1295,8 +1314,7 @@ class FusedMultigridV2Engine:
             torch.cuda.current_stream(self.device).wait_stream(stream)
             cg = torch.cuda.CUDAGraph()
             with (
-                torch.cuda.graph(cg, stream=stream),
-                torch.cuda.use_mem_pool(self._capture_pool),
+                torch.cuda.graph(cg, pool=self._capture_pool.id, stream=stream),
                 wp.ScopedStream(ws, sync_enter=False, sync_exit=False),
             ):
                 wp.capture_begin(stream=ws, external=True)
@@ -1489,9 +1507,8 @@ class FusedMultigridV2Engine:
             )
             self._ensure_sa_amg_topo(x_rest, self.io.hessian6, self.io.inertia_diag)
         with torch.cuda.device(self.device):
-            stream = torch.cuda.Stream(device=self.device)
+            stream, ws = self._get_capture_stream()
             stream.wait_stream(torch.cuda.current_stream(self.device))
-            ws = stream_from_torch(stream)
             snap = self._snapshot_io()
             self._is_warmup = True
             try:
@@ -1503,8 +1520,7 @@ class FusedMultigridV2Engine:
             torch.cuda.current_stream(self.device).wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with (
-                torch.cuda.graph(graph, stream=stream),
-                torch.cuda.use_mem_pool(self._capture_pool),
+                torch.cuda.graph(graph, pool=self._capture_pool.id, stream=stream),
                 wp.ScopedStream(ws, sync_enter=False, sync_exit=False),
             ):
                 wp.capture_begin(stream=ws, external=True)
@@ -1612,8 +1628,11 @@ class FusedMultigridV2Engine:
                 self.s64, self.y64, s_flat, y_flat, self.kscalar, n * 3,
                 M=m, ROWS=512, num_warps=4,
             )
-            # Single cuBLAS DGEMM directly on (M, 3N) @ (3N, M) -> (M, M), zero S_v/Y_v copy!
-            torch.mm(s_flat, y_flat.T, out=self.g_raw)
+            # Workspace-free deterministic Triton Gram + S@g in 1 launch (zero cuBLAS workspace!).
+            v2_krylov_gram_sg_kernel[(m, m + 1)](
+                s_flat, y_flat, self.g64.view(-1), self.g_raw, self.sg_raw, n * 3,
+                M=m, BLOCK_K=512, num_warps=4,
+            )
             v2_krylov_trim_hsub_kernel[(1,)](
                 self.g_raw, io.krylov_valid, io.krylov_ptr, self.h_sub, self.kmeta,
                 M=m, M_PAD=m_pad, WIN_W=self.win_w, num_warps=4,
@@ -1629,13 +1648,14 @@ class FusedMultigridV2Engine:
             )
             assert eigh_out is not None
             evals, evecs = eigh_out
-            torch.mv(s_flat, self.g64.view(-1), out=self.sg_raw)
             v2_krylov_hinv_cnewt_kernel[(1,)](
                 evals, evecs, self.sg_raw, io.krylov_valid, self.kmeta, self.h_inv, self.c_newt,
                 M=m, M_PAD=m_pad, num_warps=4,
             )
-            torch.mv(s_flat.T, self.c_newt, out=self.u_sub_raw)
-            torch.mv(y_flat.T, self.c_newt, out=self.y_step)
+            v2_krylov_mtv_kernel[(triton.cdiv(n * 3, 256),)](
+                s_flat, y_flat, self.c_newt, self.u_sub_raw, self.y_step, n * 3,
+                M=m, ROWS=256, HAS_Y=True, num_warps=4,
+            )
             v2_krylov_step_reduce_kernel[(parts,)](
                 self.g64, self.u_sub_raw, self.y_step, self.d_inv_sqrt, io.pinned, self.kstep_stat, n,
                 ROWS=rows, PARTS=partsp, num_warps=4,
@@ -1802,11 +1822,16 @@ class FusedMultigridV2Engine:
                 v2_krylov_prep_z_kernel[(triton.cdiv(n, 512),)](
                     self.update, io.pinned, self.z64, n, ROWS=512, num_warps=4,
                 )
-                torch.mv(y_flat, self.z64.view(-1), out=self.yz_raw)
+                v2_krylov_mv_kernel[(m,)](
+                    y_flat, self.z64.view(-1), self.yz_raw, n * 3, M=m, BLOCK_K=512, num_warps=4,
+                )
                 v2_krylov_cz_kernel[(1,)](
                     self.h_inv, self.yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=m_pad, num_warps=4,
                 )
-                torch.mv(s_flat.T, self.c_z, out=self.z_proj)
+                v2_krylov_mtv_kernel[(triton.cdiv(n * 3, 256),)](
+                    s_flat, y_flat, self.c_z, self.z_proj, self.z_proj, n * 3,
+                    M=m, ROWS=256, HAS_Y=False, num_warps=4,
+                )
                 v2_krylov_combine_reduce_kernel[(parts,)](
                     self.z64, self.z_proj, self.g_rem, self.d_sqrt, self.kcomb_stat, n,
                     ROWS=rows, PARTS=partsp, num_warps=4,
@@ -2200,8 +2225,9 @@ class FusedMultigridV2Engine:
         sa_ac_sym_reg_kernel[(triton.cdiv(b.m_c, 16),)](
             b.a_blk, b.ac, b.c_cnt, M=b.m_c, M_PAD=b.m_c_pad, num_warps=4,
         )
-        ac_inv, info_ac = torch.linalg.inv_ex(b.ac)
-        b.ac_inv.copy_(torch.where(info_ac != 0, b.eye_c, ac_inv))
+        torch.linalg.inv_ex(b.ac, out=(b.ac_inv_tmp, b.info_ac_tmp))
+        torch.ne(b.info_ac_tmp, 0, out=b.info_ac_bad)
+        torch.where(b.info_ac_bad, b.eye_c, b.ac_inv_tmp, out=b.ac_inv)
 
     def _sa_amg_solve_only_io(
         self,
