@@ -29,6 +29,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from nedo.bench_hoi.eval_hoi import DynamicContactLearnedNeDOSolver
+from nedo.bench_hoi.scenes_hoi import L2_MVP_SCENE_IDS, build_hoi_scene
 from nedo.bench_v2.manifest import SceneManifest
 from nedo.bench_v2.problem import BenchProblem, ClothIPCProblem, FrameControl, StepContext
 from nedo.bench_v2.scenes_batch1 import build_scene
@@ -608,13 +610,182 @@ def format_markdown_table(rows: list[PhaseProfileRow]) -> str:
     return "\n".join(lines)
 
 
+@dataclass
+class BenchHOIProfileRow:
+    scene_id: str
+    backend: str
+    device_name: str
+    num_nodes: int
+    K: int
+    frames_measured: int
+    p50_ms: float
+    p95_ms: float
+    mean_ms: float
+    hz_p50: float
+    meets_60hz_p50: bool
+    meets_60hz_p95: bool
+    eval_ms_iter: float
+    v2_ms_iter: float
+    amg_ms_iter: float
+    dat_arm_ms_iter: float
+    peak_mem_mb: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@torch.no_grad()
+def profile_bench_hoi_scene(
+    scene_id: str,
+    net: Any,
+    device: torch.device,
+    *,
+    K: int = 8,
+    use_cuda_graph: bool = True,
+) -> BenchHOIProfileRow:
+    """Profile end-to-end two-way rigid-soft HOI step wall-time + per-iter breakdown on ``bench_hoi``."""
+    prob = build_hoi_scene(scene_id, device=device)
+    solver = DynamicContactLearnedNeDOSolver(
+        net,
+        device,
+        use_cuda_graph=(use_cuda_graph and device.type == "cuda"),
+    )
+    solver.reset_scene(prob)
+    is_cuda = device.type == "cuda" and torch.cuda.is_available()
+    if is_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+
+    x = prob.initial_positions.float().clone()
+    v = prob.initial_velocity.float().clone()
+    w_ms: list[float] = []
+    n_frames = int(prob.manifest.num_frames)
+    for f in range(n_frames):
+        ctrl = prob.control_at(f)
+        ctx = prob.prepare_step(x, None, ctrl)
+        out = solver.solve_step(prob, x, v, None, ctrl, ctx, K=K)
+        w_ms.append(float(out.wall_ms))
+        v = (out.positions - x) / prob.dt
+        x = out.positions
+
+    arr = np.asarray(w_ms, dtype=np.float64)
+    p50_ms = float(np.percentile(arr, 50))
+    p95_ms = float(np.percentile(arr, 95))
+    mean_ms = float(arr.mean())
+
+    eval_ms = 0.0
+    v2_ms = 0.0
+    amg_ms = 0.0
+    dat_arm_ms = 0.0
+    if is_cuda and solver._graph_exec is not None:
+        from nedo.nn.dynamic_contact_amg import dynamic_contact_sa_amg_step
+
+        ge = solver._graph_exec
+        eng = ge.engine
+        runner = ge.runner
+        hist = ge.static_history
+        graph = solver.graph
+        bb = runner._get_v2_backbone(graph, prob.num_nodes)
+
+        def _graph_bench(fn, n_rep: int = 15) -> float:
+            fn()
+            torch.cuda.synchronize(device)
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg):
+                fn()
+            torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            for _ in range(n_rep):
+                cg.replay()
+            torch.cuda.synchronize(device)
+            return (time.perf_counter() - t0) * 1000.0 / float(n_rep)
+
+        eval_ms = _graph_bench(lambda: eng.eval_and_pack(ge.cand, ge.i64, ge.c64, ge.targets64))
+        if bb is not None:
+            v2_ms = _graph_bench(
+                lambda: bb.run_stages_0_to_3(eng.grad32[None], hist, prob.pinned, eng.hess6_32, prob.inertia_diag, ge.cand)
+            )
+        amg_ms = _graph_bench(
+            lambda: dynamic_contact_sa_amg_step(
+                raw_gradient=eng.grad32,
+                hessian6=eng.hess6_32,
+                inertia_diag=prob.inertia_diag,
+                pinned=prob.pinned,
+                graph=graph,
+                x_rest=None if hist.positions is None else hist.positions[0],
+                S_m=hist.krylov_s,
+                Y_m=hist.krylov_y,
+                valid=hist.krylov_valid,
+                ptr=hist.krylov_ptr,
+                is_frame_boundary=torch.zeros((), dtype=torch.bool, device=device),
+                cache=runner._cache,
+                contact_pack=ge.static_cpack,
+                live_positions=ge.cand,
+                u_nn=eng.grad32,
+                nn_residual_scale=float(getattr(net, "sa_amg_nn_residual", 0.0)),
+            )
+        )
+        dat_arm_ms = _graph_bench(
+            lambda: eng.project_dat_and_armijo_into(
+                ge.cand, ge.cand, ge.i64, ge.c64, ge.targets64, ge.cand_next, ge.h_last_upd, use_line_search=True
+            )
+        )
+
+    peak_mem_mb = 0.0
+    dev_name = "cpu"
+    if is_cuda:
+        torch.cuda.synchronize(device)
+        peak_mem_mb = float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
+        idx = 0 if device.index is None else int(device.index)
+        dev_name = str(torch.cuda.get_device_name(idx))
+
+    return BenchHOIProfileRow(
+        scene_id=scene_id,
+        backend="cuda_graph_fused" if (use_cuda_graph and is_cuda) else "eager_python",
+        device_name=dev_name,
+        num_nodes=int(prob.num_nodes),
+        K=int(K),
+        frames_measured=n_frames,
+        p50_ms=p50_ms,
+        p95_ms=p95_ms,
+        mean_ms=mean_ms,
+        hz_p50=1000.0 / max(p50_ms, 1e-6),
+        meets_60hz_p50=p50_ms <= BUDGET_60HZ_MS,
+        meets_60hz_p95=p95_ms <= BUDGET_60HZ_MS,
+        eval_ms_iter=eval_ms,
+        v2_ms_iter=v2_ms,
+        amg_ms_iter=amg_ms,
+        dat_arm_ms_iter=dat_arm_ms,
+        peak_mem_mb=peak_mem_mb,
+    )
+
+
+def format_bench_hoi_markdown_table(rows: list[BenchHOIProfileRow]) -> str:
+    lines = [
+        "| Scene | Nodes | K | Backend | p50 (ms) | p95 (ms) | Mean (ms) | Hz (p50) | 60Hz (p50/p95) | Eval/it | V2/it | AMG/it | DAT+LS/it | Peak VRAM (MB) |",
+        "|---|---:|---:|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        g60 = f"{'PASS' if r.meets_60hz_p50 else 'OVER'}/{'PASS' if r.meets_60hz_p95 else 'OVER'}"
+        lines.append(
+            f"| `{r.scene_id}` | {r.num_nodes} | {r.K} | `{r.backend}` | **{r.p50_ms:.2f}** | {r.p95_ms:.2f} | "
+            f"{r.mean_ms:.2f} | {r.hz_p50:.1f} | {g60} | {r.eval_ms_iter:.2f} | {r.v2_ms_iter:.2f} | "
+            f"{r.amg_ms_iter:.2f} | {r.dat_arm_ms_iter:.2f} | {r.peak_mem_mb:.1f} |"
+        )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase-by-Phase 16.6ms CUDA-Event Profiler for NeDO-HOI (PROB-007)")
     ap.add_argument(
         "--scenes",
         nargs="+",
         default=["manip_cloth_pinch_lift", "hoi_synth_1500", "tier4_cloth_76k_60hz"],
-        help="Scene IDs to profile",
+        help="Scene IDs to profile (supports both bench_v2/tier4 and bench_hoi L2-MVP scene IDs)",
+    )
+    ap.add_argument(
+        "--bench-hoi",
+        action="store_true",
+        help="Profile all 4 bench_hoi L2-MVP two-way rigid-soft HOI scenes using DynamicContactLearnedNeDOSolver",
     )
     ap.add_argument("--K", nargs="+", type=int, default=[8, 15], help="Solver iteration budgets K")
     ap.add_argument("--checkpoint", type=str, default=None, help="Optional NeDO optimizer checkpoint path")
@@ -622,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--scale", type=float, default=1.0, help="Scale factor for Tier-4 scenes (0, 1]")
-    ap.add_argument("--no-fused", action="store_true", help="Disable FusedMultigridOptimizer")
+    ap.add_argument("--no-fused", action="store_true", help="Disable FusedMultigridOptimizer / CUDA Graph executor")
     ap.add_argument("--force-sa-amg", action="store_true", help="Use SA-AMG+Krylov V2 architecture (w=128)")
     ap.add_argument("--profile-batched", action="store_true", help="Also benchmark BatchedHOIEngine B=1,16,64")
     ap.add_argument("--profile-batched-nn", action="store_true", help="Also benchmark packed MultigridOptimizer B=1,16")
@@ -632,24 +803,43 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device(args.device)
     net, ckpt_label = _load_or_build_network(args.checkpoint, device, force_sa_amg=args.force_sa_amg)
     rows: list[PhaseProfileRow] = []
+    bench_hoi_rows: list[BenchHOIProfileRow] = []
 
-    for scene_id in args.scenes:
+    scene_list = list(L2_MVP_SCENE_IDS) if args.bench_hoi else list(args.scenes)
+    for scene_id in scene_list:
         for k_val in args.K:
-            row = profile_scene(
-                scene_id,
-                net,
-                device,
-                K=k_val,
-                warmup_steps=args.warmup,
-                measure_steps=args.steps,
-                scale=args.scale,
-                use_fused=not args.no_fused,
-            )
-            rows.append(row)
+            if scene_id in L2_MVP_SCENE_IDS:
+                bench_hoi_rows.append(
+                    profile_bench_hoi_scene(
+                        scene_id,
+                        net,
+                        device,
+                        K=k_val,
+                        use_cuda_graph=(not args.no_fused),
+                    )
+                )
+            else:
+                row = profile_scene(
+                    scene_id,
+                    net,
+                    device,
+                    K=k_val,
+                    warmup_steps=args.warmup,
+                    measure_steps=args.steps,
+                    scale=args.scale,
+                    use_fused=not args.no_fused,
+                )
+                rows.append(row)
 
-    print(f"# NeDO-HOI Phase-by-Phase 16.67ms Profiling Baseline ({ckpt_label} on {rows[0].device_name})")
-    print()
-    print(format_markdown_table(rows))
+    if bench_hoi_rows:
+        print(f"# NeDO-HOI L2-MVP Real-Time 16.67ms Profile ({ckpt_label} on {bench_hoi_rows[0].device_name})")
+        print()
+        print(format_bench_hoi_markdown_table(bench_hoi_rows))
+        print()
+    if rows:
+        print(f"# NeDO-HOI Phase-by-Phase 16.67ms Profiling Baseline ({ckpt_label} on {rows[0].device_name})")
+        print()
+        print(format_markdown_table(rows))
 
     batched_rows: list[dict[str, Any]] = []
     if args.profile_batched or args.profile_batched_nn:
@@ -700,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "checkpoint": ckpt_label,
             "budget_60hz_ms": BUDGET_60HZ_MS,
+            "bench_hoi": [r.to_dict() for r in bench_hoi_rows],
             "phases": [r.to_dict() for r in rows],
             "batched": batched_rows,
         }
