@@ -22,7 +22,7 @@ from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
 from nedo.nn import join_multigrid_graphs as join_graphs
 from nedo.nn.network import segment_reduce
-from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_cotrain_step
+from nedo.nn.sa_amg import ResidualActivity, SAAMGStateCache, sa_amg_cotrain_step
 from nedo.physics.coupled import CoupledSystem
 from nedo.state import History
 from nedo.train.batch import _robust_compress_grad
@@ -484,6 +484,7 @@ class CoupledFamilyAdapter:
         next_latent = latent
         episode_ok = torch.ones(num_eps, dtype=torch.bool, device=self.device)
 
+        activity = ResidualActivity()
         for k in range(k_steps):
             true_raw_grad = grad.masked_fill(pin_mask, 0.0)
             # Batched zero-sync O(m^2 N) Galerkin Krylov subspace preparation (exact parity with eval).
@@ -637,6 +638,7 @@ class CoupledFamilyAdapter:
                         ptr=ptr_pad[row],
                         step_in_frame=ep.iteration + k,
                         cache=ep.sa_cache,
+                        activity=activity,
                         u_nn=updates_free[sl_sa],
                         nn_residual_scale=self.sa_amg_nn_residual,
                         live_positions=None,
@@ -812,6 +814,7 @@ class CoupledFamilyAdapter:
                 loss_val_t.float(),
                 any_ok_t.float(),
                 disp_err_mm_t.float(),
+                *activity.totals(),
             )).cpu().tolist()
             rho_mean = float(scalar_host[0])
             monotone_hits = int(scalar_host[1])
@@ -880,6 +883,7 @@ class CoupledFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats: dict[str, object] = {
+            **activity.report(scalar_host[6:]),
             "rho_K": rho_mean,
             "monotone_rate": monotone_hits / max(1, monotone_total),
             "resets": self.resets,

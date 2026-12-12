@@ -26,7 +26,7 @@ from nedo.nn import (
 from nedo.nn import (
     join_multigrid_graphs as join_graphs,
 )
-from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_cotrain_step
+from nedo.nn.sa_amg import ResidualActivity, SAAMGStateCache, sa_amg_cotrain_step
 from nedo.physics.rod import RodCurriculumSampler, RodSystem
 from nedo.solver.solver import StepResult
 from nedo.state import ContactPairs, History
@@ -678,6 +678,7 @@ class ProcClothFamilyAdapter:
         next_latent = latent
         episode_ok = torch.ones(len(selected), dtype=torch.bool, device=self.device)
 
+        activity = ResidualActivity()
         for k in range(k_steps):
             true_raw_grad = grad.masked_fill(pin_mask, 0.0)
             grad_for_net = grad
@@ -789,6 +790,7 @@ class ProcClothFamilyAdapter:
                         ptr=ptr_pad[row],
                         step_in_frame=ep.iteration + k,
                         cache=ep.sa_cache,
+                        activity=activity,
                         u_nn=updates_free[sl_sa],
                         nn_residual_scale=self.sa_amg_nn_residual,
                         live_positions=None,
@@ -859,6 +861,7 @@ class ProcClothFamilyAdapter:
                 episode_ok.float().mean(),
                 loss_t.float(),
                 episode_ok.any().float(),
+                *activity.totals(),
             )).cpu().tolist()
 
             offset = 0
@@ -917,6 +920,7 @@ class ProcClothFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats = {
+            **activity.report(scalars[5:]),
             "rho_K": float(scalars[0]),
             "monotone_rate": int(scalars[1]) / max(1, monotone_total),
             "resets": self.resets,
@@ -925,6 +929,13 @@ class ProcClothFamilyAdapter:
         }
         if scalars[4] <= 0.5:
             return None, stats
+        # Every path from this energy loss to the network passes through a
+        # filtered update. Zero support on *every* free vertex of every step
+        # implies a zero Jacobian. A zero-valued update alone would not.
+        stats["zero_residual_jacobian"] = (
+            use_sa_cotrain and stats["residual_calls"] == len(group) * k_steps
+            and stats["residual_calls"] > 0 and stats["residual_eligible"] == 0
+        )
         return total_loss, stats
 
 

@@ -13,7 +13,6 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Literal
 
-import tyro
 import yaml
 from pydantic import TypeAdapter
 
@@ -263,7 +262,18 @@ class GeneralistConfig:
     init_weights: str = ""
     log_every: int = 200
     conflict_every: int = 1000
-    save_every: int = 10000
+    save_every: int | None = None
+    """Checkpoint interval, default 250 with funnel and 10000 otherwise."""
+    max_inactive_steps: int = 32
+    """Stop after this many global no-update steps in a row. Zero disables."""
+    max_skip_fraction: float = 0.9
+    """Threshold for skipped updates over the last 100 steps. Zero disables."""
+    screen_scene: str = "extreme_stiff_1e8_coupled"
+    screen_k: int = 30
+    screen_patience: int = 0
+    """Stop after N consecutive confirmed screen failures. Zero keeps training."""
+    auto_bench: Literal["funnel", "fast", "standard"] | None = None
+    """Checkpoint event mode set by the cluster launcher."""
     seed: int = 42
     profile_trace: str | None = None
     """Optional output directory for PyTorch profiler trace and summary."""
@@ -355,6 +365,17 @@ class GeneralistConfig:
         """Validate all runtime invariants and return the validated ``NetworkConfig``."""
         if require_out and not self.out.strip():
             raise ValueError("--out is required (pass via CLI or YAML preset)")
+        if (self.save_every is not None and self.save_every < 1) or min(self.log_every, self.screen_k) < 1:
+            raise ValueError("Checkpoint, log intervals and screen K must be positive")
+        if min(self.max_inactive_steps, self.screen_patience) < 0 or not 0 <= self.max_skip_fraction <= 1:
+            raise ValueError("Patience must be nonnegative and max_skip_fraction must be in [0, 1]")
+        if self.screen_patience and self.auto_bench != "funnel" and require_out:
+            raise ValueError("--screen-patience requires the cluster funnel")
+        if self.auto_bench == "funnel":
+            from nedo.bench_v2.unified import PROFILES
+
+            if self.screen_scene not in PROFILES["all"]["scenes"]:
+                raise ValueError(f"Unknown screen scene {self.screen_scene}")
         if self.steps < 1:
             raise ValueError(f"steps must be >= 1, got {self.steps}")
         if self.unroll_steps < 1:
@@ -417,6 +438,8 @@ def _extract_config_path(argv: Sequence[str]) -> str | None:
 def parse_generalist_config(argv: Sequence[str] | None = None) -> GeneralistConfig:
     """Parse ``GeneralistConfig`` via ``tyro`` with optional ``--config <yaml>`` preset."""
     import sys
+
+    import tyro
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     preset_path = _extract_config_path(raw_argv)

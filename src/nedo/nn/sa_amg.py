@@ -1434,6 +1434,28 @@ def sa_amg_filter_diff(u_nn: torch.Tensor, solver: SAAMGSolver, *, n_cg: int = 8
     return out
 
 
+class ResidualActivity:
+    """Per-forward counters. Transfer totals with the adapter's existing stats, never per episode."""
+
+    def __init__(self):
+        self.bypassed = 0
+        self.eligible: list[torch.Tensor] = []
+        self.active: list[torch.Tensor] = []
+
+    def totals(self) -> tuple[torch.Tensor, ...]:
+        if not self.eligible:
+            return ()
+        return torch.stack(self.eligible).float().sum(), torch.stack(self.active).float().sum()
+
+    def report(self, totals: list[float]) -> dict[str, int]:
+        return {
+            "residual_calls": len(self.eligible) + self.bypassed,
+            "residual_eligible": int(totals[0]) if totals else 0,
+            "residual_active": int(totals[1]) if totals else 0,
+            "residual_bypassed": self.bypassed,
+        }
+
+
 def sa_amg_cotrain_step(
     *,
     raw_gradient: torch.Tensor,
@@ -1449,6 +1471,7 @@ def sa_amg_cotrain_step(
     step_in_frame: int,
     cache: SAAMGStateCache,
     u_nn: torch.Tensor,
+    activity: ResidualActivity | None = None,
     nn_residual_scale: float = 1.0,
     live_positions: torch.Tensor | None = None,
     lbfgs_window: int = 8,
@@ -1540,10 +1563,20 @@ def sa_amg_cotrain_step(
         u_cap = (nn_residual_scale * p_max.clamp_max(amg_cap)).clamp_max(0.04).to(u_nn.dtype)
         g_ok = (g * g).sum() > 1e-24
 
-    # Differentiable soft-mode neural residual with smooth trust cap (exact SPD adjoint!)
+    # No planar support implies d_soft == 0 for the entire episode. Preserve a
+    # differentiable zero and avoid both PCG solves without synchronizing CUDA.
+    if not topo.any_planar:
+        if activity is not None:
+            activity.bypassed += 1
+        return p_amg_f + u_nn * 0.0, p_amg_f, contact_active
+
+    # Differentiable soft-mode neural residual with smooth trust cap.
     u_filt = sa_amg_filter_diff(u_nn, solver, n_cg=n_cg).masked_fill(pin_m, 0.0)
     u_max = u_filt.detach().float().norm(dim=-1).amax().to(u_nn.dtype)
     u_sc = torch.where((u_max > u_cap) & (u_max > 1e-18), u_cap / u_max.clamp_min(1e-18), u_max.new_ones(()))
     u_corr = torch.where(g_ok, u_sc, u_sc.new_zeros(())) * u_filt
     p_tot = (p_amg_f + u_corr).masked_fill(pin_m, 0.0)
+    if activity is not None:
+        activity.eligible.append(((solver.d_soft > 0) & ~pinned).any())
+        activity.active.append((p_tot.detach() != p_amg_f).any() & torch.isfinite(u_max))
     return p_tot, p_amg_f, contact_active
