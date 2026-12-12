@@ -27,6 +27,7 @@ BENCH_V2_DIR = REPO_ROOT / "src" / "nedo" / "bench_v2"
 LEDGER_PATH = REPO_ROOT / "research" / "EXPERIMENTS.jsonl"
 CLUSTER_DIR = REPO_ROOT / "scripts" / "cluster"
 AGENTS_MAX_BYTES = 2048
+RETIRED_BRANCH_NAMES: tuple[str, ...] = ("nedo/unified",)
 
 CUDA_GRAPH_GUARDED_METHODS: tuple[tuple[str, str], ...] = (
     ("src/nedo/nn/multigrid.py", "_apply_secant_backtrack_single"),
@@ -219,6 +220,41 @@ def _resolve_commit(repo_root: Path, ref: str) -> str | None:
     return sha or None
 
 
+def check_retired_refs(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Fail if retired integration branches (e.g. ``nedo/unified``) exist in git/jj refs or Justfile."""
+    errors: list[str] = []
+    proc = _git(repo_root, "for-each-ref", "--format=%(refname)")
+    if proc.returncode == 0:
+        for ref in proc.stdout.splitlines():
+            ref = ref.strip()
+            if not ref:
+                continue
+            for name in RETIRED_BRANCH_NAMES:
+                if ref == f"refs/heads/{name}":
+                    errors.append(
+                        f"retired branch ref '{ref}' exists; use 'main' exclusively "
+                        f"(delete via 'jj bookmark delete {name}' or 'git branch -D {name}')"
+                    )
+                elif ref.startswith("refs/remotes/"):
+                    parts = ref.split("/", 3)
+                    if len(parts) == 4 and parts[3] == name:
+                        errors.append(
+                            f"retired remote ref '{ref}' exists; use 'main' exclusively "
+                            f"(remove from remote and prune)"
+                        )
+                elif ref.startswith("refs/jj/remote-bookmarks/"):
+                    parts = ref.split("/", 4)
+                    if len(parts) == 5 and parts[4] == name:
+                        errors.append(f"retired jj remote bookmark ref '{ref}' exists; use 'main' exclusively")
+    justfile = repo_root / "Justfile"
+    if justfile.exists():
+        text = justfile.read_text(encoding="utf-8")
+        for name in RETIRED_BRANCH_NAMES:
+            if name in text:
+                errors.append(f"Justfile references retired branch '{name}'; use 'main' exclusively")
+    return errors
+
+
 def check_main_ancestry(
     repo_root: Path = REPO_ROOT,
     *,
@@ -306,6 +342,12 @@ def main(argv: list[str] | None = None) -> int:
             except subprocess.TimeoutExpired:
                 print("[main-sync] WARN: git fetch origin main timed out; checking local refs", file=sys.stderr)
         sync_errors = check_main_ancestry(REPO_ROOT, base=args.base, head=args.head)
+        retired_errors = check_retired_refs(REPO_ROOT)
+        if retired_errors:
+            print("[main-sync] FAIL:", file=sys.stderr)
+            for err in retired_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
         if sync_errors:
             if os.environ.get("NEDO_ALLOW_STALE_MAIN") == "1":
                 for err in sync_errors:
@@ -332,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_cluster_scripts())
     errors.extend(check_cuda_graph_safety())
     errors.extend(check_agents_budget())
+    errors.extend(check_retired_refs())
     if args.check_docs:
         errors.extend(check_markdown_docs())
 
@@ -341,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster + cuda-graph AST + AGENTS budget" + (
+    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster + cuda-graph AST + AGENTS budget + retired refs" + (
         " + docs" if args.check_docs else ""
     )
     print(f"[repo_lint] PASS ({scope})")

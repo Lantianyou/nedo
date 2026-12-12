@@ -196,3 +196,30 @@ def test_main_ancestry_and_sync_sha_block_stale_research_branch(tmp_path: Path) 
 
     origin_errs = repo_lint.check_main_ancestry(repo, base="main")
     assert any("behind origin/main" in e for e in origin_errs)
+
+
+@pytest.mark.cpu
+def test_retired_nedo_unified_ref_and_justfile_are_rejected(tmp_path: Path) -> None:
+    assert repo_lint.check_retired_refs(REPO_ROOT) == []
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_run(repo, "init", "-b", "main")
+    _git_run(repo, "config", "user.email", "test@example.com")
+    _git_run(repo, "config", "user.name", "Test User")
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    _git_run(repo, "add", "a.txt")
+    _git_run(repo, "commit", "-m", "initial main")
+
+    assert repo_lint.check_retired_refs(repo) == []
+
+    _git_run(repo, "branch", "nedo/unified")
+    errs = repo_lint.check_retired_refs(repo)
+    assert any("refs/heads/nedo/unified" in e and "main" in e for e in errs)
+
+    _git_run(repo, "branch", "-D", "nedo/unified")
+    assert repo_lint.check_retired_refs(repo) == []
+
+    (repo / "Justfile").write_text('verify-diff base="nedo/unified":\n\t@true\n', encoding="utf-8")
+    jf_errs = repo_lint.check_retired_refs(repo)
+    assert any("Justfile" in e and "nedo/unified" in e for e in jf_errs)
