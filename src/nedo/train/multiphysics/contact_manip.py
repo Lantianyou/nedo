@@ -1024,12 +1024,27 @@ class ContactManipFamilyAdapter:
                 )
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
+                g_before_free = true_raw_grad.detach().float()
+                g_after_free = proposal_grad.detach().float().masked_fill(pin_mask, 0.0)
+                dx_free = (proposal.detach() - cand_det_k).float().masked_fill(pin_mask, 0.0)
                 g_before_sq = segment_reduce(
-                    true_raw_grad.detach().float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                    g_before_free.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
                 )
                 g_after_sq = segment_reduce(
-                    proposal_grad.detach().float().masked_fill(pin_mask, 0.0).square().sum(dim=-1),
-                    "sum", lengths=lengths, unsafe=True,
+                    g_after_free.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                gp_s = segment_reduce(
+                    (g_before_free * dx_free).sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                gc_s = segment_reduce(
+                    (g_after_free * dx_free).sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                # Scale-invariant valley-crossing overshoot ratio: 0 whenever gc_s <= 0 (no valley crossing),
+                # >0 when step crosses the valley floor ((gp_s < 0) & (gc_s > 0)) across all 12 orders of energy.
+                valley_ov = torch.where(
+                    (gp_s < -1e-12) & (gc_s > 0.0),
+                    (gc_s / (-gp_s).clamp_min(1e-12)).clamp(0.0, 1e4),
+                    torch.zeros_like(gp_s),
                 )
                 ov_rel = ((after - e_prev).clamp_min(0.0) / (e_prev.abs() + 1e-6)).clamp(0.0, 1e4)
                 g_jump_rel = ((g_after_sq / g_before_sq.clamp_min(1e-12)) - 4.0).clamp(0.0, 1e4)
@@ -1080,7 +1095,7 @@ class ContactManipFamilyAdapter:
                     if self.overshoot_weight > 0.0:
                         w_ov = (
                             1.0
-                            + self.overshoot_weight * torch.log1p(ov_rel)
+                            + self.overshoot_weight * torch.log1p(ov_rel + valley_ov)
                             + 0.5 * self.overshoot_weight * torch.log1p(g_jump_rel)
                         ).clamp(1.0, 10.0).to(w_ep.dtype)
                         w_ep = w_ep * w_ov
