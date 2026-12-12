@@ -63,12 +63,19 @@ from ..nn.sa_amg import (
     SAAMGStateCache,
     _build_sheared_abd_h12,
     _eigh3x3_fast,
-    _eigh_sym_jacobi,
     _inv3x3_batch,
     _spd_safeguard3x3,
     build_exact_coupled_surrogate,
 )
-from ..physics.abd.math import solve_sym3x3_blocks, unpack_sym3x3
+from ..numerics.sym3 import (
+    eigh_sym_jacobi as _eigh_sym_jacobi,
+)
+from ..numerics.sym3 import (
+    solve_sym3x3 as solve_sym3x3_blocks,
+)
+from ..numerics.sym3 import (
+    unpack_sym3x3,
+)
 from ..state import History
 
 OuterMethod = Literal["galerkin_hybrid", "plbfgs", "pncg", "anderson"]

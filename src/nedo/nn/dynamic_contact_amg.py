@@ -31,7 +31,9 @@ from typing import Any
 
 import torch
 
-from ..physics.abd.math import unpack_sym3x3
+from ..numerics.barrier import ipc_barrier_derivatives
+from ..numerics.sym3 import solve_sym3x3 as solve_sym3x3_blocks
+from ..numerics.sym3 import unpack_sym3x3
 from .network import MeshGraph
 from .sa_amg import (
     ExactCliqueTopology,
@@ -319,7 +321,6 @@ def extract_surface_ipc_contact_pack(
         _classify_ee,
         _classify_vt,
         friction_potential_derivatives,
-        ipc_barrier_derivatives,
     )
 
     x64 = x_global.detach().to(dtype=torch.float64)
@@ -547,7 +548,6 @@ def extract_cloth_ipc_contact_pack(
         _classify_ee,
         _classify_vt,
         friction_potential_derivatives,
-        ipc_barrier_derivatives,
     )
 
     x64 = x.detach().to(dtype=torch.float64)
@@ -2584,7 +2584,6 @@ class DynamicContactNeuralRunner:
         contact_pack: DynamicContactPack | None = None,
     ) -> tuple[torch.Tensor, Any]:
         """Execute frozen Champion GNN + DynamicContactSAAMG with exact History parity."""
-        from ..physics.abd.math import solve_sym3x3_blocks
         from ..state import History
         from .features import multigrid_node_features
 
