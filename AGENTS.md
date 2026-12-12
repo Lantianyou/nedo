@@ -2,7 +2,7 @@
 
 ## Repository and integration
 
-- `Lantianyou/nedo` is independent. Use only `origin` and integrate into `main`. Never open, retarget or merge PRs against `zhojyu/nedo` or any other upstream repository. Do not push to or sync with upstream. Verify the remote owner before publishing. For PRs always specify `--repo Lantianyou/nedo --base main` or the equivalent tool options.
+- `Lantianyou/nedo` is independent. Use only `origin` and `main` (legacy `nedo/unified` is retired; never recreate or push it). Never open, retarget or merge PRs against `zhojyu/nedo` or any upstream repo. Verify the remote owner before publishing; always target `--repo Lantianyou/nedo --base main`.
 - Treat any research branch as a developing branch strictly ahead of `main`: each iteration and before cluster sync, run `just check-main-sync` (fetches `origin/main`) and rebase onto or merge `main` whenever it advances so orthogonal wins are absorbed.
 - Promote verified wins to `main` promptly: once a `KEEP` change passes `just verify-diff` and `just check`, open a PR to `Lantianyou/nedo` `main` via T3 `pull_request_create` (`base="main"`) or advance `main` (`jj bookmark set main -r @-`) instead of stranding wins on a research branch.
 - Use colocated jj and Git in the single clone at `/home/lantianyou/nedo`. Isolate concurrent edits in T3 worktrees or jj workspaces (`just ws-new`, `just ws-rm`) sharing the main `.venv`.
