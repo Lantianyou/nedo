@@ -8,14 +8,11 @@ Covers:
 """
 from __future__ import annotations
 
-import math
-
 import pytest
 import torch
 
 from nedo.checkpoint import build_optimizer_from_config
 from nedo.config import Material, NetworkConfig, PhysicsConfig, SolverConfig, TetMaterial
-from nedo.eval.phase0_gate import benchmark_e2e_10k
 from nedo.model import ModelBuilder, TetModelBuilder
 from nedo.scenes import _cuboid_tets
 from nedo.solver import Solver
@@ -293,32 +290,3 @@ class TestLaggedHessianIterationGraph:
         assert torch.isfinite(st3.positions).all()
         # Sanity bound only: the Hessian is one of several per-iteration costs, so require a strict win.
         assert ms3 < ms1, f"lagged Hessian did not reduce wall clock: M=1 {ms1:.2f} ms vs M=3 {ms3:.2f} ms"
-
-
-class TestLaggedHessianBenchmark:
-    def test_benchmark_e2e_10k_scales_warp_hess_ms(self):
-        device = torch.device("cuda")
-        net = _small_v2_net(device)
-
-        base = benchmark_e2e_10k(net, device, K=15, warmup_frames=2, timed_frames=4, hessian_interval=1)
-        lagged = benchmark_e2e_10k(net, device, K=15, warmup_frames=2, timed_frames=4, hessian_interval=3)
-
-        for result in (base, lagged):
-            assert math.isfinite(result["e2e_frame_ms_10k"])
-            assert result["warp_hess_ms"] > 0.0
-        assert base["hessian_interval"] == 1.0
-        assert lagged["hessian_interval"] == 3.0
-        assert base["hessian_evals_per_frame"] == 15.0
-        assert lagged["hessian_evals_per_frame"] == 5.0
-        # ~1/M of the per-frame Warp Hessian cost.
-        ratio = lagged["warp_hess_ms"] / base["warp_hess_ms"]
-        assert 0.15 < ratio < 0.55, f"warp_hess_ms ratio {ratio:.3f} is not ~1/3"
-
-    def test_benchmark_e2e_10k_default_is_unchanged(self):
-        device = torch.device("cuda")
-        net = _small_v2_net(device)
-        default = benchmark_e2e_10k(net, device, K=6, warmup_frames=1, timed_frames=2)
-        explicit = benchmark_e2e_10k(net, device, K=6, warmup_frames=1, timed_frames=2, hessian_interval=1)
-        assert default["hessian_interval"] == 1.0
-        assert explicit["hessian_interval"] == 1.0
-        assert default["hessian_evals_per_frame"] == explicit["hessian_evals_per_frame"]

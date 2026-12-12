@@ -13,7 +13,6 @@ from nedo.data.tet import TetCurriculumSampler
 from nedo.energy import Energy
 from nedo.energy.cloth_hessian import cloth_block_hessian6
 from nedo.energy.tet_hessian import eval_batched_tet_packed
-from nedo.eval.rod_benchmarks import _rod_graph
 from nedo.nn import (
     MeshGraph,
 )
@@ -48,6 +47,30 @@ from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 from .packed_eval import PackedClothNoContactBatch, PackedRodBatch
 from .tet import TetEpisodePool
+
+
+def _rod_graph(
+    edges: torch.Tensor,
+    num_verts: int,
+    network: LearnedOptimizer | None,
+    v_stiff: torch.Tensor | None = None,
+) -> MeshGraph:
+    device = edges.device
+    loops = torch.arange(num_verts, device=device, dtype=torch.int64).expand(2, -1)
+    if edges.numel() > 0:
+        e = edges.to(torch.int64)
+        adj = torch.cat((e.T, e.T.flip(0), loops), dim=1)
+    else:
+        adj = loops
+    mg = False if network is None else getattr(network, "multigrid", False)
+    cl = 2 if network is None else getattr(network, "coarse_levels", 2)
+    cm = "fixed" if network is None else getattr(network, "coarsen_mode", "fixed")
+    tr = 10.0 if network is None else getattr(network, "target_coarsen_ratio", 10.0)
+    at = 10.0 if network is None else getattr(network, "amg_ratio_threshold", 10.0)
+    return build_foundation_graph(
+        adj, num_verts, multigrid=mg, coarse_levels=cl,
+        coarsen_mode=cm, target_coarsen_ratio=tr, vertex_stiffness=v_stiff, amg_ratio_threshold=at,
+    )
 
 
 def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
