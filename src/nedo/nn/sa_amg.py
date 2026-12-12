@@ -1354,7 +1354,17 @@ def sa_amg_lbfgs_step(
     idx_w = (ptr.squeeze() - w + offs) % m  # oldest -> newest in window
     # Drop slot 0 (it=0->1 nonlinear shear transient) while ring buffer hasn't wrapped yet
     skip_slot0 = (idx_w == 0) & (state.step_in_frame <= m)
-    v_w = valid[idx_w] & (~skip_slot0)  # (W,) bool
+    # IEEE-754 float32 secant precision guard (O(3)-invariant, zero host syncs):
+    # When free-vertex diagonal Hessian dynamic range exceeds float32 mantissa precision
+    # (1 / eps_f32 ~ 8.4e6, threshold 1e7), global finite-difference inner products s^T y / s^T q
+    # lose all significant digits on soft DOFs and inject stiff-band roundoff into soft subdomains.
+    # Fall back cleanly to local float64 2-level SA-AMG on such extreme-contrast systems.
+    h6_d = hessian6.detach().double()
+    h_tr_diag = ((h6_d[:, 0].abs() + h6_d[:, 1].abs() + h6_d[:, 2].abs()) / 3.0).clamp_min(1e-12)
+    h_tr_max = h_tr_diag.masked_fill(pinned, 0.0).amax()
+    h_tr_min = h_tr_diag.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+    secant_f32_limited = (h_tr_max / h_tr_min) > 1e7
+    v_w = valid[idx_w] & (~skip_slot0) & (~secant_f32_limited)  # (W,) bool
 
     # Two-loop Nocedal-Wright L-BFGS in exact O(W * N) (zero host syncs!)
     # Note: S_m, Y_m are already H-energy normalized (s_i^T y_i == 1), still compute exact sy for safety.
@@ -1376,6 +1386,8 @@ def sa_amg_lbfgs_step(
     # cliques and planar shells, and use full-subspace Galerkin SA-AMG on 1D/3D bulk deformables (rods/tets).
     allow_galerkin = (topo.num_cliques == 0) and (not topo.any_planar)
     eff_gamma_max = (0.60 if not allow_galerkin else 1.0) if gamma_max is None else float(gamma_max)
+    if use_galerkin is not None:
+        use_galerkin = use_galerkin & (~secant_f32_limited)
     has_galerkin_inputs = (
         allow_galerkin
         and use_galerkin is not None

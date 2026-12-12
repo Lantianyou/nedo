@@ -271,7 +271,7 @@ def test_sa_amg_cuda_graph_capture():
     dev = torch.device("cuda")
     graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
     net = MultigridOptimizer(
-        width=32, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
     ).to(dev).eval()
     hist = net.initial_history(x_rest[None])
     grad = torch.randn_like(x_rest)[None]
@@ -479,3 +479,89 @@ def test_sa_amg_nonplanar_bypass(monkeypatch):
     assert torch.equal(fast, control) and torch.equal(step, base) and torch.equal(contact, active)
     assert torch.equal(fast_grad, control_grad) and fast_grad.count_nonzero() == 0
     assert activity.report([]) == {"residual_calls": 1, "residual_eligible": 0, "residual_active": 0, "residual_bypassed": 1}
+
+
+def test_sa_amg_f32_secant_precision_guard():
+    """Verify IEEE-754 float32 dynamic-range secant guard (kappa_tr > 1e7) matches pure SA-AMG."""
+    from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_lbfgs_step
+
+    dev = torch.device("cpu")
+    graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
+    n = x_rest.shape[0]
+    g = torch.randn(n, 3, dtype=torch.float32, device=dev)
+    g[pinned] = 0.0
+
+    # Construct a valid secant pair in slot 1 (skip_slot0 ignores slot 0 on cold steps)
+    S_m = torch.zeros(4, n, 3, dtype=torch.float64, device=dev)
+    Y_m = torch.zeros(4, n, 3, dtype=torch.float64, device=dev)
+    s1 = torch.randn(n, 3, dtype=torch.float64, device=dev).masked_fill(pinned[:, None], 0.0)
+    y1 = s1.clone()  # sy == ||s1||^2 > 0
+    norm = float((s1 * y1).sum().sqrt().item())
+    S_m[1] = s1 / norm
+    Y_m[1] = y1 / norm
+    valid = torch.tensor([False, True, False, False], dtype=torch.bool, device=dev)
+    ptr = torch.tensor([2], dtype=torch.long, device=dev)
+    fb_false = torch.tensor(False, device=dev)
+
+    # 1. Moderate contrast (kappa_tr < 1e7): L-BFGS secant must actively modify the step vs valid=0.
+    p_mod_lb, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True,
+    )
+    p_mod_w0, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid), ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True,
+    )
+    assert float((p_mod_lb - p_mod_w0).abs().max().item()) > 1e-6
+
+    # 2. Extreme contrast (kappa_tr > 1e7, exceeding IEEE-754 float32 mantissa precision):
+    # global L-BFGS secants must be bypassed so output equals pure float64 SA-AMG identically.
+    h6_ext = h6.clone()
+    h6_ext[0:4, :3] *= 1e5  # push free-vertex kappa_tr well past 1e7
+    p_ext_lb, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True,
+    )
+    p_ext_w0, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid), ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True,
+    )
+    assert torch.allclose(p_ext_lb, p_ext_w0, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+def test_sa_amg_f32_secant_precision_guard_fused_parity():
+    """Verify eager vs FusedMultigridV2Engine parity under kappa_tr > 1e7."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(0)
+    graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
+    h6_ext = h6.clone()
+    h6_ext[0:4, :3] *= 1e5
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+    ).to(dev).eval()
+    fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+    hist_e = net.initial_history(x_rest[None])
+    hist_f = net.initial_history(x_rest[None])
+    with torch.no_grad():
+        for step in range(4):
+            g = torch.randn_like(x_rest)[None] * (0.5 ** step)
+            g[:, pinned] = 0.0
+            u_e, hist_e = net(
+                gradient=g, history=hist_e, pinned=pinned, graph=graph,
+                hessian6=h6_ext, inertia_diag=m_diag, positions=x_rest[None],
+            )
+            u_f, hist_f = fused(
+                gradient=g, history=hist_f, pinned=pinned, graph=graph,
+                hessian6=h6_ext, inertia_diag=m_diag, positions=x_rest[None],
+            )
+            assert torch.isfinite(u_e).all() and torch.isfinite(u_f).all()
+            assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
+                f"step {step} max diff {(u_e - u_f).abs().max().item()}"
+            )

@@ -1047,7 +1047,9 @@ class FusedMultigridV2Engine:
             p_amg=torch.zeros(n, 3, dtype=torch.float64, device=device),
             amg_stat=torch.zeros(6 * self.parts_p2, dtype=torch.float64, device=device),
             bt_parts=torch.zeros(5 * self.parts_p2, dtype=torch.float64, device=device),
-            blend_meta=torch.zeros(7, dtype=torch.float64, device=device),
+            h_tr_max_parts=torch.zeros(self.parts_p2, dtype=torch.float64, device=device),
+            h_tr_min_parts=torch.full((self.parts_p2,), 1e30, dtype=torch.float64, device=device),
+            blend_meta=torch.zeros(8, dtype=torch.float64, device=device),
         )
         self._auto_graphs.clear()
         self.cuda_graph = None
@@ -2159,13 +2161,14 @@ class FusedMultigridV2Engine:
 
         sa_surr_vert_kernel[(parts,)](
             io.hessian6, io.inertia_diag, b.k_rest_tr, b.in_clique_u8, b.has_normal_u8, b.k33_adj6, io.pinned,
-            b.k_contact6, b.k_el6, b.k_el_c, b.k_inv6, b.k_tr_max_parts, b.is_contact_u8, b.ca_parts, b.pin_parts,
-            b.planar_parts, n, 50.0,
+            b.k_contact6, b.k_el6, b.k_el_c, b.k_inv6, b.k_tr_max_parts, b.h_tr_max_parts, b.h_tr_min_parts,
+            b.is_contact_u8, b.ca_parts, b.pin_parts, b.planar_parts, n, 50.0,
             ROWS=rows, HAS_JOINTS=b.has_joints, ANY_PLANAR=b.any_planar, HAS_CLIQUES=b.has_cliques,
             PCG_F32=b.use_f32_pcg, num_warps=4,
         )
         sa_branch_decide_kernel[(1,)](
-            b.ca_parts, b.pin_parts, b.planar_parts, self.kscalar, self.kmeta, self.kstep_stat, self.grem_sq_parts,
+            b.ca_parts, b.pin_parts, b.planar_parts, b.h_tr_max_parts, b.h_tr_min_parts,
+            self.kscalar, self.kmeta, self.kstep_stat, self.grem_sq_parts,
             io.krylov_valid, io.ext_force_seen,
             b.step_in_frame, b.contact_cooldown, b.surr_valid, b.blend_meta,
             b.flag_run_gnn, b.flag_run_krylov, b.flag_run_sa, b.flag_rebuild_surr,
@@ -2335,7 +2338,7 @@ class FusedMultigridV2Engine:
 
         # 1. Exact O(W) L-BFGS backward scalars using Stage-0 G_RAW & SG_RAW (step_in_frame already updated in pre-gate)
         sa_lbfgs_bwd_scalars_kernel[(1,)](
-            self.g_raw, self.sg_raw, io.krylov_valid, io.krylov_ptr, self.kscalar, b.step_in_frame,
+            self.g_raw, self.sg_raw, io.krylov_valid, io.krylov_ptr, self.kscalar, b.step_in_frame, b.blend_meta,
             b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w,
             M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
         )

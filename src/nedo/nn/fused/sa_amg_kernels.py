@@ -222,7 +222,8 @@ def _add_block66_atomic(
 @triton.jit
 def sa_surr_vert_kernel(
     HESS6, INERT, K_REST_TR, IN_CLIQUE, HAS_NORMAL, K33_ADJ6, PIN,
-    K_CONTACT6, K_EL6, K_EL_C, K_INV6, K_TR_MAX_PARTS, IS_CONTACT_U8, CA_PARTS, PIN_PARTS, PLANAR_PARTS,
+    K_CONTACT6, K_EL6, K_EL_C, K_INV6, K_TR_MAX_PARTS, H_TR_MAX_PARTS, H_TR_MIN_PARTS,
+    IS_CONTACT_U8, CA_PARTS, PIN_PARTS, PLANAR_PARTS,
     N, CONTACT_MULT,
     ROWS: tl.constexpr, HAS_JOINTS: tl.constexpr, ANY_PLANAR: tl.constexpr, HAS_CLIQUES: tl.constexpr,
     PCG_F32: tl.constexpr = False,
@@ -331,6 +332,10 @@ def sa_surr_vert_kernel(
     is_pin = valid & (tl.load(PIN + rows, valid, 0) != 0)
     pin_any = (tl.sum(is_pin.to(tl.int32), 0) > 0).to(tl.uint8)
     tl.store(PIN_PARTS + pid, pin_any)
+    free_v = valid & (~is_pin)
+    h_tr_diag = tl.maximum((tl.abs(h00) + tl.abs(h11) + tl.abs(h22)) / 3.0, 1e-12)
+    tl.store(H_TR_MAX_PARTS + pid, tl.max(tl.where(free_v, h_tr_diag, 0.0), 0))
+    tl.store(H_TR_MIN_PARTS + pid, tl.min(tl.where(free_v, h_tr_diag, 1e30), 0))
     if ANY_PLANAR:
         has_n_any = (tl.sum((valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)).to(tl.int32), 0) > 0).to(tl.uint8)
     else:
@@ -396,7 +401,8 @@ def sa_surr_planar_delock_kernel(
 
 @triton.jit
 def sa_branch_decide_kernel(
-    CA_PARTS, PIN_PARTS, PLANAR_PARTS, KSCALAR, KMETA, KSTEP_STAT, GREM_SQ_PARTS, VALID, EXT_IN,
+    CA_PARTS, PIN_PARTS, PLANAR_PARTS, H_TR_MAX_PARTS, H_TR_MIN_PARTS,
+    KSCALAR, KMETA, KSTEP_STAT, GREM_SQ_PARTS, VALID, EXT_IN,
     STEP_IN_FRAME, CONTACT_COOLDOWN, SURR_VALID, BLEND_META,
     FLAG_RUN_GNN, FLAG_RUN_KRYLOV, FLAG_RUN_SA, FLAG_REBUILD_SURR,
     NPARTS, SURR_INTERVAL,
@@ -429,13 +435,23 @@ def sa_branch_decide_kernel(
         ext_any = False
     contact_active = ca_eff | ((~any_pin) & ext_any)
 
+    h_tr_max = tl.max(tl.load(H_TR_MAX_PARTS + p, pm, 0.0), 0)
+    h_tr_min = tl.maximum(tl.min(tl.load(H_TR_MIN_PARTS + p, pm, 1e30), 0), 1e-12)
+    secant_f32_lim = (h_tr_max / h_tr_min) > 1e7
+
     slots = tl.arange(0, M_PAD)
     sm = slots < M
     v_sum = tl.sum((tl.load(VALID + slots, sm, 0) != 0).to(tl.int32), 0)
     g_sy_asym = tl.load(KMETA + 0)
     g_sq_d = tl.sum(tl.load(KSTEP_STAT + 3 * PARTS + p, pm, 0.0), 0)
     g_rem_sq_d = tl.sum(tl.load(GREM_SQ_PARTS + p, pm, 0.0), 0)
-    exact_polish = (v_sum >= 2) & (g_sy_asym < 1e-2) & (g_rem_sq_d < 1e-4 * g_sq_d) & (g_sq_d > 1e-24)
+    exact_polish = (
+        (v_sum >= 2)
+        & (g_sy_asym < 1e-2)
+        & (g_rem_sq_d < 1e-4 * g_sq_d)
+        & (g_sq_d > 1e-24)
+        & (~secant_f32_lim)
+    )
     use_krylov = contact_active | exact_polish
 
     run_sa = ~use_krylov
@@ -447,11 +463,12 @@ def sa_branch_decide_kernel(
     tl.store(SURR_VALID, next_surr_valid)
 
     any_planar_dyn = tl.sum(tl.load(PLANAR_PARTS + p, pm, 0).to(tl.int32), 0) > 0
-    use_gal_eff = (tl.load(KMETA + 4) > 0.5) & (~any_planar_dyn)
+    use_gal_eff = (tl.load(KMETA + 4) > 0.5) & (~any_planar_dyn) & (~secant_f32_lim)
 
     tl.store(BLEND_META + 0, any_pin.to(tl.float64))
     tl.store(BLEND_META + 5, ca_eff.to(tl.float64))
     tl.store(BLEND_META + 6, use_gal_eff.to(tl.float64))
+    tl.store(BLEND_META + 7, secant_f32_lim.to(tl.float64))
     tl.store(FLAG_RUN_GNN, run_gnn.to(tl.int32))
     tl.store(FLAG_RUN_KRYLOV, use_krylov.to(tl.int32))
     tl.store(FLAG_RUN_SA, run_sa.to(tl.int32))
@@ -1763,7 +1780,7 @@ def sa_cg_update_p_kernel(
 
 @triton.jit
 def sa_lbfgs_bwd_scalars_kernel(
-    G_RAW, SG_RAW, VALID, PTR, KSCALAR, STEP_IN_FRAME,
+    G_RAW, SG_RAW, VALID, PTR, KSCALAR, STEP_IN_FRAME, BLEND_META,
     IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W,
     M: tl.constexpr, W: tl.constexpr, UPDATE_STEP: tl.constexpr = True,
 ):
@@ -1776,6 +1793,7 @@ def sa_lbfgs_bwd_scalars_kernel(
     else:
         next_step = cur_step
 
+    secant_lim = tl.load(BLEND_META + 7) > 0.5
     ptr_v = tl.load(PTR)
     # Compute chronological window indices, sy_w, ok_w, rho_w
     for i in range(W):
@@ -1784,7 +1802,7 @@ def sa_lbfgs_bwd_scalars_kernel(
         v_i = tl.load(VALID + idx) != 0
         skip0 = (idx == 0) & (next_step <= M)
         sy = tl.load(G_RAW + idx * M + idx)
-        ok = v_i & (~skip0) & (sy > 1e-24)
+        ok = v_i & (~skip0) & (sy > 1e-24) & (~secant_lim)
         rho = tl.where(ok, 1.0 / tl.maximum(sy, 1e-24), 0.0)
         tl.store(SY_W + i, sy)
         tl.store(OK_W + i, ok.to(tl.uint8))
@@ -2150,7 +2168,14 @@ def sa_final_blend_reduce_kernel(
         g_sy_asym = tl.load(KMETA + 0)
         g_sq_d = tl.sum(tl.load(KSTEP_STAT + 3 * PARTS + p, pm, 0.0), 0)
         g_rem_sq_d = tl.sum(tl.load(GREM_SQ_PARTS + p, pm, 0.0), 0)
-        exact_polish = (v_sum >= 2) & (g_sy_asym < 1e-2) & (g_rem_sq_d < 1e-4 * g_sq_d) & (g_sq_d > 1e-24)
+        secant_lim = tl.load(BLEND_META + 7) > 0.5
+        exact_polish = (
+            (v_sum >= 2)
+            & (g_sy_asym < 1e-2)
+            & (g_rem_sq_d < 1e-4 * g_sq_d)
+            & (g_sq_d > 1e-24)
+            & (~secant_lim)
+        )
         use_krylov = contact_active | exact_polish
 
     # SA-AMG descent guard + optional neural residual scale
