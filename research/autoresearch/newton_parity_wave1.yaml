@@ -1,13 +1,15 @@
 # NeDO Autoresearch Campaign: Wave-1 Extended 10 Newton-Parity Climb
 # Strictly orthogonal to solver/fused work (src/nedo/nn/fused/** is hard-forbidden).
-# Preferred lanes: lane1..lane3 (12 GPUs); overflows to lane0 (16 GPUs) only when idle & unlocked.
+# Preferred lanes: lane1..lane3 (12 GPUs); overflows to lane0 + scout0 (19 training GPUs)
+# when idle & unlocked, leaving scout1 + solo0 (4 GPUs) always ready for async eval and
+# dynamically fanning out to up to 13 GPUs during drain (--all-free --include-latency-slot).
 
 campaign_name: newton_parity_wave1
 program_md: research/autoresearch/program_newton_parity.md
 
 init_weights: /data/shared/runs/unified/namg_v2_r055_4dc/weights_ema_000750.pt
-anchor_core_summary: /data/shared/runs/unified/bench/6d2d72e_r055_750_standard/bench_summary.json
-anchor_ext_summary: /data/shared/runs/unified/bench/6d2d72e_r055_750_extended/bench_summary.json
+anchor_core_summary: /data/shared/runs/unified/bench/c146da7_f32guard_rep1_standard/bench_summary.json
+anchor_ext_summary: /data/shared/runs/unified/bench/c146da7_f32guard_extended/bench_summary.json
 
 preferred_lanes:
   - lane1
@@ -15,6 +17,7 @@ preferred_lanes:
   - lane3
 overflow_lanes:
   - lane0
+  - scout0
 allow_overflow: true
 
 eval_profiles:
@@ -24,8 +27,8 @@ eval_profiles:
 noise_floor_pct: 5.23
 warm_start_from_champion: true
 seed: 202612
-max_trials: 24
-wave_size: 4
+max_trials: 40
+wave_size: 10
 
 # Base GeneralistConfig cloned from verified namg_v2_r055_4dc (474k params, SA-AMG + Krylov + BodyDAT)
 # with fast 500-step autoresearch cadence (~8.5 min per 4-GPU DDP trial).

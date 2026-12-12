@@ -5,17 +5,17 @@
 ## Mission & Strict Orthogonality
 
 - **Primary Goal**: Drive NeDO V2's learned checkpoint quality to satisfy the **Wave 1 -> Wave 2 Promotion Rule** (`>= 3 of 4` active Extended 10 groups at `<= 2.0x` Newton-Parity ratio) with **zero Core 13 regressions** (`13/13 PASS` at both `K=15` and `K=30`).
-- **Baseline Anchor** (`namg_v2_r055_4dc@750` on `6d2d72e`):
+- **Baseline Anchor** (`namg_v2_r055_4dc@750` on `4bd6b66` / `c146da7` f32 secant guard):
   - Core 13: `K=15` & `K=30` both `13/13 PASS`.
-  - Extended 10 `ratios_vs_newton` (`K=30` / `K=15`):
-    - `contact_filter`: `1.02x` / `1.01x` (already `<= 2.0x`)
-    - `nonlin_lowfreq`: `5.64x` / `101.87x`
-    - `manip`: `21.04x` / `83.62x`
-    - `friction_time`: `68.19x` / `16922.47x`
+  - Extended 10: `K=30` `10/10 PASS` (0 violations). `ratios_vs_newton` (`K=30` / `K=15`):
+    - `contact_filter`: `1.01x` / `1.06x` (already `<= 2.0x`)
+    - `nonlin_lowfreq`: `5.91x` / `101.82x`
+    - `manip`: `14.40x` / `96.33x`
+    - `friction_time`: `73.57x` / `13913.76x`
 - **Strict Orthogonality Contract**:
   - **NEVER modify** `src/nedo/nn/fused/**` (owned by concurrent inference/solver stabilization work).
   - **NEVER modify** locked evaluation paths (`src/nedo/eval/**`, `src/nedo/bench_v2/**`, `.auto/*_lock.sha256`).
-  - **Lane Coexistence**: Prefer `lane1`, `lane2`, `lane3` (12 GPUs); leave `scout0`/`scout1` (6 eval GPUs) and `solo0` free for benchmarks and peer probes; only overflow onto `lane0` when all 4 GPUs on `lane0` are free and unlocked.
+  - **Lane Saturation & Coexistence**: Prefer `lane1`, `lane2`, `lane3` (12 GPUs); automatically overflow onto `lane0` (4 GPUs) and `scout0` (3 GPUs) when free & unlocked for 19-GPU concurrent training, leaving `scout1` + `solo0` (4 GPUs) always ready for async eval and fanning out to up to 13 GPUs (`--all-free --include-latency-slot`) during drain.
 
 ## Dual-Tier Mutation Surface
 

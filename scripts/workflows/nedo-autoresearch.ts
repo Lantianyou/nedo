@@ -16,6 +16,7 @@ export default workflow(
       spec: Schema.String,
       stateDir: Schema.String,
       repoPath: Schema.String,
+      projectPath: Schema.optional(Schema.String),
       maxWaves: Schema.Number,
       waveTrials: Schema.Number,
       allowOverflow: Schema.Boolean,
@@ -30,6 +31,7 @@ export default workflow(
     spec,
     stateDir,
     repoPath,
+    projectPath,
     maxWaves,
     waveTrials,
     allowOverflow,
@@ -37,7 +39,10 @@ export default workflow(
     llmProposer,
     dryRun,
   }) {
-    const root = repoPath || join(homedir(), "nedo");
+    const defaultProject = join(homedir(), "nedo");
+    const root = repoPath || defaultProject;
+    // T3 agent steps require a registered T3 project root (e.g. ~/nedo), never an ephemeral worktree path.
+    const agentProject = projectPath || (root.includes("/.t3/worktrees/") ? defaultProject : root);
     const py = join(root, ".venv/bin/python");
     const script = join(root, "scripts/research/autoresearch.py");
     yield* title(`NeDO · autoresearch · ${maxWaves}w×${waveTrials}t`);
@@ -85,16 +90,18 @@ export default workflow(
 
       if (llmProposer && wave < maxWaves && !existsSync(join(stateDir, "STOP"))) {
         yield* agent(`propose-wave-${wave + 1}`, {
-          project: root,
+          project: agentProject,
           interactionMode: "default",
           timeout: "10 minutes",
           brief: [
+            `Be fast and concise (GPUs are waiting for the next wave).`,
             `Inspect ${join(stateDir, "state.json")} and the campaign spec ${spec}.`,
-            `Propose 1-2 falsifiable next hypotheses targeting Wave-1 Extended 10 Newton-Parity.`,
+            `Propose 2-3 falsifiable next hypotheses targeting Wave-1 Extended 10 Newton-Parity (especially friction_time, manip, nonlin_lowfreq).`,
             `Write each proposal as a JSON file into ${join(stateDir, "proposals")} with keys:`,
             `{ "tier": "config"|"code", "source": "llm-wave-${wave + 1}", "hypothesis": "...", "overrides": {...} }.`,
             `For tier="code", include a unified diff in "patch_text" touching ONLY src/nedo/train/multiphysics/** or non-fused src/nedo/nn/*.py.`,
             `NEVER touch src/nedo/nn/fused/**, src/nedo/eval/**, or src/nedo/bench_v2/**.`,
+            `Do NOT edit repository files directly; write only the JSON files into ${join(stateDir, "proposals")} and return a short summary.`,
           ].join(" "),
           returns: Schema.Struct({ summary: Schema.String }),
         });

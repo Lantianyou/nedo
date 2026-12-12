@@ -190,6 +190,7 @@ class TrialRecord(BaseModel):
     lane: str
     n_gpus: int = 4
     sha: str = "unknown"
+    commit_sha: str = ""
     branch: str | None = None
     parent_ckpt: str = ""
     ckpt_path: str = ""
@@ -610,6 +611,16 @@ def _git_short_sha(ref: str = "HEAD") -> str:
     return proc.stdout.strip() or "unknown"
 
 
+def _git_full_sha(ref: str = "HEAD") -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip()
+
+
 def _check_origin_main_sha() -> str:
     subprocess.run(
         ["git", "-C", str(REPO_ROOT), "fetch", "--quiet", "origin", "main"],
@@ -619,6 +630,55 @@ def _check_origin_main_sha() -> str:
         timeout=20,
     )
     return _git_short_sha("origin/main")
+
+
+def _resolve_wave_commit_sha() -> str:
+    """Resolve an immutable 40-char commit SHA once per wave so mid-wave PR merges never abort eval.
+
+    If ``HEAD`` is a clean ancestor of ``origin/main`` (i.e. ``origin/main`` advanced with
+    orthogonal wins while this checkout has no local commits ahead of main), automatically
+    target ``origin/main``'s latest commit SHA.
+    """
+    subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "fetch", "--quiet", "origin", "main"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    head_sha = _git_full_sha("HEAD")
+    main_sha = _git_full_sha("origin/main")
+    if head_sha and main_sha and head_sha != main_sha:
+        is_anc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", head_sha, main_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        clean = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "diff", "--quiet", "HEAD", "--", "src", "scripts"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if is_anc.returncode == 0 and clean.returncode == 0:
+            return main_sha
+    return head_sha or main_sha or "HEAD"
+
+
+def _lane_gpu_count(lane: str) -> int:
+    try:
+        import submit as cluster_submit
+
+        if lane in cluster_submit.ALL_LANES:
+            return len(cluster_submit.ALL_LANES[lane][1].split(","))
+    except Exception:
+        pass
+    if lane.startswith("scout"):
+        return 3
+    if lane.startswith("solo"):
+        return 1
+    return 4
 
 
 def select_dispatch_lanes(
@@ -637,13 +697,14 @@ def select_dispatch_lanes(
     return chosen
 
 
-def query_free_ddp_lanes() -> set[str]:
-    """Query live free + unlocked DDP lanes using ``submit.py`` primitives."""
+def query_free_ddp_lanes(*, include_flex: bool = True) -> set[str]:
+    """Query live free + unlocked training lanes using ``submit.py`` primitives."""
     import submit as cluster_submit
 
+    lane_map = cluster_submit.ALL_LANES if include_flex else cluster_submit.DDP_LANES
     free: set[str] = set()
     busy_cache: dict[str, set[int]] = {}
-    for lane, (host, devs, _port) in cluster_submit.DDP_LANES.items():
+    for lane, (host, devs, _port) in lane_map.items():
         if cluster_submit._read_lane_lock(lane) is not None:
             continue
         if host not in busy_cache:
@@ -1040,6 +1101,7 @@ class AutoresearchEngine:
         self._optuna_lock = threading.Lock()
         self._optuna_study = _make_optuna_study(spec, self.store.journal_path)
         self._optuna_trial_map: dict[str, int] = {}
+        self._wave_commit_sha: str = ""
         self.state = _initialize_campaign(
             spec,
             spec_path,
@@ -1120,7 +1182,8 @@ class AutoresearchEngine:
                     hypothesis = f"Optuna TPE Bayesian sample #{opt_num}: {overrides}"
 
             mutation: ar_wt.WorktreeMutation | None = None
-            target_sha = _git_short_sha("HEAD")
+            target_full_sha = self._wave_commit_sha or _git_full_sha("HEAD")
+            target_sha = target_full_sha[:7] if target_full_sha else _git_short_sha("HEAD")
             branch: str | None = None
             if tier == "code":
                 if not self.spec.tier2_code.enabled:
@@ -1132,12 +1195,13 @@ class AutoresearchEngine:
                     trial_id=trial_id,
                     patch_text=patch_text,
                     hypothesis=hypothesis,
-                    base_ref="HEAD",
+                    base_ref=target_full_sha or "HEAD",
                     allowed_patterns=tuple(self.spec.tier2_code.allowed_paths),
                     forbidden_patterns=tuple(self.spec.tier2_code.forbidden_paths),
                     run_gate=not self.dry_run,
                     run_tests=not self.dry_run,
                 )
+                target_full_sha = mutation.commit_sha
                 target_sha = mutation.commit_sha[:7]
                 branch = mutation.branch
 
@@ -1149,8 +1213,9 @@ class AutoresearchEngine:
                 source=source,
                 hypothesis=hypothesis,
                 lane=lane,
-                n_gpus=4,
+                n_gpus=_lane_gpu_count(lane),
                 sha=target_sha,
+                commit_sha=target_full_sha,
                 branch=branch,
                 parent_ckpt=init_weights,
                 config_overrides=overrides,
@@ -1204,7 +1269,7 @@ class AutoresearchEngine:
         # Launch via submit.py train with explicit CLI flags so local preflight.py
         # validates the exact same config and reserve_training sees an unused out_dir.
         train_cli = config_to_cli_args(cfg)
-        ref = mutation.commit_sha if mutation is not None else "HEAD"
+        ref = mutation.commit_sha if mutation is not None else (record.commit_sha or self._wave_commit_sha or "HEAD")
         env = {**os.environ, "NEDO_REPLICATE": record.trial_id, "PYTHONPATH": str(SRC_DIR)}
         proc = subprocess.run(
             [
@@ -1249,15 +1314,57 @@ class AutoresearchEngine:
         self._update_trial(record)
         return ckpt_path
 
+    def _run_bench_profile(self, record: TrialRecord, profile: str, out_dir: str, ref: str) -> None:
+        cmd = [
+            sys.executable,
+            str(SUBMIT_SCRIPT),
+            "bench",
+            "--name",
+            record.trial_id,
+            "--profile",
+            profile,
+            "--ckpt",
+            record.ckpt_path,
+            "--out",
+            out_dir,
+            "--ref",
+            ref,
+            "--all-free",
+            "--include-latency-slot",
+        ]
+        max_attempts = 6
+        for attempt in range(1, max_attempts + 1):
+            bproc = subprocess.run(
+                cmd,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if bproc.returncode == 0:
+                return
+            combined = (bproc.stderr or bproc.stdout).strip()
+            if "no free unlocked GPUs available" in combined and attempt < max_attempts:
+                time.sleep(20)
+                continue
+            raise RuntimeError(f"bench ({profile}) failed for {record.trial_id}: {combined[-800:]}")
+
     def _evaluate_and_ratchet(
         self,
         record: TrialRecord,
         mutation: ar_wt.WorktreeMutation | None,
+        *,
+        override_ref: str | None = None,
     ) -> TrialRecord:
         """Run locked Core 13 + Extended 10 benchmarks, apply ratchet, and update champion."""
         record.eval_start_at = time.time()
+        record.error = ""
         self._update_trial(record)
         try:
+            core_path = ""
+            ext_path = ""
+            core_p: dict[str, Any] | None = None
+            ext_p: dict[str, Any] | None = None
             if self.dry_run:
                 core_p, ext_p = _synthetic_eval(record.config_overrides, record.trial_num, tier=record.tier)
                 core_path = str(self.store.state_dir / "dry_runs" / record.trial_id / "core_summary.json")
@@ -1265,41 +1372,31 @@ class AutoresearchEngine:
                 Path(core_path).write_text(json.dumps(core_p, indent=2) + "\n", encoding="utf-8")
                 Path(ext_path).write_text(json.dumps(ext_p, indent=2) + "\n", encoding="utf-8")
             else:
-                ref = mutation.commit_sha if mutation is not None else "HEAD"
+                ref = override_ref or (
+                    mutation.commit_sha
+                    if mutation is not None
+                    else (record.commit_sha or self._wave_commit_sha or "HEAD")
+                )
                 core_out = f"/data/shared/runs/unified/bench/{record.trial_id}_standard"
                 ext_out = f"/data/shared/runs/unified/bench/{record.trial_id}_extended"
-                for profile, out_dir in (("standard", core_out), ("extended", ext_out)):
-                    if profile not in self.spec.eval_profiles:
-                        continue
-                    bproc = subprocess.run(
-                        [
-                            sys.executable,
-                            str(SUBMIT_SCRIPT),
-                            "bench",
-                            "--name",
-                            record.trial_id,
-                            "--profile",
-                            profile,
-                            "--ckpt",
-                            record.ckpt_path,
-                            "--out",
-                            out_dir,
-                            "--ref",
-                            ref,
-                        ],
-                        cwd=str(REPO_ROOT),
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if bproc.returncode != 0:
-                        raise RuntimeError(
-                            f"bench ({profile}) failed for {record.trial_id}: {(bproc.stderr or bproc.stdout).strip()[-800:]}"
+                run_ext = "extended" in self.spec.eval_profiles
+                if "standard" in self.spec.eval_profiles:
+                    self._run_bench_profile(record, "standard", core_out, ref)
+                    core_path = f"{core_out}/bench_summary.json"
+                    core_p = _load_json_local_or_remote(core_path)
+                    # Fail-fast Core 13 guard: skip Extended 10 when Core 13 already regresses.
+                    c15 = _extract_k_report(core_p, "15")
+                    c30 = _extract_k_report(core_p, "30")
+                    if not (c15 and c15.get("stage1_pass") is True and c30 and c30.get("stage1_pass") is True):
+                        run_ext = False
+                        print(
+                            f"[autoresearch] {record.trial_id} failed Core 13 guard; skipping Extended 10 to save GPU-hours",
+                            flush=True,
                         )
-                core_path = f"{core_out}/bench_summary.json"
-                ext_path = f"{ext_out}/bench_summary.json"
-                core_p = _load_json_local_or_remote(core_path)
-                ext_p = _load_json_local_or_remote(ext_path)
+                if run_ext:
+                    self._run_bench_profile(record, "extended", ext_out, ref)
+                    ext_path = f"{ext_out}/bench_summary.json"
+                    ext_p = _load_json_local_or_remote(ext_path)
 
             score = score_bench_summaries(core_p, ext_p)
             incumbent = self.store.load().champion.score
@@ -1400,19 +1497,23 @@ class AutoresearchEngine:
     def run_trials(self, *, max_new_trials: int) -> CampaignState:
         """Run up to ``max_new_trials`` across all available lanes with decoupled async eval."""
         self._refresh_main_drift()
+        if not self.dry_run:
+            self._wave_commit_sha = _resolve_wave_commit_sha()
         if self.dry_run:
             free_lanes = set(self.spec.preferred_lanes) | (set(self.spec.overflow_lanes) if self.allow_overflow else set())
         else:
-            free_lanes = query_free_ddp_lanes()
+            free_lanes = query_free_ddp_lanes(include_flex=True)
 
         lanes = select_dispatch_lanes(self.spec, free_lanes, allow_overflow=self.allow_overflow)
         if not lanes:
-            print("[autoresearch] No free DDP lanes available right now (respecting active peer sessions).", flush=True)
+            print("[autoresearch] No free training lanes available right now (respecting active peer sessions).", flush=True)
             return self.store.load()
 
+        total_train_gpus = sum(_lane_gpu_count(ln) for ln in lanes)
         print(
             f"[autoresearch] Starting campaign={self.spec.campaign_name} | lanes={lanes} "
-            f"({len(lanes) * 4} GPUs) | target_trials={max_new_trials} | dry_run={self.dry_run}",
+            f"({total_train_gpus} train GPUs) | target_trials={max_new_trials} "
+            f"| sha={(self._wave_commit_sha or 'dryrun')[:7]} | dry_run={self.dry_run}",
             flush=True,
         )
 
@@ -1488,8 +1589,9 @@ def compute_telemetry(state: CampaignState) -> dict[str, Any]:
     starts = [t.train_start_at for t in state.trials if t.train_start_at > 0]
     ends = [max(t.train_end_at, t.eval_end_at) for t in state.trials if max(t.train_end_at, t.eval_end_at) > 0]
     wall_s = (max(ends) - min(starts)) if (starts and ends and max(ends) > min(starts)) else 0.0
-    used_lanes = len({t.lane for t in state.trials if t.lane})
-    cap_gpu_h = (wall_s * max(used_lanes, 1) * 4) / 3600.0 if wall_s > 0 else 0.0
+    used_lane_names = {t.lane for t in state.trials if t.lane}
+    used_gpus = sum(_lane_gpu_count(ln) for ln in used_lane_names) if used_lane_names else 4
+    cap_gpu_h = (wall_s * used_gpus) / 3600.0 if wall_s > 0 else 0.0
     ddp_saturation_pct = min(100.0, 100.0 * total_train_gpu_h / cap_gpu_h) if cap_gpu_h > 0 else 0.0
     trials_per_hour = (len(completed) / (wall_s / 3600.0)) if wall_s > 60.0 else 0.0
 
@@ -1587,9 +1689,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
         )
         print(f"    [{idx}] {p.name} ({p.tier}, steps={cfg.steps}, lr={cfg.lr_max}, sa_res={cfg.sa_amg_nn_residual}): {p.hypothesis}")
     if not args.offline:
-        free = query_free_ddp_lanes()
+        free = query_free_ddp_lanes(include_flex=True)
         chosen = select_dispatch_lanes(spec, free)
-        print(f"  live_free_ddp  : {sorted(free)} -> would dispatch on {chosen} ({len(chosen) * 4} GPUs)")
+        total_gpus = sum(_lane_gpu_count(ln) for ln in chosen)
+        print(f"  live_free_lanes: {sorted(free)} -> would dispatch on {chosen} ({total_gpus} train GPUs)")
     return 0
 
 
@@ -1686,6 +1789,82 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_retry_eval(args: argparse.Namespace) -> int:
+    """Rescue and evaluate failed/error trials that already produced a checkpoint."""
+    spec_path = Path(args.spec).resolve()
+    spec = load_campaign_spec(spec_path)
+    state_dir = Path(args.state_dir).resolve()
+    engine = AutoresearchEngine(
+        spec,
+        spec_path,
+        state_dir,
+        dry_run=args.dry_run,
+        log_to_ledger=not args.no_ledger,
+        sync_board=not args.no_board,
+    )
+    ref = args.ref or ("" if args.dry_run else _resolve_wave_commit_sha())
+    if args.refresh_anchor and not args.dry_run:
+        core_p = _load_json_local_or_remote(spec.anchor_core_summary)
+        ext_p = _load_json_local_or_remote(spec.anchor_ext_summary)
+        new_score = score_bench_summaries(core_p, ext_p)
+        short_sha = ref[:7] if ref else _git_short_sha("HEAD")
+
+        def _upd_anchor(st: CampaignState) -> None:
+            st.spec_path = str(spec_path)
+            st.anchor_sha = short_sha
+            st.latest_main_sha = short_sha
+            st.main_drift_detected = False
+            st.anchor = ChampionRecord(
+                trial_id="anchor",
+                ckpt_path=spec.init_weights,
+                sha=short_sha,
+                core_summary_path=spec.anchor_core_summary,
+                ext_summary_path=spec.anchor_ext_summary,
+                config_overrides={},
+                score=new_score,
+                promoted_at=_utc_now(),
+            )
+            if st.champion.trial_id == "anchor":
+                st.champion = st.anchor.model_copy(deep=True)
+
+        engine.state = engine.store.mutate(_upd_anchor)
+
+    state = engine.store.load()
+    to_eval = [
+        t
+        for t in state.trials
+        if (t.status == "failed" or t.decision == "ERROR") and bool(t.ckpt_path)
+    ]
+    if args.requeue_untrained:
+        untrained = [
+            t
+            for t in state.trials
+            if (t.status == "failed" or t.decision == "ERROR") and not t.ckpt_path and t.tier == "config"
+        ]
+        for idx, t in enumerate(untrained):
+            payload = {
+                "tier": "config",
+                "source": f"requeue:{t.source}",
+                "hypothesis": t.hypothesis,
+                "overrides": dict(t.config_overrides),
+            }
+            dest = engine.store.state_dir / "proposals" / f"{int(time.time() * 1000)}_{idx:02d}_requeue_{t.trial_id}.json"
+            dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            print(f"[autoresearch] Requeued untrained trial {t.trial_id} -> {dest}", flush=True)
+
+    print(f"[autoresearch] Rescuing {len(to_eval)} checkpointed trial(s) using ref={(ref or 'dryrun')[:10]}", flush=True)
+    for rec in to_eval:
+        if ref:
+            rec.commit_sha = ref
+            rec.sha = ref[:7]
+        engine._evaluate_and_ratchet(rec, None, override_ref=ref or None)
+
+    final_state = engine.store.load()
+    render_html_report(final_state, state_dir / "dashboard.html")
+    print(json.dumps(compute_telemetry(final_state), indent=2))
+    return 0
+
+
 def cmd_propose(args: argparse.Namespace) -> int:
     store = StateStore(Path(args.state_dir).resolve())
     src = Path(args.file).resolve()
@@ -1749,6 +1928,17 @@ def main(argv: list[str] | None = None) -> int:
     p_prop.add_argument("--state-dir", required=True)
     p_prop.add_argument("--file", required=True)
     p_prop.set_defaults(func=cmd_propose)
+
+    p_re = sub.add_parser("retry-eval", help="Rescue and evaluate failed trials that already saved a checkpoint.")
+    p_re.add_argument("--spec", required=True)
+    p_re.add_argument("--state-dir", required=True)
+    p_re.add_argument("--ref", default=None, help="Override commit SHA for evaluation (default: latest main/HEAD).")
+    p_re.add_argument("--refresh-anchor", action="store_true", help="Refresh anchor/champion baseline from spec.")
+    p_re.add_argument("--requeue-untrained", action="store_true", help="Requeue failed trials that never trained.")
+    p_re.add_argument("--dry-run", action="store_true")
+    p_re.add_argument("--no-ledger", action="store_true")
+    p_re.add_argument("--no-board", action="store_true")
+    p_re.set_defaults(func=cmd_retry_eval)
 
     args = ap.parse_args(argv)
     return int(args.func(args))
