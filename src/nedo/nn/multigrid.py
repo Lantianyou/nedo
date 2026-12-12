@@ -1162,7 +1162,11 @@ class MultigridOptimizer(nn.Module):
             use_galerkin=use_galerkin,
         )
         p_max = p_amg.detach().norm(dim=-1).amax()
-        amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
+        h_tr_free = ((hessian6[:, 0] + hessian6[:, 1] + hessian6[:, 2]).double() / 3.0).clamp_min(1e-12)
+        h_tr_max = h_tr_free.masked_fill(pinned, 0.0).amax()
+        h_tr_min = h_tr_free.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+        secant_f32_limited = (h_tr_max / h_tr_min) > 1e7
+        amg_cap = torch.where(contact_active | secant_f32_limited, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
         p_scale = torch.where((p_max > amg_cap) & (p_max > 1e-18), amg_cap / p_max.clamp_min(1e-18), torch.ones_like(p_max))
         p_out = (p_amg * p_scale).masked_fill(pin_m, 0.0)
         return p_out[None].to(u_nn.dtype), contact_active

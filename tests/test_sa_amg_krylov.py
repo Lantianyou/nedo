@@ -909,3 +909,68 @@ def test_edge_aligned_shell_delocking_fused_parity():
                     assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
                         f"pass_live={pass_live} use_pins={use_pins} step={step} max diff {(u_e - u_f).abs().max().item()}"
                     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused determinism test")
+def test_fused_v2_deterministic_dot_reductions():
+    """Verify bit-for-bit determinism across repeated multi-block GPU runs and sa_amg_surr_interval=2 default."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(17)
+    nx, ny = 25, 25
+    n = nx * ny  # 625 vertices -> parts=3, sa_parts=10, g_parts=4 (all multi-block!)
+    xs, ys = torch.meshgrid(torch.linspace(0.0, 1.0, nx), torch.linspace(0.0, 1.0, ny), indexing="ij")
+    x_rest = torch.stack([xs.reshape(-1), ys.reshape(-1), torch.zeros(n)], dim=-1).to(dev)
+    src: list[int] = []
+    dst: list[int] = []
+    for i in range(nx):
+        for j in range(ny):
+            u = i * ny + j
+            if i + 1 < nx:
+                src.extend((u, u + ny))
+                dst.extend((u + ny, u))
+            if j + 1 < ny:
+                src.extend((u, u + 1))
+                dst.extend((u + 1, u))
+    graph = build_graph(torch.tensor([src, dst], dtype=torch.long, device=dev), n, multigrid=True)
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=16, sa_amg_precond=True,
+    ).to(dev).eval()
+
+    fused_prod = FusedMultigridV2Engine(net, graph, dev, dtype=torch.bfloat16)
+    fused_exact = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+    assert fused_prod.sa_amg_surr_interval == 2
+    assert fused_exact.sa_amg_surr_interval == 1
+    assert fused_prod.parts >= 3 and fused_prod.g_parts >= 4
+
+    inert = torch.full((n,), 1e-2, dtype=torch.float32, device=dev)
+    for mode in ("krylov_only", "sa_amg_elastic", "sa_amg_contact"):
+        pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+        if mode == "sa_amg_elastic":
+            pinned[:ny] = True
+        h6 = torch.zeros((n, 6), dtype=torch.float32, device=dev)
+        k_val = 1e4 if mode == "sa_amg_elastic" else (1e5 if mode == "sa_amg_contact" else 10.0)
+        h6[:, :3] = k_val
+        if mode == "sa_amg_contact":
+            h6[:20, 2] = 1e8
+
+        ref_u: torch.Tensor | None = None
+        for _ in range(4):
+            fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.bfloat16)
+            pos = x_rest.unsqueeze(0).clone()
+            state = net.initial_history(pos)
+            g_gen = torch.Generator(device=dev).manual_seed(123)
+            with torch.no_grad():
+                for _step in range(6):
+                    g = torch.randn((1, n, 3), generator=g_gen, device=dev) * 0.1
+                    g[:, pinned] = 0.0
+                    u, state = fused(
+                        gradient=g, history=state, pinned=pinned, graph=graph,
+                        hessian6=h6, inertia_diag=inert, positions=pos,
+                    )
+                    pos = pos + u * 0.01
+            if ref_u is None:
+                ref_u = u.clone()
+            else:
+                assert torch.equal(u, ref_u), f"{mode}: non-deterministic diff {(u - ref_u).abs().max().item()}"
