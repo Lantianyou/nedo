@@ -627,6 +627,7 @@ class HOIBenchProblem(BenchProblem):
             )
             for tc in tet_body_contacts
         ]
+        self._fused_engine: Any = None
 
         # Enforce hard init_penetrations == 0 invariant at scene construction
         rep0 = self.audit_penetrations(self.initial_positions, self.initial_positions, None, None)
@@ -1329,6 +1330,20 @@ class HOIBenchProblem(BenchProblem):
             abd_node_indices=abd_nidx,
             max_blocks_per_stencil=4,
         )
+
+    def get_fused_engine(self, *, max_ls_steps: int = 6) -> Any | None:
+        """Lazily build and cache the zero-sync CUDA-graph-safe fused float64 Warp physics engine."""
+        if self.device.type != "cuda":
+            return None
+        if self.prismatic_servos:
+            return None
+        if any(not isinstance(jnt, BallJoint) for jnt in self.abd.joints):
+            return None
+        if self._fused_engine is None or int(self._fused_engine.max_ls_steps) != int(max_ls_steps):
+            from ..nn.fused.dynamic_contact_kernels import HOIFusedPhysicsEngine
+
+            self._fused_engine = HOIFusedPhysicsEngine(self, max_ls_steps=max_ls_steps)
+        return self._fused_engine
 
     def eval_f32(
         self,
