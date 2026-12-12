@@ -555,9 +555,10 @@ def v2_krylov_stats_kernel(
 
 @triton.jit
 def v2_krylov_decide_kernel(
-    KSTAT, VALID, PTR, KSCALAR, G_RAW, SG_RAW, NPARTS,
+    KSTAT, VALID, PTR, KSCALAR, G_RAW, SG_RAW, CONTACT_CD, CONTACT_CD_PREV, NPARTS,
     M: tl.constexpr, M_PAD: tl.constexpr, PARTS: tl.constexpr, HAS_POS: tl.constexpr,
     HAS_SA_AMG: tl.constexpr = False,
+    HAS_CONTACT_CD: tl.constexpr = False,
 ):
     """Single-block reduction of Krylov frame-boundary / push decisions + ring metadata & Gram/SG zeroing.
 
@@ -653,6 +654,12 @@ def v2_krylov_decide_kernel(
     tl.store(KSCALAR + 5, g_sq)
     tl.store(KSCALAR + 6, v_sum_after.to(tl.float64))
     tl.store(KSCALAR + 7, (v_sum_after > 0).to(tl.float64))
+    if HAS_CONTACT_CD:
+        is_cold = (~has_prev) & (u_prev_max < 1e-14)
+        cd_cur = tl.load(CONTACT_CD)
+        cd_eff = tl.where(is_cold, zero_i64, cd_cur)
+        tl.store(CONTACT_CD, cd_eff)
+        tl.store(CONTACT_CD_PREV, cd_eff)
 
 
 @triton.jit
@@ -866,8 +873,10 @@ def v2_krylov_hinv_cnewt_kernel(
     g_sy_asym = tl.load(KMETA + 0)
     sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
     sub_bad = g_sy_asym > 0.65
+    use_galerkin = (tl.sum(v_f, 0) >= 0.5) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
     tl.store(KMETA + 2, sub_clean.to(tl.float64))
     tl.store(KMETA + 3, sub_bad.to(tl.float64))
+    tl.store(KMETA + 4, use_galerkin.to(tl.float64))
 
 
 @triton.jit
@@ -935,7 +944,7 @@ def v2_krylov_mv_step_reduce_kernel(
 @triton.jit
 def v2_krylov_step_scale_kernel(
     G64, U_SUB_RAW, Y_STEP, D_INV_SQRT, PIN, KSTEP_STAT, KMETA,
-    U_SUB, G_REM, G_REM_ZEROED_F32, GREM_SQ_PARTS, N, NPARTS,
+    U_SUB, G_REM, G_EXACT_REM, G_REM_ZEROED_F32, GREM_SQ_PARTS, N, NPARTS,
     ROWS: tl.constexpr, PARTS: tl.constexpr,
 ):
     """Apply Galerkin/min-res scaling to ``u_sub`` and compute ``g_rem`` + ``g_rem_sq_d``."""
@@ -973,6 +982,9 @@ def v2_krylov_step_scale_kernel(
     rx = tl.where(free, gx - scale_grem * wx, 0.0)
     ry = tl.where(free, gy - scale_grem * wy, 0.0)
     rz = tl.where(free, gz - scale_grem * wz, 0.0)
+    ex = tl.where(free, gx - scale_u * wx, 0.0)
+    ey = tl.where(free, gy - scale_u * wy, 0.0)
+    ez = tl.where(free, gz - scale_u * wz, 0.0)
 
     tl.store(U_SUB + rows * 3 + 0, ux, valid)
     tl.store(U_SUB + rows * 3 + 1, uy, valid)
@@ -980,6 +992,9 @@ def v2_krylov_step_scale_kernel(
     tl.store(G_REM + rows * 3 + 0, rx, valid)
     tl.store(G_REM + rows * 3 + 1, ry, valid)
     tl.store(G_REM + rows * 3 + 2, rz, valid)
+    tl.store(G_EXACT_REM + rows * 3 + 0, ex, valid)
+    tl.store(G_EXACT_REM + rows * 3 + 1, ey, valid)
+    tl.store(G_EXACT_REM + rows * 3 + 2, ez, valid)
 
     hv_f = has_valid.to(tl.float64)
     tl.store(G_REM_ZEROED_F32 + rows * 3 + 0, (rx * hv_f).to(tl.float32), valid)
@@ -1264,10 +1279,11 @@ def v2_trust_mom_reduce_kernel(
 @triton.jit
 def v2_trust_mom_apply_kernel(
     UPDATE, RAW, LU, PIN, LS_IN, LS_OUT, EXT_IN, EXT_OUT,
-    TM_STAT, KSCALAR, KMETA, N, NPARTS, MAX_LOG_SCALE,
+    TM_STAT, KSCALAR, KMETA, BLEND_META, N, NPARTS, MAX_LOG_SCALE,
     ROWS: tl.constexpr, PARTS: tl.constexpr,
     HAS_KRYLOV: tl.constexpr, HAS_MONOTONE: tl.constexpr, HAS_CONSERVE: tl.constexpr,
     HAS_INERT: tl.constexpr, HAS_HESS: tl.constexpr,
+    HAS_CONTACT_GUARD: tl.constexpr = False,
 ):
     """Apply trust-region cap / secant backtrack + Newton's 3rd Law momentum conservation in ONE write."""
     p = tl.arange(0, PARTS)
@@ -1295,6 +1311,8 @@ def v2_trust_mom_apply_kernel(
     need_cap = False
     u_scale = 1.0
     cap_val = 0.08
+    contact_active = False
+    ov_kr = False
     if HAS_KRYLOV and HAS_HESS:
         p_max = tl.max(tl.load(TM_STAT + 5 * PARTS + p, pm, 0.0), 0)
         u_max = tl.max(tl.load(TM_STAT + 6 * PARTS + p, pm, 0.0), 0)
@@ -1302,6 +1320,21 @@ def v2_trust_mom_apply_kernel(
         cap_val = tl.minimum(c_trust * p_max, 0.08)
         need_cap = (u_max > cap_val) & (u_max > 1e-18)
         u_scale = tl.where(need_cap, cap_val / tl.maximum(u_max, 1e-18), 1.0)
+        if HAS_CONTACT_GUARD:
+            ca_any = tl.load(BLEND_META + 5) > 0.5
+            any_pin = tl.load(BLEND_META + 0) > 0.5
+            if HAS_CONSERVE and HAS_INERT:
+                ext_any = (tl.load(EXT_IN + 0) != 0) | (tl.load(EXT_IN + 1) != 0) | (tl.load(EXT_IN + 2) != 0)
+            else:
+                ext_any = False
+            contact_active = ca_any | ((~any_pin) & ext_any)
+            u_kr_max = tl.minimum(u_max, cap_val)
+            ov_kr = contact_active & (~is_fb) & (s_n2 > 1e-20) & (gc_s > 0.0)
+            c_contact = tl.where(ov_kr, tl.where(has_valid, 1.5, 0.5), tl.where(has_valid, 4.0, 1.0))
+            cap_c = tl.minimum(c_contact * p_max, 0.08)
+            need_cap_c = contact_active & (~did_bt) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
+            kr_scale = tl.where(need_cap_c, cap_c / tl.maximum(u_kr_max, 1e-18), 1.0)
+            u_scale = u_scale * kr_scale
 
     g_proj = 0.0
     if HAS_MONOTONE and (not HAS_KRYLOV):
@@ -1323,6 +1356,14 @@ def v2_trust_mom_apply_kernel(
         else:
             ls_cand = ls_cur
         ls_final = tl.where(did_bt, damped_ls, ls_cand)
+        if HAS_CONTACT_GUARD and HAS_KRYLOV and HAS_HESS:
+            damped_ls_c = tl.minimum(tl.maximum(ls_prev - 2.0 * LN2, MIN_LOG_SCALE), MAX_LOG_SCALE)
+            ls_no_grow = tl.minimum(ls_final, ls_prev)
+            ls_final = tl.where(
+                contact_active & did_bt,
+                damped_ls_c,
+                tl.where(ov_kr, ls_no_grow, ls_final),
+            )
         tl.store(LS_OUT + col, ls_final, cm)
 
     shift_x = 0.0
@@ -2367,10 +2408,11 @@ def mg_v2_post_heads(
 def mg_v2_finish(
     POOL, HEAD_OUT, LS_IN, TRUE_RAW, LG_OUT, LU, PIN, HESS, SUMS,
     CDIR, OMEGA_C, TRIGID_C, R_PHYS, F2C,
-    S1, BS1, S2, BS2, UPDATE, LS_NEW, N, NPARTS, MAX_LOG_SCALE,
+    S1, BS1, S2, BS2, UPDATE, LS_NEW, CONTACT_CD, N, NPARTS, MAX_LOG_SCALE,
     W: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
     HAS_SKIP: tl.constexpr, COARSE_LOCAL_SCALE: tl.constexpr,
     HAS_RODRIGUES: tl.constexpr, HAS_SECANT: tl.constexpr, HAS_JACOBI: tl.constexpr,
+    HAS_CONTACT_CD: tl.constexpr = False,
 ):
     """Global scale head + per-vertex offset + coarse skip + exact Rodrigues rigid_dx + Jacobi + secant momentum."""
     col = tl.arange(0, 4)
@@ -2469,9 +2511,12 @@ def mg_v2_finish(
         rdx = tl.where(free, tx + a_r * wxr_x + b_r * wwxr_x, 0.0)
         rdy = tl.where(free, ty + a_r * wxr_y + b_r * wwxr_y, 0.0)
         rdz = tl.where(free, tz + a_r * wxr_z + b_r * wwxr_z, 0.0)
-        ux += g_gate * rdx
-        uy += g_gate * rdy
-        uz += g_gate * rdz
+        rg = g_gate
+        if HAS_CONTACT_CD:
+            rg = tl.where(tl.load(CONTACT_CD) > 0, 0.0, rg)
+        ux += rg * rdx
+        uy += rg * rdy
+        uz += rg * rdz
 
     tgx = tl.load(TRUE_RAW + rows * 3 + 0, valid, 0.0)
     tgy = tl.load(TRUE_RAW + rows * 3 + 1, valid, 0.0)
@@ -2492,6 +2537,8 @@ def mg_v2_finish(
 
     if HAS_SECANT:
         beta = tl.load(HEAD_OUT + rows * 8 + 6, valid, 0.0) * g_gate
+        if HAS_CONTACT_CD:
+            beta = tl.where(tl.load(CONTACT_CD) > 0, 0.0, beta)
         sx = tl.where(free, tl.load(LU + rows * 3 + 0, valid, 0.0), 0.0)
         sy = tl.where(free, tl.load(LU + rows * 3 + 1, valid, 0.0), 0.0)
         sz = tl.where(free, tl.load(LU + rows * 3 + 2, valid, 0.0), 0.0)

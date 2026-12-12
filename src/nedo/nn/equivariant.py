@@ -937,7 +937,21 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
 
             next_ks, next_ky, next_kv, next_kp = history.krylov_s, history.krylov_y, history.krylov_valid, history.krylov_ptr
             if krylov_state is not None:
-                next_ks, next_ky, next_kv, next_kp, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
+                (
+                    next_ks,
+                    next_ky,
+                    next_kv,
+                    next_kp,
+                    S_v,
+                    Y_v,
+                    H_inv,
+                    u_sub,
+                    g_rem,
+                    d_inv_sqrt,
+                    is_frame_boundary,
+                    g_exact_rem,
+                    use_galerkin,
+                ) = krylov_state
                 if self.sa_amg_precond and hessian6 is not None and inertia_diag is not None:
                     update, _ = self._sa_amg_combine_single(
                         update,
@@ -953,6 +967,12 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
                         next_kp,
                         is_frame_boundary,
                         positions=positions,
+                        S_v=S_v,
+                        Y_v=Y_v,
+                        H_inv=H_inv,
+                        u_sub=u_sub,
+                        g_exact_rem=g_exact_rem,
+                        use_galerkin=use_galerkin,
                     )
                 else:
                     update = self._krylov_combine_single(

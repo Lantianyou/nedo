@@ -507,6 +507,7 @@ class ExactCliqueTopology:
         self.is_joint_v = is_joint_v
 
         deg = graph.row_ptr[1:] - graph.row_ptr[:-1]
+        self.has_surface_deg = bool(((deg >= 3) & (~in_clique)).any()) if n > 0 else False
         src = torch.repeat_interleave(torch.arange(n, device=dev), deg)
         dst = graph.neighbors
         em = (src < dst) & (~in_clique[src]) & (~in_clique[dst])
@@ -736,9 +737,10 @@ class ExactCliqueTopology:
                 self.r_rest[self.clique_nodes[:, k + 1]] = x0_d[self.clique_nodes[:, k + 1]] - x0_d[self.clique_nodes[:, 0]]
 
         # Update per-vertex planar edge-span normal projector in-place (zero cuSOLVER on CUDA!)
+        # 1D rods have max non-clique vertex degree <= 2 (not 2D surfaces), so exclude them via has_surface_deg.
         self.normal_proj.zero_()
         self.has_normal_space.zero_()
-        if int(self.u_e.numel()) > 0:
+        if self.has_surface_deg and int(self.u_e.numel()) > 0:
             de = x0_d[self.v_e] - x0_d[self.u_e]
             de_n = de / de.norm(dim=-1, keepdim=True).clamp_min(1e-12)
             outer = de_n[:, :, None] * de_n[:, None, :]
@@ -799,6 +801,19 @@ class SAAMGStateCache:
         self._max_entries = max_entries
         self._cache: OrderedDict[tuple[int, int, int, int, int], SAAMGSceneState] = OrderedDict()
         self._by_graph: OrderedDict[tuple[int, int, int, int], SAAMGSceneState] = OrderedDict()
+
+    def peek_contact_cooldown(
+        self,
+        graph: MeshGraph,
+        num_vertices: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Zero-sync lookup of the on-device contact hysteresis latch for ``graph`` (CUDA-graph safe)."""
+        g_key = (id(graph), int(graph.row_ptr.data_ptr()), int(graph.neighbors.data_ptr()), num_vertices)
+        state = self._by_graph.get(g_key)
+        if state is not None and state.contact_cooldown.device == device:
+            return state.contact_cooldown
+        return None
 
     def get_or_build(
         self,
@@ -1274,9 +1289,15 @@ def sa_amg_lbfgs_step(
     lbfgs_window: int = 8,
     n_cg: int = 8,
     gamma_min: float = 0.15,
-    gamma_max: float = 0.60,
+    gamma_max: float | None = None,
     init_step: float = 0.30,
     max_coarse: int = 16,
+    S_v: torch.Tensor | None = None,
+    Y_v: torch.Tensor | None = None,
+    H_inv: torch.Tensor | None = None,
+    u_sub: torch.Tensor | None = None,
+    g_exact_rem: torch.Tensor | None = None,
+    use_galerkin: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute strictly O(N + E) SA-AMG Preconditioned L-BFGS descent step (zero syncs, CUDA-graph safe).
 
@@ -1350,42 +1371,75 @@ def sa_amg_lbfgs_step(
         alphas[i] = a_i
         q = q - a_i * y_w[i]
 
-    # Batch [q, y_last] (plus optional inertial-scale neural residual forcing M_d * u_nn) into ONE
-    # zero-sync batched SA-AMG PCG solve! Dropping the redundant 3rd `g` column cuts PCG bandwidth by 33%
-    # while Nocedal-Wright Theorem 7.2 guarantees p^T g < 0 (with SPD block-diagonal fallback if roundoff hits).
+    # ABD rigid-clique systems have quartic SO(3) orthogonality coupling and planar thin shells already
+    # apply 14x condition-number-guarded normal de-locking in H_surr; keep L-BFGS (gamma_max=0.60) on
+    # cliques and planar shells, and use full-subspace Galerkin SA-AMG on 1D/3D bulk deformables (rods/tets).
+    allow_galerkin = (topo.num_cliques == 0) and (not topo.any_planar)
+    eff_gamma_max = (0.60 if not allow_galerkin else 1.0) if gamma_max is None else float(gamma_max)
+    has_galerkin_inputs = (
+        allow_galerkin
+        and use_galerkin is not None
+        and S_v is not None
+        and Y_v is not None
+        and H_inv is not None
+        and u_sub is not None
+        and g_exact_rem is not None
+    )
+    rhs0 = torch.where(use_galerkin, g_exact_rem, q) if has_galerkin_inputs else q  # type: ignore[arg-type]
+
+    # Batch [rhs0, y_last] (plus optional soft-shell-filtered neural residual forcing) into ONE
+    # zero-sync batched SA-AMG PCG solve!
     y_last = y_w[-1]
     has_last = ok_w[-1]
     use_nn_filt = (u_nn is not None) and (nn_residual_scale > 0.0)
     if use_nn_filt:
         assert u_nn is not None
         f_nn = (solver.d_soft[:, None] * u_nn.double()).masked_fill(pin_m, 0.0)
-        rhs = torch.stack((q, y_last, f_nn), dim=-1)  # (N, 3, 3)
+        rhs = torch.stack((rhs0, y_last, f_nn), dim=-1)  # (N, 3, 3)
         sol = solver.solve_batched(rhs, n_cg=n_cg)
-        r = sol[:, :, 0]
+        r0 = sol[:, :, 0]
         hy_last = sol[:, :, 1]
         u_nn_filt = sol[:, :, 2]
     else:
-        rhs = torch.stack((q, y_last), dim=-1)  # (N, 3, 2)
+        rhs = torch.stack((rhs0, y_last), dim=-1)  # (N, 3, 2)
         sol = solver.solve_batched(rhs, n_cg=n_cg)
-        r = sol[:, :, 0]
+        r0 = sol[:, :, 0]
         hy_last = sol[:, :, 1]
         u_nn_filt = None
 
     yhy = (y_last * hy_last).sum()
     sy_last = sy_w[-1]
     bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
+    fallback_gamma = (
+        torch.where(use_galerkin, yhy.new_full((), 0.50), yhy.new_full((), init_step))
+        if has_galerkin_inputs
+        else yhy.new_full((), init_step)
+    )
     gamma = torch.where(
         bb2_ok,
-        (sy_last / yhy.clamp_min(1e-24)).clamp(gamma_min, gamma_max),
-        yhy.new_full((), init_step),
+        (sy_last / yhy.clamp_min(1e-24)).clamp(gamma_min, eff_gamma_max),
+        fallback_gamma,
     )
-    r = gamma * r
+    r = gamma * r0
 
     for i in range(w):
         b_i = rho_w[i] * (y_w[i] * r).sum()
         r = r + s_w[i] * (alphas[i] - b_i)
 
     p = -r
+    if has_galerkin_inputs:
+        assert S_v is not None and Y_v is not None and H_inv is not None
+        assert u_sub is not None and g_exact_rem is not None and use_galerkin is not None
+        z_gal = (-gamma * r0).masked_fill(pin_m, 0.0)
+        c_z = H_inv @ (Y_v @ z_gal.reshape(-1))
+        z_orth = (z_gal - (c_z @ S_v).reshape_as(z_gal)).masked_fill(pin_m, 0.0)
+        z_n2 = (z_gal * z_gal).sum()
+        zo_n2 = (z_orth * z_orth).sum()
+        zo_g = (z_orth * g_exact_rem).sum()
+        zo_bad = (zo_g >= 0.0) | (zo_n2 > 9.0 * z_n2)
+        z_use = torch.where(zo_bad, z_gal, z_orth)
+        p_gal = (u_sub + z_use).masked_fill(pin_m, 0.0)
+        p = torch.where(use_galerkin, p_gal, p)
     # Zero-sync mathematical descent guard: fall back to -init_step * D_v^{-1} g if roundoff turns uphill.
     pg = (p * g).sum()
     uphill = pg >= 0.0

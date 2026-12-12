@@ -671,7 +671,7 @@ class MultigridOptimizer(nn.Module):
         p_newton: torch.Tensor | None,
         has_valid_krylov: torch.Tensor,
         is_frame_boundary: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """CUDA-graph-safe posterior secant backtrack + scale-invariant Newton trust-region guard.
 
         1. If the previous same-frame step increased trapezoidal energy with a >25% gradient spike
@@ -695,8 +695,10 @@ class MultigridOptimizer(nn.Module):
         gc_n2 = (g * g).sum()
         gp_n2 = (g_prev * g_prev).sum()
         did_bt = (s_n2 > 1e-20) & (de_trap > 0.0) & (gc_n2 > 1.5625 * gp_n2)
+        did_ov = (s_n2 > 1e-20) & (gc_s > 0.0)
         if is_frame_boundary is not None:
             did_bt = did_bt & (~is_frame_boundary)
+            did_ov = did_ov & (~is_frame_boundary)
         sy = gc_s - gp_s
         alpha_star = torch.where(
             (gp_s < 0.0) & (sy > 1e-12),
@@ -721,7 +723,7 @@ class MultigridOptimizer(nn.Module):
 
         u_out = torch.where(did_bt, u_bt, u_cand)
         ls_out = torch.where(did_bt, damped_ls, ls_cand)
-        return u_out, ls_out
+        return u_out, ls_out, did_bt, did_ov
 
     def _apply_secant_backtrack_packed(
         self,
@@ -957,7 +959,8 @@ class MultigridOptimizer(nn.Module):
     ) -> tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor,
     ]:
         """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state plus frame-boundary indicator.
 
@@ -1136,7 +1139,9 @@ class MultigridOptimizer(nn.Module):
             scale_grem = torch.where(sub_bad, torch.zeros_like(scale_mr), scale_mr)
             u_sub = u_sub * scale_u
             g_rem = (g - scale_grem * y_step).masked_fill(pin_m, 0.0)
-            return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary
+            g_exact_rem = (g - scale_u * y_step).masked_fill(pin_m, 0.0)
+            use_galerkin = (valid.sum() >= 1) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
+            return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary, g_exact_rem, use_galerkin
         finally:
             if _p:
                 _prof.pop()
@@ -1204,6 +1209,12 @@ class MultigridOptimizer(nn.Module):
         ptr: torch.Tensor,
         is_frame_boundary: torch.Tensor,
         positions: torch.Tensor | None = None,
+        S_v: torch.Tensor | None = None,
+        Y_v: torch.Tensor | None = None,
+        H_inv: torch.Tensor | None = None,
+        u_sub: torch.Tensor | None = None,
+        g_exact_rem: torch.Tensor | None = None,
+        use_galerkin: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Combine strictly O(N+E) 6-DOF SA-AMG Preconditioned L-BFGS with stiff-mode-filtered neural residual."""
         pin_m = pinned[:, None]
@@ -1231,6 +1242,12 @@ class MultigridOptimizer(nn.Module):
             u_nn=u_nn[0],
             nn_residual_scale=self.sa_amg_nn_residual,
             is_cold_start=is_cold_start,
+            S_v=S_v,
+            Y_v=Y_v,
+            H_inv=H_inv,
+            u_sub=u_sub,
+            g_exact_rem=g_exact_rem,
+            use_galerkin=use_galerkin,
         )
         p_max = p_amg.detach().norm(dim=-1).amax()
         amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
@@ -1258,7 +1275,8 @@ class MultigridOptimizer(nn.Module):
             krylov_state: tuple[
                 torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                 torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                torch.Tensor, torch.Tensor, torch.Tensor,
+                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+                torch.Tensor,
             ] | None = None
             net_gradient = gradient
             krylov_res6: torch.Tensor | None = None
@@ -1357,12 +1375,24 @@ class MultigridOptimizer(nn.Module):
                 update = multigrid_step
             g_norm = raw_gradient.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
             g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)
+            contact_latched: torch.Tensor | None = None
+            if (
+                self.sa_amg_precond
+                and hessian6 is not None
+                and inertia_diag is not None
+                and history.krylov_valid is not None
+            ):
+                cd = self._sa_amg_cache.peek_contact_cooldown(graph, vertices, update.device)
+                if cd is not None:
+                    is_cold = (~history.krylov_valid.any()) & (history.last_update.detach().abs().amax() < 1e-14)
+                    contact_latched = (cd > 0) & (~is_cold)
             if rigid_dx is not None:
                 r_dx = NormalizeBackward.apply(rigid_dx.reshape(batch, vertices, 3))
                 assert isinstance(r_dx, torch.Tensor)
                 if pinned is not None:
                     r_dx = r_dx.masked_fill(pinned[None, :, None], 0.0)
-                update = update + g_gate * r_dx.to(update.dtype)
+                r_gate = g_gate if contact_latched is None else torch.where(contact_latched, torch.zeros_like(g_gate), g_gate)
+                update = update + r_gate * r_dx.to(update.dtype)
             if self.jacobi_head is not None and hessian6 is not None:
                 raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(normalized))
                 jw_s = NormalizeBackward.apply(raw_jw.reshape(batch, vertices, 1))
@@ -1375,6 +1405,8 @@ class MultigridOptimizer(nn.Module):
                 raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
                 beta = NormalizeBackward.apply(raw_beta.reshape(batch, vertices, 1))
                 assert isinstance(beta, torch.Tensor)
+                if contact_latched is not None:
+                    beta = torch.where(contact_latched, torch.zeros_like(beta), beta)
                 s_prev = history.last_update.detach().to(update.dtype)
                 if pinned is not None:
                     s_prev = s_prev.masked_fill(pinned[None, :, None], 0.0)
@@ -1388,14 +1420,28 @@ class MultigridOptimizer(nn.Module):
             next_krylov_valid = history.krylov_valid
             next_krylov_ptr = history.krylov_ptr
             if krylov_state is not None:
-                next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
+                (
+                    next_krylov_s,
+                    next_krylov_y,
+                    next_krylov_valid,
+                    next_krylov_ptr,
+                    S_v,
+                    Y_v,
+                    H_inv,
+                    u_sub,
+                    g_rem,
+                    d_inv_sqrt,
+                    is_frame_boundary,
+                    g_exact_rem,
+                    use_galerkin,
+                ) = krylov_state
                 u_krylov = self._krylov_combine_single(
                     update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
                 )
                 p_trust = p_newton
                 if self.krylov_pre_residual and hessian6 is not None:
                     p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
-                u_krylov, ls_krylov = self._apply_krylov_trust_and_backtrack_single(
+                u_krylov, ls_krylov, did_bt_krylov, did_ov_krylov = self._apply_krylov_trust_and_backtrack_single(
                     u_krylov,
                     log_scale,
                     raw_gradient,
@@ -1420,6 +1466,12 @@ class MultigridOptimizer(nn.Module):
                         next_krylov_ptr,
                         is_frame_boundary,
                         positions=positions,
+                        S_v=S_v,
+                        Y_v=Y_v,
+                        H_inv=H_inv,
+                        u_sub=u_sub,
+                        g_exact_rem=g_exact_rem,
+                        use_galerkin=use_galerkin,
                     )
                     # Posterior directional secant monotone backtrack (CUDA-graph safe, zero host syncs)
                     pin_m = pinned[:, None]
@@ -1446,6 +1498,36 @@ class MultigridOptimizer(nn.Module):
                     if history.ext_force_seen is not None:
                         ext_unpinned = (~pinned.any()) & history.ext_force_seen.any()
                         contact_active = contact_active | ext_unpinned
+                    if p_trust is not None:
+                        # Contact-gated scale-invariant Krylov trust cap + valley-crossing overshoot guard:
+                        # under active contact, bound nominal cold/warm steps to (1.0, 4.0) * ||H_{3x3}^{-1} g||_max
+                        # (and (0.5, 1.5) with no log_scale inflation right after a valley crossing g_curr . s_prev > 0),
+                        # plus 4x backtrack log_scale damping (-ln 4) on barrier impacts. Zero effect on smooth scenes.
+                        p_max_c = p_trust.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+                        u_kr_max = u_krylov[0].detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+                        ov_kr = contact_active & did_ov_krylov
+                        c_nom = torch.where(
+                            next_krylov_valid.any(),
+                            p_max_c.new_full((), 4.0),
+                            p_max_c.new_full((), 1.0),
+                        )
+                        c_ov = torch.where(
+                            next_krylov_valid.any(),
+                            p_max_c.new_full((), 1.5),
+                            p_max_c.new_full((), 0.5),
+                        )
+                        c_contact = torch.where(ov_kr, c_ov, c_nom)
+                        cap_c = (c_contact * p_max_c).clamp_max(0.08)
+                        need_cap_c = contact_active & (~did_bt_krylov) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
+                        sc_c = torch.where(need_cap_c, cap_c / u_kr_max.clamp_min(1e-18), u_kr_max.new_ones(()))
+                        u_krylov = u_krylov * sc_c.to(u_krylov.dtype)
+                        damped_ls_c = self._clamp_scale(history.log_scale - math.log(4.0))
+                        ls_no_grow = torch.minimum(ls_krylov, history.log_scale)
+                        ls_krylov = torch.where(
+                            contact_active & did_bt_krylov,
+                            damped_ls_c,
+                            torch.where(ov_kr, ls_no_grow, ls_krylov),
+                        )
                     g_sq_d = (d_inv_sqrt * g_bt).square().sum()
                     g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
                     G_sy_chk = S_v @ Y_v.T
