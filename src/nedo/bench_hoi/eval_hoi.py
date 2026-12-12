@@ -120,6 +120,248 @@ def _extract_problem_contact_pack(
     return None
 
 
+class _HOICudaGraphExecutor:
+    """Zero-host-sync single-iteration CUDA Graph executor for DynamicContactLearnedNeDOSolver on HOIBenchProblem.
+
+    Captures the complete inner HOI iteration:
+      1. Single-pass fused float64 Warp eval + fixed-slot DynamicContactPack + lagged friction cache
+      2. DynamicContactNeuralRunner (MultigridOptimizer GNN + Krylov + fused DynamicContactSAAMG)
+      3. Zero-sync GPU DAT projection + parallel 7-alpha fixed-lag Armijo line search
+      4. In-place static History buffer update
+    """
+
+    def __init__(
+        self,
+        problem: Any,
+        engine: Any,
+        runner: DynamicContactNeuralRunner,
+        graph: Any,
+        history0: History,
+        rest_positions: torch.Tensor,
+        *,
+        use_hess: bool,
+        use_line_search: bool,
+        max_log_scale: float | None,
+    ) -> None:
+        self.problem = problem
+        self.engine = engine
+        self.runner = runner
+        self.mesh_graph = graph
+        self.device = problem.device
+        self.pinned = problem.pinned.to(device=self.device, dtype=torch.bool).contiguous()
+        self.inertia_diag = problem.inertia_diag.to(device=self.device).contiguous()
+        self.use_hess = bool(use_hess)
+        self.use_line_search = bool(use_line_search)
+        self.max_log_scale = max_log_scale
+
+        n = int(problem.num_nodes)
+        t0 = problem.control_at(0).body_next
+        assert t0 is not None
+        t_dim = int(t0.numel())
+
+        # Static frame & iteration I/O buffers
+        self.cand = torch.zeros((n, 3), dtype=torch.float32, device=self.device)
+        self.cand_next = torch.zeros((n, 3), dtype=torch.float32, device=self.device)
+        self.x_prop = torch.zeros((n, 3), dtype=torch.float32, device=self.device)
+        self.last_upd_next = torch.zeros((1, n, 3), dtype=torch.float32, device=self.device)
+        self.i64 = torch.zeros((n, 3), dtype=torch.float64, device=self.device)
+        self.c64 = torch.zeros((n, 3), dtype=torch.float64, device=self.device)
+        self.targets64 = torch.zeros((t_dim,), dtype=torch.float64, device=self.device)
+        self.static_cpack = engine.build_static_contact_pack()
+
+        # Static History buffers (mutated in-place inside CUDA graph!)
+        self.h_last_grad = history0.last_gradient.detach().clone().contiguous()
+        self.h_last_upd = history0.last_update.detach().clone().contiguous()
+        self.h_log_scale = history0.log_scale.detach().clone().contiguous()
+        self.h_latent = None if history0.latent is None else history0.latent.detach().clone().contiguous()
+        self.h_positions = rest_positions.detach().clone().contiguous()
+        self.h_evec_init = None if history0.evec_init is None else history0.evec_init.detach().clone().contiguous()
+        self.h_evec_prev = None if history0.evec_prev is None else history0.evec_prev.detach().clone().contiguous()
+        self.h_evec_valid = None if history0.evec_valid is None else history0.evec_valid.detach().clone().contiguous()
+        self.h_ext_force_seen = (
+            None if history0.ext_force_seen is None else history0.ext_force_seen.detach().clone().contiguous()
+        )
+        self.h_krylov_s = None if history0.krylov_s is None else history0.krylov_s.detach().clone().contiguous()
+        self.h_krylov_y = None if history0.krylov_y is None else history0.krylov_y.detach().clone().contiguous()
+        self.h_krylov_valid = (
+            None if history0.krylov_valid is None else history0.krylov_valid.detach().clone().contiguous()
+        )
+        self.h_krylov_ptr = None if history0.krylov_ptr is None else history0.krylov_ptr.detach().clone().contiguous()
+
+        self.static_history = History(
+            self.h_last_grad,
+            self.h_last_upd,
+            self.h_log_scale,
+            self.h_latent,
+            positions=self.h_positions,
+            evec_init=self.h_evec_init,
+            evec_prev=self.h_evec_prev,
+            evec_valid=self.h_evec_valid,
+            ext_force_seen=self.h_ext_force_seen,
+            krylov_s=self.h_krylov_s,
+            krylov_y=self.h_krylov_y,
+            krylov_valid=self.h_krylov_valid,
+            krylov_ptr=self.h_krylov_ptr,
+        )
+
+        # Initialize static inputs to rest pose and warm up SAAMGStateCache eagerly (cold start)
+        self.cand.copy_(problem.initial_positions.float())
+        self.i64.copy_(problem.initial_positions.double())
+        self.c64.copy_(problem.initial_positions.double())
+        self.targets64.copy_(t0.to(device=self.device, dtype=torch.float64))
+
+        snap_hist = self._snapshot_history()
+        # 1 eager cold-start call populates SAAMGStateCache (ExactCliqueTopology & k_rest_tr)
+        self._run_one_iter()
+        cache_entry = next(iter(self.runner._cache._by_graph.values()), None)
+        snap_step = None if cache_entry is None else cache_entry.step_in_frame.clone()
+        snap_cd = None if cache_entry is None else cache_entry.contact_cooldown.clone()
+        snap_ax = None if cache_entry is None else cache_entry.prev_axes.clone()
+
+        # Capture 1 full HOI iteration into a single CUDA Graph on a side stream
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                self._run_one_iter()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+
+        self.cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.cuda_graph, stream=stream):
+            self._run_one_iter()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+
+        # Restore clean initial state after warmup + capture
+        self._restore_history(snap_hist)
+        if cache_entry is not None and snap_step is not None and snap_cd is not None and snap_ax is not None:
+            cache_entry.step_in_frame.zero_()
+            cache_entry.contact_cooldown.zero_()
+            cache_entry.prev_axes.copy_(snap_ax)
+
+    def _snapshot_history(self) -> tuple[Any, ...]:
+        return (
+            self.h_last_grad.clone(),
+            self.h_last_upd.clone(),
+            self.h_log_scale.clone(),
+            None if self.h_latent is None else self.h_latent.clone(),
+            None if self.h_evec_init is None else self.h_evec_init.clone(),
+            None if self.h_evec_prev is None else self.h_evec_prev.clone(),
+            None if self.h_evec_valid is None else self.h_evec_valid.clone(),
+            None if self.h_ext_force_seen is None else self.h_ext_force_seen.clone(),
+            None if self.h_krylov_s is None else self.h_krylov_s.clone(),
+            None if self.h_krylov_y is None else self.h_krylov_y.clone(),
+            None if self.h_krylov_valid is None else self.h_krylov_valid.clone(),
+            None if self.h_krylov_ptr is None else self.h_krylov_ptr.clone(),
+        )
+
+    def _restore_history(self, snap: tuple[Any, ...]) -> None:
+        (lg, lu, ls, lat, ei, ep, ev, ext, ks, ky, kv, kp) = snap
+        self.h_last_grad.copy_(lg)
+        self.h_last_upd.copy_(lu)
+        self.h_log_scale.copy_(ls)
+        if self.h_latent is not None and lat is not None:
+            self.h_latent.copy_(lat)
+        if self.h_evec_init is not None and ei is not None:
+            self.h_evec_init.copy_(ei)
+        if self.h_evec_prev is not None and ep is not None:
+            self.h_evec_prev.copy_(ep)
+        if self.h_evec_valid is not None and ev is not None:
+            self.h_evec_valid.copy_(ev)
+        if self.h_ext_force_seen is not None and ext is not None:
+            self.h_ext_force_seen.copy_(ext)
+        if self.h_krylov_s is not None and ks is not None:
+            self.h_krylov_s.copy_(ks)
+        if self.h_krylov_y is not None and ky is not None:
+            self.h_krylov_y.copy_(ky)
+        if self.h_krylov_valid is not None and kv is not None:
+            self.h_krylov_valid.copy_(kv)
+        if self.h_krylov_ptr is not None and kp is not None:
+            self.h_krylov_ptr.copy_(kp)
+
+    def _run_one_iter(self) -> None:
+        _e64, _g64, _h6_64, grad32, h6_32 = self.engine.eval_and_pack(
+            self.cand, self.i64, self.c64, self.targets64
+        )
+        upd, next_hist = self.runner(
+            gradient=grad32[None],
+            history=self.static_history,
+            pinned=self.pinned,
+            graph=self.mesh_graph,
+            hessian6=h6_32 if self.use_hess else None,
+            inertia_diag=self.inertia_diag if self.use_hess else None,
+            positions=self.cand,
+            contact_pack=self.static_cpack,
+        )
+        dx = upd[0].masked_fill(self.pinned[:, None], 0.0)
+        self.x_prop.copy_(self.cand + dx)
+        self.engine.project_dat_and_armijo_into(
+            self.cand,
+            self.x_prop,
+            self.i64,
+            self.c64,
+            self.targets64,
+            self.cand_next,
+            self.last_upd_next,
+            use_line_search=self.use_line_search,
+        )
+        self.cand.copy_(self.cand_next)
+        self.h_last_grad.copy_(next_hist.last_gradient)
+        self.h_last_upd.copy_(self.last_upd_next)
+        if self.max_log_scale is None:
+            self.h_log_scale.copy_(next_hist.log_scale)
+        else:
+            self.h_log_scale.copy_(next_hist.log_scale.clamp_max(self.max_log_scale))
+        if self.h_latent is not None and next_hist.latent is not None:
+            self.h_latent.copy_(next_hist.latent)
+        if self.h_evec_init is not None and next_hist.evec_init is not None:
+            self.h_evec_init.copy_(next_hist.evec_init)
+        if self.h_evec_prev is not None and next_hist.evec_prev is not None:
+            self.h_evec_prev.copy_(next_hist.evec_prev)
+        if self.h_evec_valid is not None and next_hist.evec_valid is not None:
+            self.h_evec_valid.copy_(next_hist.evec_valid)
+        if self.h_ext_force_seen is not None and next_hist.ext_force_seen is not None:
+            self.h_ext_force_seen.copy_(next_hist.ext_force_seen)
+        if self.h_krylov_s is not None and next_hist.krylov_s is not None:
+            self.h_krylov_s.copy_(next_hist.krylov_s)
+        if self.h_krylov_y is not None and next_hist.krylov_y is not None:
+            self.h_krylov_y.copy_(next_hist.krylov_y)
+        if self.h_krylov_valid is not None and next_hist.krylov_valid is not None:
+            self.h_krylov_valid.copy_(next_hist.krylov_valid)
+        if self.h_krylov_ptr is not None and next_hist.krylov_ptr is not None:
+            self.h_krylov_ptr.copy_(next_hist.krylov_ptr)
+
+    def reset_frame_secants(self) -> None:
+        self.h_last_grad.zero_()
+        self.h_last_upd.zero_()
+        if self.h_krylov_s is not None:
+            self.h_krylov_s.zero_()
+        if self.h_krylov_y is not None:
+            self.h_krylov_y.zero_()
+        if self.h_krylov_valid is not None:
+            self.h_krylov_valid.zero_()
+        if self.h_krylov_ptr is not None:
+            self.h_krylov_ptr.zero_()
+        for bb in getattr(self.runner, "_v2_backbones", {}).values():
+            bb.g_raw.zero_()
+
+    def run_frame(
+        self,
+        x_c: torch.Tensor,
+        inertial: torch.Tensor,
+        targets: torch.Tensor,
+        K: int,
+    ) -> torch.Tensor:
+        self.reset_frame_secants()
+        self.c64.copy_(x_c)
+        self.i64.copy_(inertial)
+        self.targets64.copy_(targets)
+        # Zero-sync initial candidate DAT projection
+        self.engine.project_dat_into(x_c, inertial.float(), self.cand, compute_slope=False)
+        for _ in range(K):
+            self.cuda_graph.replay()
+        return self.cand
+
+
 class DynamicContactLearnedNeDOSolver:
     """Production dynamic-contact SA-AMG + MultigridOptimizer adapter for two-way rigid-soft HOI.
 
@@ -141,6 +383,7 @@ class DynamicContactLearnedNeDOSolver:
         reagg_strength_thresh: float = 0.25,
         use_line_search: bool = True,
         max_ls_steps: int = 6,
+        use_cuda_graph: bool = True,
     ) -> None:
         self.name = name
         self.is_learned = True
@@ -152,12 +395,14 @@ class DynamicContactLearnedNeDOSolver:
         self.reagg_strength_thresh = float(reagg_strength_thresh)
         self.use_line_search = bool(use_line_search)
         self.max_ls_steps = int(max_ls_steps)
+        self.use_cuda_graph = bool(use_cuda_graph)
         self.use_hess = getattr(network, "hessian_features", "none") != "none"
         self.graph: Any = None
         self.runner: DynamicContactNeuralRunner | None = None
         self.history: History | None = None
         self._rest_positions: torch.Tensor | None = None
         self._max_log_scale: float | None = None
+        self._graph_exec: _HOICudaGraphExecutor | None = None
 
     @classmethod
     def from_checkpoint(
@@ -228,6 +473,23 @@ class DynamicContactLearnedNeDOSolver:
         else:
             self._max_log_scale = None
 
+        self._graph_exec = None
+        if self.use_cuda_graph and problem.device.type == "cuda" and problem.dat_enabled and hasattr(problem, "get_fused_engine"):
+            eng = problem.get_fused_engine(max_ls_steps=self.max_ls_steps)
+            if eng is not None:
+                self._graph_exec = _HOICudaGraphExecutor(
+                    problem,
+                    eng,
+                    self.runner,
+                    self.graph,
+                    self.history,
+                    self._rest_positions,
+                    use_hess=self.use_hess,
+                    use_line_search=self.use_line_search,
+                    max_log_scale=self._max_log_scale,
+                )
+                self.history = self._graph_exec.static_history
+
     def _reset_frame_secants(self) -> None:
         """Clear per-frame Krylov/L-BFGS secant buffer at frame start while keeping latent/log_scale warm."""
         assert self.history is not None
@@ -275,6 +537,40 @@ class DynamicContactLearnedNeDOSolver:
         x_c = x_curr.to(device=device, dtype=torch.float32)
         v_c = v_curr.to(device=device, dtype=torch.float32)
         inertial = problem.predict(x_c, v_c, ctrl)
+
+        # Fast zero-host-sync CUDA Graph path for HOIBenchProblem (smashes <= 16.6ms 60Hz budget!)
+        if (
+            self._graph_exec is not None
+            and wall_budget_ms is None
+            and target_eps is None
+            and ctrl.pin_targets is None
+        ):
+            targets = (
+                ctx.body_curr.to(device=device, dtype=torch.float64)
+                if ctx.body_curr is not None
+                else (
+                    ctrl.body_next.to(device=device, dtype=torch.float64)
+                    if ctrl.body_next is not None
+                    else problem._servo_target_fn(problem.dt).to(device=device, dtype=torch.float64)
+                )
+            )
+            _sync(device)
+            t0 = time.perf_counter()
+            cand_out = self._graph_exec.run_frame(x_c, inertial, targets, K)
+            _sync(device)
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            cand = cand_out.clone()
+            exploded = (not bool(torch.isfinite(cand).all())) or float(cand.abs().max().item()) > 1e3
+            return StepOutcome(
+                positions=cand,
+                body_positions=None,
+                exploded=exploded,
+                iters_run=K,
+                wall_ms=wall_ms,
+                time_to_eps_ms=None,
+                dat_diag=None,
+            )
+
         b_tgt = ctrl.body_next.to(device=device, dtype=torch.float32) if ctrl.body_next is not None else body_curr
         tracker = _DATTracker(free) if problem.dat_enabled else None
 
