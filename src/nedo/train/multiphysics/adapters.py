@@ -13,7 +13,6 @@ from nedo.data.tet import TetCurriculumSampler
 from nedo.energy import Energy
 from nedo.energy.cloth_hessian import cloth_block_hessian6
 from nedo.energy.tet_hessian import eval_batched_tet_packed
-from nedo.eval.rod_benchmarks import _rod_graph
 from nedo.nn import (
     MeshGraph,
 )
@@ -38,16 +37,40 @@ from nedo.train.batch import (
 )
 from nedo.train.config import DataConfig, TrainConfig, TrainingConfig
 from nedo.train.pool import EpisodePool
-from nedo.train.unroll import _unroll_weights
 
 from .abd import ABDCurriculumSampler, ABDEpisodePool
 from .abd import PackedBatch as ABDPackedBatch
 from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
+from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 from .packed_eval import PackedClothNoContactBatch, PackedRodBatch
 from .tet import TetEpisodePool
+
+
+def _rod_graph(
+    edges: torch.Tensor,
+    num_verts: int,
+    network: LearnedOptimizer | None,
+    v_stiff: torch.Tensor | None = None,
+) -> MeshGraph:
+    device = edges.device
+    loops = torch.arange(num_verts, device=device, dtype=torch.int64).expand(2, -1)
+    if edges.numel() > 0:
+        e = edges.to(torch.int64)
+        adj = torch.cat((e.T, e.T.flip(0), loops), dim=1)
+    else:
+        adj = loops
+    mg = False if network is None else getattr(network, "multigrid", False)
+    cl = 2 if network is None else getattr(network, "coarse_levels", 2)
+    cm = "fixed" if network is None else getattr(network, "coarsen_mode", "fixed")
+    tr = 10.0 if network is None else getattr(network, "target_coarsen_ratio", 10.0)
+    at = 10.0 if network is None else getattr(network, "amg_ratio_threshold", 10.0)
+    return build_foundation_graph(
+        adj, num_verts, multigrid=mg, coarse_levels=cl,
+        coarsen_mode=cm, target_coarsen_ratio=tr, vertex_stiffness=v_stiff, amg_ratio_threshold=at,
+    )
 
 
 def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -219,7 +242,7 @@ class ClothFamilyAdapter:
 
         net = self.network
         has_latent = getattr(net, "latent_dim", 0) > 0
-        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        need_hess = getattr(net, "hessian_features", "none") != "none"
 
         last_grad = torch.cat([s.history.last_gradient[0] for s in states]).detach()
         last_upd = torch.cat([s.history.last_update[0] for s in states]).detach()
@@ -604,7 +627,6 @@ class ProcClothFamilyAdapter:
         latent = torch.cat([e.history.latent[0] for e in group]).detach() if has_latent else None
         need_hess = (
             getattr(net, "hessian_features", "none") != "none"
-            or getattr(net, "step_anchor", "none") != "none"
             or self.sa_amg_cotrain
         )
         krylov_dim = int(getattr(net, "krylov_dim", 0))
@@ -1046,7 +1068,7 @@ class TetFamilyAdapter:
         log_scale = torch.cat([e.history.log_scale for e in group]).detach()
         has_latent = getattr(net, "latent_dim", 0) > 0
         latent = torch.cat([e.history.latent[0] for e in group]).detach() if has_latent else None
-        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        need_hess = getattr(net, "hessian_features", "none") != "none"
 
         k_steps = min(
             self.unroll_steps,
@@ -1325,7 +1347,7 @@ class RodFamilyAdapter:
         log_scale = torch.cat([e.history.log_scale for e in group]).detach()
         has_latent = getattr(net, "latent_dim", 0) > 0
         latent = torch.cat([e.history.latent[0] for e in group]).detach() if has_latent else None
-        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        need_hess = getattr(net, "hessian_features", "none") != "none"
 
         k_steps = min(self.unroll_steps, min(max(1, e.budget - e.iteration) for e in group))
         k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
@@ -1543,7 +1565,7 @@ class ABDFamilyAdapter:
         log_scale = torch.cat([e.history.log_scale for e in group]).detach()
         has_latent = getattr(net, "latent_dim", 0) > 0
         latent = torch.cat([e.history.latent[0] for e in group]).detach() if has_latent else None
-        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        need_hess = getattr(net, "hessian_features", "none") != "none"
 
         k_steps = min(self.unroll_steps, min(max(1, e.budget - e.iteration) for e in group))
         k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)

@@ -315,7 +315,6 @@ def test_tet_material_lame_positivity(young_modulus: float, poisson_ratio: float
     dat_ipc=st.booleans(),
     clean_cloth_init=st.booleans(),
     spectral_film=st.booleans(),
-    coupled_disp_weight=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     offset_min=st.floats(min_value=-12.0, max_value=-1.0, allow_nan=False, allow_infinity=False),
     offset_gap=st.floats(min_value=0.5, max_value=10.0, allow_nan=False, allow_infinity=False),
 )
@@ -330,7 +329,6 @@ def test_generalist_config_yaml_roundtrip_property(
     dat_ipc: bool,
     clean_cloth_init: bool,
     spectral_film: bool,
-    coupled_disp_weight: float,
     offset_min: float,
     offset_gap: float,
 ) -> None:
@@ -346,7 +344,6 @@ def test_generalist_config_yaml_roundtrip_property(
         dat_ipc=dat_ipc,
         clean_cloth_init=clean_cloth_init,
         spectral_film=spectral_film,
-        coupled_disp_weight=coupled_disp_weight,
         offset_min=offset_min,
         offset_max=offset_min + offset_gap,
     )

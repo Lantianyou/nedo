@@ -196,10 +196,9 @@ def net_step_packed(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Run one packed-batch forward step across any flat or multigrid optimizer."""
     hist = History(last_grad, last_upd, log_scale, latent)
-    need_newton = getattr(net, "step_anchor", "none") in ("newton_scale", "newton_hybrid")
     if _prof.ENABLED:
         with _prof.nvtx_range("train.features_packed"):
-            res = extract_packed_features(
+            features, raw_grad = extract_packed_features(
                 net,
                 gradient=grad,
                 history=hist,
@@ -209,10 +208,10 @@ def net_step_packed(
                 graph=graph,
                 hessian6=hess6,
                 inertia_diag=inertia_diag,
-                return_newton=need_newton,
+                return_newton=False,
             )
     else:
-        res = extract_packed_features(
+        features, raw_grad = extract_packed_features(
             net,
             gradient=grad,
             history=hist,
@@ -222,13 +221,8 @@ def net_step_packed(
             graph=graph,
             hessian6=hess6,
             inertia_diag=inertia_diag,
-            return_newton=need_newton,
+            return_newton=False,
         )
-    if need_newton:
-        features, raw_grad, p_newton, p_scale = res
-    else:
-        features, raw_grad = res
-        p_newton, p_scale = None, None
     if _prof.ENABLED:
         with _prof.nvtx_range("train.net_forward_packed"):
             updates, next_log_scale, next_latent = forward_packed_step(
@@ -241,8 +235,6 @@ def net_step_packed(
                 previous_latent=latent,
                 pinned=pinned,
                 grad_scale=grad_scale,
-                p_newton=p_newton,
-                p_scale=p_scale,
                 previous_update=last_upd,
                 raw_gradient=raw_grad,
                 positions=positions,
@@ -262,8 +254,6 @@ def net_step_packed(
             previous_latent=latent,
             pinned=pinned,
             grad_scale=grad_scale,
-            p_newton=p_newton,
-            p_scale=p_scale,
             previous_update=last_upd,
             raw_gradient=raw_grad,
             positions=positions,
@@ -275,8 +265,20 @@ def net_step_packed(
     return updates, next_log_scale, next_latent, raw_grad
 
 
+def _unroll_weights(k_steps: int, mode: str) -> list[float]:
+    if k_steps <= 1:
+        return [1.0]
+    if mode == "uniform":
+        return [1.0 / k_steps] * k_steps
+    if mode == "linear":
+        denom = k_steps * (k_steps + 1) / 2.0
+        return [(k + 1) / denom for k in range(k_steps)]
+    raise ValueError(f"Unknown unroll_weight_mode: {mode!r}")
+
+
 __all__ = [
     "ModelEMA",
+    "_unroll_weights",
     "build_optimizers",
     "cosine_lr",
     "net_step_packed",

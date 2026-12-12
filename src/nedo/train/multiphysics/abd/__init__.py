@@ -1,4 +1,4 @@
-"""Articulated Affine Body Dynamics (ABD) curriculum, packed batch evaluator, and specialist trainer."""
+"""Articulated Affine Body Dynamics (ABD) curriculum and packed batch evaluator."""
 from __future__ import annotations
 
 from .batch import ABDEpisode, ABDEpisodePool, PackedBatch
@@ -12,7 +12,6 @@ from .curriculum import (
     build_system,
     problem_system,
 )
-from .trainer import main
 
 __all__ = [
     "ABDCurriculumSampler",
@@ -25,6 +24,5 @@ __all__ = [
     "TetPart",
     "build_joints",
     "build_system",
-    "main",
     "problem_system",
 ]

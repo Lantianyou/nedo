@@ -1,17 +1,14 @@
-"""Fused Triton inference backends for flat and multigrid neural optimizers."""
+"""Fused Triton inference backend for multigrid neural optimizers."""
 from __future__ import annotations
 
-from .flat import FusedOptimizer
-from .multigrid import FusedMultigridOptimizer
+from .v2 import FusedMultigridV2Engine as FusedMultigridOptimizer
 
 
 def fused_backend(network, graph=None):
-    """Select the fastest supported fused Triton backend for ``network`` and ``graph``."""
-    if FusedOptimizer.supports(network, graph):
-        return FusedOptimizer
+    """Select the fused Triton backend for ``network`` and ``graph``, if supported."""
     if FusedMultigridOptimizer.supports(network, graph):
         return FusedMultigridOptimizer
     return None
 
 
-__all__ = ["FusedOptimizer", "FusedMultigridOptimizer", "fused_backend"]
+__all__ = ["FusedMultigridOptimizer", "fused_backend"]

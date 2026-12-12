@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Annotated
 
@@ -35,34 +34,6 @@ def infer_cmd(
     from ..inference import run_rollout
 
     run_rollout(config, weights, output, profile_trace=profile_trace)
-
-
-@app.command("train")
-def train_cmd(
-    config: Annotated[
-        Path,
-        typer.Option("--config", "-c", help="Path to training YAML configuration."),
-    ] = Path("configs/train/cloth.yaml"),
-    output: Annotated[
-        Path,
-        typer.Option("--output", "-o", help="Output directory for logs and checkpoints."),
-    ] = Path("outputs/train"),
-    resume: Annotated[
-        Path | None,
-        typer.Option("--resume", "-r", help="Optional checkpoint to resume training from."),
-    ] = None,
-    steps: Annotated[
-        int | None,
-        typer.Option("--steps", help="Override total training steps."),
-    ] = None,
-) -> None:
-    """Train a NeDO optimizer via self-supervised physical energy minimization."""
-    os.environ.setdefault("OMP_NUM_THREADS", "4")
-    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-
-    from ..train import load_train_config, train
-
-    train(load_train_config(config), output, resume=resume, steps=steps)
 
 
 @app.command("prepare")

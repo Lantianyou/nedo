@@ -30,7 +30,6 @@ class NetworkConfig:
     latent_dim: _NonNegativeInt = 16
     max_log_scale: _FiniteFloat | None = 0.0
     hessian_features: Literal["none", "scalar", "diag3x3"] = "none"
-    step_anchor: Literal["none", "newton_scale", "newton_hybrid"] = "none"
     coarsen_mode: Literal[
         "fixed",
         "adaptive_ratio",
@@ -49,20 +48,14 @@ class NetworkConfig:
     hessian_frame: bool = False       # 6 unit-norm deviatoric 3x3 Hessian orientation channels (body/rod/contact frame)
     stiff_msg: bool = False           # stiffness-weighted dual neighbor aggregation in fine & coarse graph blocks
     rodrigues_coarse: bool = False    # live-pose exact SO(3) Rodrigues 6-DOF coarse rigid-body update + torque restriction
-    monotone_guard: bool = False      # posterior secant monotone backtrack + descent projection gate
-    coarse_local_scale: bool = False  # scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale
     conserve_momentum: bool = False   # exact Newton's 3rd Law free-axis linear momentum conservation projection
     geom_features: bool = False       # co-rotational lever-arm & aggregate-scale geometric features in fine & post-prolong blocks
-    jacobi_smoother: bool = False     # strictly contractive learned per-vertex damped block-Jacobi smoother -w*H_3x3^-1*g (w in (0, 0.85))
     zero_dir_bias: bool = False       # zero vector-direction readout biases to preserve reflection/translation symmetry on unforced axes
     krylov_dim: _NonNegativeInt = 0   # O(m^2 N) Galerkin Neural Krylov subspace projection inside forward() (0=disabled, >=2 enabled)
     krylov_pre_residual: bool = False # Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer while keeping true g in History
     krylov_res_encoder: bool = False  # Clean zero-init, zero-bias g_rem residual + coarse-torque encoder (no secant_momentum corruption)
     sa_amg_precond: bool | None = None  # O(N+E) 2-level 6-DOF SA-AMG preconditioner (None=auto when krylov_dim > 0)
     sa_amg_nn_residual: float = 0.0   # Stiff-mode-filtered neural residual weight inside SA-AMG (0.0 = pure SA-AMG)
-    equivariant_vec: bool = False     # Exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling
-    equiv_rigid_scale: bool = False   # Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8] (init 0.0)
-    equiv_scale_gap: bool = False     # Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features [log(p_rms)-ls, log(||p_i||)-ls, log(pr_rms)-ls]
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> "NetworkConfig":

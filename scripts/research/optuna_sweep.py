@@ -242,9 +242,9 @@ def _dry_run_objective(spec: SweepSpec, trial: optuna.Trial, cfg: GeneralistConf
     """Deterministic local synthetic objective for testing sweep specs without GPUs."""
     digest = hashlib.sha256(json.dumps(cfg.to_args_dict(), sort_keys=True).encode("utf-8")).digest()
     base_noise = int.from_bytes(digest[:4], "big") / float(1 << 32)
-    # Mild smooth preference around coupled_disp_weight=0.35 and lr_max=1e-4 so TPE converges visibly.
+    # Mild smooth preference around sa_amg_nn_residual=0.35 and lr_max=1e-4 so TPE converges visibly.
     score = (
-        abs(cfg.coupled_disp_weight - 0.35) * 0.5
+        abs(cfg.sa_amg_nn_residual - 0.35) * 0.5
         + abs(math.log10(max(cfg.lr_max, 1e-8)) + 4.0) * 0.25
         + 0.1 * base_noise
     )

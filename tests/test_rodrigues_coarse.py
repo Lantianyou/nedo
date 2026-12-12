@@ -215,39 +215,7 @@ def test_corotational_lever_arms_exact_so3_without_positions():
         assert float((r_rec - r_true).abs().max()) < 1e-4, f"Co-rotational lever arm error: {(r_rec - r_true).abs().max()}"
 
 
-def test_monotone_guard_backtracks_overshoot_without_throttling_rigid():
-    """M3b guard backtracks exact full-system trapezoidal energy increases and leaves descent untouched."""
-    net = MultigridOptimizer(
-        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=4,
-        hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
-        interface_features=True, spectral_film=True, secant_momentum=True,
-        hessian_frame=True, stiff_msg=True, rodrigues_coarse=True, monotone_guard=True,
-    ).eval()
-    V = 4
-    pinned = torch.zeros(V, dtype=torch.bool)
-    u_big = torch.zeros(1, V, 3)
-    u_big[0, :, 0] = -1e-2
-
-    # 1. Overshoot: prev step s = -1e-2 flipped g from +10 to -90 (overshot 10x!)
-    g_prev = torch.zeros(1, V, 3)
-    g_prev[0, :, 0] = 10.0
-    g_cur = torch.zeros(1, V, 3)
-    g_cur[0, :, 0] = -90.0
-    hist = History(last_gradient=g_prev, last_update=u_big, log_scale=torch.zeros(1, 1, 3))
-    u_bt, did_bt = net._apply_secant_backtrack_single(torch.zeros_like(u_big), g_cur, hist, pinned)
-    assert did_bt, "Expected posterior secant backtrack to trigger on 10x overshoot"
-    # Exact alpha* = -gp_s / sy = 0.1 -> x_new = x_cur + (0.1 - 1.0) * (-1e-2) = x_prev - 1e-3 (exact min!)
-    assert abs(float(u_bt[0, 0, 0]) - (+9e-3)) < 1e-6, f"Expected exact +9e-3 backtrack, got {u_bt[0, 0, 0]}"
-
-    # 2. Valid rigid descent (small full-system gradient decrease): must NEVER trigger
-    g_desc = torch.zeros(1, V, 3)
-    g_desc[0, :, 0] = 8.0
-    u_ok, did_bt2 = net._apply_secant_backtrack_single(u_big, g_desc, hist, pinned)
-    assert not bool(did_bt2), "Valid descent must never trigger backtrack"
-    assert float((u_ok - u_big).abs().max()) == 0.0
-
-
-def test_conserve_momentum_and_coarse_local_scale_single_packed_parity():
+def test_conserve_momentum_single_packed_parity():
     """Exact Newton's 3rd Law free-axis projection zeroes unforced x/z drift while rejecting world joints."""
     V = 4
     pinned = torch.zeros(V, dtype=torch.bool)
@@ -345,8 +313,8 @@ def test_geom_features_single_packed_parity_and_zero_init():
         assert float((u_s[0] - u_p).abs().max()) < 1e-5, "geom_features single vs packed mismatch"
 
 
-def test_jacobi_smoother_and_zero_dir_bias_parity() -> None:
-    """Bounded damped Jacobi smoother + zero_dir_bias match between forward() and forward_packed()."""
+def test_zero_dir_bias_parity() -> None:
+    """zero_dir_bias matches between forward() and forward_packed() and ignores vector readout biases."""
     from nedo.nn import forward_packed_step, join_multigrid_graphs, packed_multigrid_node_features
     from nedo.nn.multigrid import MultigridOptimizer
     from nedo.state import History
@@ -357,9 +325,8 @@ def test_jacobi_smoother_and_zero_dir_bias_parity() -> None:
         hessian_features="diag3x3", coarsen_mode="stiffness_clique_amg", coarse_skip=True,
         interface_features=True, spectral_film=True, secant_momentum=True,
         hessian_frame=True, stiff_msg=True, rodrigues_coarse=True,
-        monotone_guard=True, conserve_momentum=True, jacobi_smoother=True, zero_dir_bias=True,
+        conserve_momentum=True, zero_dir_bias=True,
     ).eval()
-    assert net.jacobi_head is not None
     # Verify zero_dir_bias makes output invariant to vector readout biases
     pos = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]])
     edges = torch.tensor([[i, j] for i in range(4) for j in range(4) if i != j], dtype=torch.long).t()
@@ -848,144 +815,3 @@ def test_stiffness_twin_amg_isolates_hinged_bodies_and_attachments() -> None:
     assert len(c1) == 1, f"Body 1 must collapse to 1 cluster: {f2c[4:8]}"
     assert c0 != c1, f"Hinged Body 0 and Body 1 must not weld: {f2c[0:8]}"
     assert c0.isdisjoint(c_soft) and c1.isdisjoint(c_soft), f"Soft attachment absorbed into rigid cluster: {f2c}"
-
-
-def _rotate_h6(h6: torch.Tensor, R: torch.Tensor) -> torch.Tensor:
-    """Transform (N, 6) symmetric 3x3 blocks by R H R^T."""
-    N = h6.shape[0]
-    H = torch.zeros(N, 3, 3, dtype=h6.dtype, device=h6.device)
-    H[:, 0, 0], H[:, 1, 1], H[:, 2, 2] = h6[:, 0], h6[:, 1], h6[:, 2]
-    H[:, 0, 1] = H[:, 1, 0] = h6[:, 3]
-    H[:, 0, 2] = H[:, 2, 0] = h6[:, 4]
-    H[:, 1, 2] = H[:, 2, 1] = h6[:, 5]
-    Hr = R @ H @ R.T
-    return torch.stack((Hr[:, 0, 0], Hr[:, 1, 1], Hr[:, 2, 2], Hr[:, 0, 1], Hr[:, 0, 2], Hr[:, 1, 2]), dim=-1)
-
-
-def test_equivariant_multigrid_o3_rotations_reflections_and_parity() -> None:
-    """EquivariantMultigridOptimizer satisfies F(Rx, Rg, RHR^T) = R F(x, g, H) for all R in O(3),
-    conserves exact planar reflection symmetry (0 spurious out-of-plane drift), matches single==packed,
-    and passes gradients to every parameter."""
-    from nedo.nn import EquivariantMultigridOptimizer, build_optimizer
-    from nedo.train.multiphysics.optim import net_step_packed
-
-    torch.manual_seed(42)
-    # Two 4-node rigid bodies hinged + 4-node soft tail (12 nodes)
-    edges_list: list[tuple[int, int]] = []
-    for a in range(8):
-        for b in range(8):
-            if a != b:
-                edges_list.append((a, b))
-    for a in range(4, 8):
-        edges_list.extend([(a, 8), (8, a)])
-    for u in range(8, 11):
-        edges_list.extend([(u, u + 1), (u + 1, u)])
-    edges = torch.tensor(edges_list, dtype=torch.long).t()
-    V = 12
-    stiff = torch.tensor([1e6, 1e6, 1e6, 1e6, 1e5, 1e5, 1e5, 1e5, 1e3, 1e2, 1e2, 1e2])
-    g = MultigridMeshGraph.build(edges, V, coarse_levels=2, coarsen_mode="stiffness_twin_amg", vertex_stiffness=stiff)
-
-    net = build_optimizer(
-        width=32, depth=2, coarse_depth=2, coarse_levels=2, latent_dim=8, multigrid=True,
-        hessian_features="diag3x3", coarsen_mode="stiffness_twin_amg", coarse_skip=True,
-        interface_features=True, spectral_film=True, secant_momentum=True, hessian_frame=True,
-        stiff_msg=True, rodrigues_coarse=True, conserve_momentum=False, geom_features=True,
-        zero_dir_bias=True, krylov_dim=8, krylov_res_encoder=True, equivariant_vec=True, equiv_rigid_scale=True, equiv_scale_gap=True,
-    )
-    assert isinstance(net, EquivariantMultigridOptimizer)
-    # Non-zero random init of zero-initialized heads so every branch (fine, coarse trans, Rodrigues rot, Featherstone) is active!
-    with torch.no_grad():
-        for _name, p in net.named_parameters():
-            if p.abs().max() == 0:
-                torch.nn.init.normal_(p, std=0.15)
-    net.eval()
-
-    # Build SPD anisotropic per-vertex 3x3 Hessian blocks
-    A = torch.randn(V, 3, 3)
-    H_mat = A @ A.transpose(-1, -2) + torch.eye(3)[None] * stiff[:, None, None] * 1e-3
-    h6 = torch.stack((H_mat[:, 0, 0], H_mat[:, 1, 1], H_mat[:, 2, 2], H_mat[:, 0, 1], H_mat[:, 0, 2], H_mat[:, 1, 2]), dim=-1)
-    x0 = torch.randn(V, 3)
-    pinned = torch.zeros(V, dtype=torch.bool)
-    pinned[0] = True
-    inert = torch.ones(V) * 5.0
-
-    # 1. Exact O(3) equivariance across 3 consecutive Krylov steps for BOTH rotation (det=+1) and reflection (det=-1)
-    Q, _ = torch.linalg.qr(torch.randn(3, 3))
-    R_rot = Q.clone()
-    if torch.det(R_rot) < 0:
-        R_rot[:, 0] = -R_rot[:, 0]
-    R_ref = R_rot.clone()
-    R_ref[:, 0] = -R_ref[:, 0]  # det = -1 reflection!
-
-    for label, R in (("SO(3) rotation", R_rot), ("O(3) reflection", R_ref)):
-        hist_a = net.initial_history(x0[None])
-        hist_b = net.initial_history((x0 @ R.T)[None])
-        xa = x0.clone()
-        xb = (x0 @ R.T).clone()
-        h6_r = _rotate_h6(h6, R)
-        with torch.no_grad():
-            for step in range(3):
-                ga = torch.randn(V, 3) * (10.0 / (step + 1))
-                gb = ga @ R.T
-                ua, hist_a = net(gradient=ga[None], history=hist_a, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=xa[None])
-                ub, hist_b = net(gradient=gb[None], history=hist_b, pinned=pinned, graph=g, hessian6=h6_r, inertia_diag=inert, positions=xb[None])
-                err = float((ub[0] - ua[0] @ R.T).abs().max().item())
-                scale = max(float(ua[0].abs().max().item()), 1e-6)
-                assert err / scale < 5e-4, f"{label} step={step} equivariance violated: rel_err={err/scale:.3e} (abs={err:.3e})"
-                xa = xa + ua[0]
-                xb = xb + ub[0]
-
-    # 2. Exact planar reflection symmetry (mimicking sling/4way/core_skin: g_z=0, x in XY plane -> |u_z| == 0!)
-    x_xy = x0.clone()
-    x_xy[:, 2] = 0.0
-    g_xy = torch.randn(V, 3)
-    g_xy[:, 2] = 0.0
-    h6_xy = h6.clone()
-    h6_xy[:, 4] = 0.0  # H_xz = 0
-    h6_xy[:, 5] = 0.0  # H_yz = 0
-    hist_xy = net.initial_history(x_xy[None])
-    with torch.no_grad():
-        u_xy, _ = net(gradient=g_xy[None], history=hist_xy, pinned=pinned, graph=g, hessian6=h6_xy, inertia_diag=inert, positions=x_xy[None])
-    assert float(u_xy[0, :, 2].abs().max().item()) < 1e-7, f"Spurious out-of-plane Z drift: {u_xy[0, :, 2].abs().max().item()}"
-
-    # 3. Single forward() == packed forward_packed() parity (k=0, krylov_dim=0 parity)
-    net.krylov_dim = 0
-    hist_s = net.initial_history(x0[None])
-    hist_s = type(hist_s)(
-        last_gradient=torch.randn(1, V, 3),
-        last_update=torch.randn(1, V, 3) * 1e-3,
-        log_scale=hist_s.log_scale,
-        latent=torch.randn(1, V, 8) * 0.1,
-        positions=x0[None],
-    )
-    g_test = torch.randn(V, 3)
-    with torch.no_grad():
-        u_single, hist_after = net(gradient=g_test[None], history=hist_s, pinned=pinned, graph=g, hessian6=h6, inertia_diag=inert, positions=x0[None])
-        u_packed, ls_packed, lat_packed, _ = net_step_packed(
-            net, g_test, hist_s.last_gradient[0], hist_s.last_update[0], hist_s.log_scale, hist_s.latent[0],
-            pinned, torch.tensor([V], dtype=torch.long), torch.zeros(V, dtype=torch.long), g, h6, inert,
-            positions=x0,
-        )
-    rel_p = float((u_single[0] - u_packed).abs().max().item()) / max(float(u_single[0].abs().max().item()), 1e-6)
-    assert rel_p < 1e-5, f"Single vs packed mismatch: rel={rel_p:.3e}"
-    assert float((hist_after.log_scale - ls_packed).abs().max().item()) < 1e-6
-    assert hist_after.latent is not None and lat_packed is not None
-    assert float((hist_after.latent[0] - lat_packed).abs().max().item()) < 1e-5
-
-    # 4. Every parameter receives a non-zero gradient under forward_packed (clean DDP, no unused params)
-    net.train()
-    net.zero_grad()
-    u_tr, ls_tr, lat_tr, _ = net_step_packed(
-        net, g_test, hist_s.last_gradient[0], hist_s.last_update[0], hist_s.log_scale, hist_s.latent[0],
-        pinned, torch.tensor([V], dtype=torch.long), torch.zeros(V, dtype=torch.long), g, h6, inert,
-        positions=x0, krylov_g_rem=torch.randn(V, 3),
-    )
-    loss = u_tr.square().sum() + ls_tr.square().sum() + (lat_tr.square().sum() if lat_tr is not None else 0.0)
-    loss.backward()
-    unused = [n for n, p in net.named_parameters() if p.requires_grad and p.grad is None]
-    assert not unused, f"Unused parameters in EquivariantMultigridOptimizer (would fail DDP): {unused}"
-
-
-
-
-

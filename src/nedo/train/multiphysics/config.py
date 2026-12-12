@@ -164,10 +164,6 @@ class GeneralistConfig:
     # Coupled multi-physics
     coupled_loss_mode: Literal["global", "subdomain", "precond_h025", "precond_h050"] = "global"
     """Coupled backward loss balancing; subdomain information is never exposed to the network."""
-    coupled_ref_cache: str = ""
-    """Optional directory of pre-computed OOD-isolated procedural CoupledCurriculumSampler float64 trajectories."""
-    coupled_disp_weight: float = 0.0
-    """Blend weight in [0, 1] for per-subdomain kappa=1 displacement supervision ||x - x*|| in coupled training."""
     reset_rot_head_scale: bool = False
     """Reset coarse_rot_head.bias[6] to 0.0 (s_rigid=+2.0) after loading --init-weights."""
     bptt_unroll: bool = False
@@ -186,7 +182,6 @@ class GeneralistConfig:
     coarse_levels: int = 2
     latent_dim: int = 16
     hessian_features: Literal["none", "scalar", "diag3x3"] = "diag3x3"
-    step_anchor: Literal["none", "newton_scale", "newton_hybrid"] = "none"
     coarsen_mode: Literal[
         "fixed",
         "adaptive_ratio",
@@ -211,16 +206,10 @@ class GeneralistConfig:
     """Enable stiffness-weighted dual neighbor aggregation."""
     rodrigues_coarse: bool = False
     """Enable live-pose exact SO(3) Rodrigues 6-DOF coarse rigid-body update + torque restriction."""
-    monotone_guard: bool = False
-    """Enable posterior secant monotone backtrack + descent projection gate."""
-    coarse_local_scale: bool = False
-    """Scale coarse_dir by per-vertex effective_log_scale instead of bare global log_scale."""
     conserve_momentum: bool = False
     """Enable exact Newton's 3rd Law free-axis linear momentum conservation projection."""
     geom_features: bool = False
     """Enable co-rotational lever-arm geometric features in fine & post-prolongation blocks."""
-    jacobi_smoother: bool = False
-    """Enable strictly contractive learned per-vertex damped block-Jacobi residual smoother (w in (0, 0.85))."""
     zero_dir_bias: bool = False
     """Zero vector-direction readout biases for reflection symmetry on unforced axes."""
     krylov_dim: int = 0
@@ -235,12 +224,6 @@ class GeneralistConfig:
     """Enable differentiable SA-AMG co-training on proc_cloth."""
     compile: bool = False
     """Compile packed feature extraction and the multigrid forward pass."""
-    equivariant_vec: bool = False
-    """Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling."""
-    equiv_rigid_scale: bool = False
-    """Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8]."""
-    equiv_scale_gap: bool = False
-    """Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features."""
 
     # Optimization & logging knobs
     steps: int = 40000
@@ -293,7 +276,6 @@ class GeneralistConfig:
             local_features=True,
             latent_dim=self.latent_dim,
             hessian_features=self.hessian_features,
-            step_anchor=self.step_anchor,
             coarsen_mode=self.coarsen_mode,
             target_coarsen_ratio=self.target_coarsen_ratio,
             amg_ratio_threshold=self.amg_ratio_threshold,
@@ -306,19 +288,13 @@ class GeneralistConfig:
             hessian_frame=self.hessian_frame,
             stiff_msg=self.stiff_msg,
             rodrigues_coarse=self.rodrigues_coarse,
-            monotone_guard=self.monotone_guard,
-            coarse_local_scale=self.coarse_local_scale,
             conserve_momentum=self.conserve_momentum,
             geom_features=self.geom_features,
-            jacobi_smoother=self.jacobi_smoother,
             zero_dir_bias=self.zero_dir_bias,
             krylov_dim=self.krylov_dim,
             krylov_pre_residual=self.krylov_pre_residual,
             krylov_res_encoder=self.krylov_res_encoder,
             sa_amg_nn_residual=self.sa_amg_nn_residual,
-            equivariant_vec=self.equivariant_vec,
-            equiv_rigid_scale=self.equiv_rigid_scale,
-            equiv_scale_gap=self.equiv_scale_gap,
         )
 
     def parsed_families(self) -> list[str]:
@@ -380,8 +356,6 @@ class GeneralistConfig:
             raise ValueError(f"steps must be >= 1, got {self.steps}")
         if self.unroll_steps < 1:
             raise ValueError(f"unroll_steps must be >= 1, got {self.unroll_steps}")
-        if not (0.0 <= self.coupled_disp_weight <= 1.0):
-            raise ValueError(f"coupled_disp_weight must be in [0, 1], got {self.coupled_disp_weight}")
         self.parsed_families()
         self.parsed_iter_budgets()
         self.parsed_profile_steps()

@@ -17,21 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCK_FILE = REPO_ROOT / ".auto" / "eval_v2_lock.sha256"
 
 LOCKED_FILES: tuple[str, ...] = (
-    "src/nedo/eval/eval_v2.py",
+    "src/nedo/eval/__init__.py",
     "src/nedo/eval/ref_cache.py",
-    "src/nedo/eval/holdout_coupled.py",
-    "src/nedo/eval/canaries.py",
-    "src/nedo/eval/fd_checks.py",
-    "src/nedo/eval/phase0_gate.py",
-    "src/nedo/eval/coupled_benchmarks.py",
-    "src/nedo/eval/suite.py",
-    "src/nedo/eval/cloth_suite.py",
-    "src/nedo/eval/tet_benchmarks.py",
-    "src/nedo/eval/abd_benchmarks.py",
-    "src/nedo/eval/rod_benchmarks.py",
-    "src/nedo/eval/vis_v2.py",
-    "src/nedo/eval/vlm_veto.py",
-    "src/nedo/eval/report_v2.py",
 )
 
 

@@ -73,17 +73,15 @@ class TestPrecondNetwork(unittest.TestCase):
         graph = _tet_graph(rest, tets, coarsen_mode="adaptive_ratio")
 
         for h_mode in ("scalar", "diag3x3"):
-            for anchor, c_skip, omin, omax in (
-                ("none", False, -5.0, 1.0),
-                ("none", True, -9.0, 2.0),
-                ("newton_scale", False, -5.0, 1.0),
-                ("newton_hybrid", False, -5.0, 1.0),
+            for c_skip, omin, omax in (
+                (False, -5.0, 1.0),
+                (True, -9.0, 2.0),
             ):
                 net = build_optimizer(
-                    width=96, depth=1, initial_scale=0.1 if anchor != "none" else 1e-4,
+                    width=96, depth=1, initial_scale=1e-4,
                     multigrid=True, coarse_depth=2, coarse_levels=2, post_smooth=True,
                     per_vertex_scale=True, local_features=True, latent_dim=16, max_log_scale=3.0,
-                    hessian_features=h_mode, step_anchor=anchor,
+                    hessian_features=h_mode,
                     offset_min=omin, offset_max=omax, coarse_skip=c_skip,
                 ).to(self.device).train()
                 with torch.no_grad():

@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from nedo.checkpoint import load_optimizer
 from nedo.cli import app
 from nedo.config import load_config
-from nedo.nn import FusedMultigridOptimizer, FusedOptimizer, fused_backend
+from nedo.nn import FusedMultigridOptimizer, fused_backend
 from nedo.train import load_train_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +48,7 @@ def test_all_bundled_checkpoints_load_and_dispatch() -> None:
         if net.multigrid:
             assert backend is FusedMultigridOptimizer, f"Unexpected backend for {path.name}: {backend}"
         else:
-            assert backend is FusedOptimizer, f"Unexpected backend for {path.name}: {backend}"
+            assert backend is None, f"Unexpected backend for {path.name}: {backend}"
 
 
 @pytest.mark.cpu
@@ -62,5 +62,5 @@ def test_typer_cli_help_and_inspect() -> None:
     assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)
     assert payload["architecture"] == "MultigridOptimizer"
-    assert payload["fused_backend"] == "FusedMultigridOptimizer"
+    assert payload["fused_backend"] == "FusedMultigridV2Engine"
     assert payload["parameters"] == 409644

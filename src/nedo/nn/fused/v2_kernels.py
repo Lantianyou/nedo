@@ -9,8 +9,7 @@ with zero host synchronizations and full CUDA-Graph capturability:
     * Secant momentum (6 input channels + ``momentum_head``), deviatoric ``hessian_frame`` (6 ch),
       ``geom_features`` (lever-arm encoder + post-prolongation injection), ``rodrigues_coarse``
       (torque restriction + SO(3) exponential map rigid coarse displacement), ``krylov_res_encoder``
-      (residual encoder + torque injection), ``zero_dir_bias``, ``coarse_local_scale``,
-      ``jacobi_smoother``, and ``monotone_guard``.
+      (residual encoder + torque injection), and ``zero_dir_bias``.
 """
 from __future__ import annotations
 
@@ -18,9 +17,11 @@ import triton
 import triton.language as tl
 import triton.language.extra.cuda.libdevice as libdevice
 
-from .common import MIN_LOG_SCALE, POOL_SCALE, TINY
-from .kernels import (
+from .common import (
     HESS_EPS,
+    MIN_LOG_SCALE,
+    POOL_SCALE,
+    TINY,
     _accum_feat,
     _bias_tiles,
     _dot,
@@ -1147,7 +1148,7 @@ def v2_krylov_combine_pmax_kernel(
 def v2_trust_mom_reduce_kernel(
     P_RAW, PMAX_PARTS, UPDATE_IN, RAW, LG, LU, PN, HESS, INERT, PIN, TM_STAT, N, NPARTS,
     ROWS: tl.constexpr, PARTS: tl.constexpr,
-    HAS_KRYLOV: tl.constexpr, HAS_MONOTONE: tl.constexpr, HAS_CONSERVE: tl.constexpr, HAS_INERT: tl.constexpr,
+    HAS_KRYLOV: tl.constexpr, HAS_CONSERVE: tl.constexpr, HAS_INERT: tl.constexpr,
     SOLVE_P_TRUST: tl.constexpr = False,
 ):
     """Apply final Krylov 0.08 cap (if enabled) and accumulate all trust/backtrack/momentum reductions.
@@ -1243,10 +1244,7 @@ def v2_trust_mom_reduce_kernel(
         tl.store(TM_STAT + 5 * PARTS + pid, 0.0)
         tl.store(TM_STAT + 6 * PARTS + pid, 0.0)
 
-    if HAS_MONOTONE:
-        tl.store(TM_STAT + 7 * PARTS + pid, tl.sum(gx * ux + gy * uy + gz * uz, 0))
-    else:
-        tl.store(TM_STAT + 7 * PARTS + pid, 0.0)
+    tl.store(TM_STAT + 7 * PARTS + pid, 0.0)
 
     if HAS_CONSERVE and HAS_INERT:
         tl.store(TM_STAT + 8 * PARTS + pid, tl.sum(is_pin.to(tl.float32), 0))
@@ -1270,10 +1268,6 @@ def v2_trust_mom_reduce_kernel(
         tl.store(TM_STAT + 25 * PARTS + pid, tl.sum(iw * sx, 0))
         tl.store(TM_STAT + 26 * PARTS + pid, tl.sum(iw * sy, 0))
         tl.store(TM_STAT + 27 * PARTS + pid, tl.sum(iw * sz, 0))
-        if HAS_MONOTONE:
-            tl.store(TM_STAT + 28 * PARTS + pid, tl.sum(iw * gx, 0))
-            tl.store(TM_STAT + 29 * PARTS + pid, tl.sum(iw * gy, 0))
-            tl.store(TM_STAT + 30 * PARTS + pid, tl.sum(iw * gz, 0))
 
 
 @triton.jit
@@ -1281,7 +1275,7 @@ def v2_trust_mom_apply_kernel(
     UPDATE, RAW, LU, PIN, LS_IN, LS_OUT, EXT_IN, EXT_OUT,
     TM_STAT, KSCALAR, KMETA, BLEND_META, N, NPARTS, MAX_LOG_SCALE,
     ROWS: tl.constexpr, PARTS: tl.constexpr,
-    HAS_KRYLOV: tl.constexpr, HAS_MONOTONE: tl.constexpr, HAS_CONSERVE: tl.constexpr,
+    HAS_KRYLOV: tl.constexpr, HAS_CONSERVE: tl.constexpr,
     HAS_INERT: tl.constexpr, HAS_HESS: tl.constexpr,
     HAS_CONTACT_GUARD: tl.constexpr = False,
 ):
@@ -1300,7 +1294,7 @@ def v2_trust_mom_apply_kernel(
     de_trap = 0.5 * (gp_s + gc_s)
     sy = gc_s - gp_s
     did_bt_raw = (s_n2 > 1e-20) & (de_trap > 0.0) & (gc_n2 > 1.5625 * gp_n2)
-    did_bt = did_bt_raw & (~is_fb) if HAS_KRYLOV else (did_bt_raw if HAS_MONOTONE else False)
+    did_bt = did_bt_raw & (~is_fb) if HAS_KRYLOV else False
     alpha_star = tl.where(
         (gp_s < 0.0) & (sy > 1e-12),
         tl.minimum(tl.maximum(-gp_s / tl.maximum(sy, 1e-12), 0.0), 0.5),
@@ -1336,14 +1330,8 @@ def v2_trust_mom_apply_kernel(
             kr_scale = tl.where(need_cap_c, cap_c / tl.maximum(u_kr_max, 1e-18), 1.0)
             u_scale = u_scale * kr_scale
 
-    g_proj = 0.0
-    if HAS_MONOTONE and (not HAS_KRYLOV):
-        gu = tl.sum(tl.load(TM_STAT + 7 * PARTS + p, pm, 0.0), 0)
-        uphill = (gu > 0.0) & (gc_n2 > 1e-24)
-        g_proj = tl.where(uphill, gu / tl.maximum(gc_n2, 1e-24), 0.0)
-
     pid = tl.program_id(0)
-    if pid == 0 and (HAS_KRYLOV or HAS_MONOTONE):
+    if pid == 0 and HAS_KRYLOV:
         col = tl.arange(0, 4)
         cm = col < 3
         ls_cur = tl.load(LS_OUT + col, cm, 0.0)
@@ -1390,13 +1378,6 @@ def v2_trust_mom_apply_kernel(
         sm_x = tl.sum(tl.load(TM_STAT + 25 * PARTS + p, pm, 0.0), 0)
         sm_y = tl.sum(tl.load(TM_STAT + 26 * PARTS + p, pm, 0.0), 0)
         sm_z = tl.sum(tl.load(TM_STAT + 27 * PARTS + p, pm, 0.0), 0)
-        if HAS_MONOTONE and (not HAS_KRYLOV):
-            gm_x = tl.sum(tl.load(TM_STAT + 28 * PARTS + p, pm, 0.0), 0)
-            gm_y = tl.sum(tl.load(TM_STAT + 29 * PARTS + p, pm, 0.0), 0)
-            gm_z = tl.sum(tl.load(TM_STAT + 30 * PARTS + p, pm, 0.0), 0)
-            um_x = um_x - g_proj * gm_x
-            um_y = um_y - g_proj * gm_y
-            um_z = um_z - g_proj * gm_z
 
         u_mom_x = tl.where(did_bt, bt_coeff * sm_x, u_scale * um_x)
         u_mom_y = tl.where(did_bt, bt_coeff * sm_y, u_scale * um_y)
@@ -1437,13 +1418,6 @@ def v2_trust_mom_apply_kernel(
     ux = tl.load(UPDATE + rows * 3 + 0, valid, 0.0)
     uy = tl.load(UPDATE + rows * 3 + 1, valid, 0.0)
     uz = tl.load(UPDATE + rows * 3 + 2, valid, 0.0)
-    if HAS_MONOTONE and (not HAS_KRYLOV):
-        gx = tl.where(free, tl.load(RAW + rows * 3 + 0, valid, 0.0), 0.0)
-        gy = tl.where(free, tl.load(RAW + rows * 3 + 1, valid, 0.0), 0.0)
-        gz = tl.where(free, tl.load(RAW + rows * 3 + 2, valid, 0.0), 0.0)
-        ux = ux - g_proj * gx
-        uy = uy - g_proj * gy
-        uz = uz - g_proj * gz
     sx = tl.where(free, tl.load(LU + rows * 3 + 0, valid, 0.0), 0.0)
     sy = tl.where(free, tl.load(LU + rows * 3 + 1, valid, 0.0), 0.0)
     sz = tl.where(free, tl.load(LU + rows * 3 + 2, valid, 0.0), 0.0)
@@ -1455,7 +1429,7 @@ def v2_trust_mom_apply_kernel(
         fx = tl.where(free, fx - shift_x, 0.0)
         fy = tl.where(free, fy - shift_y, 0.0)
         fz = tl.where(free, fz - shift_z, 0.0)
-    elif HAS_KRYLOV or HAS_MONOTONE:
+    elif HAS_KRYLOV:
         fx = tl.where(free, fx, 0.0)
         fy = tl.where(free, fy, 0.0)
         fz = tl.where(free, fz, 0.0)
@@ -2311,16 +2285,16 @@ def mg_v2_prolong(
 def mg_v2_post_heads(
     V_IN, W_STIFF, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H_IN,
     P, BP, PSTIFF, BSTIFF, W3, B3, W4, B4,
-    D1, BD1, D2, BD2, LAT_W, LAT_B, MOM_W, MOM_B, JAC_W, JAC_B,
+    D1, BD1, D2, BD2, LAT_W, LAT_B, MOM_W, MOM_B,
     LAT_IN, PIN, POOL, HEAD_OUT, LAT_OUT, N, PADDED, SENTINEL, OFFSET_MID, OFFSET_HALF,
     COND, WNORM, BNORM, F1_W, F1_B, F2_W, F2_B, F1_W2, F2_W2,
     W: tl.constexpr, UNROLL: tl.constexpr, BM: tl.constexpr,
     EPS: tl.constexpr, MLP_CHUNKS: tl.constexpr, MLP_OUT: tl.constexpr, HAS_BLOCK: tl.constexpr,
-    HAS_STIFF: tl.constexpr, HAS_SECANT: tl.constexpr, HAS_JACOBI: tl.constexpr,
+    HAS_STIFF: tl.constexpr, HAS_SECANT: tl.constexpr,
     PREC: tl.constexpr,
     HAS_FILM: tl.constexpr, COND_DIM: tl.constexpr, FILM_PREC: tl.constexpr, FILM_MODE: tl.constexpr,
 ):
-    """Post-smoother (+ stiff_msg) + output_norm + SpectralFiLM + pool + direction/offset/momentum/jacobi/latent."""
+    """Post-smoother (+ stiff_msg) + output_norm + SpectralFiLM + pool + direction/offset/momentum/latent."""
     pid = tl.program_id(0)
     rows = pid * BM + tl.arange(0, BM)
     if HAS_BLOCK:
@@ -2335,7 +2309,6 @@ def mg_v2_post_heads(
     dtype = D1.dtype.element_ty
     keep = (rows < N)[:, None]
     mom_acc = tl.full((BM,), tl.load(MOM_B) if HAS_SECANT else 0.0, tl.float32)
-    jac_acc = tl.full((BM,), tl.load(JAC_B) if HAS_JACOBI else 0.0, tl.float32)
 
     if HAS_FILM:
         ccol = tl.arange(0, 16)
@@ -2360,8 +2333,6 @@ def mg_v2_post_heads(
             tl.atomic_add(POOL + c, (tl.sum(tl.where(keep, modulated, 0.0), 0) * POOL_SCALE).to(tl.int64))
             if HAS_SECANT:
                 mom_acc += tl.sum(modulated * tl.load(MOM_W + c)[None, :], 1)
-            if HAS_JACOBI:
-                jac_acc += tl.sum(modulated * tl.load(JAC_W + c)[None, :], 1)
             xd = (modulated.to(dtype),)
             accs_u = _dot_rows(xd, D1, accs_u, W, q, min(64, W - q), 0, W, PREC)
             accs_g = _dot_rows(xd, LAT_W, accs_g, 32, q, min(64, W - q), 0, 16, PREC)
@@ -2376,8 +2347,6 @@ def mg_v2_post_heads(
             tl.atomic_add(POOL + c, (tl.sum(tl.where(keep, tile, 0.0), 0) * POOL_SCALE).to(tl.int64))
             if HAS_SECANT:
                 mom_acc += tl.sum(tile * tl.load(MOM_W + c)[None, :], 1)
-            if HAS_JACOBI:
-                jac_acc += tl.sum(tile * tl.load(JAC_W + c)[None, :], 1)
         xd = [v.to(dtype) for v in xn]
         u = [_silu(v).to(dtype) for v in _linear(xd, D1, BD1, W, W, 0, W, BM, PREC)]
         gate_logit = _linear(xd, LAT_W, LAT_B, 32, W, 0, 16, BM, PREC)[0]
@@ -2393,8 +2362,6 @@ def mg_v2_post_heads(
     tl.store(HEAD_OUT + rows[:, None] * 8 + dcol[None, :], head_val, mask=(dcol < 6)[None, :])
     if HAS_SECANT:
         tl.store(HEAD_OUT + rows * 8 + 6, 0.95 * libdevice.tanh(mom_acc), rows < N)
-    if HAS_JACOBI:
-        tl.store(HEAD_OUT + rows * 8 + 7, 0.85 * _sigmoid(jac_acc), rows < N)
 
     gate = _sigmoid(gate_logit - 1.0)
     cand = libdevice.tanh(cand_logit)
@@ -2406,15 +2373,15 @@ def mg_v2_post_heads(
 
 @triton.jit
 def mg_v2_finish(
-    POOL, HEAD_OUT, LS_IN, TRUE_RAW, LG_OUT, LU, PIN, HESS, SUMS,
+    POOL, HEAD_OUT, LS_IN, TRUE_RAW, LG_OUT, LU, PIN, SUMS,
     CDIR, OMEGA_C, TRIGID_C, R_PHYS, F2C,
     S1, BS1, S2, BS2, UPDATE, LS_NEW, CONTACT_CD, N, NPARTS, MAX_LOG_SCALE,
     W: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
-    HAS_SKIP: tl.constexpr, COARSE_LOCAL_SCALE: tl.constexpr,
-    HAS_RODRIGUES: tl.constexpr, HAS_SECANT: tl.constexpr, HAS_JACOBI: tl.constexpr,
+    HAS_SKIP: tl.constexpr,
+    HAS_RODRIGUES: tl.constexpr, HAS_SECANT: tl.constexpr,
     HAS_CONTACT_CD: tl.constexpr = False,
 ):
-    """Global scale head + per-vertex offset + coarse skip + exact Rodrigues rigid_dx + Jacobi + secant momentum."""
+    """Global scale head + per-vertex offset + coarse skip + exact Rodrigues rigid_dx + secant momentum."""
     col = tl.arange(0, 4)
     pooled = ()
     for q in tl.static_range(0, W, 64):
@@ -2477,14 +2444,9 @@ def mg_v2_finish(
         c0 = tl.load(CDIR + cid * 3 + 0, valid, 0.0)
         c1 = tl.load(CDIR + cid * 3 + 1, valid, 0.0)
         c2 = tl.load(CDIR + cid * 3 + 2, valid, 0.0)
-        if COARSE_LOCAL_SCALE:
-            ux += e0 * c0
-            uy += e1 * c1
-            uz += e2 * c2
-        else:
-            ux += exp_gl0 * c0
-            uy += exp_gl1 * c1
-            uz += exp_gl2 * c2
+        ux += exp_gl0 * c0
+        uy += exp_gl1 * c1
+        uz += exp_gl2 * c2
 
     if HAS_RODRIGUES:
         wx = tl.load(OMEGA_C + cid * 3 + 0, valid, 0.0)
@@ -2521,19 +2483,6 @@ def mg_v2_finish(
     tgx = tl.load(TRUE_RAW + rows * 3 + 0, valid, 0.0)
     tgy = tl.load(TRUE_RAW + rows * 3 + 1, valid, 0.0)
     tgz = tl.load(TRUE_RAW + rows * 3 + 2, valid, 0.0)
-
-    if HAS_JACOBI:
-        jw = tl.load(HEAD_OUT + rows * 8 + 7, valid, 0.0)
-        a = tl.load(HESS + rows * 6 + 0, valid, 0.0)
-        b = tl.load(HESS + rows * 6 + 1, valid, 0.0)
-        c = tl.load(HESS + rows * 6 + 2, valid, 0.0)
-        d = tl.load(HESS + rows * 6 + 3, valid, 0.0)
-        e = tl.load(HESS + rows * 6 + 4, valid, 0.0)
-        f = tl.load(HESS + rows * 6 + 5, valid, 0.0)
-        pjx, pjy, pjz = _solve_sym3x3_blocks_inline(a, b, c, d, e, f, tgx, tgy, tgz, 1e-9, 1e-4)
-        ux -= jw * tl.where(free, pjx, 0.0)
-        uy -= jw * tl.where(free, pjy, 0.0)
-        uz -= jw * tl.where(free, pjz, 0.0)
 
     if HAS_SECANT:
         beta = tl.load(HEAD_OUT + rows * 8 + 6, valid, 0.0) * g_gate

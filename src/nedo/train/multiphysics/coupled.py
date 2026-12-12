@@ -7,7 +7,6 @@ training gradients; they are never network inputs or inference-time features.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
@@ -15,8 +14,6 @@ import torch
 
 from nedo import profile as _prof
 from nedo.data.coupled import CoupledCurriculumSampler
-from nedo.data.coupled_manifold import BUILDER_ID as MANIFOLD_BUILDER_ID
-from nedo.data.coupled_manifold import build_manifold_system
 from nedo.nn import MeshGraph
 from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
@@ -26,8 +23,8 @@ from nedo.nn.sa_amg import ResidualActivity, SAAMGStateCache, sa_amg_cotrain_ste
 from nedo.physics.coupled import CoupledSystem
 from nedo.state import History
 from nedo.train.batch import _robust_compress_grad
-from nedo.train.unroll import _unroll_weights
 
+from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
@@ -148,8 +145,6 @@ class _CoupledEpisode:
     iteration: int
     budget: int
     horizon: int
-    ref_x_traj: torch.Tensor | None = None
-    ref_v_traj: torch.Tensor | None = None
     sa_cache: SAAMGStateCache = field(default_factory=lambda: SAAMGStateCache(max_entries=2))
 
 
@@ -172,8 +167,6 @@ class CoupledFamilyAdapter:
         loss_mode: CoupledLossMode = "global",
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
-        ref_cache_dir: str | Path | None = None,
-        disp_weight: float = 0.0,
         bptt_unroll: bool = False,
         stiffness_max: float = 1e5,
         coupling_max: float = 1e6,
@@ -188,8 +181,6 @@ class CoupledFamilyAdapter:
             raise ValueError(f"unknown coupled loss mode {loss_mode!r}")
         if grad_norm_mode not in ("l2", "asinh"):
             raise ValueError(f"unknown grad_norm_mode {grad_norm_mode!r}")
-        if not 0.0 <= disp_weight <= 1.0:
-            raise ValueError("disp_weight must lie in [0, 1]")
         self.network = network
         self.device = device
         self.batch_size = min(batch_size, pool_size)
@@ -199,7 +190,6 @@ class CoupledFamilyAdapter:
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode: CoupledLossMode = loss_mode
-        self.disp_weight = float(disp_weight)
         self.bptt_unroll = bool(bptt_unroll)
         self.mag_weight = bool(mag_weight)
         self.sa_amg_cotrain = bool(sa_amg_cotrain)
@@ -212,25 +202,6 @@ class CoupledFamilyAdapter:
             stiffness_span_range=(1e2, float(stiffness_max)),
             coupling_stiffness_range=(1e2, float(coupling_max)),
         )
-        self._ref_entries: list[dict] = []
-        self._ref_sampler: CoupledCurriculumSampler | None = None
-        if ref_cache_dir:
-            cache_paths = sorted(Path(ref_cache_dir).glob("scene_*.pt"))
-            if not cache_paths:
-                raise FileNotFoundError(f"no scene_*.pt files found in {ref_cache_dir}")
-            for cp in cache_paths:
-                self._ref_entries.append(torch.load(cp, map_location="cpu", weights_only=False))
-            legacy_entries = [e for e in self._ref_entries if e.get("builder") != MANIFOLD_BUILDER_ID]
-            if legacy_entries:
-                first = legacy_entries[0]
-                self._ref_sampler = CoupledCurriculumSampler(
-                    seed=int(first["seed"]),
-                    device=device,
-                    stiffness_span_range=(1e2, float(first.get("stiffness_max", 1e5))),
-                    mass_ratio_range=(1.0, 1e3),
-                    coupling_stiffness_range=(1e2, float(first.get("coupling_max", 1e6))),
-                )
-            self.rng.shuffle(self._ref_entries)
         self._sample_counter = 0
         self.resets = 0
         self.episodes = [self._make_episode(0) for _ in range(pool_size)]
@@ -239,30 +210,9 @@ class CoupledFamilyAdapter:
     def _make_episode(self, step: int) -> _CoupledEpisode:
         index = self._sample_counter
         self._sample_counter += 1
-        ref_x_traj: torch.Tensor | None = None
-        ref_v_traj: torch.Tensor | None = None
-        if self._ref_entries:
-            entry = self._ref_entries[index % len(self._ref_entries)]
-            if entry.get("builder") == MANIFOLD_BUILDER_ID:
-                system = build_manifold_system(entry["spec"], device=self.device)
-            else:
-                assert self._ref_sampler is not None
-                system = self._ref_sampler.sample(int(entry["index"]))
-            ref_x_traj = entry["x_traj"].to(self.device, dtype=torch.float32)
-            ref_v_traj = entry["v_traj"].to(self.device, dtype=torch.float32)
-            if int(ref_x_traj.shape[1]) != system.num_nodes:
-                raise RuntimeError(
-                    f"ref cache vertex mismatch for {system.name}: "
-                    f"traj has {int(ref_x_traj.shape[1])}, system has {system.num_nodes}"
-                )
-            start_frame = int(self.rng.integers(0, max(1, len(ref_x_traj) - 1)))
-            positions = ref_x_traj[start_frame].clone()
-            velocity = ref_v_traj[start_frame].clone()
-        else:
-            system = self.sampler.sample(index)
-            start_frame = 0
-            positions = system.initial_positions.clone()
-            velocity = system.initial_velocity.clone()
+        system = self.sampler.sample(index)
+        positions = system.initial_positions.clone()
+        velocity = system.initial_velocity.clone()
         inertial = positions + system.dt * velocity
         if bool(system.pinned.any()):
             inertial[system.pinned] = positions[system.pinned]
@@ -286,16 +236,11 @@ class CoupledFamilyAdapter:
         alpha = 0.25 if self.loss_mode == "precond_h025" else 0.5
         preconditioner = None
         if self.loss_mode in ("precond_h025", "precond_h050"):
-            # Frozen diagonal approximation to (H + eps I)^(-alpha).  The trace
-            # comes only from rest hess6 and never introduces a family feature.
             h_diag = h0[:, :3].mean(dim=-1).clamp_min(1e-6)
             preconditioner = (h_diag + 1e-6).pow(-alpha).detach()
-        if ref_x_traj is not None:
-            horizon = len(ref_x_traj) - 1
-        else:
-            horizons = (1, 2, 4, 8, 16)
-            count = min(1 + step // 2000, len(horizons))
-            horizon = horizons[int(self.rng.integers(0, count))]
+        horizons = (1, 2, 4, 8, 16)
+        count = min(1 + step // 2000, len(horizons))
+        horizon = horizons[int(self.rng.integers(0, count))]
         budget = self.iteration_budgets[int(self.rng.integers(0, len(self.iteration_budgets)))]
         return _CoupledEpisode(
             system=system,
@@ -306,12 +251,10 @@ class CoupledFamilyAdapter:
             inertial=inertial,
             history=self.network.initial_history(positions[None]),
             frozen_preconditioner=preconditioner,
-            frame=start_frame,
+            frame=0,
             iteration=0,
             budget=budget,
             horizon=horizon,
-            ref_x_traj=ref_x_traj,
-            ref_v_traj=ref_v_traj,
         )
 
     def _reset(self, slot: int, step: int) -> None:
@@ -373,20 +316,6 @@ class CoupledFamilyAdapter:
             torch.arange(len(subdomain_sizes), dtype=torch.int64, device=self.device), subdomain_lengths,
             output_size=sum(sizes),
         )
-        sub_ep_ids = torch.tensor(
-            [row for row, ep in enumerate(group) for _ in ep.system.slices.values()],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        has_ref_targets = (
-            self.disp_weight > 0.0
-            and all(ep.ref_x_traj is not None and ep.frame + 1 < len(ep.ref_x_traj) for ep in group)
-        )
-        x_star_packed = (
-            torch.cat([ep.ref_x_traj[ep.frame + 1] for ep in group if ep.ref_x_traj is not None]).detach()
-            if has_ref_targets
-            else None
-        )
 
         candidate = torch.cat([ep.candidate for ep in group]).detach()
         inertial_packed = torch.cat([ep.inertial for ep in group]).detach()
@@ -410,11 +339,7 @@ class CoupledFamilyAdapter:
             latent = torch.cat([
                 value[0] for ep in group if (value := ep.history.latent) is not None
             ]).detach()
-        need_hess = (
-            getattr(net, "hessian_features", "none") != "none"
-            or getattr(net, "step_anchor", "none") != "none"
-            or self.sa_amg_cotrain
-        )
+        need_hess = getattr(net, "hessian_features", "none") != "none" or self.sa_amg_cotrain
         krylov_dim = int(getattr(net, "krylov_dim", 0))
         krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
         krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
@@ -472,7 +397,6 @@ class CoupledFamilyAdapter:
             assert e_start is not None and grad is not None
             g0_pre = (grad if preconditioner is None else grad * preconditioner).masked_fill(pin_mask, 0.0)
             g0_ep_norm = segment_reduce(g0_pre.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True).sqrt().clamp_min(1e-8)
-        equiv_vec = bool(getattr(net, "equivariant_vec", False))
         e_previous = e_start
         monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
@@ -578,7 +502,7 @@ class CoupledFamilyAdapter:
                         gw_d = (r0_d * w_d).sum(dim=(1, 2))
                         ww_d = w_d.square().sum(dim=(1, 2))
                         alpha_mr = torch.where(ww_d > 1e-24, (gw_d / ww_d.clamp_min(1e-24)).clamp(0.0, 1.0), torch.ones_like(ww_d))
-                        u_max = u_sub.norm(dim=-1).amax(dim=1) if equiv_vec else u_sub.abs().amax(dim=(1, 2))
+                        u_max = u_sub.abs().amax(dim=(1, 2))
                         scale_cap = torch.where(u_max > 0.04, 0.04 / u_max.clamp_min(1e-18), torch.ones_like(u_max))
                         scale_mr = torch.minimum(scale_cap, alpha_mr)
                         sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
@@ -670,14 +594,14 @@ class CoupledFamilyAdapter:
                         sign_z = torch.where(zg > 0.0, -torch.ones_like(zg), torch.ones_like(zg)).to(z_orth.dtype)
                     z_orth = z_orth * sign_z[:, None, None]
                     with torch.no_grad():
-                        zo_max = z_orth.detach().norm(dim=-1).amax(dim=1) if equiv_vec else z_orth.detach().abs().amax(dim=(1, 2))
+                        zo_max = z_orth.detach().abs().amax(dim=(1, 2))
                         sz_cap = torch.where(zo_max > 0.04, 0.04 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max)).to(z_orth.dtype)
                     z_orth = z_orth * sz_cap[:, None, None]
                     z_w = torch.where(k_pure_polish, torch.zeros_like(sz_cap), torch.ones_like(sz_cap))
                     p_k = k_u_sub.to(z_orth.dtype) + z_w[:, None, None] * z_orth
                     p_pad = torch.where(k_has_valid[:, None, None], p_k, z_pad)
                     with torch.no_grad():
-                        p_max = p_pad.detach().norm(dim=-1).amax(dim=1) if equiv_vec else p_pad.detach().abs().amax(dim=(1, 2))
+                        p_max = p_pad.detach().abs().amax(dim=(1, 2))
                         sp_cap = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max)).to(z_orth.dtype)
                     p_pad = p_pad * sp_cap[:, None, None]
                     updates_free = p_pad.reshape(-1, 3)[pad_flat_idx].masked_fill(pin_mask, 0.0)
@@ -747,17 +671,7 @@ class CoupledFamilyAdapter:
                 step_loss_k = 0.5 * weights[k] * e_loss_k + 0.5 * e_term_loss
             else:
                 step_loss_k = (0.5 if self.bptt_unroll else 1.0) * weights[k] * e_loss_k
-            if x_star_packed is not None and self.disp_weight > 0.0:
-                loss_proposal = torch.where(valid_nodes, proposal, candidate.detach())
-                diff = (loss_proposal - x_star_packed).masked_fill(pin_mask, 0.0)
-                disp_sub = segment_reduce(
-                    diff.square().sum(dim=-1), "sum", lengths=subdomain_lengths, unsafe=True,
-                ).add(1e-10).sqrt()
-                disp_loss_k = _safe_masked_mean(disp_sub, (episode_ok & step_ok)[sub_ep_ids])
-                weighted_loss = (1.0 - self.disp_weight) * step_loss_k + self.disp_weight * weights[k] * disp_loss_k
-            else:
-                weighted_loss = step_loss_k
-            total_loss = weighted_loss if total_loss is None else total_loss + weighted_loss
+            total_loss = step_loss_k if total_loss is None else total_loss + step_loss_k
 
             episode_ok = episode_ok & step_ok
             ok_nodes = episode_ok[node_ids, None]
@@ -794,18 +708,6 @@ class CoupledFamilyAdapter:
             rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
             valid_frac_t = episode_ok.float().mean()
             loss_val_t = total_loss.detach() if total_loss is not None else rho.new_zeros(())
-            if x_star_packed is not None:
-                diff_end = (cand_det - x_star_packed).masked_fill(pin_mask, 0.0)
-                ep_disp_rms = (
-                    segment_reduce(diff_end.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True)
-                    / lengths.to(diff_end.dtype).clamp_min(1.0)
-                ).sqrt()
-                disp_err_mm_t = (
-                    torch.where(episode_ok, ep_disp_rms, torch.zeros_like(ep_disp_rms)).sum()
-                    / episode_ok.float().sum().clamp_min(1.0)
-                ) * 1000.0
-            else:
-                disp_err_mm_t = rho.new_zeros(())
             row_ok_list = row_ok.cpu().tolist()
             scalar_host = torch.stack((
                 rho_mean_t.float(),
@@ -813,7 +715,6 @@ class CoupledFamilyAdapter:
                 valid_frac_t.float(),
                 loss_val_t.float(),
                 any_ok_t.float(),
-                disp_err_mm_t.float(),
                 *activity.totals(),
             )).cpu().tolist()
             rho_mean = float(scalar_host[0])
@@ -821,7 +722,6 @@ class CoupledFamilyAdapter:
             valid_frac = float(scalar_host[2])
             loss_val = float(scalar_host[3]) if total_loss is not None else 0.0
             any_ep_ok = scalar_host[4] > 0.5
-            disp_err_mm = float(scalar_host[5])
 
             offset = 0
             for row, (slot, ep, size) in enumerate(zip(selected, group, sizes)):
@@ -867,13 +767,6 @@ class CoupledFamilyAdapter:
                         ep.history.krylov_y.zero_()
                     if ep.frame >= ep.horizon:
                         self._reset(slot, step)
-                    elif ep.ref_x_traj is not None and ep.ref_v_traj is not None:
-                        ep.positions = ep.ref_x_traj[ep.frame].clone()
-                        ep.velocity = ep.ref_v_traj[ep.frame].clone()
-                        ep.inertial = ep.positions + ep.system.dt * ep.velocity
-                        if bool(ep.system.pinned.any()):
-                            ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]
-                        ep.candidate = ep.inertial.clone()
                     else:
                         ep.velocity = (ep.candidate - ep.positions) / ep.system.dt
                         ep.positions = ep.candidate.clone()
@@ -883,7 +776,7 @@ class CoupledFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats: dict[str, object] = {
-            **activity.report(scalar_host[6:]),
+            **activity.report(scalar_host[5:]),
             "rho_K": rho_mean,
             "monotone_rate": monotone_hits / max(1, monotone_total),
             "resets": self.resets,
@@ -891,8 +784,6 @@ class CoupledFamilyAdapter:
             "loss": loss_val,
             "loss_mode": self.loss_mode,
         }
-        if x_star_packed is not None:
-            stats["disp_err_mm"] = disp_err_mm
         if not any_ep_ok:
             return None, stats
         return total_loss, stats

@@ -27,7 +27,7 @@ base_config:
   iter_budgets: "15,20,30"
 
 search_space:
-  coupled_disp_weight:
+  sa_amg_nn_residual:
     type: float
     low: 0.10
     high: 0.60
