@@ -1,7 +1,14 @@
 # NeDO Agent Rules
 
-- **Independent repository** — `Lantianyou/nedo` is the sole development repository. Use `origin` and integrate into `main`. Never open, retarget or merge PRs against `zhojyu/nedo` or any upstream repository. Never push or sync changes upstream. Explicitly set the PR repository to `Lantianyou/nedo` and verify the remote owner before publishing.
-- **Small, frequent merges** — Start from current `main`. Keep each change focused, check its diff against `main`, and integrate verified work promptly. Run `just verify-diff` and `just check` before merging. Preserve the locked exams. Benchmark upgrades require explicit approval and a separate commit.
-- **Single local clone** — Use colocated jj and Git in `/home/lantianyou/nedo`. Never create extra clones. Run `just --list` for repo commands.
-- **Research ratchet** — Model candidates must beat the calibrated noise floor (`docs/benchmarks/eval_v2/noise_floor.json`, ±5.23%) with zero guard regressions and zero explosions. Ingest script-generated metrics via `just log-exp --metrics-json`.
-- **Ops boundary** — Hardware, NVIDIA drivers, BIOS, Tailscale, Grafana and NFS cleanup belong in `cluster-ops`.
+## Repository and integration
+
+- `Lantianyou/nedo` is independent. Use only `origin` and integrate into `main`. Never open, retarget or merge PRs against `zhojyu/nedo` or any other upstream repository. Do not push to or sync with upstream. Verify the remote owner before publishing. For PRs always specify `--repo Lantianyou/nedo --base main` or the equivalent tool options.
+- Start from current `main`, review the diff against it and merge small, verified changes promptly. Run `just verify-diff` and `just check` before advancing `main` with `jj bookmark set main -r @-`. Push to `origin` when authorized.
+- Use colocated jj and Git in the single clone at `/home/lantianyou/nedo`. Isolate concurrent edits in T3 worktrees or jj workspaces (`just ws-new`, `just ws-rm`) sharing the main `.venv`.
+
+## Verification and research
+
+- Keep `src/nedo/eval/`, `src/nedo/bench_v2/` and both `.auto/*_lock.sha256` files locked. Upgrades require explicit human approval and a dedicated commit with `NEDO_ALLOW_EXAM_EDIT=1`. Run `just verify-diff` before cluster sync because jj skips Git hooks.
+- Use `just --list` for commands, `just check-fast` for preflight and `just leaderboard` for results. Ingest script-generated metrics via `just log-exp --metrics-json`. Promote models only beyond the calibrated noise floor (±5.23%) with zero guard regressions and zero explosions.
+- Use checkpoint events and lane leases. Never poll GPUs or delegates in sleep loops. See [checkpoint screening](docs/CHECKPOINT_SCREENING.md).
+- Initialize mutable Warp kernel loop scalars with `float(0.0)` or `int(0)`. Keep hardware, drivers, BIOS, Tailscale, Grafana and NFS maintenance in `cluster-ops`.
