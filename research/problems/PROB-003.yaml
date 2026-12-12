@@ -1,0 +1,43 @@
+id: PROB-003
+title: "ClothIPC / RodPegIPC 缺失切向摩擦 SPD Hessian 及高压紧 f32 / 滞后摩擦步进失配"
+priority: P0
+status: open
+milestone: M0
+bucket: solver_numerics
+secondary_buckets: []
+board_task_id: "msg_6b47be90-023a-4b0e-b724-9547147ecc24_1"
+evidence:
+  - "src/nedo/energy/cloth_hessian.py:38 明文标注 'Friction is ignored'，cloth_block_hessian6/add_contact_hessian6 完全遗漏切向摩擦 Hessian"
+  - "src/nedo/bench_v2/scenes_tier2_manip.py:702-720 RodPegIPCProblem eval_f32 同样遗漏切向摩擦 Hessian"
+  - "src/nedo/bench_v2/scenes_tier2_manip.py:1226-1230 TetIPCProblem 仅加各向同性 load/eps_f * I，漏掉系数 2、切向投影 (I - n n^T) 及 slip 曲率衰减"
+  - "在 fric_stick_slip STICK 区间，k_t = 2*mu*load/eps_f 比布料弹性高 2~3 量级，导致 H_3x3^{-1}g 切向百倍过冲"
+  - "Champion t007 在 friction_time 组 K=15 达 10,446.89x、K=30 达 10.81x Newton-Parity（K=15->30 跨越 3 个数量级）"
+  - "src/nedo/bench_v2/reference.py:238-278 用多轮滞后法向载荷外循环求 g(x;x)=0，而推理单步采用未滞后非对称场且紧压 k_n~1e10 触发 f32 精度坍塌"
+repro_probe:
+  scene_id: "fric_stick_slip, manip_cloth_pinch_lift, manip_cable_peg_wrap, manip_soft_grasp_rotate"
+  frames: [10, 20, 30, 40, 50]
+  K: [8, 15, 30]
+  notes: "首轮高杠杆单变量快枪：仅补齐精确切向摩擦 SPD 3x3 Hessian 块并测四路对照（不动模型权重）"
+four_way_matrix:
+  f64_newton: "1.00x (reference baseline)"
+  eager_f32: "PENDING_PROBE (预期补齐切向摩擦 Hessian 后 PCG 与 Eager 均大幅改善)"
+  fused_graph: "PENDING_PROBE"
+  champion_nn: "friction_time K=15: 10446.89x, K=30: 10.81x (t007)"
+root_cause_hypothesis: >
+  (1) 在 cloth_hessian.py 及统一接触 Hessian 汇编中补齐精确切向摩擦 SPD 3x3 投影块
+  (stick: 2*mu*load/eps_f * (1 - td/eps_f) * (I - n n^T) + slip 切向正交曲率)，
+  即可直接消除 H_3x3^{-1}g 在 STICK 阶段的百倍切向过冲；
+  (2) 辅以接触梯度/Hessian 局部 f64 累加及与参考一致的滞后法向载荷步进策略，
+  可在低 K (K=8~15) 稳定收敛 stick-slip 转换，彻底消除 K=15 与 K=30 间 3 个数量级的断崖。
+anti_seesaw_guardrails:
+  - "Core 13 K=15/30 13/13 PASS，0 违约"
+  - "分层 Pareto 护栏：contact_filter 保持 <= 1.5x，nonlin_lowfreq 与 manip 退化 <= 10%"
+  - "严格保持 bench_v2 锁卷零改动（改动仅限 src/nedo/energy/ 与求解器侧，必要时验证与参考能量契约完全一致）"
+close_criteria:
+  - "fric_stick_slip K=15 Newton-Parity 从 10,447x 降至 <= 10.0x，K=30 降至 <= 2.0x"
+  - "friction_time 与 contact_filter 两组在 K=30 同步 <= 2.0x Newton-Parity"
+  - "切向摩擦 3x3 SPD Hessian 通过 float64 有限差分与正定性单测"
+promotion_target:
+  guard_tier: "L0 (Wave-1 fric_stick_slip) + L2 (hoi_canary_low_fric_slip)"
+  regression_tests:
+    - "tests/test_contact_friction_hessian_spd.py"
