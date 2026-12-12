@@ -644,6 +644,7 @@ class FusedMultigridV2Engine:
         self.kr6_buf = torch.zeros(f_padded + 1, 6, device=device)
         self._dummy = torch.zeros(16, device=device)
         self._dummy_h = torch.zeros(16, dtype=dtype, device=device)
+        self._zero_i64 = torch.zeros((), dtype=torch.int64, device=device)
         self.cond = torch.zeros(n, self.cond_dim, device=device) if self.has_film else self._dummy
         self.head_out = torch.zeros(f_padded, 8, device=device)
         self.cdir = torch.zeros(nc, 3, device=device)
@@ -1081,6 +1082,9 @@ class FusedMultigridV2Engine:
                 io.krylov_y.zero_()
                 io.krylov_valid.zero_()
                 io.krylov_ptr.zero_()
+                if self._sa_bufs is not None:
+                    self._sa_bufs.step_in_frame.zero_()
+                    self._sa_bufs.contact_cooldown.zero_()
 
         if dsts:
             torch._foreach_copy_(dsts, srcs)
@@ -1399,6 +1403,8 @@ class FusedMultigridV2Engine:
         inert = io.inertia_diag if has_inert else self._dummy
         inv = self.inv_g_rms if inv_out is None else inv_out
 
+        sa_amg_active = self.has_sa_amg and has_inertia and (self._sa_bufs is not None)
+        contact_cd = self._sa_bufs.contact_cooldown if (sa_amg_active and self._sa_bufs is not None) else self._zero_i64
         # --- Stage 0: Krylov Prepare (float64, zero-sync, single-slot update, zero redundant DGEMM) ---
         if has_pos:
             self.positions_out.copy_(io.positions)
@@ -1416,9 +1422,9 @@ class FusedMultigridV2Engine:
                 num_warps=4,
             )
             v2_krylov_decide_kernel[(1,)](
-                self.kstat, io.krylov_valid, io.krylov_ptr, self.kscalar, parts,
+                self.kstat, io.krylov_valid, io.krylov_ptr, self.kscalar, contact_cd, parts,
                 M=m, M_PAD=m_pad, PARTS=partsp, HAS_POS=has_pos_pair,
-                HAS_SA_AMG=self.has_sa_amg,
+                HAS_SA_AMG=self.has_sa_amg, HAS_CONTACT_CD=sa_amg_active,
                 num_warps=4,
             )
             v2_krylov_ring_update_kernel[(triton.cdiv(n * 3, 512),)](
@@ -1585,10 +1591,11 @@ class FusedMultigridV2Engine:
             self.pool, self.head_out, self.ls_in, self.true_raw, self.last_gradient, io.last_update,
             io.pinned, hess, self.sums,
             self.cdir, self.omega_c, self.trigid_c, self.r_phys, self.f2c,
-            self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale, n, parts, self.max_log_scale,
+            self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale, contact_cd, n, parts, self.max_log_scale,
             W=w, PARTS=partsp, ROWS=512,
             HAS_SKIP=self.coarse_skip, COARSE_LOCAL_SCALE=self.coarse_local_scale,
             HAS_RODRIGUES=use_rod, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
+            HAS_CONTACT_CD=sa_amg_active,
             num_warps=4,
         )
 
@@ -1618,7 +1625,6 @@ class FusedMultigridV2Engine:
 
         has_mono_active = self.has_monotone and (not self.has_krylov)
         has_cons_active = self.has_conserve and has_inertia
-        sa_amg_active = self.has_sa_amg and has_inertia and (self._sa_bufs is not None)
         if self.has_krylov or has_mono_active or has_cons_active:
             p_trust = self.pn
             if self.has_krylov_pre and hmode != 0:
@@ -1648,7 +1654,9 @@ class FusedMultigridV2Engine:
             )
 
         if sa_amg_active:
-            self._sa_amg_setup_and_solve_io(has_pos=has_pos, has_cons_active=has_cons_active)
+            self._sa_amg_setup_and_solve_io(
+                has_pos=has_pos, has_cons_active=has_cons_active, has_hess=(hmode != 0),
+            )
 
     def _sa_vcycle_tail(self, b: SimpleNamespace, r_buf: torch.Tensor, x0_buf: torch.Tensor, z_out: torch.Tensor, rz_out: torch.Tensor) -> None:
         """Execute V-cycle after pre-smooth ``x0_buf``: restrict -> coarse solve -> prolong -> post-smooth + ``rz``."""
@@ -1728,7 +1736,7 @@ class FusedMultigridV2Engine:
                 r_buf, z_out, rz_out, n, b.stride_k, b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
             )
 
-    def _sa_amg_setup_and_solve_io(self, *, has_pos: bool, has_cons_active: bool) -> None:
+    def _sa_amg_setup_and_solve_io(self, *, has_pos: bool, has_cons_active: bool, has_hess: bool = True) -> None:
         """Full Triton-fused + CUDA-Graph-safe O(N+E) 2-level 6-DOF SA-AMG L-BFGS stage."""
         io = self.io
         b = self._sa_bufs
@@ -2023,10 +2031,10 @@ class FusedMultigridV2Engine:
             b.p_amg, b.x_pcg, self.g64, b.d_v_inv6, self.u_krylov, self.true_raw, io.last_gradient, io.last_update,
             io.inertia_diag, io.pinned, b.amg_stat, b.ca_parts, self.kscalar, self.kmeta,
             self.kstep_stat, self.grem_sq_parts, io.krylov_valid, io.ext_force_seen,
-            self.ls_in, self.ls_krylov, self.log_scale, self.update, b.blend_meta, self.mom_stat,
+            self.ls_in, self.ls_krylov, self.log_scale, self.update, b.blend_meta, self.mom_stat, self.tm_stat,
             n, parts, b.stride_k, 0.30, self.sa_amg_nn_residual, self.max_log_scale,
             M=m, M_PAD=self.m_pad, K=b.k_cols, PARTS=partsp, ROWS=rows,
-            HAS_CONSERVE=has_cons_active, HAS_INERT=True, num_warps=4,
+            HAS_CONSERVE=has_cons_active, HAS_INERT=True, HAS_HESS=has_hess, num_warps=4,
         )
         if has_cons_active:
             sa_conserve_momentum_apply_kernel[(parts,)](

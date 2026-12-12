@@ -555,9 +555,10 @@ def v2_krylov_stats_kernel(
 
 @triton.jit
 def v2_krylov_decide_kernel(
-    KSTAT, VALID, PTR, KSCALAR, NPARTS,
+    KSTAT, VALID, PTR, KSCALAR, CONTACT_CD, NPARTS,
     M: tl.constexpr, M_PAD: tl.constexpr, PARTS: tl.constexpr, HAS_POS: tl.constexpr,
     HAS_SA_AMG: tl.constexpr = False,
+    HAS_CONTACT_CD: tl.constexpr = False,
 ):
     """Single-block reduction of Krylov frame-boundary / push decisions + ring metadata update.
 
@@ -643,6 +644,10 @@ def v2_krylov_decide_kernel(
     tl.store(KSCALAR + 5, g_sq)
     tl.store(KSCALAR + 6, v_sum_after.to(tl.float64))
     tl.store(KSCALAR + 7, (v_sum_after > 0).to(tl.float64))
+    if HAS_CONTACT_CD:
+        is_cold = (~has_prev) & (u_prev_max < 1e-14)
+        cd_cur = tl.load(CONTACT_CD)
+        tl.store(CONTACT_CD, tl.where(is_cold, zero_i64, cd_cur))
 
 
 @triton.jit
@@ -2159,10 +2164,11 @@ def mg_v2_post_heads(
 def mg_v2_finish(
     POOL, HEAD_OUT, LS_IN, TRUE_RAW, LG_OUT, LU, PIN, HESS, SUMS,
     CDIR, OMEGA_C, TRIGID_C, R_PHYS, F2C,
-    S1, BS1, S2, BS2, UPDATE, LS_NEW, N, NPARTS, MAX_LOG_SCALE,
+    S1, BS1, S2, BS2, UPDATE, LS_NEW, CONTACT_CD, N, NPARTS, MAX_LOG_SCALE,
     W: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
     HAS_SKIP: tl.constexpr, COARSE_LOCAL_SCALE: tl.constexpr,
     HAS_RODRIGUES: tl.constexpr, HAS_SECANT: tl.constexpr, HAS_JACOBI: tl.constexpr,
+    HAS_CONTACT_CD: tl.constexpr = False,
 ):
     """Global scale head + per-vertex offset + coarse skip + exact Rodrigues rigid_dx + Jacobi + secant momentum."""
     col = tl.arange(0, 4)
@@ -2261,9 +2267,12 @@ def mg_v2_finish(
         rdx = tl.where(free, tx + a_r * wxr_x + b_r * wwxr_x, 0.0)
         rdy = tl.where(free, ty + a_r * wxr_y + b_r * wwxr_y, 0.0)
         rdz = tl.where(free, tz + a_r * wxr_z + b_r * wwxr_z, 0.0)
-        ux += g_gate * rdx
-        uy += g_gate * rdy
-        uz += g_gate * rdz
+        rg = g_gate
+        if HAS_CONTACT_CD:
+            rg = tl.where(tl.load(CONTACT_CD) > 0, 0.0, rg)
+        ux += rg * rdx
+        uy += rg * rdy
+        uz += rg * rdz
 
     tgx = tl.load(TRUE_RAW + rows * 3 + 0, valid, 0.0)
     tgy = tl.load(TRUE_RAW + rows * 3 + 1, valid, 0.0)
@@ -2284,6 +2293,8 @@ def mg_v2_finish(
 
     if HAS_SECANT:
         beta = tl.load(HEAD_OUT + rows * 8 + 6, valid, 0.0) * g_gate
+        if HAS_CONTACT_CD:
+            beta = tl.where(tl.load(CONTACT_CD) > 0, 0.0, beta)
         sx = tl.where(free, tl.load(LU + rows * 3 + 0, valid, 0.0), 0.0)
         sy = tl.where(free, tl.load(LU + rows * 3 + 1, valid, 0.0), 0.0)
         sz = tl.where(free, tl.load(LU + rows * 3 + 2, valid, 0.0), 0.0)
