@@ -1,12 +1,8 @@
 """Unit tests for the fused single-block Triton cyclic Jacobi eigensolver."""
 from __future__ import annotations
 
+import pytest
 import torch
-
-try:
-    import pytest
-except ImportError:  # pragma: no cover
-    pytest = None  # type: ignore[assignment]
 
 from nedo.nn.multigrid import _jacobi_eigh_small, _round_robin_pairs
 
@@ -72,21 +68,15 @@ def _run_triton_cuda_and_graph(m: int) -> None:
     _check_eigh_accuracy(A_buf, g_evals, g_evecs, tol=1e-12)
 
 
-if pytest is not None:
-
-    @pytest.mark.parametrize("m", [2, 3, 4, 7, 8, 12, 16, 20, 28, 32])
-    def test_jacobi_eigh_random_symmetric_cpu(m: int) -> None:
-        _run_random_symmetric_cpu(m)
-
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-    @pytest.mark.parametrize("m", [2, 3, 4, 7, 8, 12, 16, 20, 28, 32])
-    def test_jacobi_eigh_triton_cuda_and_graph(m: int) -> None:
-        _run_triton_cuda_and_graph(m)
+_SIZES = [2, 3, 4, 7, 8, 12, 16, 20, 28, 32]
 
 
-if __name__ == "__main__":
-    for _m in [2, 3, 4, 7, 8, 12, 16, 20, 28, 32]:
-        _run_random_symmetric_cpu(_m)
-        if torch.cuda.is_available():
-            _run_triton_cuda_and_graph(_m)
-    print("ALL JACOBI EIGH TESTS PASSED (CPU + CUDA + CUDA GRAPH)")
+@pytest.mark.parametrize("m", _SIZES)
+def test_jacobi_eigh_random_symmetric_cpu(m: int) -> None:
+    _run_random_symmetric_cpu(m)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("m", _SIZES)
+def test_jacobi_eigh_triton_cuda_and_graph(m: int) -> None:
+    _run_triton_cuda_and_graph(m)

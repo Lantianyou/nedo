@@ -5,6 +5,7 @@ import math
 import unittest
 from dataclasses import fields
 
+import pytest
 import torch
 
 from nedo.physics.rod import (
@@ -208,7 +209,7 @@ class TestRodDerivatives(unittest.TestCase):
         self.assertLess(float(relative_error), 1.0e-6)
         self.assertTrue(bool((torch.linalg.eigvalsh(sym3_to_matrix(hess6)) > 0.0).all()))
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    @pytest.mark.cuda
     def test_cpu_cuda_derivatives_agree(self) -> None:
         for name, function in (("stretch", self._stretch), ("bend", self._bend)):
             with self.subTest(term=name):

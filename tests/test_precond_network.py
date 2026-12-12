@@ -1,6 +1,7 @@
 """GPU unit tests for Rung 1 physics preconditioning features, Newton step anchoring, and AMG/adaptive coarsening."""
 import unittest
 
+import pytest
 import torch
 
 from examples.scenes import _cuboid_tets
@@ -22,7 +23,7 @@ def _tet_graph(rest, tets, *, coarsen_mode="fixed", vertex_stiffness=None, targe
     )
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "NeDO requires a CUDA GPU")
+@pytest.mark.cuda
 class TestPrecondNetwork(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

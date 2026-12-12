@@ -67,10 +67,11 @@ known-first-party = ["nedo", "examples"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-addopts = ["-ra"]
+addopts = ["-ra", "--strict-markers"]
+# Device markers are assigned in tests/conftest.py: mark GPU tests `cuda`; everything else is auto-`cpu`.
 markers = [
-    "cpu: tests that run without a CUDA GPU",
-    "cuda: tests requiring a CUDA GPU (Warp / Triton)",
+    "cpu: auto-applied to every test not marked cuda; must pass with CUDA_VISIBLE_DEVICES= (never set by hand)",
+    "cuda: tests requiring a CUDA GPU (Warp / Triton / CUDA graphs); auto-skipped without one",
     "slow: slow end-to-end / reference-generation tests (>15s)",
 ]
 
@@ -96,14 +97,8 @@ exclude = [
 [[tool.ty.overrides]]
 include = [
     "src/nedo/physics/**",
-    "src/nedo/eval/abd_benchmarks.py",
-    "src/nedo/eval/cloth_suite.py",
-    "src/nedo/eval/rod_benchmarks.py",
-    "src/nedo/eval/suite.py",
-    "src/nedo/eval/tet_benchmarks.py",
     "src/nedo/train/multiphysics/abd/**",
     "src/nedo/train/multiphysics/adapters.py",
-    "src/nedo/train/multiphysics/rod.py",
     "src/nedo/train/multiphysics/tet.py",
     "tests/**",
 ]
@@ -115,7 +110,6 @@ all = "ignore"
 [[tool.ty.overrides]]
 include = [
     "src/nedo/bench_v2/scenes_batch1.py",
-    "src/nedo/eval/phase0_gate.py",
 ]
 
 [tool.ty.overrides.rules]

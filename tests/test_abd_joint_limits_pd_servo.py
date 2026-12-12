@@ -240,7 +240,6 @@ def _assert_o3_invariance_equivariance(
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 class TestScalarPotentials(unittest.TestCase):
     def test_cubic_limit_fd_and_c2_continuity(self):
         # Points spanning lower-quad, lower-cubic, dead-zone, upper-cubic, upper-quad
@@ -329,7 +328,6 @@ class TestScalarPotentials(unittest.TestCase):
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 class TestFixedAndPrismaticJoints(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(123)
@@ -458,7 +456,6 @@ class TestFixedAndPrismaticJoints(unittest.TestCase):
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 class TestJointLimits(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(456)
@@ -589,7 +586,6 @@ class TestJointLimits(unittest.TestCase):
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 class TestJointPDServo(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(789)
@@ -721,7 +717,6 @@ class TestJointPDServo(unittest.TestCase):
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 class TestCompliantYieldingProbes(unittest.TestCase):
     def _run_2dof_finger_wall_impact(self, *, barrier: str) -> dict[str, float]:
         """2-DOF articulated ABD finger swinging at high speed into a rigid wall & joint limit.
@@ -918,6 +913,7 @@ class TestCompliantYieldingProbes(unittest.TestCase):
         stats = self._run_2dof_finger_wall_impact(barrier="log")
         self.assertEqual(stats["max_overshoot_deg"], 0.0)
 
+    @pytest.mark.slow
     def test_prismatic_gripper_compliant_closing_probe(self):
         """Parallel-jaw prismatic slider closing onto stroke limit with saturated PD thrust."""
         dt = 1.0 / 60.0

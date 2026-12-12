@@ -22,7 +22,6 @@ def _ok(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess[st
     return subprocess.CompletedProcess(args=["ssh"], returncode=returncode, stdout=stdout, stderr="")
 
 
-@pytest.mark.cpu
 def test_atomic_claim_lane_prevents_concurrent_collision(monkeypatch: pytest.MonkeyPatch) -> None:
     locks: dict[str, str] = {}
 
@@ -52,7 +51,6 @@ def test_atomic_claim_lane_prevents_concurrent_collision(monkeypatch: pytest.Mon
     assert submit._try_claim_lane("lane0", "run_b", "/data/shared/checkouts/bbb") is False
 
 
-@pytest.mark.cpu
 def test_stale_lock_with_dead_pid_is_recovered(monkeypatch: pytest.MonkeyPatch) -> None:
     stale_payload = json.dumps(
         {
@@ -93,7 +91,6 @@ def test_stale_lock_with_dead_pid_is_recovered(monkeypatch: pytest.MonkeyPatch) 
     assert json.loads(locks["lane0"])["name"] == "fresh_run"
 
 
-@pytest.mark.cpu
 def test_cmd_kill_terminates_process_group_and_releases_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
     lease = json.dumps({"lane": "lane1", "name": "exp42", "host": "gpu-130", "pid": 4242})
@@ -112,7 +109,6 @@ def test_cmd_kill_terminates_process_group_and_releases_lock(monkeypatch: pytest
     assert any("rm -rf /data/shared/locks/lanes/lane1.lock" in c for _, c in calls)
 
 
-@pytest.mark.cpu
 def test_log_exp_ingests_unified_bench_summary_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log_path = Path(__file__).resolve().parents[1] / "scripts" / "research" / "log_exp.py"
     spec = importlib.util.spec_from_file_location("nedo_log_exp", log_path)
@@ -169,7 +165,6 @@ def test_log_exp_ingests_unified_bench_summary_json(tmp_path: Path, monkeypatch:
     assert row["wall_s"] == pytest.approx(88.5)
 
 
-@pytest.mark.cpu
 def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -250,7 +245,6 @@ def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
     assert log_exp._git_short_sha("HEAD") == nocol_sha[:7]
 
 
-@pytest.mark.cpu
 def test_cmd_bench_precreates_remote_shards_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     ssh_calls: list[tuple[str, str]] = []
     bench_cmds: list[list[str]] = []
@@ -289,7 +283,6 @@ def test_cmd_bench_precreates_remote_shards_dir(monkeypatch: pytest.MonkeyPatch)
     assert "--cluster" in bench_cmds[0]
 
 
-@pytest.mark.cpu
 def test_log_exp_rejects_manual_transcription_and_metric_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -330,7 +323,6 @@ def test_log_exp_rejects_manual_transcription_and_metric_overrides(
     assert not ledger_file.exists()
 
 
-@pytest.mark.cpu
 def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
     seen: set[str] = set()
     for lname, (host, devs, _port) in submit.ALL_LANES.items():
@@ -368,7 +360,6 @@ def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
     assert "-m nedo.train.multiphysics.generalist" in launch_tail
 
 
-@pytest.mark.cpu
 def test_cmd_bench_precreates_shards_and_avoids_locked_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
     ssh_cmds: list[tuple[str, str]] = []
     bench_invoked: list[list[str]] = []
@@ -410,7 +401,6 @@ def test_cmd_bench_precreates_shards_and_avoids_locked_gpus(monkeypatch: pytest.
     assert len(chosen_slots) == 6
 
 
-@pytest.mark.cpu
 def test_cmd_queue_add_enqueue_only_and_list(monkeypatch: pytest.MonkeyPatch) -> None:
     written: list[str] = []
 

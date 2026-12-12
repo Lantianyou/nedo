@@ -30,7 +30,7 @@ from nedo.bench_v2.scorecard import (
 )
 from nedo.bench_v2.unified import PROFILES
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = torch.device("cuda")  # only used by @pytest.mark.cuda tests
 
 # Bit-identical regression lock for all 13 Floor-1 `bench_v2` core scenes
 LOCKED_CORE_SPEC_PREFIXES: dict[str, str] = {
@@ -81,7 +81,7 @@ def test_extended_wave1_manifests_and_profiles() -> None:
         seen_hashes.add(h1)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp cloth kernels require CUDA")
+@pytest.mark.cuda
 def test_extended_scenes_zero_init_penetration_and_f32_f64_parity() -> None:
     for sid in EXTENDED_WAVE1_SCENE_IDS:
         prob = build_scene(sid, device=DEVICE)
@@ -123,7 +123,7 @@ def test_extended_scenes_zero_init_penetration_and_f32_f64_parity() -> None:
         assert g_diff < 2e-2, f"{sid}: f32/f64 grad mismatch {g_diff:.3e}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp cloth kernels require CUDA")
+@pytest.mark.cuda
 def test_extended_new_backends_short_certification(tmp_path: Path) -> None:
     """Verify float64 Newton-CCD certification on each newly added problem backend."""
     cache_dir = tmp_path / "ext_refs"

@@ -1,6 +1,7 @@
 """GPU unit tests for heterogeneous Stable Neo-Hookean energy, exact 3x3 block-diagonal Hessian, and Newton-PCG."""
 import unittest
 
+import pytest
 import torch
 import warp as wp
 
@@ -8,7 +9,7 @@ from examples.scenes import _cuboid_tets
 from nedo.energy.tet_hessian import HeterogeneousTetSystem, solve_newton_pcg, solve_sym3x3, tet_deformation_det
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "NeDO requires a CUDA GPU")
+@pytest.mark.cuda
 class TestTetHessian(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

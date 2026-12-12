@@ -2,6 +2,7 @@
 import math
 import unittest
 
+import pytest
 import torch
 
 from nedo.physics.abd import (
@@ -787,7 +788,7 @@ class TestSystemAndSolver(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
+@pytest.mark.cuda
 class TestCuda(unittest.TestCase):
     def test_system_matches_cpu(self):
         torch.manual_seed(77)

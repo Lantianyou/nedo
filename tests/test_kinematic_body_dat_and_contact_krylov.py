@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import unittest
 
+import pytest
 import torch
 
 from nedo.collision.joint import BodyDAT, JointBodyConfig
@@ -134,10 +135,10 @@ def _v2_sa_amg_network(device: torch.device):
     return net
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton spatial hash detector")
+@pytest.mark.cuda
 class TestKinematicYieldBodyDAT(unittest.TestCase):
     def setUp(self):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device("cuda")
 
     def test_kinematic_yield_lifts_unrepelled_cloth_face_and_is_o3_equivariant(self):
         cloth = _single_tri_cloth(self.device, pinned=False)
@@ -204,7 +205,7 @@ class TestKinematicYieldBodyDAT(unittest.TestCase):
         self.assertGreater(float(b_out[len(bot_v), 1].item()), 0.0)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required for fused Triton parity test")
+@pytest.mark.cuda
 class TestContactStabilityTriadCUDA(unittest.TestCase):
     def test_contact_gated_suppression_trust_cap_and_eager_fused_parity(self):
         dev = torch.device("cuda:0")

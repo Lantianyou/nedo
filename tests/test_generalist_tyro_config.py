@@ -15,7 +15,6 @@ from nedo.train.multiphysics.config import (
 )
 
 
-@pytest.mark.cpu
 def test_parse_legacy_cli_flags_100pct_compatible() -> None:
     cfg = parse_generalist_config(
         [
@@ -95,7 +94,6 @@ def test_parse_legacy_cli_flags_100pct_compatible() -> None:
     assert net_cfg.krylov_dim == 8
 
 
-@pytest.mark.cpu
 def test_yaml_preset_and_cli_override(tmp_path: Path) -> None:
     preset_path = tmp_path / "preset.yaml"
     preset_path.write_text(
@@ -147,7 +145,6 @@ def test_yaml_preset_and_cli_override(tmp_path: Path) -> None:
     assert reloaded.to_args_dict() | {"config": None} == cfg.to_args_dict() | {"config": None}
 
 
-@pytest.mark.cpu
 def test_config_rejects_invalid_yaml_and_missing_out(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="--out is required"):
         parse_generalist_config(["--steps", "10"])

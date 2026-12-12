@@ -59,7 +59,6 @@ def _make_summary(
     }
 
 
-@pytest.mark.cpu
 def test_ratchet_enforces_core13_guard_and_noise_floor() -> None:
     inc_core = _make_summary(name="inc", k15_pass=True, k30_pass=True)
     inc_ext = _make_summary(
@@ -122,7 +121,6 @@ def test_ratchet_enforces_core13_guard_and_noise_floor() -> None:
     assert imp3 > 5.23
 
 
-@pytest.mark.cpu
 def test_lane_selection_respects_preferred_and_peer_coexistence() -> None:
     spec = ar.load_campaign_spec(REPO_ROOT / "research" / "autoresearch" / "newton_parity_wave1.yaml")
     # Peer session active on lane0 -> only lane1..lane3 selected.
@@ -152,7 +150,6 @@ def test_lane_selection_respects_preferred_and_peer_coexistence() -> None:
     ]
 
 
-@pytest.mark.cpu
 def test_tier2_worktree_path_guardrails_block_fused_and_locked_exam() -> None:
     assert ar_wt.validate_mutation_paths(["src/nedo/train/multiphysics/coupled.py"]) == []
     assert ar_wt.validate_mutation_paths(["src/nedo/nn/multigrid.py", "src/nedo/nn/sa_amg.py"]) == []
@@ -174,7 +171,6 @@ def test_tier2_worktree_path_guardrails_block_fused_and_locked_exam() -> None:
     assert any("allowlist" in v for v in v_other)
 
 
-@pytest.mark.cpu
 def test_campaign_spec_seed_configs_roundtrip_cli_and_preflight() -> None:
     spec = ar.load_campaign_spec(REPO_ROOT / "research" / "autoresearch" / "newton_parity_wave1.yaml")
     assert len(spec.seed_proposals) >= 3
@@ -197,7 +193,6 @@ def test_campaign_spec_seed_configs_roundtrip_cli_and_preflight() -> None:
         assert parsed.iter_budgets == cfg.iter_budgets
 
 
-@pytest.mark.cpu
 def test_dry_run_end_to_end_campaign_and_worktree_patch_apply(tmp_path: Path) -> None:
     spec_path = REPO_ROOT / "research" / "autoresearch" / "newton_parity_wave1.yaml"
     state_dir = tmp_path / "ar_state"
@@ -259,7 +254,6 @@ def test_dry_run_end_to_end_campaign_and_worktree_patch_apply(tmp_path: Path) ->
     assert branches == ""
 
 
-@pytest.mark.cpu
 def test_submit_bench_accepts_extended_profile_and_retry_eval_rescues_ckpt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -336,7 +330,6 @@ def test_submit_bench_accepts_extended_profile_and_retry_eval_rescues_ckpt(
     assert "core13_guard_regression" in out.decision_reason
 
 
-@pytest.mark.cpu
 def test_tiered_pareto_gate_green_zone_and_gap_group_rules() -> None:
     core_ok = _make_summary(name="ok", k15_pass=True, k30_pass=True, gm_k15=3.2e-5, gm_k30=4.5e-6)
     inc_ext = _make_summary(
@@ -497,7 +490,6 @@ def test_tiered_pareto_gate_green_zone_and_gap_group_rules() -> None:
     assert "core13_guard_regression" in reason_cv
 
 
-@pytest.mark.cpu
 def test_tiered_pareto_gate_offline_historical_replay_wave1() -> None:
     """Offline replay of real newton_parity_wave1 history (anchor, t000..t013) from PROB-005."""
     core_ok = _make_summary(name="core_ok", k15_pass=True, k30_pass=True, gm_k15=3.2e-5, gm_k30=4.5e-6)
@@ -627,7 +619,6 @@ def test_tiered_pareto_gate_offline_historical_replay_wave1() -> None:
     assert best_ratios["contact_filter"] == pytest.approx(1.0073)
 
 
-@pytest.mark.cpu
 def test_engine_serializes_concurrent_train_submissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure multi-lane train launches serialize submit.py calls to prevent sync_sha.sh races (t014)."""
     import threading

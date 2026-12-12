@@ -90,7 +90,7 @@ def _make_adapter(adapter_cls, network, device: torch.device, seed: int):
     return adapter_cls(network, device, **kwargs)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     ("adapter_cls", "seed"),
     [

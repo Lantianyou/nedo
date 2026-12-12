@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 import torch
 
 from nedo.bench_hoi.dataset import generate_hoi_dataset
@@ -26,7 +25,6 @@ from nedo.bench_v2.problem import _friction_work_f64
 from nedo.physics.abd.math import unpack_sym3x3
 
 
-@pytest.mark.cpu
 def test_box_surface_voronoi_area_weights() -> None:
     ext = (0.06, 0.04, 0.08)
     coords, weights = box_surface_samples_with_area(ext, subdiv=2)
@@ -36,7 +34,6 @@ def test_box_surface_voronoi_area_weights() -> None:
     assert bool((weights > 0.0).all())
 
 
-@pytest.mark.cpu
 def test_friction_tangent_hessian_spd_and_fd_exact() -> None:
     """Verify exact C^2 tangential friction 3x3 Hessian matches float64 autograd in stick & slip and is PSD."""
     eps = 1e-3
@@ -75,7 +72,6 @@ def test_friction_tangent_hessian_spd_and_fd_exact() -> None:
         assert rel < 1e-6, f"case {i} mismatch vs autograd Hessian: rel={rel}"
 
 
-@pytest.mark.cpu
 def test_prob001_newton_third_law_fd_and_antilock_dat() -> None:
     res = probe_prob001_twoway_ipc_and_dat(device="cpu")
     assert res["newton_3rd_law_force_rel"] < 1e-10
@@ -86,7 +82,6 @@ def test_prob001_newton_third_law_fd_and_antilock_dat() -> None:
     assert res["pass"] is True
 
 
-@pytest.mark.cpu
 def test_prob004_huber_pd_saturation_and_joint_limit() -> None:
     res = probe_prob004_joint_limits_and_pd(device="cpu")
     assert res["pd_saturation_ratio"] <= 1.0001
@@ -94,7 +89,6 @@ def test_prob004_huber_pd_saturation_and_joint_limit() -> None:
     assert res["pass"] is True
 
 
-@pytest.mark.cpu
 def test_prob005_tiered_pareto_anti_seesaw_gate() -> None:
     res = probe_prob005_tiered_pareto_replay()
     assert res["t007_replay"]["decision"] == "SCOUT"
@@ -107,7 +101,6 @@ def test_prob005_tiered_pareto_anti_seesaw_gate() -> None:
     assert dec_fail.decision == "DISCARD"
 
 
-@pytest.mark.cpu
 def test_negative_control_canary_catches_cheating_solver() -> None:
     base = dict(
         scene_id="hoi_canary_low_fric_slip",
@@ -144,7 +137,6 @@ def test_negative_control_canary_catches_cheating_solver() -> None:
     assert honest_rep.stage1_pass
 
 
-@pytest.mark.cpu
 def test_l2_mvp_pure_abd_scenes_zero_init_penetration() -> None:
     for sid in ("hoi_rigid_block_grasp_lift", "hoi_peg_in_hole_compliant", "hoi_canary_low_fric_slip"):
         assert sid in L2_MVP_SCENE_IDS
@@ -154,8 +146,8 @@ def test_l2_mvp_pure_abd_scenes_zero_init_penetration() -> None:
         assert rep.min_clearance_m > 1e-4
 
 
-def test_procedural_hoi_dataset_smoke(tmp_path: Path) -> None:
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+def test_procedural_hoi_dataset_smoke(tmp_path: Path, device: torch.device) -> None:
+    dev = device.type
     summary = generate_hoi_dataset(
         tmp_path / "ds",
         num_episodes=4,
@@ -170,7 +162,6 @@ def test_procedural_hoi_dataset_smoke(tmp_path: Path) -> None:
     assert (tmp_path / "ds" / "dataset_summary.json").exists()
 
 
-@pytest.mark.cpu
 def test_hoi_structural_cliques_and_dynamic_contact_pack_invariants() -> None:
     """Every L2-MVP scene preserves all ABD 4-cliques cleanly and extracts valid zero-sum stencils & 12x12 Hessians."""
     from nedo.nn import build_graph
@@ -205,7 +196,6 @@ def test_hoi_structural_cliques_and_dynamic_contact_pack_invariants() -> None:
             assert w_sum < 1e-10, f"{sid}: stencil weights sum != 0 ({w_sum})"
 
 
-@pytest.mark.cpu
 def test_dynamic_contact_learned_solver_checkpoint_participation() -> None:
     """DynamicContactLearnedNeDOSolver executes cleanly and distinct network weights produce distinct steps."""
     from nedo.bench_hoi.eval_hoi import DynamicContactLearnedNeDOSolver

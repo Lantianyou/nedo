@@ -49,7 +49,7 @@ def _adapter(network, device: torch.device, mode: str, *, seed: int = 5) -> Coup
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.cuda
 def test_sampler_all_regimes_finite_spd_and_strict_ood_isolation() -> None:
     device = torch.device("cuda")
     sampler = CoupledCurriculumSampler(seed=13, device=device)
@@ -139,7 +139,7 @@ def test_coupled_global_backward_matches_standard_normalized_energy() -> None:
     torch.testing.assert_close(candidate.grad, candidate_ref.grad)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.cuda
 @pytest.mark.parametrize("mode", ["global", "subdomain", "precond_h025", "precond_h050"])
 def test_coupled_forward_backward_gpu_finite(mode: str) -> None:
     device = torch.device("cuda")
@@ -163,7 +163,7 @@ def test_coupled_forward_backward_gpu_finite(mode: str) -> None:
             assert bool(torch.isfinite(episode.frozen_preconditioner).all())
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.cuda
 def test_coupled_nan_explosion_reset_and_zero_family_id_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     device = torch.device("cuda")
     network = _small_net(device)

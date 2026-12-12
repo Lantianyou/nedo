@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 from nedo.checkpoint import load_optimizer
@@ -17,7 +16,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
 
 
-@pytest.mark.cpu
 def test_default_and_training_configs_load() -> None:
     default_cfg = load_config(REPO_ROOT / "configs" / "default.yaml")
     assert default_cfg.network.width == 96
@@ -38,7 +36,6 @@ def test_default_and_training_configs_load() -> None:
     assert Path(dat_train.train.init_weights).exists()
 
 
-@pytest.mark.cpu
 def test_all_bundled_checkpoints_load_and_dispatch() -> None:
     ckpt_paths = sorted((REPO_ROOT / "checkpoints").glob("*.pt"))
     assert len(ckpt_paths) >= 7
@@ -51,7 +48,6 @@ def test_all_bundled_checkpoints_load_and_dispatch() -> None:
             assert backend is None, f"Unexpected backend for {path.name}: {backend}"
 
 
-@pytest.mark.cpu
 def test_typer_cli_help_and_inspect() -> None:
     for argv in (["--help"], ["eval", "--help"], ["multiphysics", "--help"]):
         res = runner.invoke(app, argv)

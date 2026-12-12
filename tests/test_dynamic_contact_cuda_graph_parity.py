@@ -91,7 +91,6 @@ def _make_pyramid(apex_y: float, base_y: float, device: torch.device, *, extra_u
     return verts, faces
 
 
-@pytest.mark.cpu
 def test_body_dat_project_ast_zero_host_sync() -> None:
     """Static AST check matching .auto/repo_lint.py CUDA_GRAPH_GUARDED_METHODS rules."""
     tree = ast.parse(JOINT_PY.read_text(encoding="utf-8"), filename=str(JOINT_PY))
@@ -116,7 +115,7 @@ def test_body_dat_project_ast_zero_host_sync() -> None:
     assert not violations, "Host-sync calls found in BodyDAT:\n" + "\n".join(violations)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA Graph capture & replay")
+@pytest.mark.cuda
 def test_dynamic_contact_cuda_graph_capture_and_multiframe_parity() -> None:
     """Capture BodyDATGraph once and replay across dynamic contact topology changes."""
     device = torch.device("cuda")
@@ -194,7 +193,7 @@ def test_dynamic_contact_cuda_graph_capture_and_multiframe_parity() -> None:
     assert float(x_g[:, 1].max().item()) > 0.002, "Kinematic-yield lift should elevate cloth under CUDA Graph replay"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA Graph capture & replay")
+@pytest.mark.cuda
 def test_unused_body_vertices_and_bilateral_pinch_cuda_graph_parity() -> None:
     """Verify CUDA Graph capture & replay when body mesh has unused vertices (has_unused_vertices=True)."""
     device = torch.device("cuda")
@@ -236,7 +235,7 @@ def test_unused_body_vertices_and_bilateral_pinch_cuda_graph_parity() -> None:
     assert float((b_g[unused] - body_prop[unused]).abs().max().item()) == 0.0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for real bench_v2 scene parity")
+@pytest.mark.cuda
 def test_manip_cloth_pinch_lift_body_dat_cuda_graph_parity() -> None:
     """Verify Eager vs CUDA Graph BodyDAT parity <= 1e-4 m on real manip_cloth_pinch_lift scene."""
     from nedo.bench_v2.scenes_batch1 import build_scene

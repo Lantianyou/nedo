@@ -859,7 +859,7 @@ class SAAMGStateCache:
                 )
             )
             if same_pose:
-                if is_cold_start and (not torch.cuda.is_current_stream_capturing()):
+                if is_cold_start and not (dev.type == "cuda" and torch.cuda.is_current_stream_capturing()):
                     state.step_in_frame.zero_()
                     state.contact_cooldown.zero_()
                     state.prev_axes.copy_(state.topo.clique_r0_axes)
