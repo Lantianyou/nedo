@@ -281,16 +281,10 @@ def sa_surr_vert_kernel(
     if ANY_PLANAR:
         has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
         tr_k = tl.maximum(n00 + n11 + n22, 1e-12)
-        det_k = (
-            n00 * (n11 * n22 - n12 * n12)
-            - n01 * (n01 * n22 - n12 * n02)
-            + n02 * (n01 * n12 - n11 * n02)
-        )
         frob2 = n00 * n00 + n11 * n11 + n22 * n22 + 2.0 * (n01 * n01 + n02 * n02 + n12 * n12)
-        iso_spike = (27.0 * det_k > 0.965 * tr_k * tr_k * tr_k) & (k_el_tr > 1.10 * k_rest)
-        strong_spike = k_el_tr > 3.0 * k_rest
-        rank1_spike = (frob2 > 0.625 * tr_k * tr_k) & (tr_k > 15.0 * m_d)
-        ca_flag = ca_flag | (has_n & (iso_spike | strong_spike | rank1_spike))
+        rank1_spike = (frob2 > 0.58 * tr_k * tr_k) & (tr_k > 15.0 * m_d)
+        trace_spike = k_el_tr > 1.10 * k_rest
+        ca_flag = ca_flag | (has_n & (trace_spike | rank1_spike))
 
     if HAS_CLIQUES:
         clq_contact = in_clq & (k_tr > k_cap)

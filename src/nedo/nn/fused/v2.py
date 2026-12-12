@@ -2341,7 +2341,7 @@ class FusedMultigridV2Engine:
         )
 
         allow_gal = not b.has_cliques
-        gamma_max = 2.0 if allow_gal else 0.60
+        gamma_max = 1.0 if allow_gal else 0.60
 
         # 2. Build batched RHS = [rhs0, y_last, (d_soft * u_nn)] and zero X_PCG
         sa_lbfgs_build_rhs_kernel[sa_grid](
