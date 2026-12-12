@@ -13,7 +13,6 @@ mass matrix with ``1/dt_b^2`` and running the packed system at ``dt = 1``.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -31,6 +30,8 @@ from nedo.physics.abd import (
     box_corner_samples,
 )
 from nedo.scenes import _cuboid_tets
+
+from .._sampling import log_uniform as _log_uniform_fn
 
 DT_CHOICES = (1.0 / 300.0, 1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0)
 REGIMES = ("chain", "hetero", "drop", "coupled")
@@ -359,7 +360,7 @@ class ABDCurriculumSampler:
         return torch.as_tensor(np.asarray(arr, dtype=np.int64), dtype=torch.long, device=self.device)
 
     def _log_uniform(self, rng, low, high) -> float:
-        return float(math.exp(rng.uniform(math.log(low), math.log(high))))
+        return _log_uniform_fn(rng, low, high)
 
     def _joint_spec(self, kind, mode, *, body_a, local_a, stiffness, body_b=None, local_b=None,
                     world_b=None, vertex_b=None, axis_a=None, axis_b=None, world_axis_b=None,

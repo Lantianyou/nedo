@@ -38,11 +38,15 @@ from nedo.train.batch import (
 from nedo.train.config import DataConfig, TrainConfig, TrainingConfig
 from nedo.train.pool import EpisodePool
 
+from ._sampling import safe_masked_mean as _safe_masked_mean
+from ._sampling import sanitize_episode_grad as _sanitize_episode_grad
+from ._sampling import step_finite_mask as _step_finite_mask
 from .abd import ABDCurriculumSampler, ABDEpisodePool
 from .abd import PackedBatch as ABDPackedBatch
 from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
+from .family import FamilyStats
 from .hoi_manip import HOIManipFamilyAdapter as HOIManipFamilyAdapter
-from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
+from .krylov_cotrain import KrylovRingBatch, precond_grad_for_mode
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
@@ -74,18 +78,6 @@ def _rod_graph(
         adj, num_verts, multigrid=mg, coarse_levels=cl,
         coarsen_mode=cm, target_coarsen_ratio=tr, vertex_stiffness=v_stiff, amg_ratio_threshold=at,
     )
-
-
-def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    valid = mask & torch.isfinite(values)
-    zero = torch.zeros_like(values)
-    denom = valid.to(values.dtype).sum().clamp_min(1.0)
-    return torch.where(valid, values, zero).sum() / denom
-
-
-def _sanitize_episode_grad(grad: torch.Tensor, ep_ok: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
-    node_ok = ep_ok[node_ids, None] & torch.isfinite(grad)
-    return torch.where(node_ok, grad, torch.zeros_like(grad))
 
 
 class ClothFamilyAdapter:
@@ -220,7 +212,7 @@ class ClothFamilyAdapter:
         gen = torch.Generator(device="cpu").manual_seed(seed)
         self.pool = EpisodePool(tcfg, network, device, gen, step=0)
         self.tcfg = tcfg
-        self._last_stats = {"rho_K": 0.0, "monotone_rate": 0.0, "resets": 0}
+        self._last_stats = FamilyStats(rho_K=0.0, monotone_rate=0.0, resets=0, loss=0.0)
 
     def _contact_stiffnesses(self, step: int) -> tuple[float, float]:
         cfg = self.tcfg
@@ -230,7 +222,7 @@ class ClothFamilyAdapter:
         cloth_k = cfg.physics.cloth_contact_stiffness * scale
         return float(body_k), float(cloth_k)
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         pool = self.pool
         selected = _select_episodes(
             self.rng,
@@ -316,15 +308,7 @@ class ClothFamilyAdapter:
             return torch.cat(h_list, dim=0), torch.cat(i_list, dim=0)
 
         def _precond_cloth_grad(g_in: torch.Tensor, h6_in: torch.Tensor | None) -> torch.Tensor:
-            if self.loss_mode == "global" or h6_in is None:
-                return g_in
-            if self.loss_mode == "precond_h025":
-                return precond_grad_scalar(g_in, h6_in, 0.25, pinned=pinned_opt)
-            if self.loss_mode == "precond_h050":
-                return precond_grad_scalar(g_in, h6_in, 0.50, pinned=pinned_opt)
-            if self.loss_mode == "precond_3x3_h025":
-                return precond_grad_sym3x3(g_in, h6_in, 0.25, pinned=pinned_opt)
-            return precond_grad_sym3x3(g_in, h6_in, 0.50, pinned=pinned_opt)
+            return precond_grad_for_mode(g_in, h6_in, self.loss_mode, pinned=pinned_opt)
 
         cand = candidate.detach()
         hess6: torch.Tensor | None = None
@@ -470,13 +454,7 @@ class ClothFamilyAdapter:
 
             with torch.no_grad():
                 after, proposal_grad = energy.total_and_gradient(proposal.detach(), inertial, current)
-                prop_ok = torch.segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = torch.segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = torch.isfinite(after) & prop_ok & grad_ok
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
@@ -620,16 +598,16 @@ class ClothFamilyAdapter:
                 loss_t.float(),
             )).cpu().tolist()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": pool.resets,
-            "valid_frac": float(scalars[4]),
-            "loss": float(scalars[5]) if total_loss is not None else 0.0,
-            "clip_frac": (float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
-            "dat_refreshes": float(dat_refresh_cnt),
-            "body_pen_verts": float(scalars[3]),
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=pool.resets,
+            valid_frac=float(scalars[4]),
+            loss=float(scalars[5]) if total_loss is not None else 0.0,
+            clip_frac=(float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
+            dat_refreshes=float(dat_refresh_cnt),
+            body_pen_verts=float(scalars[3]),
+        )
         self._last_stats = stats
         if not any_ep_ok:
             return None, stats
@@ -795,7 +773,7 @@ class ProcClothFamilyAdapter:
         self.episodes[slot] = self._make_episode(step)
         self.resets += 1
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         net = self.network
         selected = _select_episodes(
             self.rng,
@@ -835,15 +813,7 @@ class ProcClothFamilyAdapter:
         use_sa_cotrain = self.sa_amg_cotrain and self.sa_amg_nn_residual > 0.0 and krylov_dim > 0
 
         def _precond_proc_grad(g_raw: torch.Tensor, h6: torch.Tensor | None) -> torch.Tensor:
-            if h6 is None or self.loss_mode == "global":
-                return g_raw
-            if self.loss_mode == "precond_h025":
-                return precond_grad_scalar(g_raw, h6, 0.25, pinned=pinned)
-            if self.loss_mode == "precond_h050":
-                return precond_grad_scalar(g_raw, h6, 0.50, pinned=pinned)
-            if self.loss_mode == "precond_3x3_h025":
-                return precond_grad_sym3x3(g_raw, h6, 0.25, pinned=pinned)
-            return precond_grad_sym3x3(g_raw, h6, 0.50, pinned=pinned)
+            return precond_grad_for_mode(g_raw, h6, self.loss_mode, pinned=pinned)
         num_eps = len(group)
         max_size = max(sizes)
         S_pad: torch.Tensor | None = None
@@ -1043,13 +1013,7 @@ class ProcClothFamilyAdapter:
                     need_hess and (need_loss_hess or (k + 1 < k_steps)),
                 )
                 assert after is not None and proposal_grad is not None
-                prop_ok = torch.segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = torch.segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
@@ -1181,22 +1145,21 @@ class ProcClothFamilyAdapter:
                         if self.cold_reset_prob > 0.0 and float(self.rng.random()) < self.cold_reset_prob:
                             ep.history = self.network.initial_history(ep.positions[None])
 
-        stats = {
-            **activity.report(scalars[5:]),
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        ).with_residual_activity(activity.report(scalars[5:]))
         if scalars[4] <= 0.5:
             return None, stats
         # Every path from this energy loss to the network passes through a
         # filtered update. Zero support on *every* free vertex of every step
         # implies a zero Jacobian. A zero-valued update alone would not.
-        stats["zero_residual_jacobian"] = (
-            use_sa_cotrain and stats["residual_calls"] == len(group) * k_steps
-            and stats["residual_calls"] > 0 and stats["residual_eligible"] == 0
+        stats.zero_residual_jacobian = (
+            use_sa_cotrain and stats.residual_calls == len(group) * k_steps
+            and stats.residual_calls > 0 and stats.residual_eligible == 0
         )
         return total_loss, stats
 
@@ -1253,7 +1216,7 @@ class TetFamilyAdapter:
             loss_mode=loss_mode,
         )
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         pool = self.pool
         net = self.network
         selected = _select_episodes(
@@ -1353,13 +1316,7 @@ class TetFamilyAdapter:
                     tets_p, dm_p, vol_p, mu_p, lam_p, lengths, t_lens,
                     need_energy=True, need_grad=True, need_hess=need_hess and (k + 1 < k_steps),
                 )
-                prop_ok = torch.segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = torch.segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
@@ -1462,13 +1419,13 @@ class TetFamilyAdapter:
                             ep.inertial[ep.sample.pinned] = ep.positions[ep.sample.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": pool.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=pool.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        )
         if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
@@ -1559,7 +1516,7 @@ class RodFamilyAdapter:
         self.episodes[slot] = self._make_episode(step)
         self.resets += 1
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         net = self.network
         selected = _select_episodes(
             self.rng,
@@ -1631,13 +1588,7 @@ class RodFamilyAdapter:
             with torch.no_grad():
                 after, proposal_grad, next_hess6 = eval_group(proposal.detach(), need_hess and (k + 1 < k_steps))
                 assert after is not None and proposal_grad is not None
-                prop_ok = torch.segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = torch.segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
@@ -1723,13 +1674,13 @@ class RodFamilyAdapter:
                             ep.inertial[ep.sys.pinned] = ep.positions[ep.sys.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        )
         if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
@@ -1773,7 +1724,7 @@ class ABDFamilyAdapter:
             sampler, network, device, pool_size=pool_size, budgets=iteration_budgets,
         )
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         pool = self.pool
         net = self.network
         selected = _select_episodes(
@@ -1842,13 +1793,7 @@ class ABDFamilyAdapter:
                     proposal.detach(), inert, cur,
                     need_energy=True, need_grad=True, need_hess=need_hess and (k + 1 < k_steps),
                 )
-                prop_ok = torch.segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = torch.segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
@@ -1933,13 +1878,13 @@ class ABDFamilyAdapter:
                             ep.inertial[pin_i] = ep.positions[pin_i]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": pool.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=pool.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        )
         if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats

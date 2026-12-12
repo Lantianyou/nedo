@@ -28,7 +28,6 @@ Zero Data Leakage Contract:
 """
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -69,7 +68,14 @@ from nedo.scenes import _cuboid_tets
 from nedo.state import History
 from nedo.train.energy_batch import _TotalEnergyNormalized
 
-from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
+from ._sampling import derive_domain_seed as _derive_domain_seed
+from ._sampling import log_uniform as _log_uniform
+from ._sampling import random_so3_np as _random_so3_np
+from ._sampling import safe_masked_mean as _safe_masked_mean
+from ._sampling import sanitize_episode_grad as _sanitize_episode_grad
+from ._sampling import step_finite_mask as _step_finite_mask
+from .family import FamilyStats
+from .krylov_cotrain import KrylovRingBatch, precond_grad_for_mode
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
@@ -111,25 +117,7 @@ _HOI_BLOCK_TET_CELLS: tuple[tuple[int, int, int], ...] = (
 
 def _derive_sample_seed(base_seed: int, index: int) -> int:
     """Domain-separated 64-bit seed disjoint from evaluation/guard seed spaces."""
-    payload = f"{HOI_TRAIN_SEED_DOMAIN}:{int(base_seed)}:{int(index)}".encode()
-    digest = hashlib.blake2b(payload, digest_size=8).digest()
-    return int.from_bytes(digest, byteorder="little", signed=False)
-
-
-def _log_uniform(rng: np.random.Generator, low: float, high: float) -> float:
-    return float(math.exp(rng.uniform(math.log(low), math.log(high))))
-
-
-def _random_so3_np(rng: np.random.Generator) -> np.ndarray:
-    """Sample a uniform proper 3D rotation matrix Q in SO(3) (det(Q) == +1)."""
-    a = rng.standard_normal((3, 3))
-    q, r = np.linalg.qr(a)
-    d = np.sign(np.diag(r))
-    d[d == 0.0] = 1.0
-    q = q * d[None, :]
-    if np.linalg.det(q) < 0.0:
-        q[:, 0] *= -1.0
-    return q.astype(np.float64)
+    return _derive_domain_seed(HOI_TRAIN_SEED_DOMAIN, base_seed, index)
 
 
 def _sample_bimodal_friction(rng: np.random.Generator) -> tuple[float, str]:
@@ -190,18 +178,6 @@ def _build_cuboid_tet_np(
 def _rot_z(rad: float) -> np.ndarray:
     c, s = math.cos(rad), math.sin(rad)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-
-def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    valid = mask & torch.isfinite(values)
-    zero = torch.zeros_like(values)
-    denom = valid.to(values.dtype).sum().clamp_min(1.0)
-    return torch.where(valid, values, zero).sum() / denom
-
-
-def _sanitize_episode_grad(grad: torch.Tensor, ep_ok: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
-    node_ok = ep_ok[node_ids, None] & torch.isfinite(grad)
-    return torch.where(node_ok, grad, torch.zeros_like(grad))
 
 
 @torch.no_grad()
@@ -1906,7 +1882,7 @@ class HOIManipFamilyAdapter:
         hess6 = torch.cat(h_list, dim=0) if need_hess else None
         return energies, grads, hess6
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         net = self.network
         selected = _select_episodes(
             self.rng,
@@ -1967,15 +1943,7 @@ class HOIManipFamilyAdapter:
         dat_max_ls = min(math.log(max(0.5 * self.dat_gamma * ep.sample.dat_query_radius, 1e-4)) for ep in group)
 
         def _precond(g_in: torch.Tensor, h6_in: torch.Tensor | None) -> torch.Tensor:
-            if self.loss_mode == "global" or h6_in is None:
-                return g_in
-            if self.loss_mode == "precond_h025":
-                return precond_grad_scalar(g_in, h6_in, 0.25, pinned=pinned)
-            if self.loss_mode == "precond_h050":
-                return precond_grad_scalar(g_in, h6_in, 0.50, pinned=pinned)
-            if self.loss_mode == "precond_3x3_h025":
-                return precond_grad_sym3x3(g_in, h6_in, 0.25, pinned=pinned)
-            return precond_grad_sym3x3(g_in, h6_in, 0.50, pinned=pinned)
+            return precond_grad_for_mode(g_in, h6_in, self.loss_mode, pinned=pinned)
 
         with torch.no_grad():
             e_start, grad, hess6 = self._eval_group(group, sizes, cand, need_hess=need_any_hess)
@@ -2157,18 +2125,7 @@ class HOIManipFamilyAdapter:
                 after, proposal_grad, next_hess6 = self._eval_group(
                     group, sizes, proposal.detach(), need_hess=need_next_h,
                 )
-                prop_ok = segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = (
-                    torch.isfinite(after)
-                    & prop_ok
-                    & grad_ok
-                    & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
-                )
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
@@ -2382,16 +2339,16 @@ class HOIManipFamilyAdapter:
                             cand_n[sys.pinned] = ep.positions[sys.pinned]
                     ep.candidate = cand_n
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": float(scalars[3]),
-            "loss": float(scalars[4]) if total_loss is not None else 0.0,
-            "clip_frac": (float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
-            "dat_refreshes": 0.0,
-            "body_pen_verts": 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=float(scalars[3]),
+            loss=float(scalars[4]) if total_loss is not None else 0.0,
+            clip_frac=(float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
+            dat_refreshes=0.0,
+            body_pen_verts=0.0,
+        )
         if scalars[5] <= 0.5:
             return None, stats
         return total_loss, stats
