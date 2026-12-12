@@ -42,36 +42,21 @@ from nedo.train.energy_batch import (
 )
 from nedo.warp_utils import from_torch, warp_stream
 
+from ._sampling import random_so3_np as _random_so3_base
+from ._sampling import safe_masked_mean as _safe_masked_mean
+from ._sampling import sanitize_episode_grad as _sanitize_episode_grad
+from ._sampling import step_finite_mask as _step_finite_mask
 from .family import FamilyStats
-from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
+from .krylov_cotrain import KrylovRingBatch, precond_grad_for_mode
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 
 
-def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    valid = mask & torch.isfinite(values)
-    zero = torch.zeros_like(values)
-    denom = valid.to(values.dtype).sum().clamp_min(1.0)
-    return torch.where(valid, values, zero).sum() / denom
-
-
-def _sanitize_episode_grad(grad: torch.Tensor, ep_ok: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
-    node_ok = ep_ok[node_ids, None] & torch.isfinite(grad)
-    return torch.where(node_ok, grad, torch.zeros_like(grad))
-
-
 def _random_so3_np(rng: np.random.Generator) -> np.ndarray:
-    """Sample a uniform random proper 3D rotation matrix Q in SO(3)."""
-    a = rng.standard_normal((3, 3))
-    q, r = np.linalg.qr(a)
-    d = np.sign(np.diag(r))
-    d[d == 0.0] = 1.0
-    q = q * d[None, :]
-    if np.linalg.det(q) < 0.0:
-        q[:, 0] *= -1.0
-    return q.astype(np.float32)
+    """Sample a uniform random proper 3D rotation matrix Q in SO(3) (float32)."""
+    return _random_so3_base(rng, dtype=np.float32)
 
 
 def _make_cloth_layers_np(
@@ -878,15 +863,7 @@ class ContactManipFamilyAdapter:
             return torch.cat(h_list, dim=0), torch.cat(i_list, dim=0)
 
         def _precond(g_in: torch.Tensor, h6_in: torch.Tensor | None) -> torch.Tensor:
-            if self.loss_mode == "global" or h6_in is None:
-                return g_in
-            if self.loss_mode == "precond_h025":
-                return precond_grad_scalar(g_in, h6_in, 0.25, pinned=pinned)
-            if self.loss_mode == "precond_h050":
-                return precond_grad_scalar(g_in, h6_in, 0.50, pinned=pinned)
-            if self.loss_mode == "precond_3x3_h025":
-                return precond_grad_sym3x3(g_in, h6_in, 0.25, pinned=pinned)
-            return precond_grad_sym3x3(g_in, h6_in, 0.50, pinned=pinned)
+            return precond_grad_for_mode(g_in, h6_in, self.loss_mode, pinned=pinned)
 
         packed_energy = _PackedManipEnergy(group)
         with torch.no_grad():
@@ -1013,16 +990,7 @@ class ContactManipFamilyAdapter:
 
             with torch.no_grad():
                 after, proposal_grad = packed_energy.total_and_gradient(proposal.detach())
-                prop_ok = segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = (
-                    torch.isfinite(after) & prop_ok & grad_ok
-                    & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
-                )
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 g_before_free = true_raw_grad.detach().float()

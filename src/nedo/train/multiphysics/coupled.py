@@ -24,6 +24,9 @@ from nedo.physics.coupled import CoupledSystem
 from nedo.state import History
 from nedo.train.batch import _robust_compress_grad
 
+from ._sampling import safe_masked_mean as _safe_masked_mean
+from ._sampling import sanitize_episode_grad as _sanitize_episode_grad
+from ._sampling import step_finite_mask as _step_finite_mask
 from .family import FamilyStats
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
@@ -33,15 +36,6 @@ from .packed_eval import PackedCoupledBatch
 
 CoupledLossMode = Literal["global", "subdomain", "precond_h025", "precond_h050"]
 COUPLED_LOSS_MODES = ("global", "subdomain", "precond_h025", "precond_h050")
-
-
-def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    valid = mask & torch.isfinite(values)
-    return torch.where(valid, values, torch.zeros_like(values)).sum() / valid.to(values.dtype).sum().clamp_min(1.0)
-
-
-def _sanitize_episode_grad(grad: torch.Tensor, ep_ok: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
-    return torch.where(ep_ok[node_ids, None] & torch.isfinite(grad), grad, torch.zeros_like(grad))
 
 
 def _normalized_coupled_backward(
@@ -612,16 +606,7 @@ class CoupledFamilyAdapter:
                     proposal.detach(), need_hess and k + 1 < k_steps,
                 )
                 assert after is not None and proposal_grad is not None
-                prop_ok = segment_reduce(
-                    torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                grad_ok = segment_reduce(
-                    torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
-                ).bool()
-                step_ok = (
-                    torch.isfinite(after) & prop_ok & grad_ok
-                    & torch.isfinite(next_log_scale).reshape(num_eps, -1).all(dim=-1)
-                )
+                step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_previous + 1e-5 * e_previous.abs()).sum()
                 monotone_total += num_eps
                 e_previous = torch.where(step_ok, after, e_previous)
