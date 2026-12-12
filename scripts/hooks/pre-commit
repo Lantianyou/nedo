@@ -22,5 +22,5 @@ if [ -x "${REPO_ROOT}/.venv/bin/python" ] && [ -f "${REPO_ROOT}/.auto/eval_lock.
   "${REPO_ROOT}/.venv/bin/python" "${REPO_ROOT}/.auto/eval_lock.py" --verify >/dev/null
 fi
 if [ -x "${REPO_ROOT}/.venv/bin/python" ] && [ -f "${REPO_ROOT}/.auto/repo_lint.py" ]; then
-  "${REPO_ROOT}/.venv/bin/python" "${REPO_ROOT}/.auto/repo_lint.py" >/dev/null
+  "${REPO_ROOT}/.venv/bin/python" "${REPO_ROOT}/.auto/repo_lint.py" --check-docs >/dev/null
 fi

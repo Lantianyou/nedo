@@ -94,3 +94,38 @@ def test_justfile_referenced_scripts_exist() -> None:
     assert refs, "expected script references in Justfile"
     for rel in sorted(refs):
         assert (REPO_ROOT / rel).exists(), f"Justfile references missing script: {rel}"
+
+
+@pytest.mark.cpu
+def test_pytest_imports_nedo_from_local_checkout_not_main_clone() -> None:
+    """Guardrail against shared-.venv editable installs silently testing the wrong worktree."""
+    import nedo
+
+    assert nedo.__file__ is not None
+    assert Path(nedo.__file__).resolve().is_relative_to((REPO_ROOT / "src").resolve())
+
+
+@pytest.mark.cpu
+def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> None:
+    assert repo_lint.check_cuda_graph_safety(REPO_ROOT) == []
+
+    fake_repo = tmp_path / "repo"
+    target = fake_repo / "src" / "nedo" / "nn" / "multigrid.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "class M:\n"
+        "    def _apply_secant_backtrack_single(self, x): return x\n"
+        "    def _apply_krylov_trust_and_backtrack_single(self, x): return x.new_tensor(1.0)\n"
+        "    def _apply_momentum_conservation_single(self, x): return x.item()\n"
+        "    def _apply_momentum_conservation_packed(self, x): return x\n",
+        encoding="utf-8",
+    )
+    errs = repo_lint.check_cuda_graph_safety(fake_repo)
+    assert any("new_tensor" in e for e in errs)
+    assert any("item" in e for e in errs)
+
+
+@pytest.mark.cpu
+def test_live_markdown_docs_and_agents_budget() -> None:
+    assert repo_lint.check_markdown_docs(REPO_ROOT) == []
+    assert repo_lint.check_agents_budget(REPO_ROOT) == []

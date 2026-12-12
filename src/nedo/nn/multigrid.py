@@ -687,7 +687,7 @@ class MultigridOptimizer(nn.Module):
         if p_newton is not None:
             p_max = p_newton.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
             u_max = u_total[0].float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
-            c_trust = torch.where(has_valid_krylov, p_max.new_tensor(128.0), p_max.new_tensor(16.0))
+            c_trust = 16.0 + 112.0 * has_valid_krylov.to(p_max.dtype)
             cap = (c_trust * p_max).clamp_max(0.08)
             need_cap = (u_max > cap) & (u_max > 1e-18)
             scale = torch.where(need_cap, cap / u_max.clamp_min(1e-18), u_max.new_ones(()))

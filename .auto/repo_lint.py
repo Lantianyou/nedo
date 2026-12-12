@@ -11,6 +11,7 @@ Replaces unstructured prose rules with deterministic, fast checks:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -23,6 +24,16 @@ BENCH_V2_LOCK = REPO_ROOT / ".auto" / "bench_v2_lock.sha256"
 BENCH_V2_DIR = REPO_ROOT / "src" / "nedo" / "bench_v2"
 LEDGER_PATH = REPO_ROOT / "research" / "EXPERIMENTS.jsonl"
 CLUSTER_DIR = REPO_ROOT / "scripts" / "cluster"
+AGENTS_MAX_BYTES = 2048
+
+CUDA_GRAPH_GUARDED_METHODS: tuple[tuple[str, str], ...] = (
+    ("src/nedo/nn/multigrid.py", "_apply_secant_backtrack_single"),
+    ("src/nedo/nn/multigrid.py", "_apply_krylov_trust_and_backtrack_single"),
+    ("src/nedo/nn/multigrid.py", "_apply_momentum_conservation_single"),
+    ("src/nedo/nn/multigrid.py", "_apply_momentum_conservation_packed"),
+)
+FORBIDDEN_GRAPH_CALL_ATTRS = frozenset({"item", "tolist", "new_tensor"})
+FORBIDDEN_GRAPH_CALL_NAMES = frozenset({"bool"})
 
 ALLOWED_DECISIONS = frozenset({"KEEP", "DISCARD", "BASELINE", "SCOUT"})
 REQUIRED_LEDGER_KEYS = ("ts", "exp_id", "decision", "sha", "hypothesis", "metrics_json")
@@ -147,6 +158,47 @@ def check_markdown_docs(repo_root: Path = REPO_ROOT, *, paths: list[Path] | None
     return errors
 
 
+def check_cuda_graph_safety(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Static AST check forbidding host-device syncs / CPU copies inside CUDA-graph-captured methods."""
+    errors: list[str] = []
+    by_file: dict[str, set[str]] = {}
+    for rel, fn_name in CUDA_GRAPH_GUARDED_METHODS:
+        by_file.setdefault(rel, set()).add(fn_name)
+    for rel, target_names in by_file.items():
+        path = repo_root / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        found: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in target_names:
+                found.add(node.name)
+                for child in ast.walk(node):
+                    if not isinstance(child, ast.Call):
+                        continue
+                    if isinstance(child.func, ast.Attribute) and child.func.attr in FORBIDDEN_GRAPH_CALL_ATTRS:
+                        errors.append(
+                            f"{rel}:{child.lineno}: forbidden '.{child.func.attr}()' inside CUDA-graph method {node.name}"
+                        )
+                    elif isinstance(child.func, ast.Name) and child.func.id in FORBIDDEN_GRAPH_CALL_NAMES:
+                        errors.append(
+                            f"{rel}:{child.lineno}: forbidden '{child.func.id}()' inside CUDA-graph method {node.name}"
+                        )
+        for missing in sorted(target_names - found):
+            errors.append(f"{rel}: expected CUDA-graph guarded method '{missing}' not found")
+    return errors
+
+
+def check_agents_budget(repo_root: Path = REPO_ROOT, max_bytes: int = AGENTS_MAX_BYTES) -> list[str]:
+    agents = repo_root / "AGENTS.md"
+    if not agents.exists():
+        return []
+    size = agents.stat().st_size
+    if size > max_bytes:
+        return [f"AGENTS.md is {size} bytes (exceeds {max_bytes}-byte budget; convert rules to tests/lints)"]
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NeDO executable repository invariant linter")
     ap.add_argument("--update-bench-lock", action="store_true", help="Regenerate .auto/bench_v2_lock.sha256")
@@ -163,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_bench_v2_lock())
     errors.extend(check_experiments_ledger())
     errors.extend(check_cluster_scripts())
+    errors.extend(check_cuda_graph_safety())
+    errors.extend(check_agents_budget())
     if args.check_docs:
         errors.extend(check_markdown_docs())
 
@@ -172,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster hygiene" + (" + docs" if args.check_docs else "")
+    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster + cuda-graph AST + AGENTS budget" + (
+        " + docs" if args.check_docs else ""
+    )
     print(f"[repo_lint] PASS ({scope})")
     return 0
 

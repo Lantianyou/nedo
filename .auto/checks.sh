@@ -17,7 +17,7 @@ echo "[checks] 2/6 ty check"
 
 echo "[checks] 3/6 eval-v2.2 & bench_v2 read-only SHA256 exam locks + repo invariants"
 "$PY" .auto/eval_lock.py --verify
-"$PY" .auto/repo_lint.py
+"$PY" .auto/repo_lint.py --check-docs
 
 echo "[checks] 4/6 single-assembly-path + 4-family & contact FD checks"
 "$PYTEST" -q tests/test_eval_v2_integrity.py

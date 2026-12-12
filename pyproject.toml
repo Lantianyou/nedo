@@ -59,7 +59,7 @@ known-first-party = ["nedo", "examples"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["src", "."]
 addopts = ["-ra"]
 markers = [
     "cpu: tests that run without a CUDA GPU",
