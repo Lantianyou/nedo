@@ -1,0 +1,101 @@
+# NeDO CI, designed for a public repo with NO cloud GPU budget (see docs/CI.md).
+#   cpu  - GitHub-hosted ubuntu-latest (free, unlimited for public repos): every prek hook at the
+#          pre-push stage over all files == `just ci-local` (ruff, eval lock, repo lint, ty, CPU tests).
+#   gpu  - self-hosted local GPU runner (labels: self-hosted, linux, ARM64, gpu): `pytest -m cuda`.
+#          Only trusted events: push to main, manual dispatch, nightly schedule, same-repo PRs.
+# The exam-lock check lives in exam-lock.yml (it must also re-run on PR label changes).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      slow:
+        description: Also run slow (>15 s) GPU tests
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 18 * * *" # nightly 02:23 Asia/Shanghai: full GPU suite incl. slow tests
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per PR / branch; a newer push cancels the superseded run. Nightly runs never cancel pushes.
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    name: cpu
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      UV_FROZEN: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked environment (uv.lock)
+        run: uv sync --frozen
+
+      - name: Git identity for tests that create scratch repos
+        run: |
+          git config --global user.name "nedo-ci"
+          git config --global user.email "nedo-ci@users.noreply.github.com"
+
+      - name: prek run --all-files --hook-stage pre-push (== just ci-local)
+        run: .venv/bin/prek run --all-files --hook-stage pre-push --color always
+
+  gpu:
+    name: gpu
+    needs: cpu # never spend local GPU time on a change that fails the free checks
+    # SECURITY: never run untrusted (fork) code on the self-hosted runner. Also enable
+    # Settings -> Actions -> "Require approval for all external contributors" (docs/CI.md).
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, ARM64, gpu]
+    timeout-minutes: 120
+    env:
+      UV_FROZEN: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.12"
+          enable-cache: false # local persistent cache instead of the GitHub cache service
+          cache-local-path: ${{ runner.tool_cache }}/uv-cache
+
+      - name: Persistent uv cache on the runner host (outside the per-job workspace)
+        run: echo "UV_CACHE_DIR=$RUNNER_TOOL_CACHE/uv-cache" >> "$GITHUB_ENV"
+
+      - name: Install locked environment (uv.lock)
+        run: uv sync --frozen
+
+      - name: GPU info
+        run: nvidia-smi
+
+      - name: pytest -m cuda
+        env:
+          RUN_SLOW: ${{ github.event_name == 'schedule' || inputs.slow == true }}
+        run: |
+          MARK="cuda and not slow"
+          if [ "$RUN_SLOW" = "true" ]; then MARK="cuda"; fi
+          echo "[gpu] pytest -m \"$MARK\""
+          .venv/bin/pytest -q -m "$MARK" --durations=20

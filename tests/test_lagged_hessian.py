@@ -20,7 +20,7 @@ from nedo.scenes import _cuboid_tets
 from nedo.solver import Solver
 from nedo.state import Control, State
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = pytest.mark.cuda
 
 
 def _small_v2_net(device: torch.device):

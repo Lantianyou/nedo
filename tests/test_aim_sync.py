@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +52,6 @@ class _RecordingWriter:
         self.closed = True
 
 
-@pytest.mark.cpu
 def test_aim_sync_ingests_and_cursors_incrementally(tmp_path: Path) -> None:
     mod = _load_aim_sync()
     runs_root = tmp_path / "runs"
@@ -166,7 +164,6 @@ def test_aim_sync_ingests_and_cursors_incrementally(tmp_path: Path) -> None:
     assert all(step == 400 for _, _, step, _ in writers[1].events)
 
 
-@pytest.mark.cpu
 def test_aim_sync_cli_dry_run(tmp_path: Path) -> None:
     mod = _load_aim_sync()
     runs_root = tmp_path / "runs"

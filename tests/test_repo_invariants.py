@@ -8,8 +8,6 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_LINT_PATH = REPO_ROOT / ".auto" / "repo_lint.py"
 _SPEC = importlib.util.spec_from_file_location("nedo_repo_lint", REPO_LINT_PATH)
@@ -18,7 +16,6 @@ repo_lint = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(repo_lint)
 
 
-@pytest.mark.cpu
 def test_bench_v2_sha256_lock_matches_and_detects_tampering(tmp_path: Path) -> None:
     assert repo_lint.check_bench_v2_lock(REPO_ROOT) == []
 
@@ -39,7 +36,6 @@ def test_bench_v2_sha256_lock_matches_and_detects_tampering(tmp_path: Path) -> N
     assert "locked bench_v2 file modified" in errs[0]
 
 
-@pytest.mark.cpu
 def test_experiments_ledger_schema_and_provenance(tmp_path: Path) -> None:
     assert repo_lint.check_experiments_ledger(REPO_ROOT / "research" / "EXPERIMENTS.jsonl") == []
 
@@ -63,7 +59,6 @@ def test_experiments_ledger_schema_and_provenance(tmp_path: Path) -> None:
     assert any("empty metrics_json" in e for e in errs)
 
 
-@pytest.mark.cpu
 def test_cluster_scripts_forbid_rsync_and_poll_loops(tmp_path: Path) -> None:
     assert repo_lint.check_cluster_scripts(REPO_ROOT / "scripts" / "cluster") == []
 
@@ -75,7 +70,30 @@ def test_cluster_scripts_forbid_rsync_and_poll_loops(tmp_path: Path) -> None:
     assert any("polling sleep loop" in e for e in errs)
 
 
-@pytest.mark.cpu
+def test_tests_use_cuda_marker_not_adhoc_cuda_probes(tmp_path: Path) -> None:
+    assert repo_lint.check_test_device_markers(REPO_ROOT / "tests") == []
+
+    # Split literals so this file does not trip the lint it is testing.
+    probe = "torch.cuda." + "is_available()"
+    warp_probe = "wp.is_cuda_" + "available()"
+    cpu_mark = "@pytest.mark." + "cpu"
+    tests_dir = tmp_path / "tests"
+    (tests_dir / "sub").mkdir(parents=True)
+    (tests_dir / "conftest.py").write_text(f"REASON = {probe}\n", encoding="utf-8")
+    (tests_dir / "test_ok.py").write_text(f"# {probe} in a comment is fine\n@pytest.mark.cuda\ndef test_x(): ...\n")
+    (tests_dir / "test_bad.py").write_text(
+        f"@pytest.mark.skipif(not {probe}, reason='x')\ndef test_a(): ...\n{cpu_mark}\ndef test_b(): ...\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "sub" / "test_warp.py").write_text(f"if not {warp_probe}:\n    pass\n", encoding="utf-8")
+    errs = repo_lint.check_test_device_markers(tests_dir)
+    assert len(errs) == 3, errs
+    assert any(e.startswith("tests/test_bad.py:1:") and "pytest.mark.cuda" in e for e in errs)
+    assert any(e.startswith("tests/test_bad.py:3:") and "auto-applied" in e for e in errs)
+    assert any(e.startswith("tests/sub/test_warp.py:1:") for e in errs)
+    assert not any(e.startswith(("tests/conftest.py:", "tests/test_ok.py:")) for e in errs)
+
+
 def test_markdown_doc_lint_catches_broken_links_and_stale_cli(tmp_path: Path) -> None:
     (tmp_path / "existing.py").write_text("", encoding="utf-8")
     doc = tmp_path / "DOC.md"
@@ -89,7 +107,6 @@ def test_markdown_doc_lint_catches_broken_links_and_stale_cli(tmp_path: Path) ->
     assert not any("existing.py" in e for e in errs)
 
 
-@pytest.mark.cpu
 def test_justfile_referenced_scripts_exist() -> None:
     justfile = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
     refs = set(re.findall(r"(?:scripts|\.auto)/[A-Za-z0-9_./-]+\.(?:py|sh)\b", justfile))
@@ -98,7 +115,6 @@ def test_justfile_referenced_scripts_exist() -> None:
         assert (REPO_ROOT / rel).exists(), f"Justfile references missing script: {rel}"
 
 
-@pytest.mark.cpu
 def test_pytest_imports_nedo_from_local_checkout_not_main_clone() -> None:
     """Guardrail against shared-.venv editable installs silently testing the wrong worktree."""
     import nedo
@@ -107,7 +123,6 @@ def test_pytest_imports_nedo_from_local_checkout_not_main_clone() -> None:
     assert Path(nedo.__file__).resolve().is_relative_to((REPO_ROOT / "src").resolve())
 
 
-@pytest.mark.cpu
 def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> None:
     assert repo_lint.check_cuda_graph_safety(REPO_ROOT) == []
 
@@ -126,7 +141,6 @@ def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> N
     assert any("item" in e for e in errs)
 
 
-@pytest.mark.cpu
 def test_live_markdown_docs_and_agents_budget() -> None:
     assert repo_lint.check_markdown_docs(REPO_ROOT) == []
     assert repo_lint.check_agents_budget(REPO_ROOT) == []
@@ -137,7 +151,6 @@ def _git_run(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-@pytest.mark.cpu
 def test_main_ancestry_and_sync_sha_block_stale_research_branch(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -197,7 +210,6 @@ def test_main_ancestry_and_sync_sha_block_stale_research_branch(tmp_path: Path) 
     assert any("behind origin/main" in e for e in origin_errs)
 
 
-@pytest.mark.cpu
 def test_retired_nedo_unified_ref_and_justfile_are_rejected(tmp_path: Path) -> None:
     assert repo_lint.check_retired_refs(REPO_ROOT) == []
 

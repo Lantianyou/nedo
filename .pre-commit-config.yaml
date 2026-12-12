@@ -1,0 +1,61 @@
+# Single source of truth for local git hooks AND GitHub Actions CI (`cpu` job), run by prek
+# (https://github.com/j178/prek, a Rust drop-in for pre-commit; installed via the uv `dev` group).
+#
+#   just install-hooks   -> prek install --hook-type pre-commit --hook-type pre-push
+#   just ci-local        -> prek run --all-files --hook-stage pre-push   (exactly what CI runs)
+#
+# All hooks are `repo: local` + `language: system` and call the project venv (.venv/bin/*), so tool
+# versions come from uv.lock and nothing is downloaded at hook time. jj does not run git hooks; jj
+# users run `just jj-setup` once and push with `jj ship` (see docs/CI.md).
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit, pre-push]
+fail_fast: false
+
+repos:
+  - repo: local
+    hooks:
+      # ---- pre-commit (fast, also re-run on pre-push / CI) ---------------------------------
+      - id: exam-lock-guard
+        name: exam lock (no staged edits to src/nedo/eval, src/nedo/bench_v2, .auto/*_lock.sha256)
+        entry: bash scripts/hooks/exam-lock-guard.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+
+      - id: ruff
+        name: ruff check
+        entry: .venv/bin/ruff check --force-exclude
+        language: system
+        types_or: [python, pyi]
+
+      - id: eval-lock
+        name: eval lock SHA256 verify
+        entry: .venv/bin/python .auto/eval_lock.py --verify
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: repo-lint
+        name: repo invariants + docs lint
+        entry: .venv/bin/python .auto/repo_lint.py --check-docs
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # ---- pre-push (slower; CI runs this stage with --all-files) --------------------------
+      - id: ty
+        name: ty check
+        entry: .venv/bin/ty check
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push, manual]
+
+      - id: pytest-cpu
+        name: pytest -m "cpu and not slow" (GPU hidden)
+        entry: env CUDA_VISIBLE_DEVICES= .venv/bin/pytest -q -m "cpu and not slow"
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push, manual]

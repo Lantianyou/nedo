@@ -14,7 +14,6 @@ from nedo.train.multiphysics.contact_manip import (
 )
 
 
-@pytest.mark.cpu
 def test_obb_contact_planes_o3_equivariant_and_moving_displacement():
     """Analytical multi-OBB closest points, normals, and moving-wall displacements are O(3)-equivariant."""
     torch.manual_seed(3)
@@ -40,7 +39,6 @@ def test_obb_contact_planes_o3_equivariant_and_moving_displacement():
     assert torch.allclose(planes.collision_displacement @ q.T, planes_r.collision_displacement, atol=1e-5)
 
 
-@pytest.mark.cpu
 def test_project_obb_dat_prevents_penetration():
     """Continuous OBB DAT truncation strictly maintains positive clearance under aggressive overshoot."""
     he = torch.tensor([[0.2, 0.01, 0.2], [0.2, 0.01, 0.2]], dtype=torch.float32)
@@ -55,29 +53,29 @@ def test_project_obb_dat_prevents_penetration():
     assert bool((sd_proj > 1e-4).all())
 
 
-@pytest.mark.cpu
-def test_contact_manip_all_regimes_penetration_free_and_trainable(tmp_path):
-    """All 4 procedural contact_manip regimes start penetration-free and run a finite backward pass."""
-    if not torch.cuda.is_available():
-        # Verify regime specs & config parsing on CPU when CUDA Warp device is unavailable
-        yml = tmp_path / "cm.yaml"
-        yml.write_text(
-            "families: contact_manip\n"
-            "batch_spec: contact_manip=4\n"
-            "pool_spec: contact_manip=8\n"
-            "weight_spec: contact_manip=4.0\n"
-            "contact_manip_loss_mode: precond_3x3_h025\n"
-            "contact_manip_overshoot_weight: 2.0\n"
-            "contact_manip_cold_reset_prob: 0.5\n",
-            encoding="utf-8",
-        )
-        cfg = load_generalist_yaml(yml)
-        assert cfg.parsed_families() == ["contact_manip"]
-        assert cfg.contact_manip_loss_mode == "precond_3x3_h025"
-        assert cfg.contact_manip_overshoot_weight == pytest.approx(2.0)
-        assert cfg.contact_manip_cold_reset_prob == pytest.approx(0.5)
-        return
+def test_contact_manip_config_parsing(tmp_path):
+    """contact_manip regime specs & generalist YAML config parse without a GPU."""
+    yml = tmp_path / "cm.yaml"
+    yml.write_text(
+        "families: contact_manip\n"
+        "batch_spec: contact_manip=4\n"
+        "pool_spec: contact_manip=8\n"
+        "weight_spec: contact_manip=4.0\n"
+        "contact_manip_loss_mode: precond_3x3_h025\n"
+        "contact_manip_overshoot_weight: 2.0\n"
+        "contact_manip_cold_reset_prob: 0.5\n",
+        encoding="utf-8",
+    )
+    cfg = load_generalist_yaml(yml)
+    assert cfg.parsed_families() == ["contact_manip"]
+    assert cfg.contact_manip_loss_mode == "precond_3x3_h025"
+    assert cfg.contact_manip_overshoot_weight == pytest.approx(2.0)
+    assert cfg.contact_manip_cold_reset_prob == pytest.approx(0.5)
 
+
+@pytest.mark.cuda
+def test_contact_manip_all_regimes_penetration_free_and_trainable():
+    """All 4 procedural contact_manip regimes start penetration-free and run a finite backward pass."""
     dev = torch.device("cuda")
     net_cfg = NetworkConfig(
         width=32, depth=1, multigrid=True, coarse_depth=2, coarse_levels=2,

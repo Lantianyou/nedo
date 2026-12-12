@@ -52,7 +52,6 @@ def _small_v2_network(device: torch.device):
     return net
 
 
-@pytest.mark.cpu
 def test_batched_hoi_cpu_determinism_and_zero_penetration() -> None:
     """CPU check: B=4 packed envs stay deterministic, isolated, and penetration-free."""
     state, edges = build_packed_hoi_cloth_batch(4, grid_n=6, device="cpu", heterogeneous=True, seed=7)
@@ -76,7 +75,7 @@ def test_batched_hoi_cpu_determinism_and_zero_penetration() -> None:
     assert float((engine.x_prev[0] - engine.x_prev[1]).abs().max().item()) > 1e-5
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for B=16 CUDA Graph determinism")
+@pytest.mark.cuda
 def test_batched_hoi_b16_cuda_graph_determinism_and_b1_parity() -> None:
     """B=16 identical slots match each other, standalone B=1, and Eager within <= 1e-6 m (gate 1e-4 m)."""
     device = torch.device("cuda")
@@ -117,7 +116,7 @@ def test_batched_hoi_b16_cuda_graph_determinism_and_b1_parity() -> None:
         assert float((p_orig_16[:, 1:2, 1] - x16_g[:, :, 1]).min().item()) > 0.0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for B=16 heterogeneous isolation")
+@pytest.mark.cuda
 def test_batched_hoi_b16_heterogeneous_slot_isolation() -> None:
     """Heterogeneous B=16 batch (varying mass/stiffness/friction/gripper) has zero cross-slot leakage."""
     device = torch.device("cuda")
@@ -144,7 +143,7 @@ def test_batched_hoi_b16_heterogeneous_slot_isolation() -> None:
     assert hetero_spread > 1e-4, f"Expected heterogeneous slots to diverge, got {hetero_spread:.3e}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for packed GNN determinism test")
+@pytest.mark.cuda
 def test_batched_hoi_b16_packed_multigrid_nn_determinism() -> None:
     """B=16 packed MultigridOptimizer.forward_packed + DAT CUDA Graph stays within <= 1e-4 m."""
     device = torch.device("cuda")
@@ -165,7 +164,7 @@ def test_batched_hoi_b16_packed_multigrid_nn_determinism() -> None:
         assert b1_diff <= 1e-4, f"Frame {frame}: packed GNN B=16 vs B=1 diff {b1_diff:.3e} > 1e-4 m"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for B=16 throughput benchmark")
+@pytest.mark.cuda
 def test_batched_hoi_b16_throughput_smoke() -> None:
     """Smoke-test B=16 (~1.5k nodes/env) throughput measurement and verify zero slot drift."""
     res = benchmark_batched_hoi(

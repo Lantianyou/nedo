@@ -61,10 +61,9 @@ from nedo.physics.abd.servo import _c2_log_barrier_one_sided
 from nedo.physics.abd.surface_ipc import ipc_barrier_derivatives as surface_ipc_barrier
 from nedo.physics.coupled import _tet_energy_f64
 
-_HAS_CUDA = torch.cuda.is_available()
 WARP_DEVICES = [
     pytest.param("cpu", id="warp-cpu"),
-    pytest.param("cuda", id="warp-cuda", marks=[pytest.mark.cuda, pytest.mark.skipif(not _HAS_CUDA, reason="CUDA")]),
+    pytest.param("cuda", id="warp-cuda", marks=pytest.mark.cuda),
 ]
 _FAST = settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 
@@ -507,7 +506,6 @@ def test_warp_homogeneous_tet_kernels_match_f64(device: str, mode: str) -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA")
 def test_heterogeneous_tet_system_eval_all_matches_kernels() -> None:
     """``HeterogeneousTetSystem.eval_all`` (CUDA wrapper) equals the raw kernel launch sequence.
 

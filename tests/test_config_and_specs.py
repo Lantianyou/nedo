@@ -43,7 +43,6 @@ def _load_log_exp_module():
     return module
 
 
-@pytest.mark.cpu
 def test_network_config_validation_and_invariants() -> None:
     cfg = NetworkConfig(
         width=128,
@@ -81,7 +80,6 @@ def test_network_config_validation_and_invariants() -> None:
         NetworkConfig(unknown_knob=True)  # type: ignore[call-arg]
 
 
-@pytest.mark.cpu
 def test_physics_solver_and_material_validation() -> None:
     for model in ("cubic", "ipc", "ipc_cloth"):
         assert PhysicsConfig(contact_model=model).contact_model == model
@@ -131,7 +129,6 @@ def test_physics_solver_and_material_validation() -> None:
         Config(bogus=1)  # type: ignore[call-arg]
 
 
-@pytest.mark.cpu
 def test_train_config_validation() -> None:
     tc = TrainConfig()
     assert tc.unroll_steps == 1
@@ -161,7 +158,6 @@ def test_train_config_validation() -> None:
         TrainingConfig(not_a_field=1)  # type: ignore[call-arg]
 
 
-@pytest.mark.cpu
 def test_dataclass_protocol_compatibility_for_locked_eval() -> None:
     """Locked src/nedo/eval/cloth_suite.py relies on __dataclass_fields__, replace(), and asdict()."""
     for cls in (NetworkConfig, Material, TetMaterial, PhysicsConfig, SolverConfig, Config, DataConfig, TrainConfig, TrainingConfig):
@@ -190,7 +186,6 @@ def test_dataclass_protocol_compatibility_for_locked_eval() -> None:
     assert as_dict["solver"]["hessian_interval"] == 3
 
 
-@pytest.mark.cpu
 def test_all_repo_yaml_configs_load_cleanly() -> None:
     yaml_paths = sorted((REPO_ROOT / "configs").rglob("*.yaml"))
     assert len(yaml_paths) >= 4
@@ -204,7 +199,6 @@ def test_all_repo_yaml_configs_load_cleanly() -> None:
             assert isinstance(loaded, Config)
 
 
-@pytest.mark.cpu
 def test_checkpoint_canonical_config_and_validation(tmp_path: Path) -> None:
     # Dynamic derivation must track every NetworkConfig field beyond flat core keys.
     expected_mg_keys = set(NetworkConfig.__dataclass_fields__) - {"width", "depth", "initial_scale", "multigrid"}
@@ -257,7 +251,6 @@ def test_checkpoint_canonical_config_and_validation(tmp_path: Path) -> None:
         load_optimizer(future_ckpt, device="cpu")
 
 
-@pytest.mark.cpu
 def test_log_exp_models_and_ledger_compatibility(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log_exp = _load_log_exp_module()
     ExperimentRow = log_exp.ExperimentRow

@@ -1,0 +1,4 @@
+# actionlint config: custom labels of the self-hosted GPU runner (docs/CI.md).
+self-hosted-runner:
+  labels:
+    - gpu

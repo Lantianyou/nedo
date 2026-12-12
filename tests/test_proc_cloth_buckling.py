@@ -20,7 +20,6 @@ from nedo.train.multiphysics.proc_cloth import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.cpu
 def test_proc_cloth_zero_leakage_imports():
     """proc_cloth.py must never import evaluation or benchmark modules."""
     src = (REPO_ROOT / "src/nedo/train/multiphysics/proc_cloth.py").read_text(encoding="utf-8")
@@ -34,7 +33,6 @@ def test_proc_cloth_zero_leakage_imports():
             assert not any(node.module.startswith(bad) for bad in forbidden), node.module
 
 
-@pytest.mark.cpu
 def test_buckling_sampler_determinism_so3_and_topology_exclusion():
     """Sampler is reproducible, SO(3)-rotated, planar-rest, and excludes fixed exam lattices."""
     s1 = ProceduralBucklingSampler(seed=202601, vert_range=(60, 260), max_verts=300, prebuckled_prob=0.5)
@@ -83,7 +81,7 @@ def test_buckling_sampler_determinism_so3_and_topology_exclusion():
     assert float(dots.min()) < 0.85
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp cloth Hessian requires CUDA")
+@pytest.mark.cuda
 def test_proc_cloth_adapter_buckling_precond_bptt_sa_amg_grad_flow():
     """ProcClothFamilyAdapter with buckling + precond_3x3_h050 + BPTT + SA-AMG produces finite grads."""
     dev = torch.device("cuda")
@@ -140,7 +138,6 @@ def test_proc_cloth_adapter_buckling_precond_bptt_sa_amg_grad_flow():
     assert sum(grad_norms) > 0.0
 
 
-@pytest.mark.cpu
 def test_new_buckling_and_hoi_yaml_configs_load_cleanly():
     """All new Route A/B/C YAML configs validate against GeneralistConfig."""
     for rel in (

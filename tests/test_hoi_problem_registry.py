@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +33,6 @@ REQUIRED_FIELDS = (
 FOUR_WAY_KEYS = ("f64_newton", "eager_f32", "fused_graph", "champion_nn")
 
 
-@pytest.mark.cpu
 def test_hoi_spec_and_problem_cards_schema() -> None:
     assert SPEC_PATH.is_file(), "missing docs/NEDO_HOI_SPEC.md"
     assert PROBLEMS_MD.is_file(), "missing research/PROBLEMS.md"

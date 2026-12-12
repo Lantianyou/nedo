@@ -13,8 +13,6 @@ import torch.distributed as dist
 from nedo.train.multiphysics import family, generalist
 from nedo.train.multiphysics.health import FamilySignal, UpdateGuard, gradient_norm, rank_consensus, reduce_signals
 
-pytestmark = pytest.mark.cpu
-
 
 def test_rates_have_distinct_denominators():
     s = FamilySignal()

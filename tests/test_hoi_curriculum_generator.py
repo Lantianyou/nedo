@@ -56,7 +56,6 @@ def _small_net(device: torch.device, *, krylov_dim: int = 6):
     return build_optimizer_from_config(cfg, device, train=True)
 
 
-@pytest.mark.cpu
 def test_hoi_zero_guard_leakage_static_imports() -> None:
     """Generator module must never import or reference locked eval/guard suites or guard scene IDs."""
     src = HOI_SOURCE_PATH.read_text(encoding="utf-8")
@@ -81,7 +80,6 @@ def test_hoi_zero_guard_leakage_static_imports() -> None:
         assert guard_scene not in src, f"Hardcoded guard scene ID {guard_scene!r} found in hoi_manip.py"
 
 
-@pytest.mark.cpu
 def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
     """32 randomized HOI samples must have zero initial penetration, SPD Hessians, wide mu & no guard leakage."""
     sampler = HOICurriculumSampler(seed=202608, device="cpu", enable_rigid_dat=True)
@@ -174,7 +172,6 @@ def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
             assert float(np.linalg.norm(rot_matrices[i] - rot_matrices[j])) > 1e-2
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("regime", HOI_REGIMES)
 def test_hoi_so3_equivariance_all_regimes(regime: str) -> None:
     """Energy is SO(3)-invariant and gradient, 3x3 Hessian, and rigid DAT are SO(3)-equivariant."""
@@ -232,7 +229,6 @@ def test_hoi_so3_equivariance_all_regimes(regime: str) -> None:
     assert s1.system.count_surface_intersections(dat1) == 0
 
 
-@pytest.mark.cpu
 def test_hoi_adapter_forward_and_backward_finite_with_bptt_and_aniso3x3() -> None:
     """HOIManipFamilyAdapter runs multi-step forward + BPTT backward with finite gradients and zero NaN/Inf."""
     dev = torch.device("cpu")
@@ -279,7 +275,7 @@ def test_hoi_adapter_forward_and_backward_finite_with_bptt_and_aniso3x3() -> Non
         assert ep.sample.system.count_surface_intersections(ep.positions) == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp Tet + SurfaceIPC path")
+@pytest.mark.cuda
 def test_hoi_adapter_cuda_warp_forward_backward_and_cpu_parity() -> None:
     """Verify CUDA Warp+SurfaceIPC path runs cleanly with finite BPTT gradients and matches CPU Tet fallback."""
     dev = torch.device("cuda")
@@ -319,7 +315,6 @@ def test_hoi_adapter_cuda_warp_forward_backward_and_cpu_parity() -> None:
         opt.step()
 
 
-@pytest.mark.cpu
 def test_hoi_preset_yaml_and_opt_in_config_backward_compat(tmp_path: Path) -> None:
     """hoi_manip_v1.yaml loads cleanly, passes preflight invariants, and keeps default config 100% opt-in."""
     default_cfg = GeneralistConfig()
@@ -366,7 +361,6 @@ def test_hoi_preset_yaml_and_opt_in_config_backward_compat(tmp_path: Path) -> No
     assert cli_dyn.hoi_manip_dynamic_contact_amg is True
 
 
-@pytest.mark.cpu
 def test_hoi_adapter_dynamic_contact_amg_gradient_flow_and_parity() -> None:
     """HOIManipFamilyAdapter(..., use_dynamic_contact_amg=True) preserves finite BPTT gradient flow & zero penetrations."""
     dev = torch.device("cpu")

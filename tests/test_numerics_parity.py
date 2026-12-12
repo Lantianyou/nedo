@@ -48,7 +48,7 @@ from hypothesis import strategies as st
 
 from nedo.energy.tet_hessian import solve_sym3x3 as tet_solve_sym3x3
 from nedo.nn.fused.batched_hoi import _solve_sym3x3_f64_wp
-from nedo.nn.multigrid import _get_round_robin_tensors, _jacobi_eigh_small, _solve_sym3x3_f64
+from nedo.nn.multigrid import _get_round_robin_tensors, _jacobi_eigh_small
 from nedo.nn.sa_amg import _eigh3x3_fast, _eigh3x3_jacobi, _eigh_sym_jacobi, _spd_project_small
 from nedo.numerics.sym3 import (
     eigh3x3_jacobi as canonical_eigh3x3_jacobi,
@@ -87,13 +87,11 @@ try:
 except ImportError:
     _HAS_TRITON = False
 
-_HAS_CUDA = torch.cuda.is_available()
-_CUDA_TRITON = _HAS_CUDA and _HAS_TRITON
 _EPS32 = float(torch.finfo(torch.float32).eps)
 
 WARP_DEVICES = [
     pytest.param("cpu", id="warp-cpu"),
-    pytest.param("cuda", id="warp-cuda", marks=[pytest.mark.cuda, pytest.mark.skipif(not _HAS_CUDA, reason="CUDA")]),
+    pytest.param("cuda", id="warp-cuda", marks=pytest.mark.cuda),
 ]
 _FAST = settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 
@@ -316,15 +314,12 @@ def test_sym3_ill_conditioned_spd_accuracy_f64() -> None:
 
     x_can = canonical_solve_sym3x3(h6, rhs, eps=1e-15, reg_rel=0.0)
     x_fb = canonical_solve_sym3x3_fallback(h6, rhs, eps=1e-15, reg_rel=0.0)
-    x_mg = _solve_sym3x3_f64(h6, rhs, eps=1e-15, reg_rel=0.0)
-
-    assert torch.equal(x_fb, x_mg)
     _assert_close(x_can, x_ref, rtol=1e-4, atol=1e-4 * float(x_ref.abs().max()), what="illcond sym3 vs linalg")
     _assert_close(x_fb, x_ref, rtol=1e-4, atol=1e-4 * float(x_ref.abs().max()), what="illcond fallback vs linalg")
 
 
-def test_sym3_fallback_matches_multigrid_bitwise() -> None:
-    """``numerics.sym3.solve_sym3x3_fallback`` is bitwise identical to ``nn.multigrid._solve_sym3x3_f64``."""
+def test_sym3_fallback_is_finite_on_degenerate_blocks() -> None:
+    """``numerics.sym3.solve_sym3x3_fallback`` stays finite on zero, indefinite, rank-1, and negative-definite blocks."""
     h6_spd, _ = _make_spd_sym3(32, seed=210, cond=1e5, scale=10.0, dtype=torch.float64)
     h6_edge = torch.tensor(
         [
@@ -341,8 +336,7 @@ def test_sym3_fallback_matches_multigrid_bitwise() -> None:
 
     for reg_rel in (1e-4, 1e-5, 0.0):
         got = canonical_solve_sym3x3_fallback(h6, rhs, eps=1e-9, reg_rel=reg_rel)
-        ref = _solve_sym3x3_f64(h6, rhs, eps=1e-9, reg_rel=reg_rel)
-        assert torch.equal(got, ref), f"fallback vs multigrid reg_rel={reg_rel}: max diff {float((got - ref).abs().max()):.3e}"
+        assert torch.isfinite(got).all(), f"non-finite output for reg_rel={reg_rel}"
 
 
 @wp.kernel
@@ -460,7 +454,7 @@ if _HAS_TRITON:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _CUDA_TRITON, reason="CUDA + Triton required")
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("scale", [1e-4, 1.0, 1e15, 1e25])
 def test_triton_v2_solve_sym3x3_inline_matches_abd(dtype: torch.dtype, scale: float) -> None:
@@ -512,7 +506,7 @@ def test_sym3_indefinite_block_matches_fallback() -> None:
     h6 = torch.tensor([[1.0, 1.0, 1.0, 2.0, 0.0, 0.0]], dtype=torch.float64)
     rhs = torch.tensor([[1.0, -1.0, 0.5]], dtype=torch.float64)
     x_blk = abd_solve_sym3x3_blocks(h6, rhs, eps=1e-9, reg_rel=1e-4)
-    x_fb = _solve_sym3x3_f64(h6, rhs, eps=1e-9, reg_rel=1e-4)
+    x_fb = canonical_solve_sym3x3_fallback(h6, rhs, eps=1e-9, reg_rel=1e-4)
     _assert_close(x_blk, x_fb, rtol=1e-2, atol=1e-2, what="indefinite 3x3 solve")
 
 
@@ -530,7 +524,7 @@ def test_sym3_multigrid_fallback_handles_extreme_scale_f64() -> None:
     h6 = canonical_pack_sym3x3(a).unsqueeze(0)
     rhs = torch.tensor([[1.0, -1.0, 0.5]], dtype=torch.float64) * 1e110
     x_ref = torch.linalg.solve(a, rhs[0]).unsqueeze(0)
-    x_fb = _solve_sym3x3_f64(h6, rhs, eps=1e-9, reg_rel=0.0)
+    x_fb = canonical_solve_sym3x3_fallback(h6, rhs, eps=1e-9, reg_rel=0.0)
     _assert_close(x_fb, x_ref, rtol=1e-6, atol=1e-6, what="multigrid sym3 huge scale")
 
 
@@ -605,7 +599,7 @@ def test_eigh_small_cpu_implementations_match_torch_eigh(dim: int, mode: str) ->
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _CUDA_TRITON, reason="CUDA + Triton required")
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("mode", ["generic", "repeated", "illcond", "indefinite", "zero", "identity"])
 def test_eigh3x3_triton_sa_amg_and_v2_kernels_match_torch_eigh(mode: str) -> None:
     """CUDA Triton ``sa_amg_kernels.sa_eigh3x3_sym_kernel`` and ``v2_kernels._eigh3x3_f64`` match ``torch.linalg.eigh``."""
@@ -634,7 +628,7 @@ def test_eigh3x3_triton_sa_amg_and_v2_kernels_match_torch_eigh(mode: str) -> Non
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _CUDA_TRITON, reason="CUDA + Triton required")
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("dim", [3, 8, 15, 24, 32, 48])
 @pytest.mark.parametrize("mode", ["generic", "repeated", "illcond", "indefinite", "zero"])
 def test_jacobi_eigh_triton_and_warp_f64_match_torch_eigh(dim: int, mode: str) -> None:
@@ -675,7 +669,6 @@ def test_jacobi_eigh_triton_and_warp_f64_match_torch_eigh(dim: int, mode: str) -
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 @pytest.mark.parametrize("dim", [3, 8, 15, 24, 32])
 @pytest.mark.parametrize("mode", ["generic", "repeated", "indefinite", "zero"])
 def test_jacobi_eigh_warp_fast_f32_matches_torch_eigh(dim: int, mode: str) -> None:
@@ -695,7 +688,6 @@ def test_jacobi_eigh_warp_fast_f32_matches_torch_eigh(dim: int, mode: str) -> No
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 @pytest.mark.parametrize("mode", ["generic", "repeated", "indefinite", "zero"])
 def test_spd_project_9x9_warp_matches_torch_eigh(mode: str) -> None:
     """``jacobi.spd_project_9x9_batched_wp`` matches exact ``torch.linalg.eigh`` PSD projection."""
@@ -715,7 +707,6 @@ def test_spd_project_9x9_warp_matches_torch_eigh(mode: str) -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -740,7 +731,7 @@ def test_jacobi_warp_f64_small_scale_relative_accuracy() -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _CUDA_TRITON, reason="CUDA + Triton required")
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -768,7 +759,6 @@ def test_triton_eigh3x3_tiny_scale_matches_sa_amg() -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 @pytest.mark.xfail(
     strict=True,
     reason=(

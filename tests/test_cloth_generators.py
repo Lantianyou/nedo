@@ -4,6 +4,7 @@ import time
 import unittest
 
 import numpy as np
+import pytest
 import torch
 import warp as wp
 from scipy.sparse import coo_matrix
@@ -346,7 +347,7 @@ class TestStitchHelper(unittest.TestCase):
         torch.testing.assert_close(indices[:, 2], self.edges[:, 1])
         self.assertTrue(bool((ratios == 0.0).all()))
 
-    @unittest.skipUnless(torch.cuda.is_available(), "NeDO requires a CUDA GPU")
+    @pytest.mark.cuda
     def test_matches_nedo_stitch_energy(self):
         from nedo.energy.stitch import StitchEnergy
 
@@ -493,7 +494,7 @@ class TestClothCurriculumSampler(unittest.TestCase):
             generate_cloth_sample("rectangular_sheet", "nope", rng=0)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "NeDO requires a CUDA GPU")
+@pytest.mark.cuda
 class TestClothHessianOnGeneratedCloth(unittest.TestCase):
     """cloth_block_hessian6 must run cleanly and stay strictly SPD on every generated geometry."""
 

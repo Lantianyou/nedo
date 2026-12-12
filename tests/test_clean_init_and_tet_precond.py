@@ -17,8 +17,7 @@ def test_train_config_clean_cloth_init_defaults() -> None:
     assert cfg_on.clean_cloth_min_clearance == 0.0025
 
 
-def test_tet_adapter_precond_h025_and_bptt_forward_backward() -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_tet_adapter_precond_h025_and_bptt_forward_backward(device: torch.device) -> None:
     net_cfg = NetworkConfig(
         width=32,
         depth=1,
@@ -74,8 +73,7 @@ def test_tet_adapter_precond_h025_and_bptt_forward_backward() -> None:
     assert stats["valid_frac"] > 0.0
 
 
-def test_krylov_newton_trust_and_secant_backtrack() -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_krylov_newton_trust_and_secant_backtrack(device: torch.device) -> None:
     net_cfg = NetworkConfig(
         width=32,
         depth=1,

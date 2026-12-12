@@ -44,8 +44,6 @@ from nedo.train.multiphysics.family import (
 from nedo.train.multiphysics.generalist import GradSync
 from nedo.train.multiphysics.krylov_cotrain import precond_grad_for_mode
 
-pytestmark = pytest.mark.cpu
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 

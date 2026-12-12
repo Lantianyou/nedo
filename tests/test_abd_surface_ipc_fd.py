@@ -136,7 +136,6 @@ def _make_two_box_coupled(
 # ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 def test_vt_and_ee_ipc_float64_fd_and_12x12_hessian() -> None:
     """Analytical energy, grad, full Hessian, and 12x12 ABD blocks match Float64 FD (< 1e-6)."""
     extents = torch.tensor([[0.10, 0.10, 0.10], [0.06, 0.06, 0.06]], dtype=DTYPE)
@@ -214,7 +213,6 @@ def test_vt_and_ee_ipc_float64_fd_and_12x12_hessian() -> None:
             assert _rel_err(d3, d3_from_h6) < 1e-12
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("nearly_parallel", [False, True])
 def test_ee_skew_and_mollifier_float64_fd(nearly_parallel: bool) -> None:
     """Pure Edge-Edge contact (both skew interior and mollified near-parallel) passes Float64 FD (< 1e-6)."""
@@ -281,7 +279,6 @@ def test_ee_skew_and_mollifier_float64_fd(nearly_parallel: bool) -> None:
     assert _rel_err(terms.abd_hess12[1], h_fd[12:, 12:]) < 1e-6
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("regime", ["stick", "slip"])
 def test_surface_ipc_friction_stick_and_slip_float64_fd(regime: str) -> None:
     """Smooth C^2 Coulomb friction passes Float64 FD (< 1e-6) in both stick and slip regimes."""
@@ -353,7 +350,6 @@ def test_surface_ipc_friction_stick_and_slip_float64_fd(regime: str) -> None:
 # ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 def test_newtons_third_law_force_and_torque_antisymmetry() -> None:
     """Eccentric ABD-ABD and ABD-Tet contacts satisfy Newton's 3rd law force & torque antisymmetry (< 1e-6)."""
     # Part A: Two arbitrarily rotated ABD boxes in eccentric contact
@@ -463,7 +459,6 @@ def test_newtons_third_law_force_and_torque_antisymmetry() -> None:
     assert _rel_err(t_at.abd_hess12[0], h_fd_at[:12, :12]) < 1e-6
 
 
-@pytest.mark.cpu
 def test_eccentric_impact_free_abd_block_rotation_and_momentum() -> None:
     """Eccentric impact between two free ABD blocks produces correct rotation, zero penetration, and momentum conservation."""
     # Body 0: long free rectangular bar along X (0.20 x 0.04 x 0.04), initially at rest
@@ -522,7 +517,6 @@ def test_eccentric_impact_free_abd_block_rotation_and_momentum() -> None:
 # ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 def test_area_weighting_mesh_independence() -> None:
     """Area-weighted IPC keeps flat-patch contact load resolution-independent as the indenter mesh refines."""
     # Single flat floor triangle (body 0) vs subdivided flat indenter patch (body 1) at uniform 2mm gap
@@ -588,7 +582,6 @@ def test_area_weighting_mesh_independence() -> None:
     assert abs(w_load_4 / w_load_1 - 1.0) < 0.05, f"area-weighted load drifted: {w_load_1:.4e} vs {w_load_4:.4e}"
 
 
-@pytest.mark.cpu
 def test_cross_contact_two_way_preserves_newtons_third_law() -> None:
     """energy/contact.py:cross_contact(..., two_way=True) returns exact equal-and-opposite body forces."""
     import warp as wp
@@ -646,7 +639,6 @@ def test_cross_contact_two_way_preserves_newtons_third_law() -> None:
     assert float((f_cloth + f_body).norm().item() / f_body.norm().item()) < 1e-5
 
 
-@pytest.mark.cpu
 def test_coupled_system_default_backward_compatible() -> None:
     """CoupledSystem without surface_ipc preserves legacy default state (zero overhead / no regressions)."""
     abd = ABDSystem(

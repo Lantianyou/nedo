@@ -54,7 +54,7 @@ def _sample_hetero_problem(device: torch.device, nv: int = 128):
     return grad, hess6, inertia, pinned, graph
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.cuda
 class TestInterfaceFeaturesAndSpectralFiLM:
     def test_scale_invariance_1e4x(self):
         device = torch.device("cuda")

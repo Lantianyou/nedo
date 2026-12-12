@@ -203,7 +203,6 @@ def _build_synthetic_hoi_problem(device: torch.device, seed: int = 7) -> dict[st
     }
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("reflection", [False, True])
 def test_dynamic_contact_sa_amg_strict_o3_equivariance_and_translation_invariance(reflection: bool) -> None:
     """Verify exact O(3) equivariance (det=+1 and det=-1) and translation invariance (< 1e-5)."""
@@ -341,7 +340,6 @@ def test_dynamic_contact_sa_amg_strict_o3_equivariance_and_translation_invarianc
     assert float((p1 * grad).sum().item()) < 0.0
 
 
-@pytest.mark.cpu
 def test_vcycle_spd_and_rigid_comotion_nullspace() -> None:
     """Verify V-cycle is strictly symmetric positive-definite AND two-way contact creates zero fake world anchors."""
     dev = torch.device("cpu")
@@ -417,7 +415,6 @@ def test_vcycle_spd_and_rigid_comotion_nullspace() -> None:
     assert bool((quad > 0.0).all().item()), f"V-cycle is not positive-definite! quad={quad}"
 
 
-@pytest.mark.cpu
 def test_fixed_slot_padding_invariance_and_abd_permutation() -> None:
     """Padded fixed-slot DynamicContactPack and permuted abd_node_indices must match unpadded exactly."""
     dev = torch.device("cpu")
@@ -515,7 +512,7 @@ def test_fixed_slot_padding_invariance_and_abd_permutation() -> None:
     assert diff < 1e-12, f"Fixed-slot padding changed result by {diff:.3e}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for zero-host-sync CUDAGraph capture test")
+@pytest.mark.cuda
 def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
     """Capture and replay dynamic_contact_sa_amg_step inside torch.cuda.CUDAGraph (proves 0 host syncs!)."""
     dev = torch.device("cuda")
@@ -614,7 +611,6 @@ def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
     assert math.isfinite(rel_cap) and rel_cap < 1e-4, f"CUDAGraph replay mismatch: rel_err={rel_cap:.3e}"
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("reflection", [False, True])
 def test_nonplanar_neural_residual_o3_equivariance_and_distinct_participation(reflection: bool) -> None:
     """Non-planar ABD+Tet neural residual must be O(3)-equivariant and genuinely differentiate u_nn."""

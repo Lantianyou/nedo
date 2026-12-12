@@ -33,7 +33,6 @@ from nedo.manifest import (
     write_manifest,
 )
 
-pytestmark = pytest.mark.cpu
 runner = CliRunner()
 
 

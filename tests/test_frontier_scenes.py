@@ -44,7 +44,7 @@ from nedo.frontier_scenes.wave3_frontier import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = torch.device("cuda")  # only used by @pytest.mark.cuda tests
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +52,6 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 def test_frontier_manifests_deterministic_hashes_and_roundtrip(tmp_path: Path) -> None:
     assert len(TIER4_SCENE_IDS) == 3
     assert len(TIER4_SCENE_MANIFESTS) == 3
@@ -126,7 +125,6 @@ def test_frontier_manifests_deterministic_hashes_and_roundtrip(tmp_path: Path) -
         )
 
 
-@pytest.mark.cpu
 def test_frontier_geometry_primitives_watertight_and_outward() -> None:
     for axis in (0, 1, 2):
         verts, faces = _make_watertight_cylinder_np(0.04, 0.20, axis=axis, n_theta=16, n_axial=6)
@@ -148,7 +146,6 @@ def test_frontier_geometry_primitives_watertight_and_outward() -> None:
     assert np.allclose(radii, 0.044, atol=1e-12)
 
 
-@pytest.mark.cpu
 def test_tier4_cable_bundle_cpu_scale_smoke_and_f32_f64_parity() -> None:
     """Pure CPU smoke test verifying scaling, f32/f64 parity, and Tier-4 latency metrics."""
     p_small = build_tier4_scene("tier4_cable_bundle_10k", device="cpu", scale=0.01)
@@ -192,7 +189,6 @@ def test_tier4_cable_bundle_cpu_scale_smoke_and_f32_f64_parity() -> None:
     assert metrics.precond_grad_ratio_median < 1.0
 
 
-@pytest.mark.cpu
 def test_frontier_cli_dry_run_and_markdown_rendering(tmp_path: Path) -> None:
     out_dir = tmp_path / "cli_dry"
     cmd = [
@@ -283,7 +279,6 @@ def test_frontier_cli_dry_run_and_markdown_rendering(tmp_path: Path) -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp/Triton physics kernels require CUDA")
 def test_tier4_all_scenes_downscaled_parity_and_full_vertex_counts() -> None:
     # Verify small-scale f32/f64 parity & solver smoke for all 3 Tier-4 scenes
     for sid in TIER4_SCENE_IDS:
@@ -326,7 +321,6 @@ def test_tier4_all_scenes_downscaled_parity_and_full_vertex_counts() -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp/Triton IPC & Tet kernels require CUDA")
 def test_wave3_all_scenes_zero_init_penetration_parity_and_certification(tmp_path: Path) -> None:
     ref_cache = tmp_path / "wave3_refs"
     for sid in WAVE3_SCENE_IDS:
@@ -394,7 +388,6 @@ def test_wave3_all_scenes_zero_init_penetration_parity_and_certification(tmp_pat
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="FusedMultigridOptimizer requires CUDA")
 def test_frontier_shadow_runner_end_to_end_cuda(tmp_path: Path) -> None:
     ckpt = REPO_ROOT / "checkpoints" / "2026-12-10-foundation-v2-w128.pt"
     if not ckpt.exists():
