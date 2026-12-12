@@ -324,6 +324,8 @@ class ContactManipFamilyAdapter:
         krylov_cotrain: bool = True,
         bptt_unroll: bool = True,
         mag_weight: bool = False,
+        overshoot_weight: float = 0.0,
+        cold_reset_prob: float = 0.0,
         regime_probs: tuple[float, float, float, float] | None = None,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
@@ -347,6 +349,8 @@ class ContactManipFamilyAdapter:
         self.krylov_cotrain = bool(krylov_cotrain)
         self.bptt_unroll = bool(bptt_unroll)
         self.mag_weight = bool(mag_weight)
+        self.overshoot_weight = float(overshoot_weight)
+        self.cold_reset_prob = float(cold_reset_prob)
         self.iteration_budgets = tuple(iteration_budgets)
         self.rng = np.random.default_rng(seed)
         self.resets = 0
@@ -865,6 +869,7 @@ class ContactManipFamilyAdapter:
                     cloth_pairs=ep.collision_snapshot.contacts if ep.cloth_contact else None,
                     body_stiffness=ep.body_k,
                     cloth_stiffness=ep.cloth_k if ep.cloth_contact else 0.0,
+                    current=ep.positions,
                 )
                 h_list.append(h_ep)
                 i_list.append(i_ep)
@@ -1019,6 +1024,15 @@ class ContactManipFamilyAdapter:
                 )
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
+                g_before_sq = segment_reduce(
+                    true_raw_grad.detach().float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                g_after_sq = segment_reduce(
+                    proposal_grad.detach().float().masked_fill(pin_mask, 0.0).square().sum(dim=-1),
+                    "sum", lengths=lengths, unsafe=True,
+                )
+                ov_rel = ((after - e_prev).clamp_min(0.0) / (e_prev.abs() + 1e-6)).clamp(0.0, 1e4)
+                g_jump_rel = ((g_after_sq / g_before_sq.clamp_min(1e-12)) - 4.0).clamp(0.0, 1e4)
                 e_prev = torch.where(step_ok, after, e_prev)
                 next_hess6: torch.Tensor | None = None
                 next_inertia_diag: torch.Tensor | None = None
@@ -1055,12 +1069,22 @@ class ContactManipFamilyAdapter:
             else:
                 local_loss_ep = e_local
             ep_mag_w: torch.Tensor | None = None
-            if self.mag_weight:
+            if self.mag_weight or self.overshoot_weight > 0.0:
                 with torch.no_grad():
-                    gk_ep_norm = segment_reduce(
-                        clean_prop_grad.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
-                    ).sqrt()
-                    ep_mag_w = torch.log1p((gk_ep_norm / g0_ep_norm).clamp(0.0, 1e4)).clamp(0.25, 6.0).to(local_loss_ep.dtype)
+                    w_ep = torch.ones_like(local_loss_ep)
+                    if self.mag_weight:
+                        gk_ep_norm = segment_reduce(
+                            clean_prop_grad.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                        ).sqrt()
+                        w_ep = w_ep * torch.log1p((gk_ep_norm / g0_ep_norm).clamp(0.0, 1e4)).clamp(0.25, 6.0).to(w_ep.dtype)
+                    if self.overshoot_weight > 0.0:
+                        w_ov = (
+                            1.0
+                            + self.overshoot_weight * torch.log1p(ov_rel)
+                            + 0.5 * self.overshoot_weight * torch.log1p(g_jump_rel)
+                        ).clamp(1.0, 10.0).to(w_ep.dtype)
+                        w_ep = w_ep * w_ov
+                    ep_mag_w = w_ep
                 local_mean = _safe_masked_mean(local_loss_ep * ep_mag_w, episode_ok & step_ok)
             else:
                 local_mean = _safe_masked_mean(local_loss_ep, episode_ok & step_ok)
@@ -1198,6 +1222,8 @@ class ContactManipFamilyAdapter:
                     if ep.pin_targets is not None and bool(ep.model.pinned.any()):
                         cand_n[ep.model.pinned] = ep.pin_targets
                     ep.candidate = cand_n
+                    if self.cold_reset_prob > 0.0 and float(self.rng.random()) < self.cold_reset_prob:
+                        ep.history = self.network.initial_history(ep.positions[None])
 
         stats = {
             "rho_K": float(scalars[0]),

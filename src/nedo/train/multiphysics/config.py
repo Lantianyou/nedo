@@ -186,6 +186,10 @@ class GeneralistConfig:
     """Enable balanced local + terminal telescoping BPTT in ContactManipFamilyAdapter."""
     contact_manip_mag_weight: bool = False
     """Weight contact_manip episodes by log1p(||H^{-alpha} g_k|| / ||H^{-alpha} g_0||) to focus on stalled frames."""
+    contact_manip_overshoot_weight: float = 0.0
+    """Extra detached weight 1 + w*log1p(rel_energy_increase) applied only when after > e_prev (0 = disabled)."""
+    contact_manip_cold_reset_prob: float = 0.0
+    """Probability of resetting History to cold-start zeros at frame boundaries (trains Protocol-A cold starts)."""
     contact_manip_regime_probs: str = ""
     """Optional comma-separated 4-tuple of regime sampling probabilities (stick_slip,pinch_lift,slot_insert,shear_slide)."""
 

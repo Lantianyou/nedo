@@ -66,12 +66,16 @@ def test_contact_manip_all_regimes_penetration_free_and_trainable(tmp_path):
             "batch_spec: contact_manip=4\n"
             "pool_spec: contact_manip=8\n"
             "weight_spec: contact_manip=4.0\n"
-            "contact_manip_loss_mode: precond_3x3_h025\n",
+            "contact_manip_loss_mode: precond_3x3_h025\n"
+            "contact_manip_overshoot_weight: 2.0\n"
+            "contact_manip_cold_reset_prob: 0.5\n",
             encoding="utf-8",
         )
         cfg = load_generalist_yaml(yml)
         assert cfg.parsed_families() == ["contact_manip"]
         assert cfg.contact_manip_loss_mode == "precond_3x3_h025"
+        assert cfg.contact_manip_overshoot_weight == pytest.approx(2.0)
+        assert cfg.contact_manip_cold_reset_prob == pytest.approx(0.5)
         return
 
     dev = torch.device("cuda")
@@ -85,7 +89,9 @@ def test_contact_manip_all_regimes_penetration_free_and_trainable(tmp_path):
         net, dev, pool_size=8, batch_size=4, unroll_steps=3,
         grad_norm_mode="asinh", grad_asinh_scale=1.0, seed=123,
         loss_mode="precond_3x3_h050", krylov_cotrain=False, bptt_unroll=True,
-        mag_weight=True, regime_probs=(0.20, 0.40, 0.30, 0.10),
+        mag_weight=False, overshoot_weight=2.0, cold_reset_prob=1.0,
+        regime_probs=(0.35, 0.35, 0.20, 0.10),
+        iteration_budgets=(3,),
     )
     # Confirm 8 random draws of every regime build with strictly positive clearance against all OBBs
     # and that pre-pinched / pre-inserted regimes engage active IPC contact (< d_hat) at frame 0.
@@ -107,3 +113,10 @@ def test_contact_manip_all_regimes_penetration_free_and_trainable(tmp_path):
     grad_norm = sum(float(p.grad.norm()) for p in net.parameters() if p.grad is not None)
     assert grad_norm > 0.0
     assert stats["valid_frac"] > 0.5
+    # With iteration_budgets=(3,) and unroll_steps=3, episodes advance a frame and cold_reset_prob=1.0
+    # must zero last_update & last_gradient on every advanced episode.
+    advanced = [ep for ep in adapter.episodes if ep.frame >= 1]
+    assert len(advanced) >= 1
+    for ep in advanced:
+        assert float(ep.history.last_update.abs().max()) == 0.0
+        assert float(ep.history.last_gradient.abs().max()) == 0.0
