@@ -131,6 +131,116 @@ def _ee_truncate(origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
             _clip_vertex(b1, pb1, db1, -normal, plane, gamma, eps, fractions)
 
 
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _vt_kinematic_push(
+    origin: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    vert_bounds: wp.array2d[wp.vec3],
+    face_bounds: wp.array2d[wp.vec3],
+    faces: wp.array2d[wp.int32],
+    vertex_ids: wp.array[wp.int32],
+    face_ids: wp.array[wp.int32],
+    nv: int,
+    nf: int,
+    stride: int,
+    gamma: float,
+    push_sum: wp.array[wp.vec3],
+    push_cnt: wp.array[float],
+):
+    count = vertex_ids.shape[0]
+    for pair in range(wp.tid(), count, stride):
+        v = int(vertex_ids[pair])
+        f = int(face_ids[pair])
+        if v < nv or f >= nf:
+            continue
+        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
+            continue
+        dv = displacement[v]
+        if wp.length_sq(dv) <= 1.0e-18:
+            continue
+        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
+        dt0, dt1, dt2 = displacement[t0], displacement[t1], displacement[t2]
+        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
+        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+        if valid:
+            tv = plane_truncation_t(pv, dv, normal, plane, gamma, eps)
+            if tv < 1.0:
+                v_app = wp.max(-wp.dot(normal, dv), 0.0)
+                excess = (1.0 - tv) * v_app
+                if excess > 0.0:
+                    push_vec = (-normal) * (1.15 * excess)
+                    wp.atomic_add(push_sum, t0, push_vec)
+                    wp.atomic_add(push_sum, t1, push_vec)
+                    wp.atomic_add(push_sum, t2, push_vec)
+                    wp.atomic_add(push_cnt, t0, 1.0)
+                    wp.atomic_add(push_cnt, t1, 1.0)
+                    wp.atomic_add(push_cnt, t2, 1.0)
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _ee_kinematic_push(
+    origin: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    edge_bounds: wp.array2d[wp.vec3],
+    edges: wp.array2d[wp.int32],
+    edge_a: wp.array[wp.int32],
+    edge_b: wp.array[wp.int32],
+    ne: int,
+    stride: int,
+    gamma: float,
+    push_sum: wp.array[wp.vec3],
+    push_cnt: wp.array[float],
+):
+    count = edge_a.shape[0]
+    for pair in range(wp.tid(), count, stride):
+        ea = int(edge_a[pair])
+        eb = int(edge_b[pair])
+        is_ab = (ea < ne) and (eb >= ne)
+        is_ba = (eb < ne) and (ea >= ne)
+        if not (is_ab or is_ba):
+            continue
+        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
+            continue
+        a0, a1 = edges[ea, 0], edges[ea, 1]
+        b0, b1 = edges[eb, 0], edges[eb, 1]
+        da0, da1, db0, db1 = displacement[a0], displacement[a1], displacement[b0], displacement[b1]
+        if is_ab:
+            if wp.length_sq(db0) <= 1.0e-18 and wp.length_sq(db1) <= 1.0e-18:
+                continue
+        else:
+            if wp.length_sq(da0) <= 1.0e-18 and wp.length_sq(da1) <= 1.0e-18:
+                continue
+        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
+        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+        if valid:
+            if is_ab:
+                tb0 = plane_truncation_t(pb0, db0, -normal, plane, gamma, eps)
+                tb1 = plane_truncation_t(pb1, db1, -normal, plane, gamma, eps)
+                tb = wp.min(tb0, tb1)
+                if tb < 1.0:
+                    b_app = wp.max(wp.max(wp.dot(normal, db0), wp.dot(normal, db1)), 0.0)
+                    excess = (1.0 - tb) * b_app
+                    if excess > 0.0:
+                        push_vec = normal * (1.15 * excess)
+                        wp.atomic_add(push_sum, a0, push_vec)
+                        wp.atomic_add(push_sum, a1, push_vec)
+                        wp.atomic_add(push_cnt, a0, 1.0)
+                        wp.atomic_add(push_cnt, a1, 1.0)
+            else:
+                ta0 = plane_truncation_t(pa0, da0, normal, plane, gamma, eps)
+                ta1 = plane_truncation_t(pa1, da1, normal, plane, gamma, eps)
+                ta = wp.min(ta0, ta1)
+                if ta < 1.0:
+                    a_app = wp.max(wp.max(-wp.dot(normal, da0), -wp.dot(normal, da1)), 0.0)
+                    excess = (1.0 - ta) * a_app
+                    if excess > 0.0:
+                        push_vec = (-normal) * (1.15 * excess)
+                        wp.atomic_add(push_sum, b0, push_vec)
+                        wp.atomic_add(push_sum, b1, push_vec)
+                        wp.atomic_add(push_cnt, b0, 1.0)
+                        wp.atomic_add(push_cnt, b1, 1.0)
+
+
 @wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
 def _apply_truncation(
     reference: wp.array[wp.vec3], current: wp.array[wp.vec3],
@@ -258,3 +368,46 @@ class DAT:
                 self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),
                 track_moved_from, refresh])
         return Projection(positions, refresh)
+
+    @torch.no_grad()
+    def kinematic_cloth_push(
+        self,
+        snapshot: ContactSnapshot,
+        current: torch.Tensor,
+        nv: int,
+        nf: int,
+        ne: int,
+        push_sum: torch.Tensor,
+        push_cnt: torch.Tensor,
+    ) -> None:
+        """Compute O(3)-equivariant clearing displacement on deformable vertices blocking moving rigid primitives.
+
+        Must be called immediately after :meth:`project` on the same ``(snapshot, current)`` so that
+        ``self._disp_wp`` and primitive bounds are already populated.
+        """
+        push_sum.zero_()
+        push_cnt.zero_()
+        pairs = snapshot.contacts
+        vt_n = pairs.vertex_ids.numel()
+        ee_n = pairs.edge_a.numel()
+        if not (vt_n or ee_n):
+            return
+        max_threads = self.launcher.max_blocks * 256
+        origin_arg = (current, wp.vec3)
+        push_sum_wp = from_torch(push_sum, dtype=wp.vec3)
+        push_cnt_wp = from_torch(push_cnt)
+        with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
+            if vt_n:
+                stride = min(vt_n, max_threads) if max_threads else vt_n
+                self.launcher.launch(_vt_kinematic_push, stride, inputs=[
+                    origin_arg, self._disp_wp, self._vert_bounds_wp, self._face_bounds_wp,
+                    self._faces_wp, pairs.vertex_ids, pairs.face_ids,
+                    nv, nf, stride, self.gamma, push_sum_wp, push_cnt_wp,
+                ])
+            if ee_n:
+                stride = min(ee_n, max_threads) if max_threads else ee_n
+                self.launcher.launch(_ee_kinematic_push, stride, inputs=[
+                    origin_arg, self._disp_wp, self._edge_bounds_wp, self._edges_wp,
+                    pairs.edge_a, pairs.edge_b,
+                    ne, stride, self.gamma, push_sum_wp, push_cnt_wp,
+                ])

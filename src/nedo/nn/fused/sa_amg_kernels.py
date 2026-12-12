@@ -1996,12 +1996,13 @@ def sa_lbfgs_assemble_stats_kernel(
 def sa_final_blend_reduce_kernel(
     P_AMG, SOL, G64, D_V_INV6, U_KRYLOV, RAW, LG, LU, INERT, PIN,
     AMG_STAT, CA_PARTS, KSCALAR, KMETA, KSTEP_STAT, GREM_SQ_PARTS, VALID, EXT_IN,
-    LS_IN, LS_KRYLOV, LS_OUT, UPDATE_OUT, LAST_GRAD_OUT, BLEND_META, MOM_STAT,
+    LS_IN, LS_KRYLOV, LS_OUT, UPDATE_OUT, LAST_GRAD_OUT, BLEND_META, MOM_STAT, TM_STAT,
     N, NPARTS, STRIDE_K, INIT_STEP, NN_RES_SCALE, MAX_LOG_SCALE,
     M: tl.constexpr, M_PAD: tl.constexpr, K: tl.constexpr,
     PARTS: tl.constexpr, ROWS: tl.constexpr,
     HAS_CONSERVE: tl.constexpr, HAS_INERT: tl.constexpr,
     SKIP_GNN: tl.constexpr = False,
+    HAS_HESS: tl.constexpr = True,
 ):
     """Apply SA-AMG descent guard, neural residual, cap, directional backtrack, and ``use_krylov`` blend.
 
@@ -2073,6 +2074,30 @@ def sa_final_blend_reduce_kernel(
     p_max_eff = tl.load(BLEND_META + 4) if K > 2 else p_max_raw
     p_scale = tl.where((p_max_eff > amg_cap) & (p_max_eff > 1e-18), amg_cap / tl.maximum(p_max_eff, 1e-18), 1.0)
 
+    # Contact-gated scale-invariant Krylov trust cap (reuses TM_STAT[0..6] from v2_trust_mom_reduce_kernel;
+    # zero effect on smooth non-contact scenes or retractions, and leaves LS_KRYLOV untouched).
+    if HAS_HESS and (not SKIP_GNN):
+        s_n2_kr = tl.sum(tl.load(TM_STAT + 0 * PARTS + p, pm, 0.0), 0)
+        gp_s_kr = tl.sum(tl.load(TM_STAT + 1 * PARTS + p, pm, 0.0), 0)
+        gc_s_kr = tl.sum(tl.load(TM_STAT + 2 * PARTS + p, pm, 0.0), 0)
+        gc_n2_kr = tl.sum(tl.load(TM_STAT + 3 * PARTS + p, pm, 0.0), 0)
+        gp_n2_kr = tl.sum(tl.load(TM_STAT + 4 * PARTS + p, pm, 0.0), 0)
+        de_trap_kr = 0.5 * (gp_s_kr + gc_s_kr)
+        did_bt_kr = (s_n2_kr > 1e-20) & (de_trap_kr > 0.0) & (gc_n2_kr > 1.5625 * gp_n2_kr) & (~is_fb)
+        p_max_kr = tl.max(tl.load(TM_STAT + 5 * PARTS + p, pm, 0.0), 0)
+        u_max_raw_kr = tl.max(tl.load(TM_STAT + 6 * PARTS + p, pm, 0.0), 0)
+        has_valid_kr = tl.load(KMETA + 1) > 0.5
+        c_trust_kr = tl.where(has_valid_kr, 128.0, 16.0)
+        cap_val_kr = tl.minimum(c_trust_kr * p_max_kr, 0.08)
+        u_kr_max = tl.minimum(u_max_raw_kr, cap_val_kr)
+        ov_kr = contact_active & (~is_fb) & (s_n2_kr > 1e-20) & (gc_s_kr > 0.0)
+        c_contact = tl.where(ov_kr, tl.where(has_valid_kr, 1.5, 0.5), tl.where(has_valid_kr, 4.0, 1.0))
+        cap_c = tl.minimum(c_contact * p_max_kr, 0.08)
+        need_cap_c = contact_active & (~did_bt_kr) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
+        kr_scale = tl.where(need_cap_c, cap_c / tl.maximum(u_kr_max, 1e-18), 1.0)
+    else:
+        kr_scale = 1.0
+
     pid = tl.program_id(0)
     if pid == 0:
         col = tl.arange(0, 4)
@@ -2084,8 +2109,16 @@ def sa_final_blend_reduce_kernel(
         else:
             ls_kr = tl.load(LS_KRYLOV + col, cm, 0.0)
             damped_ls = tl.minimum(tl.maximum(ls_prev - LN2, MIN_LOG_SCALE), MAX_LOG_SCALE)
+            ls_kr_eff = ls_kr
+            if HAS_HESS:
+                damped_ls_c = tl.minimum(tl.maximum(ls_prev - 2.0 * LN2, MIN_LOG_SCALE), MAX_LOG_SCALE)
+                ls_kr_eff = tl.where(
+                    contact_active & did_bt_kr,
+                    damped_ls_c,
+                    tl.where(ov_kr, tl.minimum(ls_kr, ls_prev), ls_kr),
+                )
             ls_amg = tl.where(did_bt_amg, damped_ls, ls_kr)
-            ls_final = tl.where(use_krylov, ls_kr, ls_amg)
+            ls_final = tl.where(use_krylov, ls_kr_eff, ls_amg)
         tl.store(LS_OUT + col, ls_final, cm)
 
     rows = pid * ROWS + tl.arange(0, ROWS)
@@ -2132,9 +2165,9 @@ def sa_final_blend_reduce_kernel(
         tl.store(LAST_GRAD_OUT + rows * 3 + 1, tl.load(RAW + rows * 3 + 1, valid, 0.0), valid)
         tl.store(LAST_GRAD_OUT + rows * 3 + 2, tl.load(RAW + rows * 3 + 2, valid, 0.0), valid)
     else:
-        kr_x = tl.load(U_KRYLOV + rows * 3 + 0, free, 0.0)
-        kr_y = tl.load(U_KRYLOV + rows * 3 + 1, free, 0.0)
-        kr_z = tl.load(U_KRYLOV + rows * 3 + 2, free, 0.0)
+        kr_x = tl.load(U_KRYLOV + rows * 3 + 0, free, 0.0) * kr_scale
+        kr_y = tl.load(U_KRYLOV + rows * 3 + 1, free, 0.0) * kr_scale
+        kr_z = tl.load(U_KRYLOV + rows * 3 + 2, free, 0.0) * kr_scale
         ux = tl.where(free, tl.where(use_krylov, kr_x, amg_x), 0.0)
         uy = tl.where(free, tl.where(use_krylov, kr_y, amg_y), 0.0)
         uz = tl.where(free, tl.where(use_krylov, kr_z, amg_z), 0.0)
