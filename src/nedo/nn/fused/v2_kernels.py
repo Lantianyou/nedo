@@ -499,12 +499,17 @@ def v2_krylov_stats_kernel(
         h0 = tl.abs(tl.load(HESS + rows * 6 + 0, valid, 0.0).to(tl.float64))
         h1 = tl.abs(tl.load(HESS + rows * 6 + 1, valid, 0.0).to(tl.float64))
         h2 = tl.abs(tl.load(HESS + rows * 6 + 2, valid, 0.0).to(tl.float64))
-        d_i = tl.maximum((h0 + h1 + h2) / 3.0, 1e-6)
+        h_tr_i = tl.maximum((h0 + h1 + h2) / 3.0, 1e-12)
+        d_i = tl.maximum(h_tr_i, 1e-6)
         ds = tl.sqrt(d_i)
         ids = 1.0 / ds
+        h_max_p = tl.max(tl.where(free, h_tr_i, 0.0), 0)
+        h_min_p = tl.min(tl.where(free, h_tr_i, 1e30), 0)
     else:
         ds = tl.full((ROWS,), 1.0, tl.float64)
         ids = tl.full((ROWS,), 1.0, tl.float64)
+        h_max_p = 1.0
+        h_min_p = 1.0
     tl.store(D_SQRT + rows, ds, valid)
     tl.store(D_INV_SQRT + rows, ids, valid)
 
@@ -552,6 +557,8 @@ def v2_krylov_stats_kernel(
             tl.store(KSTAT + (10 + k) * PARTS + pid, tl.sum(y0 * sx + y1 * sy + y2 * sz, 0))
     tl.store(KSTAT + 13 * PARTS + pid, tl.sum(gpx * sx + gpy * sy + gpz * sz, 0))
     tl.store(KSTAT + 14 * PARTS + pid, tl.sum(gx * sx + gy * sy + gz * sz, 0))
+    tl.store(KSTAT + 15 * PARTS + pid, h_max_p)
+    tl.store(KSTAT + 16 * PARTS + pid, h_min_p)
 
 
 @triton.jit
@@ -583,6 +590,12 @@ def v2_krylov_decide_kernel(
     v_sum = tl.sum(v_b.to(tl.int32), 0)
     has_prev = v_sum > 0
 
+    gp_s_all = tl.sum(tl.load(KSTAT + 13 * PARTS + p, pm, 0.0), 0)
+    gc_s_all = tl.sum(tl.load(KSTAT + 14 * PARTS + p, pm, 0.0), 0)
+    h_tr_max_k = tl.max(tl.load(KSTAT + 15 * PARTS + p, pm, 0.0), 0)
+    h_tr_min_k = tl.maximum(tl.min(tl.load(KSTAT + 16 * PARTS + p, pm, 1e30), 0), 1e-12)
+    sec_lim_k = ((h_tr_max_k / h_tr_min_k) > 1e7) if HAS_SA_AMG else False
+
     if HAS_POS:
         pos_diff_max = tl.max(tl.load(KSTAT + 6 * PARTS + p, pm, 0.0), 0)
         is_fb = (pos_diff_max > 1e-4) | (u_prev_max < 1e-14)
@@ -607,17 +620,15 @@ def v2_krylov_decide_kernel(
         orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
         sym_reset = (v_sum >= 2) & (s3_err > 0.80)
         if HAS_SA_AMG:
-            gp_s_fb = tl.sum(tl.load(KSTAT + 13 * PARTS + p, pm, 0.0), 0)
-            gc_s_fb = tl.sum(tl.load(KSTAT + 14 * PARTS + p, pm, 0.0), 0)
             same_frame_overshoot = (
-                (gp_s_fb < 0.0)
-                & (gc_s_fb > 0.0)
-                & (0.5 * (gp_s_fb + gc_s_fb) > 0.0)
-                & (g_sq < 64.0 * tl.maximum(gp_sq, 1e-24))
-                & (ratio < 8.0)
+                (gp_s_all < 0.0)
+                & (gc_s_all > 0.0)
+                & (0.5 * (gp_s_all + gc_s_all) > 0.0)
+                & (g_sq < tl.where(sec_lim_k, 256.0, 64.0) * tl.maximum(gp_sq, 1e-24))
+                & (ratio < tl.where(sec_lim_k, 12.0, 8.0))
             )
             is_fb = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset) & (~same_frame_overshoot))
-            is_nf = is_fb | g_jump
+            is_nf = is_fb | (g_jump & (~(sec_lim_k & same_frame_overshoot)))
         else:
             is_fb = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
             is_nf = is_fb | g_jump
@@ -627,7 +638,8 @@ def v2_krylov_decide_kernel(
     ptr_after_reset = tl.where(is_nf, zero_i64, ptr_v)
     v_after_reset = tl.where(is_nf, False, v_b)
 
-    push_ok = (~is_nf) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
+    ov_ext_push = sec_lim_k & (gp_s_all < 0.0) & (gc_s_all > -0.25 * gp_s_all)
+    push_ok = (~is_nf) & (~ov_ext_push) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
     inv_h = tl.where(push_ok, 1.0 / tl.sqrt(tl.maximum(sy, 1e-24)), 0.0)
     write_mask = push_ok & (slots.to(tl.int64) == ptr_after_reset)
     v_new = (v_after_reset | write_mask) & sm

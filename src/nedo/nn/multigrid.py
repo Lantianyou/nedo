@@ -881,9 +881,15 @@ class MultigridOptimizer(nn.Module):
             nv = int(g.shape[0])
             if hessian6 is not None:
                 h6_f = hessian6.detach().double()
-                d_i = ((h6_f[:, 0].abs() + h6_f[:, 1].abs() + h6_f[:, 2].abs()) / 3.0).clamp_min(1e-6)
+                h_tr_kp = ((h6_f[:, 0].abs() + h6_f[:, 1].abs() + h6_f[:, 2].abs()) / 3.0).clamp_min(1e-12)
+                d_i = h_tr_kp.clamp_min(1e-6)
+                sec_lim_kp = (
+                    h_tr_kp.masked_fill(pinned, 0.0).amax()
+                    / h_tr_kp.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+                ) > 1e7
             else:
                 d_i = torch.ones((nv,), dtype=torch.float64, device=g.device)
+                sec_lim_kp = torch.tensor(False, dtype=torch.bool, device=g.device)
             d_sqrt = d_i.sqrt()[:, None]
             d_inv_sqrt = 1.0 / d_sqrt
 
@@ -949,11 +955,11 @@ class MultigridOptimizer(nn.Module):
                         (gp_s_fb < 0.0)
                         & (gc_s_fb > 0.0)
                         & (0.5 * (gp_s_fb + gc_s_fb) > 0.0)
-                        & (g_sq_cur < 64.0 * g_sq_prev)
-                        & (ratio < 8.0)
+                        & (g_sq_cur < torch.where(sec_lim_kp, 256.0, 64.0) * g_sq_prev)
+                        & (ratio < torch.where(sec_lim_kp, 12.0, 8.0))
                     )
                     is_frame_boundary = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset) & (~same_frame_overshoot))
-                    is_new_frame = is_frame_boundary | g_jump
+                    is_new_frame = is_frame_boundary | (g_jump & (~(sec_lim_kp & same_frame_overshoot)))
                 else:
                     is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
                     is_new_frame = is_frame_boundary | g_jump
@@ -965,7 +971,16 @@ class MultigridOptimizer(nn.Module):
             Y_m = torch.where(is_new_frame, torch.zeros_like(Y_m), Y_m)
 
             # Push H-energy-norm normalized secant pair (s / sqrt(s^T y), y / sqrt(s^T y)) -> diag(H_sub) = 1.0.
-            push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
+            # Under extreme Hessian contrast (kappa_tr > 1e7), skip storing valley-crossing overshoot secants
+            # (gc_s > -0.25 * gp_s) so clean L-BFGS secants are not polluted by nonlinear overshoot spikes.
+            gp_s_push = (g_prev * s_prev).sum()
+            gc_s_push = (g * s_prev).sum()
+            ov_ext_push = (
+                sec_lim_kp & (gp_s_push < 0.0) & (gc_s_push > -0.25 * gp_s_push)
+                if self.sa_amg_precond
+                else torch.zeros_like(sec_lim_kp)
+            )
+            push_ok = (~is_new_frame) & (~ov_ext_push) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
             slot_mask = self._krylov_slots == ptr
             write_mask = push_ok & slot_mask
             inv_h = torch.where(push_ok, 1.0 / sy.clamp_min(1e-24).sqrt(), torch.zeros_like(sy))
@@ -1358,12 +1373,23 @@ class MultigridOptimizer(nn.Module):
                     s_n2_bt = (s_prev_bt * s_prev_bt).sum()
                     gp_s_bt = (g_prev_bt * s_prev_bt).sum()
                     gc_s_bt = (g_bt * s_prev_bt).sum()
+                    h6_bt = hessian6.detach().double()
+                    h_tr_bt = ((h6_bt[:, 0].abs() + h6_bt[:, 1].abs() + h6_bt[:, 2].abs()) / 3.0).clamp_min(1e-12)
+                    sec_lim_bt = (
+                        h_tr_bt.masked_fill(pinned, 0.0).amax()
+                        / h_tr_bt.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+                    ) > 1e7
                     de_trap_bt = 0.5 * (gp_s_bt + gc_s_bt)
                     sy_bt = gc_s_bt - gp_s_bt
-                    did_bt = (s_n2_bt > 1e-20) & (de_trap_bt > 0.0) & (gc_s_bt > 0.0) & (~is_frame_boundary)
+                    did_bt = (s_n2_bt > 1e-20) & (~is_frame_boundary) & torch.where(
+                        sec_lim_bt,
+                        (gp_s_bt < 0.0) & (gc_s_bt > -0.25 * gp_s_bt),
+                        (de_trap_bt > 0.0) & (gc_s_bt > 0.0),
+                    )
+                    alpha_hi = torch.where(sec_lim_bt, gp_s_bt.new_full((), 0.80), gp_s_bt.new_full((), 0.50))
                     alpha_bt = torch.where(
                         (gp_s_bt < 0.0) & (sy_bt > 1e-18),
-                        (-gp_s_bt / sy_bt.clamp_min(1e-18)).clamp(0.05, 0.5),
+                        torch.minimum(torch.maximum(-gp_s_bt / sy_bt.clamp_min(1e-18), gp_s_bt.new_full((), 0.05)), alpha_hi),
                         gp_s_bt.new_full((), 0.25),
                     )
                     u_bt = ((alpha_bt - 1.0) * s_prev_bt).masked_fill(pin_m, 0.0)[None].to(u_amg.dtype)

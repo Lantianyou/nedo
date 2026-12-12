@@ -678,7 +678,7 @@ class FusedMultigridV2Engine:
             self.y64 = torch.zeros(n, 3, dtype=torch.float64, device=device)
             self.d_sqrt = torch.ones(n, dtype=torch.float64, device=device)
             self.d_inv_sqrt = torch.ones(n, dtype=torch.float64, device=device)
-            self.kstat = torch.zeros(15 * self.parts_p2, dtype=torch.float64, device=device)
+            self.kstat = torch.zeros(17 * self.parts_p2, dtype=torch.float64, device=device)
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
             self.kmeta = torch.zeros(6, dtype=torch.float64, device=device)
             self.g_raw = torch.zeros(m, m, dtype=torch.float64, device=device)
@@ -918,7 +918,8 @@ class FusedMultigridV2Engine:
         m_c = 6 * c_cnt
         m_c_pad = max(16, triton.next_power_of_2(m_c))
         k_cols = self.sa_amg_k_cols
-        lbfgs_w = self.sa_amg_lbfgs_w
+        lbfgs_base_w = self.sa_amg_lbfgs_w
+        lbfgs_w = min(max(self.sa_amg_lbfgs_w, 20), self.krylov_dim) if self.has_krylov else 0
         stride_k = (sa_f_pad + 1) * 3
         b_cnt = int(topo.num_cliques)
         j_cnt = int(topo.joint_v.numel())
@@ -950,6 +951,7 @@ class FusedMultigridV2Engine:
             m_c_pad=m_c_pad,
             k_cols=k_cols,
             lbfgs_w=lbfgs_w,
+            lbfgs_base_w=lbfgs_base_w,
             sa_bm=sa_bm,
             sa_parts=sa_parts,
             sa_parts_p2=sa_parts_p2,
@@ -2364,7 +2366,7 @@ class FusedMultigridV2Engine:
         sa_lbfgs_bwd_scalars_kernel[(1,)](
             self.g_raw, self.sg_raw, io.krylov_valid, io.krylov_ptr, self.kscalar, b.step_in_frame, b.blend_meta,
             b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w,
-            M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
+            M=m, W=b.lbfgs_w, BASE_W=b.lbfgs_base_w, UPDATE_STEP=False, num_warps=1,
         )
 
         allow_gal = not b.has_cliques
