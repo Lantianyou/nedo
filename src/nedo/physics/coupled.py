@@ -19,6 +19,11 @@ import torch
 import triton
 import triton.language as tl
 
+from ..collision.dat import (
+    RigidConsistentDAT,
+    RigidDATResult,
+    count_surface_edge_triangle_intersections,
+)
 from ..config import SolverConfig
 from ..energy import Energy
 from ..energy.cloth_hessian import cloth_block_hessian6
@@ -30,6 +35,14 @@ from ..physics.abd import (
     abd_graph_edges,
     abd_metrics,
     node_weights,
+)
+from ..physics.abd.surface_ipc import (
+    ABDSurfaceMesh,
+    SurfaceContactTerms,
+    SurfaceIPCConfig,
+    UnifiedSurfaceIPC,
+    extract_tet_boundary_faces,
+    extract_unique_edges,
 )
 from ..physics.rod import RodSystem, rod_metrics
 from ..state import ContactPairs
@@ -364,6 +377,12 @@ class CoupledSystem:
         rod_v0: torch.Tensor | None = None,
         body_vertex_couplings: list[BodyVertexCoupling] | None = None,
         vertex_spring_couplings: list[VertexSpringCoupling] | None = None,
+        surface_ipc: SurfaceIPCConfig | None = None,
+        abd_surface: ABDSurfaceMesh | None = None,
+        enable_rigid_dat: bool = False,
+        dat_query_radius: float | None = None,
+        dat_gamma: float = 0.85,
+        dat_max_reproject_passes: int = 3,
         stiffness_span: float = 1.0,
         mass_ratio: float = 1.0,
         combination: str = "",
@@ -509,6 +528,32 @@ class CoupledSystem:
         else:
             self.adjacency = loops
 
+        # Optional unified two-way C^2 surface IPC + rigid-body consistent DAT (opt-in; 100% backward compatible)
+        self.surface_ipc_config: SurfaceIPCConfig | None = surface_ipc
+        self.surface_ipc_engine: UnifiedSurfaceIPC | None = None
+        self.rigid_dat: RigidConsistentDAT | None = None
+        self.last_abd_contact_hess12: torch.Tensor | None = None
+        self.last_contact_edges: torch.Tensor = torch.empty((2, 0), dtype=torch.int64, device=self.device)
+        if surface_ipc is not None or enable_rigid_dat:
+            eff_cfg = surface_ipc if surface_ipc is not None else SurfaceIPCConfig(stiffness=0.0)
+            self.surface_ipc_engine = self._build_unified_surface_ipc(
+                eff_cfg, abd_surface=abd_surface
+            )
+            if enable_rigid_dat:
+                q_rad = float(
+                    dat_query_radius
+                    if dat_query_radius is not None
+                    else max(0.02, 4.0 * float(eff_cfg.d_hat))
+                )
+                self.rigid_dat = RigidConsistentDAT(
+                    self.surface_ipc_engine,
+                    abd_extents=(None if self.abd is None else self.abd.extents),
+                    pinned=self.pinned,
+                    query_radius=q_rad,
+                    gamma=float(dat_gamma),
+                    max_reproject_passes=int(dat_max_reproject_passes),
+                )
+
         # Precompute ABD coupling weights & constant Hessian blocks
         self._bv_prepared: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._bv_uniq: list[tuple[bool, bool]] = []
@@ -578,6 +623,201 @@ class CoupledSystem:
                             num_warps=4,
                         )
                     break
+
+    def _build_unified_surface_ipc(
+        self,
+        config: SurfaceIPCConfig,
+        *,
+        abd_surface: ABDSurfaceMesh | None = None,
+    ) -> UnifiedSurfaceIPC:
+        """Assemble unified surface mesh across all active subdomains (ABD, Tet, Cloth, Rod)."""
+        dev = self.device
+        body_id_parts: list[torch.Tensor] = []
+        domain_id_parts: list[torch.Tensor] = []
+        global_node_parts: list[torch.Tensor] = []
+        local_coord_parts: list[torch.Tensor] = []
+        rest_pos_parts: list[torch.Tensor] = []
+        face_parts: list[torch.Tensor] = []
+        edge_parts: list[torch.Tensor] = []
+
+        v_off = 0
+        next_domain = 0
+        abd_off = self.slices["abd"].start if "abd" in self.slices else 0
+        num_abd_bodies = self.abd.num_bodies if self.abd is not None else 0
+        abd_lengths = self.abd.lengths if self.abd is not None else None
+
+        if self.abd is not None:
+            sl = self.slices["abd"].sl
+            mesh = abd_surface if abd_surface is not None else self.abd.surface_mesh
+            if mesh is None:
+                mesh = ABDSurfaceMesh.from_boxes(self.abd.extents, dtype=torch.float64, device=dev)
+            else:
+                mesh = mesh.to(dtype=torch.float64, device=dev)
+            nv_a = mesh.num_vertices
+            if nv_a > 0:
+                q0_abd = self.initial_positions[sl].to(dtype=torch.float64)
+                rest_a = mesh.embed(q0_abd, self.abd.lengths.to(dtype=torch.float64))
+                body_id_parts.append(mesh.body_ids)
+                domain_id_parts.append(mesh.body_ids + next_domain)
+                global_node_parts.append(torch.full((nv_a,), -1, dtype=torch.int64, device=dev))
+                local_coord_parts.append(mesh.local_coords)
+                rest_pos_parts.append(rest_a)
+                if mesh.faces.numel() > 0:
+                    face_parts.append(mesh.faces + v_off)
+                if mesh.edges.numel() > 0:
+                    edge_parts.append(mesh.edges + v_off)
+                v_off += nv_a
+            next_domain += num_abd_bodies
+
+        if self.tet is not None:
+            sl = self.slices["tet"].sl
+            bnd_faces = extract_tet_boundary_faces(self.tet.tets, self.tet.rest).to(device=dev)
+            if bnd_faces.numel() > 0:
+                uniq_v, inv_f = torch.unique(bnd_faces.reshape(-1), return_inverse=True)
+                compact_faces = inv_f.reshape(-1, 3)
+                compact_edges = extract_unique_edges(compact_faces)
+                nv_t = int(uniq_v.shape[0])
+                rest_t = self.tet.rest[uniq_v].to(device=dev, dtype=torch.float64)
+                body_id_parts.append(torch.full((nv_t,), -1, dtype=torch.int64, device=dev))
+                domain_id_parts.append(torch.full((nv_t,), next_domain, dtype=torch.int64, device=dev))
+                global_node_parts.append(uniq_v.to(dtype=torch.int64) + sl.start)
+                local_coord_parts.append(rest_t)
+                rest_pos_parts.append(rest_t)
+                face_parts.append(compact_faces + v_off)
+                if compact_edges.numel() > 0:
+                    edge_parts.append(compact_edges + v_off)
+                v_off += nv_t
+                next_domain += 1
+
+        if self.cloth_model is not None:
+            sl = self.slices["cloth"].sl
+            nv_c = int(self.cloth_model.rest.shape[0])
+            rest_c = self.cloth_model.rest.to(device=dev, dtype=torch.float64)
+            c_faces = self.cloth_model.faces.to(device=dev, dtype=torch.int64)
+            c_edges = extract_unique_edges(c_faces)
+            body_id_parts.append(torch.full((nv_c,), -1, dtype=torch.int64, device=dev))
+            domain_id_parts.append(torch.full((nv_c,), next_domain, dtype=torch.int64, device=dev))
+            global_node_parts.append(torch.arange(nv_c, dtype=torch.int64, device=dev) + sl.start)
+            local_coord_parts.append(rest_c)
+            rest_pos_parts.append(rest_c)
+            if c_faces.numel() > 0:
+                face_parts.append(c_faces + v_off)
+            if c_edges.numel() > 0:
+                edge_parts.append(c_edges + v_off)
+            v_off += nv_c
+            next_domain += 1
+
+        if self.rod is not None:
+            sl = self.slices["rod"].sl
+            nv_r = int(self.rod.rest.shape[0])
+            rest_r = self.rod.rest.to(device=dev, dtype=torch.float64)
+            r_edges = self.rod.edges.to(device=dev, dtype=torch.int64)
+            body_id_parts.append(torch.full((nv_r,), -1, dtype=torch.int64, device=dev))
+            domain_id_parts.append(torch.full((nv_r,), next_domain, dtype=torch.int64, device=dev))
+            global_node_parts.append(torch.arange(nv_r, dtype=torch.int64, device=dev) + sl.start)
+            local_coord_parts.append(rest_r)
+            rest_pos_parts.append(rest_r)
+            if r_edges.numel() > 0:
+                edge_parts.append(r_edges + v_off)
+            v_off += nv_r
+            next_domain += 1
+
+        def _cat_or_empty(parts: list[torch.Tensor], shape_tail: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            if not parts:
+                return torch.empty((0, *shape_tail), dtype=dtype, device=dev)
+            return torch.cat(parts, dim=0)
+
+        return UnifiedSurfaceIPC(
+            num_global_nodes=self.num_nodes,
+            num_abd_bodies=num_abd_bodies,
+            abd_offset=abd_off,
+            abd_lengths=abd_lengths,
+            surface_body_ids=_cat_or_empty(body_id_parts, (), torch.int64),
+            surface_domain_ids=_cat_or_empty(domain_id_parts, (), torch.int64),
+            surface_global_nodes=_cat_or_empty(global_node_parts, (), torch.int64),
+            surface_local_coords=_cat_or_empty(local_coord_parts, (3,), torch.float64),
+            faces=_cat_or_empty(face_parts, (3,), torch.int64),
+            edges=_cat_or_empty(edge_parts, (2,), torch.int64),
+            rest_surface_positions=_cat_or_empty(rest_pos_parts, (3,), torch.float64),
+            dt=self.dt,
+            config=config,
+            device=dev,
+        )
+
+    @torch.no_grad()
+    def eval_surface_ipc(
+        self,
+        x: torch.Tensor,
+        current: torch.Tensor | None = None,
+        *,
+        x_lag: torch.Tensor | None = None,
+        need_grad: bool = True,
+        need_hess: bool = True,
+        need_full_hess: bool = False,
+        project_spd: bool = True,
+    ) -> SurfaceContactTerms:
+        """Evaluate unified two-way C^2 surface IPC (+ friction) directly."""
+        if self.surface_ipc_engine is None:
+            raise ValueError("CoupledSystem has no surface_ipc enabled; pass surface_ipc=SurfaceIPCConfig(...)")
+        return self.surface_ipc_engine.eval_all(
+            x.detach().to(device=self.device),
+            None if current is None else current.detach().to(device=self.device, dtype=x.dtype),
+            x_lag_global=None if x_lag is None else x_lag.detach().to(device=self.device, dtype=x.dtype),
+            need_grad=need_grad,
+            need_hess=need_hess,
+            need_full_hess=need_full_hess,
+            project_spd=project_spd,
+        )
+
+    @torch.no_grad()
+    def abd_contact_hess12(
+        self,
+        x: torch.Tensor,
+        current: torch.Tensor | None = None,
+        *,
+        project_spd: bool = True,
+    ) -> torch.Tensor:
+        """Return full ``(B, 12, 12)`` ABD contact torque Hessian blocks ``J_b^T H_s J_b`` for SA-AMG."""
+        nb = self.abd.num_bodies if self.abd is not None else 0
+        if nb == 0:
+            return x.new_zeros((0, 12, 12))
+        if self.surface_ipc_engine is None or self.surface_ipc_config is None or self.surface_ipc_config.stiffness <= 0.0:
+            return x.new_zeros((nb, 12, 12))
+        terms = self.surface_ipc_engine.eval_all(
+            x.detach().to(device=self.device),
+            None if current is None else current.detach().to(device=self.device, dtype=x.dtype),
+            need_grad=False,
+            need_hess=True,
+            project_spd=project_spd,
+        )
+        assert terms.abd_hess12 is not None
+        return terms.abd_hess12
+
+    @torch.no_grad()
+    def project_dat(self, proposed: torch.Tensor, current: torch.Tensor) -> RigidDATResult:
+        """Project proposed unified positions through rigid-body consistent anti-rotational-lock DAT."""
+        if self.rigid_dat is None:
+            raise ValueError("CoupledSystem has enable_rigid_dat=False; pass enable_rigid_dat=True")
+        return self.rigid_dat.project(
+            proposed.detach().to(device=self.device),
+            current.detach().to(device=self.device),
+        )
+
+    @torch.no_grad()
+    def count_surface_intersections(self, x: torch.Tensor) -> int:
+        """Count exact edge-triangle intersections across distinct bodies on the unified surface mesh."""
+        if self.surface_ipc_engine is None:
+            return 0
+        ipc = self.surface_ipc_engine
+        x_s = ipc.embed_surface(x.detach().to(device=self.device, dtype=torch.float64))
+        return count_surface_edge_triangle_intersections(
+            x_s,
+            ipc.faces,
+            ipc.edges,
+            ipc.surface_body_ids,
+            ipc.surface_domain_ids,
+            self_contact=ipc.config.self_contact,
+        )
 
     @torch.no_grad()
     def eval_all(
@@ -779,6 +1019,30 @@ class CoupledSystem:
                     else:
                         hess6.index_add_(0, sp.vertex_b, h_sp)
 
+        # Unified two-way C^2 VT+EE surface IPC + smooth Coulomb friction (opt-in)
+        if (
+            self.surface_ipc_engine is not None
+            and self.surface_ipc_config is not None
+            and self.surface_ipc_config.stiffness > 0.0
+        ):
+            ct = self.surface_ipc_engine.eval_all(
+                x,
+                current,
+                need_grad=need_grad,
+                need_hess=need_hess,
+                project_spd=True,
+            )
+            if total_e is not None:
+                total_e = total_e + ct.energy.to(torch.float32)
+            if grad is not None and ct.grad is not None:
+                grad.add_(ct.grad.to(torch.float32))
+            if hess6 is not None and ct.hess6 is not None:
+                hess6.add_(ct.hess6.to(torch.float32))
+            self.last_abd_contact_hess12 = (
+                None if ct.abd_hess12 is None else ct.abd_hess12.to(torch.float32)
+            )
+            self.last_contact_edges = ct.active_edges
+
         if hess6 is not None:
             trace = hess6[:, 0] + hess6[:, 1] + hess6[:, 2]
             shift = (trace * 1e-6).clamp_min(1e-6)
@@ -838,7 +1102,28 @@ class CoupledSystem:
                 stretch = dist - sp.rest_length.to(dtype=torch.float64)
                 total = total + 0.5 * (k64 * stretch.square()).sum()
 
+        if (
+            self.surface_ipc_engine is not None
+            and self.surface_ipc_config is not None
+            and self.surface_ipc_config.stiffness > 0.0
+        ):
+            total = total + self.surface_ipc_engine.energy_f64(x64, c64)
+
         return total
+
+    def _energy_f64_non_ipc(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+    ) -> torch.Tensor:
+        """Differentiable float64 potential excluding surface IPC (used by exact analytical + functorch Hessian)."""
+        saved = self.surface_ipc_engine
+        self.surface_ipc_engine = None
+        try:
+            return self.energy_f64(x, inertial, current)
+        finally:
+            self.surface_ipc_engine = saved
 
     def eval_f64(
         self,
@@ -888,16 +1173,41 @@ class CoupledSystem:
         xf0 = x_base[free_idx].reshape(-1)
         m = int(xf0.numel())
 
+        has_ipc = (
+            self.surface_ipc_engine is not None
+            and self.surface_ipc_config is not None
+            and self.surface_ipc_config.stiffness > 0.0
+        )
+
         def _e_free(xf_flat: torch.Tensor) -> torch.Tensor:
             x_full = x_base.index_copy(0, free_idx, xf_flat.reshape(-1, 3))
-            return self.energy_f64(x_full, i64, c64)
+            return self._energy_f64_non_ipc(x_full, i64, c64) if has_ipc else self.energy_f64(x_full, i64, c64)
 
         with torch.enable_grad():
             g_flat, e_val = torch.func.grad_and_value(_e_free)(xf0)
             h_mat = torch.func.hessian(_e_free)(xf0)
+        e_val = e_val.detach()
+        g_flat = g_flat.detach()
         h_mat = h_mat.reshape(m, m).detach()
+
+        if has_ipc:
+            assert self.surface_ipc_engine is not None
+            ct = self.surface_ipc_engine.eval_all(
+                x_base,
+                c64,
+                need_grad=True,
+                need_hess=False,
+                need_full_hess=True,
+                project_spd=False,
+            )
+            e_val = e_val + ct.energy
+            assert ct.grad is not None and ct.full_hessian is not None
+            g_flat = g_flat + ct.grad[free_idx].reshape(-1)
+            dof_idx = (free_idx[:, None] * 3 + torch.arange(3, device=self.device, dtype=torch.int64)[None, :]).reshape(-1)
+            h_mat = h_mat + ct.full_hessian.index_select(0, dof_idx).index_select(1, dof_idx)
+
         h_mat = 0.5 * (h_mat + h_mat.T)
-        return e_val.detach(), g_flat.detach(), h_mat
+        return e_val, g_flat, h_mat
 
     def hvp_f64(
         self,
@@ -1148,6 +1458,12 @@ def solve_coupled_reference(
         j0 = tet_deformation_det(x[tet_sl], tet_tets, tet_dm_inv64)
         tet_guard = bool((j0 > 0.0).all().item())
 
+    # Surface intersection guard during line search (when surface IPC is enabled & start is intersection-free)
+    surface_guard = (
+        system.surface_ipc_engine is not None
+        and system.count_surface_intersections(x) == 0
+    )
+
     m = int(free_idx.numel()) * 3
     use_dense = m <= dense_dof_limit
     # Cap Newton iterations at a sensible upper bound (quadratic convergence usually needs 4-15 iters)
@@ -1224,6 +1540,9 @@ def solve_coupled_reference(
                         if not bool((jc > 0.0).all().item()):
                             alpha *= 0.5
                             continue
+                    if surface_guard and system.count_surface_intersections(xc) > 0:
+                        alpha *= 0.5
+                        continue
                     ec = system.energy_f64(xc, i64, c64)
                     ec_val = float(ec.item())
                     if torch.isfinite(ec) and ec_val <= cur_e + 1e-4 * alpha * slope + 1e-13 * max(abs(cur_e), 1.0):
@@ -1263,6 +1582,9 @@ def solve_coupled_reference(
                     if not bool((jc > 0.0).all().item()):
                         alpha *= 0.5
                         continue
+                if surface_guard and system.count_surface_intersections(xc) > 0:
+                    alpha *= 0.5
+                    continue
                 ec = system.energy_f64(xc, i64, c64)
                 ec_val = float(ec.item())
                 if torch.isfinite(ec) and ec_val <= cur_e + 1e-4 * alpha * slope + 1e-13 * max(abs(cur_e), 1.0):
@@ -1310,9 +1632,15 @@ def solve_coupled_reference(
 
 
 __all__ = [
+    "ABDSurfaceMesh",
     "BodyVertexCoupling",
     "CoupledSystem",
+    "RigidConsistentDAT",
+    "RigidDATResult",
     "SubdomainSlice",
+    "SurfaceContactTerms",
+    "SurfaceIPCConfig",
+    "UnifiedSurfaceIPC",
     "VertexSpringCoupling",
     "solve_coupled_reference",
 ]
