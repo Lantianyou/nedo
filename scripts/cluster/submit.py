@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "cluster" / "sync_sha.sh"
@@ -116,7 +117,7 @@ def _lane_lock_dir(lane: str) -> str:
     return f"{LOCK_BASE}/{lane}.lock"
 
 
-def _read_lane_lock(lane: str) -> dict[str, object] | None:
+def _read_lane_lock(lane: str) -> dict[str, Any] | None:
     lock_dir = _lane_lock_dir(lane)
     proc = _ssh(
         LOCK_HOST,
@@ -774,7 +775,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 
 def cmd_kill(args: argparse.Namespace) -> int:
-    meta: dict[str, object] | None = None
+    meta: dict[str, Any] | None = None
     lane = args.lane
     if lane:
         meta = _read_lane_lock(lane)

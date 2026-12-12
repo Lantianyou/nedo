@@ -26,6 +26,6 @@ echo "[checks] 5/6 eval-v2.2 Dual-Oracle + 4/4 Canary refutation suite"
 "$PYTEST" -q tests/test_eval_v2_canaries.py
 
 echo "[checks] 6/6 pytest core suite"
-"$PYTEST" -q tests/test_cli_and_checkpoints.py tests/test_phase0_infrastructure.py tests/test_precond_network.py tests/test_fused_multigrid.py tests/test_cluster_submit.py tests/test_repo_invariants.py
+"$PYTEST" -q tests/test_harness_invariants.py tests/test_cli_and_checkpoints.py tests/test_phase0_infrastructure.py tests/test_precond_network.py tests/test_fused_multigrid.py tests/test_cluster_submit.py tests/test_repo_invariants.py
 
 echo "[checks] ALL PASSED"
