@@ -247,12 +247,12 @@ class EpisodePool:
             x = seq.initial_positions.to(self.device).clone()
             pinned = seq.pin_mask.to(self.device)
             pin_m = pinned[:, None]
-            for _ in range(relax_iters):
-                bc = bq.query(x, b_tgt, b0)
+            for relax_it in range(relax_iters):
+                bc = bq.query(x, b_tgt, b0, refit=(relax_it == 0))
                 pen = (min_clr - bc.clearance).clamp(0.0, 0.015)
                 if bool((pen > 0.0).any()):
                     x = x + (pen[:, None] * bc.outward_normals).masked_fill(pin_m, 0.0)
-                bc = bq.query(x, b_tgt, b0)
+                    bc = bq.query(x, b_tgt, b0, refit=False)
                 pairs = det.detect(x, solver_cfg.query_radius, capture=False)
                 g = en_cub.gradient(x, x, x, bc, cloth_pairs=pairs, cloth_stiffness=1000.0, body_stiffness=2000.0)
                 h6, _ = cloth_block_hessian6(
@@ -264,11 +264,11 @@ class EpisodePool:
                 x = x + dx.masked_fill(pin_m, 0.0)
 
             # Final strict clearance projection against frame-0 target body (body_next) so iter-0 has 0 penetration.
-            bc_f = bq.query(x, b_tgt, b0)
+            bc_f = bq.query(x, b_tgt, b0, refit=False)
             bad_u = (bc_f.clearance < min_clr) & (~pinned)
             if bool(bad_u.any()):
                 x = torch.where(bad_u[:, None], bc_f.points + min_clr * bc_f.outward_normals, x)
-                bc_f = bq.query(x, b_tgt, b0)
+                bc_f = bq.query(x, b_tgt, b0, refit=False)
 
             # Audit against the episode's actual physics contract (e.g., IPC body+cloth).
             m_audit = builder.build(material, replace(self.config.physics, dt=seq.dt), filter_rings=solver_cfg.filter_rings)

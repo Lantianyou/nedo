@@ -386,11 +386,14 @@ class BodyContactQuery:
         )
 
     @torch.no_grad()
-    def query(self, candidate, body_next, body_current=None, *, max_dist=1.0e8):
+    def query(self, candidate, body_next, body_current=None, *, max_dist=1.0e8, refit: bool = True):
         if body_current is None:
             body_current = body_next
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
-            mesh = self.refit(body_next, merged=True)
+            if refit or self.mesh is None:
+                mesh = self.refit(body_next, merged=True)
+            else:
+                mesh = self.mesh.id
             tensors, outputs = allocate_contact_outputs(candidate)
             wp.launch(_closest, len(candidate), inputs=[
                 from_torch(candidate, dtype=wp.vec3), from_torch(body_current, dtype=wp.vec3),

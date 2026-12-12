@@ -164,42 +164,77 @@ class MultigridMeshGraph(MeshGraph):
                 # intra-body joint/ortho diagonal ratio can reach 100-900x) stay strongly coupled
                 # up to 1e3 stiffness ratio, while soft cloth (ratio > 2e3) remains isolated.
                 ns_idx = non_self.nonzero().flatten()
-                u_list = sources[ns_idx].tolist()
-                v_list = destinations[ns_idx].tolist()
-                adj_sets: list[set[int]] = [set() for _ in range(vertices)]
-                for a, b in zip(u_list, v_list):
-                    adj_sets[a].add(b)
-                common_cnt = torch.tensor(
-                    [len(adj_sets[a] & adj_sets[b]) for a, b in zip(u_list, v_list)],
-                    dtype=torch.int64,
-                    device=edges.device,
-                )
-                clique_strong = (common_cnt >= 2) & (ratio[ns_idx] <= 1000.0)
-                strong[ns_idx] = strong[ns_idx] | clique_strong
+                u_ns = sources[ns_idx].to(torch.int64)
+                v_ns = destinations[ns_idx].to(torch.int64)
+                # Deduplicate directed non-self edges once on device for both clique and twin checks.
+                e_uniq = torch.unique(u_ns * vertices + v_ns)
+                uu = torch.div(e_uniq, vertices, rounding_mode="floor")
+                vv = e_uniq - uu * vertices
+
+                # Only edges not already strong with ratio <= 1000 can be promoted by common_cnt >= 2.
+                cand_edge_mask = (~strong[ns_idx]) & (ratio[ns_idx] <= 1000.0)
+                if bool(cand_edge_mask.any()):
+                    cand_sub = cand_edge_mask.nonzero().flatten()
+                    cu_list = u_ns[cand_sub].tolist()
+                    cv_list = v_ns[cand_sub].tolist()
+                    touched = set(cu_list) | set(cv_list)
+                    # Build adjacency sets only for touched vertices via CSR slice of deduplicated edges.
+                    order_u = torch.argsort(uu)
+                    uu_s = uu[order_u]
+                    vv_s = vv[order_u]
+                    counts_u = torch.bincount(uu_s, minlength=vertices)
+                    ptr_u = torch.cat((counts_u.new_zeros(1), counts_u.cumsum(0))).cpu().tolist()
+                    vv_host = vv_s.cpu().tolist()
+                    adj_sub: dict[int, set[int]] = {
+                        node: set(vv_host[ptr_u[node] : ptr_u[node + 1]]) for node in touched
+                    }
+                    clique_hits = [len(adj_sub[a] & adj_sub[b]) >= 2 for a, b in zip(cu_list, cv_list)]
+                    if any(clique_hits):
+                        hit_t = torch.tensor(clique_hits, dtype=torch.bool, device=edges.device)
+                        strong[ns_idx[cand_sub]] = strong[ns_idx[cand_sub]] | hit_t
+
                 if is_twin_amg:
                     # Pure graph-theoretic true-twin isolation: vertices sharing an identical closed
                     # neighborhood N[u] = adj(u) U {u} of exact size 4 form atomic rigid-body cliques
                     # that never weld across hinges or absorb attached soft cloth/tet/rod vertices.
-                    sig_groups: dict[tuple[int, ...], list[int]] = {}
-                    for v_idx in range(vertices):
-                        if adj_sets[v_idx]:
-                            sig = tuple(sorted(adj_sets[v_idx] | {v_idx}))
-                            sig_groups.setdefault(sig, []).append(v_idx)
-                    twin_id_list = [-1] * vertices
-                    next_tid = 0
-                    for grp in sig_groups.values():
-                        if len(grp) == 4:
-                            for v_idx in grp:
-                                twin_id_list[v_idx] = next_tid
-                            next_tid += 1
-                    if next_tid > 0:
-                        twin_id = torch.tensor(twin_id_list, dtype=torch.int64, device=edges.device)
-                        locked_fine = twin_id >= 0
-                        tu = twin_id[sources]
-                        tv = twin_id[destinations]
-                        same_twin = non_self & (tu >= 0) & (tu == tv)
-                        touches_twin = (tu >= 0) | (tv >= 0)
-                        strong = torch.where(touches_twin, same_twin, strong)
+                    # Fast GPU pre-filter via 64-bit closed-neighborhood sum hash + exact verification
+                    # only on hash buckets of size >= 4 (bit-identical, zero false positives).
+                    deg_u = torch.bincount(uu, minlength=vertices)
+                    v_idx_t = torch.arange(vertices, dtype=torch.int64, device=edges.device) + 1
+                    v_hash = (v_idx_t * 2862933555777941757 + 3037000493) ^ (v_idx_t << 21) ^ (v_idx_t >> 13)
+                    sig_hash = v_hash.clone()
+                    sig_hash.index_add_(0, uu, v_hash[vv])
+                    _, inv_h, cnt_h = torch.unique(sig_hash, return_inverse=True, return_counts=True)
+                    cand_v_mask = (deg_u > 0) & (cnt_h[inv_h] >= 4)
+                    if bool(cand_v_mask.any()):
+                        cand_verts = cand_v_mask.nonzero().flatten().cpu().tolist()
+                        order_u = torch.argsort(uu)
+                        uu_s = uu[order_u]
+                        vv_s = vv[order_u]
+                        counts_u = torch.bincount(uu_s, minlength=vertices)
+                        ptr_u = torch.cat((counts_u.new_zeros(1), counts_u.cumsum(0))).cpu().tolist()
+                        vv_host = vv_s.cpu().tolist()
+                        sig_groups: dict[tuple[int, ...], list[int]] = {}
+                        for v_i in cand_verts:
+                            nbrs = set(vv_host[ptr_u[v_i] : ptr_u[v_i + 1]])
+                            nbrs.add(v_i)
+                            sig = tuple(sorted(nbrs))
+                            sig_groups.setdefault(sig, []).append(v_i)
+                        twin_id_list = [-1] * vertices
+                        next_tid = 0
+                        for grp in sig_groups.values():
+                            if len(grp) == 4:
+                                for v_i in grp:
+                                    twin_id_list[v_i] = next_tid
+                                next_tid += 1
+                        if next_tid > 0:
+                            twin_id = torch.tensor(twin_id_list, dtype=torch.int64, device=edges.device)
+                            locked_fine = twin_id >= 0
+                            tu = twin_id[sources]
+                            tv = twin_id[destinations]
+                            same_twin = non_self & (tu >= 0) & (tu == tv)
+                            touches_twin = (tu >= 0) | (tv >= 0)
+                            strong = torch.where(touches_twin, same_twin, strong)
             agg_src, agg_dst = sources[strong], destinations[strong]
 
         f2c, n_coarse, c_src, c_dst = _coarsen_once(

@@ -129,15 +129,25 @@ class MeanGraphBlock(nn.Module):
             nn.Linear(width, mlp_ratio * width), nn.GELU(), nn.Linear(mlp_ratio * width, width),
         )
 
-    def forward(self, x: torch.Tensor, graph: MeshGraph, stiff_weights: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        graph: MeshGraph,
+        stiff_weights: torch.Tensor | None = None,
+        *,
+        stiff_inv_den: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         normed = self.norm1(x)
         mean = graph.neighbor_mean(normed)
         delta = self.projection(mean)
         if self.stiff_proj is not None and stiff_weights is not None:
             w = stiff_weights.float()
             num = graph.neighbor_mean(normed.float() * w)
-            den = graph.neighbor_mean(w).clamp_min(1e-12)
-            delta = delta + self.stiff_proj((num / den).to(normed.dtype))
+            if stiff_inv_den is not None:
+                weighted = num * stiff_inv_den
+            else:
+                weighted = num / graph.neighbor_mean(w).clamp_min(1e-12)
+            delta = delta + self.stiff_proj(weighted.to(normed.dtype))
         x = x + delta
         return x + self.mlp(self.norm2(x))
 

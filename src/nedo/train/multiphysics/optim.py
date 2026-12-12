@@ -28,15 +28,22 @@ class ModelEMA:
     def update(self, model: torch.nn.Module) -> None:
         self.updates += 1
         d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        fp_dst: list[torch.Tensor] = []
+        fp_src: list[torch.Tensor] = []
         for k, v in model.state_dict().items():
             src = v.detach()
             dst = self.shadow.get(k)
             if dst is None or dst.shape != src.shape or dst.device != src.device:
                 self.shadow[k] = src.clone()
+            elif src.is_floating_point() and dst.dtype == src.dtype:
+                fp_dst.append(dst)
+                fp_src.append(src)
             elif src.is_floating_point():
                 dst.lerp_(src, 1.0 - d)
             else:
                 dst.copy_(src)
+        if fp_dst:
+            torch._foreach_lerp_(fp_dst, fp_src, 1.0 - d)
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         return {k: v.detach().clone() for k, v in self.shadow.items()}

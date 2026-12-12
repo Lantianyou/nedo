@@ -10,12 +10,13 @@ from .math import (
     _fparam,
     _lengths,
     _long_ids,
+    _node_index,
     affine_matrices,
     body_nodes,
     embed_positions,
+    node_weights,
     pack_sym3x3,
     scatter_vertex_forces,
-    scatter_vertex_hessians,
     spd_project_sym3x3,
 )
 
@@ -72,6 +73,7 @@ def inertia_energy_grad_hess(
     *,
     need_hess: bool = True,
     spd_eps: float | None = None,
+    per_body_energy: bool = False,
 ) -> ABDTerms:
     """``E = 1/(2 dt^2) sum_ij M_ij (q_i - q~_i).(q_j - q~_j)`` with exact gradient and blocks."""
     nodes = body_nodes(q)
@@ -80,7 +82,10 @@ def inertia_energy_grad_hess(
     d = nodes - body_nodes(inertial)
     inv_dt2 = 1.0 / (dt * dt)
     md = torch.einsum("bij,bjc->bic", m, d)
-    energy = 0.5 * inv_dt2 * (d * md).sum()
+    if per_body_energy:
+        energy = 0.5 * inv_dt2 * (d * md).sum(dim=(-2, -1))
+    else:
+        energy = 0.5 * inv_dt2 * (d * md).sum()
     grad = (inv_dt2 * md).reshape(b * 4, 3)
     hess6 = None
     if need_hess:
@@ -103,17 +108,27 @@ def inertia_hvp(v: torch.Tensor, mass_matrix: torch.Tensor, dt: float) -> torch.
     return (inv_dt2 * torch.einsum("bij,bjc->bic", m, nodes)).reshape(b * 4, 3)
 
 
-def gravity_energy_grad(q: torch.Tensor, masses, gravity) -> ABDTerms:
+def gravity_energy_grad(
+    q: torch.Tensor, masses, gravity, *, per_body_energy: bool = False,
+) -> ABDTerms:
     """``E = -sum_b m_b g . p_b`` (``p_b = q[b,0]``); the COM node carries the whole body weight."""
     nodes = body_nodes(q)
     b = nodes.shape[0]
     m = _fparam(masses, b, q)
+    if isinstance(gravity, (int, float)):
+        g_val = float(gravity)
+        e_body = m * g_val * nodes[:, 0, 1]
+        energy = e_body if per_body_energy else e_body.sum()
+        grad = q.new_zeros((b * 4, 3))
+        grad[0::4, 1] = m * g_val
+        return ABDTerms(energy, grad, None)
     g = _float_like(gravity, q).reshape(-1)
     if g.numel() == 1:
         g = torch.stack((q.new_zeros(()), -g.reshape(()), q.new_zeros(())))
     if g.numel() != 3:
         raise ValueError("gravity must be a scalar magnitude or a 3-vector")
-    energy = -(m * (nodes[:, 0] * g).sum(dim=-1)).sum()
+    e_body = -(m * (nodes[:, 0] * g).sum(dim=-1))
+    energy = e_body if per_body_energy else e_body.sum()
     grad = q.new_zeros((b * 4, 3))
     grad[0::4] = -m.unsqueeze(-1) * g.unsqueeze(0)
     return ABDTerms(energy, grad, None)
@@ -132,6 +147,8 @@ def ortho_energy_grad_hess(
     *,
     need_hess: bool = True,
     spd_eps: float | None = None,
+    _validate: bool = True,
+    per_body_energy: bool = False,
 ) -> ABDTerms:
     """``E_ortho = 1/2 kappa_b V_b ||A_b^T A_b - I||_F^2`` with exact gradient and 3x3 node blocks.
 
@@ -145,13 +162,16 @@ def ortho_energy_grad_hess(
     """
     nodes = body_nodes(q)
     b = nodes.shape[0]
-    len_v = _lengths(lengths, q)
-    a_mat = affine_matrices(q, len_v)
+    len_v = _lengths(lengths, q, validate=_validate)
+    a_mat = affine_matrices(q, len_v, _validate=False)
     eye = _eye3(q)
     s_mat = a_mat.transpose(1, 2) @ a_mat - eye
     c = _fparam(kappa, b, q) * _fparam(volumes, b, q)
 
-    energy = 0.5 * (c * s_mat.square().sum(dim=(-2, -1))).sum()
+    if per_body_energy:
+        energy = 0.5 * (c * s_mat.square().sum(dim=(-2, -1)))
+    else:
+        energy = 0.5 * (c * s_mat.square().sum(dim=(-2, -1))).sum()
 
     p_mat = (2.0 * c).reshape(-1, 1, 1) * (a_mat @ s_mat)  # dE/dA
     g_k = p_mat.transpose(1, 2) / len_v.reshape(-1, 1, 1)  # (B, 3, 3), row k-1 = dE/dq_k
@@ -164,10 +184,11 @@ def ortho_energy_grad_hess(
         a_rows = a_mat.transpose(1, 2)  # (B, 3, 3), row k-1 = a_k
         outer = a_rows.unsqueeze(-1) * a_rows.unsqueeze(-2)  # (B, 3, 3, 3)
         diag_s = torch.diagonal(s_mat, dim1=-2, dim2=-1)  # (B, 3)
-        scale = (2.0 * c / len_v.square()).reshape(-1, 1, 1, 1)
+        c_over_l2 = 2.0 * c / len_v.square()
+        scale = c_over_l2.reshape(-1, 1, 1, 1)
         blocks_k = scale * (diag_s.reshape(-1, 3, 1, 1) * eye + outer + a_at.unsqueeze(1))
         a_ones = a_mat.sum(dim=-1)  # (B, 3) = A @ (1,1,1)
-        block_0 = (2.0 * c / len_v.square()).reshape(-1, 1, 1) * (
+        block_0 = c_over_l2.reshape(-1, 1, 1) * (
             s_mat.sum(dim=(-2, -1)).reshape(-1, 1, 1) * eye
             + a_ones.unsqueeze(-1) * a_ones.unsqueeze(-2)
             + 3.0 * a_at
@@ -212,6 +233,8 @@ def ground_contact_energy_grad_hess(
     ground_radius: float = 0.0,
     need_hess: bool = True,
     spd_eps: float | None = None,
+    _validate: bool = True,
+    per_body_energy: bool = False,
 ) -> ABDTerms:
     """Cubic ground penalty ``E = sum_m k pen_m^3 / 3`` with ``pen_m = max(radius - (y_m - y0), 0)``.
 
@@ -221,23 +244,33 @@ def ground_contact_energy_grad_hess(
     n_nodes = int(num_bodies) * 4
     ids = _long_ids(body_ids, q)
     if ids.numel() == 0 or ground_k <= 0.0:
+        empty_e = q.new_zeros(int(num_bodies)) if per_body_energy else q.new_zeros(())
         return ABDTerms(
-            q.new_zeros(()), q.new_zeros((n_nodes, 3)), q.new_zeros((n_nodes, 6)) if need_hess else None
+            empty_e, q.new_zeros((n_nodes, 3)), q.new_zeros((n_nodes, 6)) if need_hess else None
         )
-    x = embed_positions(q, ids, local_coords, lengths)
-    pen = (ground_radius - (x[:, 1] - ground_y)).clamp_min(0.0)
-    energy = (ground_k * pen.pow(3) / 3.0).sum()
+    nodes = body_nodes(q)
+    len_v = _lengths(lengths, q, num_bodies, validate=_validate)
+    lv = _float_like(local_coords, q).reshape(-1, 3)
+    w = node_weights(lv, len_v[ids])
+    idx = _node_index(ids, q)
+    # Only y-coordinate is needed for the horizontal ground plane!
+    x_y = (w * nodes[ids, :, 1]).sum(dim=1)
+    pen = (ground_radius - (x_y - ground_y)).clamp_min(0.0)
+    if per_body_energy:
+        energy = q.new_zeros(int(num_bodies))
+        energy.index_add_(0, ids, ground_k * pen.pow(3) / 3.0)
+    else:
+        energy = (ground_k * pen.pow(3) / 3.0).sum()
 
-    force = torch.zeros_like(x)
-    force[:, 1] = -ground_k * pen.square()
-    grad = scatter_vertex_forces(force, ids, local_coords, lengths, num_bodies)
+    grad = q.new_zeros((n_nodes, 3))
+    fy = -ground_k * pen.square()
+    grad[:, 1].index_add_(0, idx.reshape(-1), (w * fy.unsqueeze(1)).reshape(-1))
 
     hess6 = None
     if need_hess:
-        h_point = torch.zeros_like(x)
-        h_point[:, 1] = 2.0 * ground_k * pen
-        h6_point = pack_sym3x3(torch.diag_embed(h_point))
-        hess6 = scatter_vertex_hessians(h6_point, ids, local_coords, lengths, num_bodies)
+        hess6 = q.new_zeros((n_nodes, 6))
+        hy = 2.0 * ground_k * pen
+        hess6[:, 1].index_add_(0, idx.reshape(-1), (w.square() * hy.unsqueeze(1)).reshape(-1))
         if spd_eps is not None:
             hess6 = spd_project_sym3x3(hess6, spd_eps)
     return ABDTerms(energy, grad, hess6)

@@ -50,9 +50,21 @@ status:
 sync ref="HEAD":
     {{py}} scripts/cluster/submit.py sync --ref {{ref}}
 
-# Launch 4-GPU DDP training on an atomically locked lane (default: auto)
+# Launch training on an atomically locked lane (default: auto=4-GPU DDP; auto-flex/auto-all for 23-GPU saturation)
 train name lane="auto" *args="":
     {{py}} scripts/cluster/submit.py train --name {{name}} --lane {{lane}} -- {{args}}
+
+# Enqueue a zero-gap chained training run (dispatches immediately if a matching lane is free)
+queue-add name target="any-4gpu" *args="":
+    {{py}} scripts/cluster/submit.py queue add --name {{name}} --target {{target}} -- {{args}}
+
+# List pending zero-gap queued training runs
+queue-list:
+    {{py}} scripts/cluster/submit.py queue list
+
+# Clear pending queued training runs
+queue-clear:
+    {{py}} scripts/cluster/submit.py queue clear
 
 # Cleanly kill remote DDP process group by lane and release NFS lock
 kill-lane lane:

@@ -567,6 +567,7 @@ def main():
         need_separate_grads = len(families) > 1
 
         fam_grads: dict[str, list[torch.Tensor]] = {}
+        fam_norms: dict[str, float] = {}
         any_valid = False
         all_grads_finite = True
 
@@ -584,21 +585,33 @@ def main():
             if loss_f is None or not bool(torch.isfinite(loss_f)):
                 if need_separate_grads:
                     fam_grads[f] = [torch.zeros_like(pt) for pt in params]
+                    fam_norms[f] = 0.0
                 continue
 
             if need_separate_grads:
                 for pt in params:
                     pt.grad = None
                 loss_f.backward()
-                fam_ok = all(pt.grad is None or bool(torch.isfinite(pt.grad).all()) for pt in params)
+                non_none = [pt.grad for pt in params if pt.grad is not None]
+                if not non_none:
+                    fam_ok = True
+                    fam_norm_val = 0.0
+                else:
+                    inf_norms = torch.stack(torch._foreach_norm(non_none, float("inf")))
+                    l2_norms = torch.stack(torch._foreach_norm(non_none, 2.0))
+                    chk = torch.stack((inf_norms.isfinite().all().float(), l2_norms.float().square().sum().sqrt())).cpu().tolist()
+                    fam_ok = chk[0] > 0.5
+                    fam_norm_val = float(chk[1])
                 if not fam_ok:
                     all_grads_finite = False
                     fam_grads[f] = [torch.zeros_like(pt) for pt in params]
+                    fam_norms[f] = 0.0
                 else:
                     fam_grads[f] = [
                         (pt.grad.detach().clone() if pt.grad is not None else torch.zeros_like(pt))
                         for pt in params
                     ]
+                    fam_norms[f] = fam_norm_val
                     any_valid = True
             else:
                 loss_f.backward()
@@ -610,34 +623,32 @@ def main():
                 with open(conflict_path, "a") as fh:
                     fh.write(json.dumps(rec) + "\n")
 
-            # Recombine per-family gradients into p.grad
+            # Recombine per-family gradients into p.grad using multi-tensor foreach ops (zero extra syncs)
             if args.eq_family_grad:
-                norms = {}
-                for f in families:
-                    s = sum(float(g.float().square().sum().item()) for g in fam_grads[f])
-                    norms[f] = math.sqrt(max(0.0, s))
-                active_norms = [v for v in norms.values() if v > 1e-12]
+                active_norms = [v for v in fam_norms.values() if v > 1e-12]
                 mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
                 scales = {
-                    f: (fam_weights[f] * (mean_norm / norms[f]) if norms[f] > 1e-12 else 0.0)
+                    f: (fam_weights[f] * (mean_norm / fam_norms[f]) if fam_norms[f] > 1e-12 else 0.0)
                     for f in families
                 }
             else:
                 scales = fam_weights
 
-            for idx_p, pt in enumerate(params):
-                acc = torch.zeros_like(pt)
-                for f in families:
-                    sc = scales[f]
-                    if sc > 0.0:
-                        acc.add_(fam_grads[f][idx_p], alpha=sc)
+            acc_list = [torch.zeros_like(pt) for pt in params]
+            for f in families:
+                sc = scales[f]
+                if sc > 0.0:
+                    torch._foreach_add_(acc_list, fam_grads[f], alpha=sc)
+            for pt, acc in zip(params, acc_list):
                 pt.grad = acc
 
         # Fault-tolerant DDP finiteness sync: bad ranks contribute 0 gradient instead of
         # aborting the entire cluster step (critical at 16-24 GPUs).
-        local_ok = any_valid and all_grads_finite and all(
-            (pt.grad is None or bool(torch.isfinite(pt.grad).all())) for pt in params
+        final_grads = [pt.grad for pt in params if pt.grad is not None]
+        grads_finite = True if not final_grads else bool(
+            torch.stack(torch._foreach_norm(final_grads, float("inf"))).isfinite().all()
         )
+        local_ok = any_valid and all_grads_finite and grads_finite
         if world_size > 1:
             ok_t = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
             dist.all_reduce(ok_t, op=dist.ReduceOp.SUM)
