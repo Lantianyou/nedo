@@ -794,76 +794,96 @@ class ClothIPCProblem(BenchProblem):
         cloth_r = float(cfg.cloth_contact_radius)
         cloth_mu = float(mat.friction if mat.cloth_friction is None else mat.cloth_friction)
         if pairs is not None and cloth_k > 0.0:
-            # VT pairs
+            # VT pairs (exact active-set pre-filter: pairs with dist >= cloth_r have identically 0 E, g, H)
             if pairs.vertex_ids.numel() > 0:
                 v_ids = pairs.vertex_ids.long()
                 f_ids = pairs.face_ids.long()
                 faces = self.model.faces.long()
                 i0, i1, i2 = faces[f_ids, 0], faces[f_ids, 1], faces[f_ids, 2]
-                p = x64[v_ids]
-                a, b, c = x64[i0], x64[i1], x64[i2]
                 with torch.no_grad():
-                    bary = _triangle_closest_bary_f64(a, b, c, p)
-                closest = bary[:, 0:1] * a + bary[:, 1:2] * b + bary[:, 2:3] * c
-                sep = p - closest
-                dist = torch.sqrt((sep * sep).sum(dim=-1).clamp_min(1e-24))
-                if contact_mode in (1, 2):
-                    vt_val, _ = _ipc_potential_f64(dist, cloth_r, cloth_k, float(cfg.barrier_eps))
-                else:
-                    vt_val, _ = _cubic_potential_f64(dist, cloth_r, cloth_k)
-                energy = energy + vt_val.sum()
-                if cloth_mu > 0.0 and eps_f > 0.0:
-                    with torch.no_grad():
-                        sep_l = x_ref_load[v_ids] - (bary[:, 0:1] * x_ref_load[i0] + bary[:, 1:2] * x_ref_load[i1] + bary[:, 2:3] * x_ref_load[i2])
-                        dist_l = torch.sqrt((sep_l * sep_l).sum(dim=-1).clamp_min(1e-24))
-                        normal = sep_l / dist_l.clamp_min(1e-12)[:, None]
-                        if contact_mode in (1, 2):
-                            _, vt_load_lag = _ipc_potential_f64(dist_l, cloth_r, cloth_k, float(cfg.barrier_eps))
-                        else:
-                            _, vt_load_lag = _cubic_potential_f64(dist_l, cloth_r, cloth_k)
-                    slip = (
-                        (x64[v_ids] - c64[v_ids])
-                        - bary[:, 0:1] * (x64[i0] - c64[i0])
-                        - bary[:, 1:2] * (x64[i1] - c64[i1])
-                        - bary[:, 2:3] * (x64[i2] - c64[i2])
-                    )
-                    energy = energy + _friction_work_f64(slip, normal, cloth_mu * vt_load_lag, eps_f).sum()
+                    x_det = x64.detach()
+                    p_d = x_det[v_ids]
+                    a_d, b_d, c_d = x_det[i0], x_det[i1], x_det[i2]
+                    bary_all = _triangle_closest_bary_f64(a_d, b_d, c_d, p_d)
+                    closest_d = bary_all[:, 0:1] * a_d + bary_all[:, 1:2] * b_d + bary_all[:, 2:3] * c_d
+                    sep_d = p_d - closest_d
+                    keep_vt = (sep_d * sep_d).sum(dim=-1) < (cloth_r * cloth_r)
+                if bool(keep_vt.any()):
+                    v_ids = v_ids[keep_vt]
+                    i0, i1, i2 = i0[keep_vt], i1[keep_vt], i2[keep_vt]
+                    bary = bary_all[keep_vt]
+                    p = x64[v_ids]
+                    a, b, c = x64[i0], x64[i1], x64[i2]
+                    closest = bary[:, 0:1] * a + bary[:, 1:2] * b + bary[:, 2:3] * c
+                    sep = p - closest
+                    dist = torch.sqrt((sep * sep).sum(dim=-1).clamp_min(1e-24))
+                    if contact_mode in (1, 2):
+                        vt_val, _ = _ipc_potential_f64(dist, cloth_r, cloth_k, float(cfg.barrier_eps))
+                    else:
+                        vt_val, _ = _cubic_potential_f64(dist, cloth_r, cloth_k)
+                    energy = energy + vt_val.sum()
+                    if cloth_mu > 0.0 and eps_f > 0.0:
+                        with torch.no_grad():
+                            sep_l = x_ref_load[v_ids] - (bary[:, 0:1] * x_ref_load[i0] + bary[:, 1:2] * x_ref_load[i1] + bary[:, 2:3] * x_ref_load[i2])
+                            dist_l = torch.sqrt((sep_l * sep_l).sum(dim=-1).clamp_min(1e-24))
+                            normal = sep_l / dist_l.clamp_min(1e-12)[:, None]
+                            if contact_mode in (1, 2):
+                                _, vt_load_lag = _ipc_potential_f64(dist_l, cloth_r, cloth_k, float(cfg.barrier_eps))
+                            else:
+                                _, vt_load_lag = _cubic_potential_f64(dist_l, cloth_r, cloth_k)
+                        slip = (
+                            (x64[v_ids] - c64[v_ids])
+                            - bary[:, 0:1] * (x64[i0] - c64[i0])
+                            - bary[:, 1:2] * (x64[i1] - c64[i1])
+                            - bary[:, 2:3] * (x64[i2] - c64[i2])
+                        )
+                        energy = energy + _friction_work_f64(slip, normal, cloth_mu * vt_load_lag, eps_f).sum()
 
-            # EE pairs
+            # EE pairs (exact active-set pre-filter: pairs with dist >= cloth_r have identically 0 E, g, H)
             if pairs.edge_a.numel() > 0:
                 edges = self.model.edges.long()
                 ea, eb = pairs.edge_a.long(), pairs.edge_b.long()
                 a0_id, a1_id = edges[ea, 0], edges[ea, 1]
                 b0_id, b1_id = edges[eb, 0], edges[eb, 1]
-                a0, a1 = x64[a0_id], x64[a1_id]
-                b0, b1 = x64[b0_id], x64[b1_id]
-                s, t = _segment_closest_params_f64(a0, a1, b0, b1)
-                sep = (a0 + s[:, None] * (a1 - a0)) - (b0 + t[:, None] * (b1 - b0))
-                dist = torch.sqrt((sep * sep).sum(dim=-1).clamp_min(1e-24))
-                if contact_mode in (1, 2):
-                    ee_val, _ = _ipc_potential_f64(dist, cloth_r, cloth_k, float(cfg.barrier_eps))
-                else:
-                    ee_val, _ = _cubic_potential_f64(dist, cloth_r, cloth_k)
-                energy = energy + ee_val.sum()
-                if cloth_mu > 0.0 and eps_f > 0.0:
-                    with torch.no_grad():
-                        s_l, t_l = _segment_closest_params_f64(x_ref_load[a0_id], x_ref_load[a1_id], x_ref_load[b0_id], x_ref_load[b1_id])
-                        sep_l = (x_ref_load[a0_id] + s_l[:, None] * (x_ref_load[a1_id] - x_ref_load[a0_id])) - (
-                            x_ref_load[b0_id] + t_l[:, None] * (x_ref_load[b1_id] - x_ref_load[b0_id])
-                        )
-                        dist_l = torch.sqrt((sep_l * sep_l).sum(dim=-1).clamp_min(1e-24))
-                        normal = sep_l / dist_l.clamp_min(1e-12)[:, None]
-                        if contact_mode in (1, 2):
-                            _, ee_load_lag = _ipc_potential_f64(dist_l, cloth_r, cloth_k, float(cfg.barrier_eps))
-                        else:
-                            _, ee_load_lag = _cubic_potential_f64(dist_l, cloth_r, cloth_k)
-                    slip = (
-                        (1.0 - s)[:, None] * (x64[a0_id] - c64[a0_id])
-                        + s[:, None] * (x64[a1_id] - c64[a1_id])
-                        - (1.0 - t)[:, None] * (x64[b0_id] - c64[b0_id])
-                        - t[:, None] * (x64[b1_id] - c64[b1_id])
+                with torch.no_grad():
+                    x_det = x64.detach()
+                    s_d, t_d = _segment_closest_params_f64(x_det[a0_id], x_det[a1_id], x_det[b0_id], x_det[b1_id])
+                    sep_d = (x_det[a0_id] + s_d[:, None] * (x_det[a1_id] - x_det[a0_id])) - (
+                        x_det[b0_id] + t_d[:, None] * (x_det[b1_id] - x_det[b0_id])
                     )
-                    energy = energy + _friction_work_f64(slip, normal, cloth_mu * ee_load_lag, eps_f).sum()
+                    keep_ee = (sep_d * sep_d).sum(dim=-1) < (cloth_r * cloth_r)
+                if bool(keep_ee.any()):
+                    a0_id, a1_id = a0_id[keep_ee], a1_id[keep_ee]
+                    b0_id, b1_id = b0_id[keep_ee], b1_id[keep_ee]
+                    a0, a1 = x64[a0_id], x64[a1_id]
+                    b0, b1 = x64[b0_id], x64[b1_id]
+                    s, t = _segment_closest_params_f64(a0, a1, b0, b1)
+                    sep = (a0 + s[:, None] * (a1 - a0)) - (b0 + t[:, None] * (b1 - b0))
+                    dist = torch.sqrt((sep * sep).sum(dim=-1).clamp_min(1e-24))
+                    if contact_mode in (1, 2):
+                        ee_val, _ = _ipc_potential_f64(dist, cloth_r, cloth_k, float(cfg.barrier_eps))
+                    else:
+                        ee_val, _ = _cubic_potential_f64(dist, cloth_r, cloth_k)
+                    energy = energy + ee_val.sum()
+                    if cloth_mu > 0.0 and eps_f > 0.0:
+                        with torch.no_grad():
+                            s_l, t_l = _segment_closest_params_f64(x_ref_load[a0_id], x_ref_load[a1_id], x_ref_load[b0_id], x_ref_load[b1_id])
+                            sep_l = (x_ref_load[a0_id] + s_l[:, None] * (x_ref_load[a1_id] - x_ref_load[a0_id])) - (
+                                x_ref_load[b0_id] + t_l[:, None] * (x_ref_load[b1_id] - x_ref_load[b0_id])
+                            )
+                            dist_l = torch.sqrt((sep_l * sep_l).sum(dim=-1).clamp_min(1e-24))
+                            normal = sep_l / dist_l.clamp_min(1e-12)[:, None]
+                            if contact_mode in (1, 2):
+                                _, ee_load_lag = _ipc_potential_f64(dist_l, cloth_r, cloth_k, float(cfg.barrier_eps))
+                            else:
+                                _, ee_load_lag = _cubic_potential_f64(dist_l, cloth_r, cloth_k)
+                        slip = (
+                            (1.0 - s)[:, None] * (x64[a0_id] - c64[a0_id])
+                            + s[:, None] * (x64[a1_id] - c64[a1_id])
+                            - (1.0 - t)[:, None] * (x64[b0_id] - c64[b0_id])
+                            - t[:, None] * (x64[b1_id] - c64[b1_id])
+                        )
+                        energy = energy + _friction_work_f64(slip, normal, cloth_mu * ee_load_lag, eps_f).sum()
         return energy
 
     def eval_f64(
