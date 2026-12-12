@@ -29,6 +29,7 @@ render = ["pyvista", "imageio-ffmpeg"]
 [dependency-groups]
 dev = [
     "hypothesis>=6.120",
+    "prek>=0.6",
     "pytest>=8.0",
     "ruff>=0.11",
     "ty>=0.0.1a0",
