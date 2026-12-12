@@ -24,6 +24,7 @@ from nedo.physics.coupled import CoupledSystem
 from nedo.state import History
 from nedo.train.batch import _robust_compress_grad
 
+from .family import FamilyStats
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
@@ -284,7 +285,7 @@ class CoupledFamilyAdapter:
             for slot in (~ep_ok).nonzero(as_tuple=False).flatten().tolist():
                 self._reset(slot, step)
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         _cm = _prof.nvtx_range("coupled.forward_loss") if _prof.ENABLED else None
         if _cm is not None:
             _cm.__enter__()
@@ -294,7 +295,7 @@ class CoupledFamilyAdapter:
             if _cm is not None:
                 _cm.__exit__(None, None, None)
 
-    def _forward_loss_impl(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def _forward_loss_impl(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         self._sanitize_episodes(step)
         net = self.network
         selected = _select_episodes(
@@ -775,15 +776,14 @@ class CoupledFamilyAdapter:
                             ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats: dict[str, object] = {
-            **activity.report(scalar_host[5:]),
-            "rho_K": rho_mean,
-            "monotone_rate": monotone_hits / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": valid_frac,
-            "loss": loss_val,
-            "loss_mode": self.loss_mode,
-        }
+        stats = FamilyStats(
+            rho_K=rho_mean,
+            monotone_rate=monotone_hits / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=valid_frac,
+            loss=loss_val,
+            extra={"loss_mode": self.loss_mode},
+        ).with_residual_activity(activity.report(scalar_host[5:]))
         if not any_ep_ok:
             return None, stats
         return total_loss, stats

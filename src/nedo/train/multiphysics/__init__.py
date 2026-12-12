@@ -16,6 +16,7 @@ from .config import (
     load_generalist_yaml,
     parse_generalist_config,
 )
+from .family import FamilyAdapter, FamilyStats, as_family_stats
 from .optim import (
     ModelEMA,
     build_optimizers,
@@ -30,11 +31,14 @@ __all__ = [
     "ALL_FAMILIES",
     "ClothFamilyAdapter",
     "CoupledFamilyAdapter",
+    "FamilyAdapter",
+    "FamilyStats",
     "GeneralistConfig",
     "ModelEMA",
     "ProcClothFamilyAdapter",
     "RodFamilyAdapter",
     "TetFamilyAdapter",
+    "as_family_stats",
     "build_optimizers",
     "cosine_lr",
     "dump_generalist_yaml",

@@ -69,6 +69,7 @@ from nedo.scenes import _cuboid_tets
 from nedo.state import History
 from nedo.train.energy_batch import _TotalEnergyNormalized
 
+from .family import FamilyStats
 from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
@@ -1906,7 +1907,7 @@ class HOIManipFamilyAdapter:
         hess6 = torch.cat(h_list, dim=0) if need_hess else None
         return energies, grads, hess6
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         net = self.network
         selected = _select_episodes(
             self.rng,
@@ -2382,16 +2383,16 @@ class HOIManipFamilyAdapter:
                             cand_n[sys.pinned] = ep.positions[sys.pinned]
                     ep.candidate = cand_n
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": float(scalars[3]),
-            "loss": float(scalars[4]) if total_loss is not None else 0.0,
-            "clip_frac": (float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
-            "dat_refreshes": 0.0,
-            "body_pen_verts": 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=float(scalars[3]),
+            loss=float(scalars[4]) if total_loss is not None else 0.0,
+            clip_frac=(float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
+            dat_refreshes=0.0,
+            body_pen_verts=0.0,
+        )
         if scalars[5] <= 0.5:
             return None, stats
         return total_loss, stats

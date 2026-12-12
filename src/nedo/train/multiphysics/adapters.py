@@ -41,6 +41,7 @@ from nedo.train.pool import EpisodePool
 from .abd import ABDCurriculumSampler, ABDEpisodePool
 from .abd import PackedBatch as ABDPackedBatch
 from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
+from .family import FamilyStats
 from .hoi_manip import HOIManipFamilyAdapter as HOIManipFamilyAdapter
 from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
 from .optim import _unroll_weights
@@ -220,7 +221,7 @@ class ClothFamilyAdapter:
         gen = torch.Generator(device="cpu").manual_seed(seed)
         self.pool = EpisodePool(tcfg, network, device, gen, step=0)
         self.tcfg = tcfg
-        self._last_stats = {"rho_K": 0.0, "monotone_rate": 0.0, "resets": 0}
+        self._last_stats = FamilyStats(rho_K=0.0, monotone_rate=0.0, resets=0, loss=0.0)
 
     def _contact_stiffnesses(self, step: int) -> tuple[float, float]:
         cfg = self.tcfg
@@ -230,7 +231,7 @@ class ClothFamilyAdapter:
         cloth_k = cfg.physics.cloth_contact_stiffness * scale
         return float(body_k), float(cloth_k)
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         pool = self.pool
         selected = _select_episodes(
             self.rng,
@@ -620,16 +621,16 @@ class ClothFamilyAdapter:
                 loss_t.float(),
             )).cpu().tolist()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": pool.resets,
-            "valid_frac": float(scalars[4]),
-            "loss": float(scalars[5]) if total_loss is not None else 0.0,
-            "clip_frac": (float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
-            "dat_refreshes": float(dat_refresh_cnt),
-            "body_pen_verts": float(scalars[3]),
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=pool.resets,
+            valid_frac=float(scalars[4]),
+            loss=float(scalars[5]) if total_loss is not None else 0.0,
+            clip_frac=(float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
+            dat_refreshes=float(dat_refresh_cnt),
+            body_pen_verts=float(scalars[3]),
+        )
         self._last_stats = stats
         if not any_ep_ok:
             return None, stats
@@ -795,7 +796,7 @@ class ProcClothFamilyAdapter:
         self.episodes[slot] = self._make_episode(step)
         self.resets += 1
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         net = self.network
         selected = _select_episodes(
             self.rng,
@@ -1181,22 +1182,21 @@ class ProcClothFamilyAdapter:
                         if self.cold_reset_prob > 0.0 and float(self.rng.random()) < self.cold_reset_prob:
                             ep.history = self.network.initial_history(ep.positions[None])
 
-        stats = {
-            **activity.report(scalars[5:]),
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        ).with_residual_activity(activity.report(scalars[5:]))
         if scalars[4] <= 0.5:
             return None, stats
         # Every path from this energy loss to the network passes through a
         # filtered update. Zero support on *every* free vertex of every step
         # implies a zero Jacobian. A zero-valued update alone would not.
-        stats["zero_residual_jacobian"] = (
-            use_sa_cotrain and stats["residual_calls"] == len(group) * k_steps
-            and stats["residual_calls"] > 0 and stats["residual_eligible"] == 0
+        stats.zero_residual_jacobian = (
+            use_sa_cotrain and stats.residual_calls == len(group) * k_steps
+            and stats.residual_calls > 0 and stats.residual_eligible == 0
         )
         return total_loss, stats
 
@@ -1253,7 +1253,7 @@ class TetFamilyAdapter:
             loss_mode=loss_mode,
         )
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         pool = self.pool
         net = self.network
         selected = _select_episodes(
@@ -1462,13 +1462,13 @@ class TetFamilyAdapter:
                             ep.inertial[ep.sample.pinned] = ep.positions[ep.sample.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": pool.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=pool.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        )
         if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
@@ -1559,7 +1559,7 @@ class RodFamilyAdapter:
         self.episodes[slot] = self._make_episode(step)
         self.resets += 1
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         net = self.network
         selected = _select_episodes(
             self.rng,
@@ -1723,13 +1723,13 @@ class RodFamilyAdapter:
                             ep.inertial[ep.sys.pinned] = ep.positions[ep.sys.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": self.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=self.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        )
         if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
@@ -1773,7 +1773,7 @@ class ABDFamilyAdapter:
             sampler, network, device, pool_size=pool_size, budgets=iteration_budgets,
         )
 
-    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
+    def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         pool = self.pool
         net = self.network
         selected = _select_episodes(
@@ -1933,13 +1933,13 @@ class ABDFamilyAdapter:
                             ep.inertial[pin_i] = ep.positions[pin_i]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
-            "rho_K": float(scalars[0]),
-            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
-            "resets": pool.resets,
-            "valid_frac": float(scalars[2]),
-            "loss": float(scalars[3]) if total_loss is not None else 0.0,
-        }
+        stats = FamilyStats(
+            rho_K=float(scalars[0]),
+            monotone_rate=int(scalars[1]) / max(1, monotone_total),
+            resets=pool.resets,
+            valid_frac=float(scalars[2]),
+            loss=float(scalars[3]) if total_loss is not None else 0.0,
+        )
         if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
