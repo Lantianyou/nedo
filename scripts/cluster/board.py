@@ -96,7 +96,7 @@ def settle(db, token, action, detail=""):
     return row["id"]
 
 
-def register(job, name, token):
+def register(job, name, token, prefix="sweep"):
     with transaction() as db:
         existing = db.execute("SELECT id FROM tasks WHERE job=?", (job,)).fetchone()
         if existing:
@@ -104,16 +104,16 @@ def register(job, name, token):
                 raise ValueError(f"Already submitted under {existing[0]}. Release the redundant claim.")
             return
         if not token:
-            key = "sweep-" + job
+            key = prefix + "-" + job
             create(db, key, name)
-            token = claim(db, "sweep", key)["token"]
+            token = claim(db, prefix, key)["token"]
         settle(db, token, "submit", job)
 
 
 def finish(job, outcome, evidence):
     with transaction() as db:
         row = db.execute("SELECT id,state FROM tasks WHERE job=?", (job,)).fetchone()
-        if not row or row["state"] != "running":
+        if not row or (row["state"] != "running" and not (row["state"] == "blocked" and outcome == "complete")):
             return
         key = row["id"]
         state = "done" if outcome == "complete" else "blocked"

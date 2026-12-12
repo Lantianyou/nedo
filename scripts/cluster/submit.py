@@ -579,9 +579,6 @@ def cmd_sync(args: argparse.Namespace) -> int:
 def _reserve_training(args, checkout: str) -> None:
     if not hasattr(args, "preflight"):
         return
-    from preflight import valid_name
-
-    valid_name(args.name)
     pool = getattr(args, "lane", None) or args.target
     size = len(ALL_LANES[pool][1].split(",")) if pool in ALL_LANES else (4 if pool in ("auto", "any-4gpu") else pool)
     req = dict(args.preflight, world_size=size, replicate=os.environ.get("NEDO_REPLICATE", ""))
@@ -898,7 +895,15 @@ def main(argv: list[str] | None = None) -> int:
     p_be.set_defaults(func=cmd_bench)
 
     args = ap.parse_args(argv)
-    return int(args.func(args))
+    rc = int(args.func(args))
+    if (not rc and getattr(args,"auto_bench",None) and not getattr(args, "enqueue_only", False)
+            and (Path.home()/".local/share/nedo/runtime/follow.py").exists()):
+        # Submission is already durable. A bridge outage must never re-submit training.
+        try:
+            subprocess.run([sys.executable, str(Path(__file__).with_name('follow.py')), 'start', args.name],check=True)
+        except Exception as exc:
+            print(f"[workflow] job accepted, retry only 'just follow-training {args.name}': {exc}", file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":

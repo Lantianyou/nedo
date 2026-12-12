@@ -1,0 +1,228 @@
+"""Faults at the research / executor boundary without a real database, SSH or GPUs."""
+
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "scripts/cluster"))
+import board
+import preflight
+import submit
+import sweep
+import sweep_worker
+
+
+@pytest.fixture(autouse=True)
+def isolate(tmp_path, monkeypatch):
+    monkeypatch.setattr(board, "HOME", tmp_path)
+
+    def no_remote(*args, **kwargs):
+        raise AssertionError("Unexpected SSH in test")
+
+    monkeypatch.setattr(submit, "_ssh", no_remote)
+    monkeypatch.setattr(sweep, "remote", no_remote)
+
+
+def test_claim_fencing_and_prerequisites():
+    with board.transaction() as db:
+        board.create(db, "shell", "control")
+        board.create(db, "review", "proof", ["shell"])
+        with pytest.raises(ValueError):
+            board.create(db, "shell", "contradiction")
+        first = board.claim(db, "worker1")
+        with pytest.raises(ValueError):
+            board.claim(db, "worker2")
+        db.execute("UPDATE tasks SET expires=0 WHERE id='shell'")
+        second = board.claim(db, "worker2")
+        with pytest.raises(ValueError):
+            board.settle(db, first["token"], "complete", "stale")
+        board.settle(db, second["token"], "renew")
+        board.settle(db, second["token"], "complete", "run.json")
+        assert board.claim(db, "worker3")["id"] == "review"
+
+
+def test_two_coordinators():
+    with board.transaction() as db:
+        board.create(db, "cuda-graph", "one owner")
+
+    def attempt(i):
+        with board.transaction() as db:
+            try:
+                return board.claim(db, str(i))
+            except ValueError:
+                return None
+
+    with ThreadPoolExecutor(4) as pool:
+        assert len(list(filter(bool, pool.map(attempt, range(4))))) == 1
+
+
+def test_cpu_preflight_and_inactive_families():
+    assert preflight.check(["--", "--steps", "100"])["engine"].startswith("Fused")
+    with pytest.raises(ValueError, match="Fused"):
+        preflight.check(["--depth", "2"])
+    assert preflight.check(["--depth", "2"], allow_eager=True)["engine"] == "eager"
+    with pytest.raises(ValueError, match="Inactive"):
+        preflight.check(["--sa-amg-cotrain"])
+    with pytest.raises(ValueError):
+        preflight.check(["--families", "proc_cloth,bad"])
+
+
+def test_training_identity(tmp_path):
+    path = tmp_path / "seed.pt"
+    path.write_bytes(b"weights")
+
+    def reserve(name, seed):
+        return preflight.reserve_training(
+            tmp_path, name, dict(sha="abc", options=dict(seed=seed, init_weights=str(path)))
+        )
+
+    one = reserve("training", 1)
+    with pytest.raises(ValueError, match="Duplicate"):
+        reserve("other", 1)
+    with pytest.raises(ValueError, match="already"):
+        reserve("training", 2)
+    assert one != reserve("second", 2)
+    with pytest.raises(ValueError):
+        reserve("../bad", 3)
+
+
+def configuration(**overrides):
+    obj = dict(
+        param="alpha_n=1,.1,.07",
+        scenes="membrane",
+        K="8",
+        backend="eager",
+        name="test",
+        ckpt="checkpoint",
+        seed=42,
+        replicate="",
+        max_gpus=1,
+        pool="auto",
+        timeout=30,
+        review=False,
+        stop_on_pass=False,
+    )
+    spec = sweep.plan(SimpleNamespace(**{**obj, **overrides}))
+    spec.update(
+        inputs={"git_sha": "abc", "weights": "w", "refs": {spec["scenes"][0]: {}}}, checkout="/snapshot", submitted=0
+    )
+    spec["job"] = preflight.digest(sweep.task_list(spec))
+    return spec
+
+
+def test_reject_unmeasurable_plans():
+    for kw in (
+        dict(backend="fused"),
+        dict(K="0"),
+        dict(param="alpha_n=1,1.0"),
+        dict(param="alpha_n=nan"),
+        dict(param="n_cg=0"),
+        dict(scenes="../../dev"),
+    ):
+        with pytest.raises(ValueError):
+            configuration(**kw)
+    assert configuration()["job"] == configuration(name="different", max_gpus=4)["job"]
+    for kw in (dict(seed=45), dict(replicate="again"), dict(K="15")):
+        assert configuration()["job"] != configuration(**kw)["job"]
+
+
+def test_gpu_selection_respects_lanes_and_latency(monkeypatch):
+    monkeypatch.setattr(submit, "_busy_gpu_indices", lambda host: {2} if host == "gpu-130" else set())
+    slots = sweep.free_slots(configuration(max_gpus=8), 8)
+    assert not any(lane in ("solo0", "lane0") for lane, dev in slots)
+    assert slots[:4] == [("lane1", d) for d in "4567"]
+    assert all(lane.startswith("scout") for lane, _ in sweep.slots(configuration(), 1))
+
+
+def success(task):
+    return dict(
+        key=preflight.digest(task),
+        task=task,
+        cached=False,
+        wall_s=1.0,
+        rows=[dict(scene="spec_membrane_lock", k=8, backend="eager", passed=True, exploded=False)],
+    )
+
+
+def test_resume_only_missing_and_ack_once(monkeypatch):
+    spec = configuration()
+    job = spec["job"]
+    out = sweep.location(job)
+    out.mkdir(parents=True)
+    sweep.write(out / "plan.json", spec)
+    board.register(job, "test", None)
+    monkeypatch.setattr(sweep, "free_slots", lambda *_: [("scout0", "1")])
+    monkeypatch.setattr(submit, "kick_queue", lambda: None)
+    requests = []
+
+    def remote(host, checkout, action, req, timeout):
+        requests.append(req["task"]["value"])
+        if len(requests) == 2:
+            raise RuntimeError("disconnect")
+        return success(req["task"])
+
+    monkeypatch.setattr(sweep, "remote", remote)
+    with pytest.raises(RuntimeError, match="disconnect"):
+        sweep.stage(job, "execute")
+    assert sweep.stage(job, "status")["completed"] == 1
+    assert sweep.stage(job, "execute")["completed"] == 3
+    sweep.stage(job, "finish")
+    sweep.stage(job, "execute")
+    sweep.stage(job, "finish")
+    assert requests == [1, 0.1, 0.1, 0.07]
+    with board.transaction() as db:
+        assert board.claim(db, "judge")["id"] == "review-" + job
+        assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+
+
+def test_stop_busy_slot_and_do_not_mask_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "free_slots", lambda *_: [("lane0", "0"), ("lane0", "1")])
+
+    def remote(host, checkout, action, req, timeout):
+        return {"busy": True} if req["dev"] == "0" else success(req["task"])
+
+    monkeypatch.setattr(sweep, "remote", remote)
+    spec = configuration(stop_on_pass=True)
+    result = sweep.dispatch(spec, tmp_path)
+    assert result["status"] == "early_stop" and result["completed"] == 1
+    task = sweep.task_list(spec)[0]
+    with pytest.raises(ValueError):
+        sweep.validate(task, {**success(task), "rows": []})
+
+
+def test_cancel_before_launch(tmp_path):
+    (tmp_path / "cancel").touch()
+    result = sweep.dispatch(configuration(), tmp_path)
+    assert result["status"] == "cancelled" and result["completed"] == 0
+
+
+def test_cached_result_and_exclusive_gpu(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep_worker, "STORE", tmp_path)
+    task = sweep.task_list(configuration())[0]
+    req = dict(lane="solo0", dev="0", task=task)
+    with pytest.raises(ValueError):
+        sweep_worker.execute(req)
+    out = tmp_path / preflight.digest(task)
+    out.mkdir()
+    (out / "result.json").write_text(json.dumps(success(task)))
+    assert sweep_worker.execute({**req, "lane": "lane0"})["cached"]
+
+
+def test_dispatch_pending_job_only_once(monkeypatch):
+    monkeypatch.setattr(submit, "_count_queue_jobs", lambda: {"any-4gpu": 1})
+    monkeypatch.setattr(submit, "_try_claim_lane", lambda lane, *_: lane == "lane1")
+    monkeypatch.setattr(
+        submit,
+        "_ssh",
+        lambda *a, **kw: SimpleNamespace(
+            stdout=json.dumps(dict(name="pending", checkout="/x", train_args=["--steps", "4"], auto_bench="funnel"))
+        ),
+    )
+    launches = []
+    monkeypatch.setattr(submit, "_launch_on_claimed_lane", lambda **kw: launches.append(kw))
+    submit.kick_queue()
+    assert len(launches) == 1 and launches[0]["watcher_attached"] and launches[0]["lane"] == "lane1"

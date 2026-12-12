@@ -210,3 +210,17 @@ def test_queue_and_direct_render_match(monkeypatch):
         assert "touch /run/auto_bench/done" in script
         assert "001000" not in script
         compile(script.split("<<'QPY'\n")[1].split("\nQPY")[0], "queue", "exec")
+
+
+def test_outcome_requires_complete_promotions(tmp_path):
+    notices(tmp_path, [250])
+    dest = tmp_path / "bench_000250"
+    dest.mkdir()
+    assert autobench.outcome(tmp_path)["status"] == "error"
+    record = dict(step=250, action="promote", git_sha="aa", ckpt_sha256="bb")
+    autobench.publish(dest / "decision.json", record)
+    assert autobench.outcome(tmp_path)["errors"] == [250]
+    autobench.publish(dest / "full.json", {**record, "status": "complete", "gates": {"30": False}})
+    result = autobench.outcome(tmp_path)
+    assert result["status"] == "complete"
+    assert not result["decisions"][0]["gates"]["30"]

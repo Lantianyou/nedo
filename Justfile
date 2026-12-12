@@ -22,7 +22,7 @@ check-fast:
     {{ruff}} check src tests examples scripts/cluster/*.py scripts/research/log_exp.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
-    {{pytest}} -q tests/test_cluster_submit.py tests/test_autobench.py tests/test_training_health.py tests/test_sa_amg_krylov.py
+    {{pytest}} -q tests/test_cluster_submit.py tests/test_research_queue.py tests/test_autobench.py tests/test_training_health.py tests/test_sa_amg_krylov.py
 
 # Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam lock, FD & canary suites)
 check:
@@ -31,9 +31,9 @@ check:
 # Pre-merge audit: confirm zero diff in locked exam paths vs base (jj or git) + run check-fast
 verify-diff base="nedo/unified":
     @if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then \
-        TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --name-only src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256 || true)"; \
+        TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --name-only src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256)"; \
     else \
-        TOUCHED="$( { git diff --name-only {{base}}...HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --name-only HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; } | sort -u || true )"; \
+        TOUCHED="$( { git diff --name-only {{quote(base)}}...HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256 && git diff --name-only HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; } | sort -u )"; \
     fi; \
     if [ -n "$TOUCHED" ]; then \
         echo "[verify-diff] FAIL: locked evaluation files modified vs {{base}}:" >&2; \
@@ -203,3 +203,7 @@ queue-dispatch:
 
 install-workflow:
     {{py}} scripts/cluster/install_workflow.py
+
+# Reconnect T3 to a submitted training run without relaunching it
+follow-training name:
+    {{py}} scripts/cluster/follow.py start {{quote(name)}}
