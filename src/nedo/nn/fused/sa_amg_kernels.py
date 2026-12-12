@@ -281,10 +281,16 @@ def sa_surr_vert_kernel(
     if ANY_PLANAR:
         has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
         tr_k = tl.maximum(n00 + n11 + n22, 1e-12)
+        det_k = (
+            n00 * (n11 * n22 - n12 * n12)
+            - n01 * (n01 * n22 - n12 * n02)
+            + n02 * (n01 * n12 - n11 * n02)
+        )
         frob2 = n00 * n00 + n11 * n11 + n22 * n22 + 2.0 * (n01 * n01 + n02 * n02 + n12 * n12)
-        rank1_spike = (frob2 > 0.58 * tr_k * tr_k) & (tr_k > 15.0 * m_d)
-        trace_spike = k_el_tr > 1.10 * k_rest
-        ca_flag = ca_flag | (has_n & (trace_spike | rank1_spike))
+        iso_spike = (27.0 * det_k > 0.965 * tr_k * tr_k * tr_k) & (k_el_tr > 1.10 * k_rest)
+        strong_spike = k_el_tr > 3.0 * k_rest
+        rank1_spike = (frob2 > 0.625 * tr_k * tr_k) & (tr_k > 15.0 * m_d)
+        ca_flag = ca_flag | (has_n & (iso_spike | strong_spike | rank1_spike))
 
     if HAS_CLIQUES:
         clq_contact = in_clq & (k_tr > k_cap)
@@ -1799,30 +1805,35 @@ def sa_lbfgs_bwd_scalars_kernel(
 
 @triton.jit
 def sa_lbfgs_build_rhs_kernel(
-    G64, Y_M, INERT, U_NN, PIN, IDX_W, ALPHAS_W, OK_W,
+    G64, G_EXACT_REM, Y_M, INERT, U_NN, PIN, IDX_W, ALPHAS_W, OK_W, KMETA,
     RHS_OUT, X_ZERO, N, N3, STRIDE_K,
-    W: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
+    W: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr,
+    PCG_F32: tl.constexpr = False, ALLOW_GALERKIN: tl.constexpr = True,
 ):
-    """Build ``RHS = [q, y_last, (f_nn)]`` (skipping invalid slots via ``OK_W``) and zero ``X_ZERO``."""
+    """Build ``RHS = [rhs0, y_last, (f_nn)]`` (``rhs0 = g_exact_rem`` in Galerkin mode else ``q``) and zero ``X_ZERO``."""
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
+    use_gal = (tl.load(KMETA + 4) > 0.5) if ALLOW_GALERKIN else False
 
-    gx = tl.where(free, tl.load(G64 + rows * 3 + 0, valid, 0.0), 0.0)
-    gy = tl.where(free, tl.load(G64 + rows * 3 + 1, valid, 0.0), 0.0)
-    gz = tl.where(free, tl.load(G64 + rows * 3 + 2, valid, 0.0), 0.0)
-    qx, qy, qz = gx, gy, gz
-
-    for i in range(W):
-        if tl.load(OK_W + i) != 0:
-            idx = tl.load(IDX_W + i)
-            a_i = tl.load(ALPHAS_W + i)
-            base = idx * N3 + rows * 3
-            qx -= a_i * tl.load(Y_M + base + 0, free, 0.0)
-            qy -= a_i * tl.load(Y_M + base + 1, free, 0.0)
-            qz -= a_i * tl.load(Y_M + base + 2, free, 0.0)
+    if use_gal:
+        qx = tl.where(free, tl.load(G_EXACT_REM + rows * 3 + 0, valid, 0.0), 0.0)
+        qy = tl.where(free, tl.load(G_EXACT_REM + rows * 3 + 1, valid, 0.0), 0.0)
+        qz = tl.where(free, tl.load(G_EXACT_REM + rows * 3 + 2, valid, 0.0), 0.0)
+    else:
+        qx = tl.where(free, tl.load(G64 + rows * 3 + 0, valid, 0.0), 0.0)
+        qy = tl.where(free, tl.load(G64 + rows * 3 + 1, valid, 0.0), 0.0)
+        qz = tl.where(free, tl.load(G64 + rows * 3 + 2, valid, 0.0), 0.0)
+        for i in range(W):
+            if tl.load(OK_W + i) != 0:
+                idx = tl.load(IDX_W + i)
+                a_i = tl.load(ALPHAS_W + i)
+                base = idx * N3 + rows * 3
+                qx -= a_i * tl.load(Y_M + base + 0, free, 0.0)
+                qy -= a_i * tl.load(Y_M + base + 1, free, 0.0)
+                qz -= a_i * tl.load(Y_M + base + 2, free, 0.0)
 
     if tl.load(OK_W + (W - 1)) != 0:
         idx_last = tl.load(IDX_W + (W - 1))
@@ -1894,23 +1905,30 @@ def sa_lbfgs_fwd_dots_kernel(
 
 @triton.jit
 def sa_lbfgs_fwd_scalars_kernel(
-    G_RAW, IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W, YR_PARTS, YHY_PARTS,
-    CFWD_W, GAMMA_OUT, NPARTS, GAMMA_MIN, GAMMA_MAX, INIT_STEP,
-    M: tl.constexpr, W: tl.constexpr, PARTS: tl.constexpr,
+    G_RAW, IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W, YR_PARTS, YHY_PARTS, KMETA,
+    CFWD_W, GAMMA_OUT, GAL_YZ_RAW, NPARTS, GAMMA_MIN, GAMMA_MAX, INIT_STEP,
+    M: tl.constexpr, M_PAD: tl.constexpr, W: tl.constexpr, PARTS: tl.constexpr,
+    ALLOW_GALERKIN: tl.constexpr = True,
 ):
-    """Single-block exact Nocedal-Wright forward recurrence producing ``gamma`` and ``c_fwd[0..W-1]``."""
+    """Single-block exact Nocedal-Wright forward recurrence producing ``gamma``, ``c_fwd``, and zeroing ``GAL_YZ_RAW``."""
     p = tl.arange(0, PARTS)
     pm = p < NPARTS
     yhy = tl.sum(tl.load(YHY_PARTS + p, pm, 0.0), 0)
     sy_last = tl.load(SY_W + (W - 1))
     has_last = tl.load(OK_W + (W - 1)) != 0
     bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
+    use_gal = (tl.load(KMETA + 4) > 0.5) if ALLOW_GALERKIN else False
+    fb_gamma = tl.where(use_gal, 0.50, INIT_STEP)
     gamma = tl.where(
         bb2_ok,
         tl.minimum(tl.maximum(sy_last / tl.maximum(yhy, 1e-24), GAMMA_MIN), GAMMA_MAX),
-        INIT_STEP,
+        fb_gamma,
     )
     tl.store(GAMMA_OUT, gamma)
+
+    if ALLOW_GALERKIN:
+        offs_m = tl.arange(0, M_PAD)
+        tl.store(GAL_YZ_RAW + offs_m, tl.zeros((M_PAD,), tl.float64), offs_m < M)
 
     for i in range(W):
         idx_i = tl.load(IDX_W + i)
@@ -1928,12 +1946,86 @@ def sa_lbfgs_fwd_scalars_kernel(
 
 
 @triton.jit
-def sa_lbfgs_assemble_stats_kernel(
-    SOL, S_M, G64, D_V_INV6, PIN, IDX_W, CFWD_W, OK_W, GAMMA_IN,
-    P_AMG, AMG_STAT, N, N3, STRIDE_K, INIT_STEP,
-    W: tl.constexpr, K: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
+def sa_gal_prep_yz_kernel(
+    SOL, PIN, GAMMA_IN, Y_M, VALID, KMETA, Z64, GAL_YZ_RAW, N, N3, STRIDE_K,
+    M: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Assemble ``P_AMG = -(gamma * r_0 + sum_i c_fwd[i] * s_w[i])`` and accumulate guard/cap stats.
+    """Fused ``z_gal = -gamma * sol[:, :, 0]`` and incremental active-slot ``GAL_YZ_RAW = Y_M @ z_gal``."""
+    if tl.load(KMETA + 4) <= 0.5:
+        return
+    pid = tl.program_id(0)
+    rows = pid * ROWS + tl.arange(0, ROWS)
+    valid = rows < N
+    free = valid & (tl.load(PIN + rows, valid, 1) == 0)
+    neg_g = -tl.load(GAMMA_IN)
+    zx = tl.where(free, neg_g * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 0, free, 0.0).to(tl.float64), 0.0)
+    zy = tl.where(free, neg_g * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 1, free, 0.0).to(tl.float64), 0.0)
+    zz = tl.where(free, neg_g * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 2, free, 0.0).to(tl.float64), 0.0)
+    tl.store(Z64 + rows * 3 + 0, zx, valid)
+    tl.store(Z64 + rows * 3 + 1, zy, valid)
+    tl.store(Z64 + rows * 3 + 2, zz, valid)
+
+    for j in range(M):
+        if tl.load(VALID + j) != 0:
+            base = j * N3 + rows * 3
+            dot = (
+                zx * tl.load(Y_M + base + 0, free, 0.0)
+                + zy * tl.load(Y_M + base + 1, free, 0.0)
+                + zz * tl.load(Y_M + base + 2, free, 0.0)
+            )
+            tl.atomic_add(GAL_YZ_RAW + j, tl.sum(dot, 0))
+
+
+@triton.jit
+def sa_gal_zproj_dots_kernel(
+    Z64, S_M, C_Z, VALID, KMETA, G_EXACT_REM, PIN, Z_PROJ, GAL_STAT, N, N3,
+    M: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
+):
+    """Fused ``z_proj = S_M^T @ c_z`` + per-part float64 dots ``(z_n2, zo_n2, zo_g)`` for Galerkin SA-AMG."""
+    if tl.load(KMETA + 4) <= 0.5:
+        return
+    pid = tl.program_id(0)
+    rows = pid * ROWS + tl.arange(0, ROWS)
+    valid = rows < N
+    free = valid & (tl.load(PIN + rows, valid, 1) == 0)
+
+    px = tl.zeros((ROWS,), tl.float64)
+    py = tl.zeros((ROWS,), tl.float64)
+    pz = tl.zeros((ROWS,), tl.float64)
+    for j in range(M):
+        if tl.load(VALID + j) != 0:
+            cj = tl.load(C_Z + j)
+            if cj != 0.0:
+                base = j * N3 + rows * 3
+                px += cj * tl.load(S_M + base + 0, free, 0.0)
+                py += cj * tl.load(S_M + base + 1, free, 0.0)
+                pz += cj * tl.load(S_M + base + 2, free, 0.0)
+    tl.store(Z_PROJ + rows * 3 + 0, px, valid)
+    tl.store(Z_PROJ + rows * 3 + 1, py, valid)
+    tl.store(Z_PROJ + rows * 3 + 2, pz, valid)
+
+    zx = tl.load(Z64 + rows * 3 + 0, free, 0.0)
+    zy = tl.load(Z64 + rows * 3 + 1, free, 0.0)
+    zz = tl.load(Z64 + rows * 3 + 2, free, 0.0)
+    ox = tl.where(free, zx - px, 0.0)
+    oy = tl.where(free, zy - py, 0.0)
+    oz = tl.where(free, zz - pz, 0.0)
+    rx = tl.load(G_EXACT_REM + rows * 3 + 0, free, 0.0)
+    ry = tl.load(G_EXACT_REM + rows * 3 + 1, free, 0.0)
+    rz = tl.load(G_EXACT_REM + rows * 3 + 2, free, 0.0)
+    tl.store(GAL_STAT + 0 * PARTS + pid, tl.sum(zx * zx + zy * zy + zz * zz, 0))
+    tl.store(GAL_STAT + 1 * PARTS + pid, tl.sum(ox * ox + oy * oy + oz * oz, 0))
+    tl.store(GAL_STAT + 2 * PARTS + pid, tl.sum(ox * rx + oy * ry + oz * rz, 0))
+
+
+@triton.jit
+def sa_lbfgs_assemble_stats_kernel(
+    SOL, S_M, G64, U_SUB, Z64, Z_PROJ, GAL_STAT, KMETA, D_V_INV6, PIN, IDX_W, CFWD_W, OK_W, GAMMA_IN,
+    P_AMG, AMG_STAT, N, N3, NPARTS, STRIDE_K, INIT_STEP,
+    W: tl.constexpr, K: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
+    ALLOW_GALERKIN: tl.constexpr = True,
+):
+    """Assemble Galerkin ``u_sub + z_use`` or L-BFGS ``-(gamma * r_0 + sum_i c_fwd[i] * s_w[i])`` + guard stats.
 
     ``AMG_STAT`` float64[6, PARTS]:
       0: p . g, 1: max ||p||, 2: max ||-init_step * D_v^{-1} g||, 3: g . g, 4: gu_f, 5: max ||u_nn_filt||
@@ -1942,23 +2034,44 @@ def sa_lbfgs_assemble_stats_kernel(
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
-    gamma = tl.load(GAMMA_IN)
+    use_gal = (tl.load(KMETA + 4) > 0.5) if ALLOW_GALERKIN else False
 
-    rx = gamma * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 0, free, 0.0).to(tl.float64)
-    ry = gamma * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 1, free, 0.0).to(tl.float64)
-    rz = gamma * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 2, free, 0.0).to(tl.float64)
-    for i in range(W):
-        if tl.load(OK_W + i) != 0:
-            idx = tl.load(IDX_W + i)
-            cf = tl.load(CFWD_W + i)
-            base = idx * N3 + rows * 3
-            rx += cf * tl.load(S_M + base + 0, free, 0.0)
-            ry += cf * tl.load(S_M + base + 1, free, 0.0)
-            rz += cf * tl.load(S_M + base + 2, free, 0.0)
+    if use_gal:
+        p = tl.arange(0, PARTS)
+        pm = p < NPARTS
+        z_n2 = tl.sum(tl.load(GAL_STAT + 0 * PARTS + p, pm, 0.0), 0)
+        zo_n2 = tl.sum(tl.load(GAL_STAT + 1 * PARTS + p, pm, 0.0), 0)
+        zo_g = tl.sum(tl.load(GAL_STAT + 2 * PARTS + p, pm, 0.0), 0)
+        zo_bad = (zo_g >= 0.0) | (zo_n2 > 9.0 * z_n2)
+        zx = tl.load(Z64 + rows * 3 + 0, free, 0.0)
+        zy = tl.load(Z64 + rows * 3 + 1, free, 0.0)
+        zz = tl.load(Z64 + rows * 3 + 2, free, 0.0)
+        zpx = tl.load(Z_PROJ + rows * 3 + 0, free, 0.0)
+        zpy = tl.load(Z_PROJ + rows * 3 + 1, free, 0.0)
+        zpz = tl.load(Z_PROJ + rows * 3 + 2, free, 0.0)
+        ux = tl.load(U_SUB + rows * 3 + 0, free, 0.0)
+        uy = tl.load(U_SUB + rows * 3 + 1, free, 0.0)
+        uz = tl.load(U_SUB + rows * 3 + 2, free, 0.0)
+        px = tl.where(free, ux + tl.where(zo_bad, zx, zx - zpx), 0.0)
+        py = tl.where(free, uy + tl.where(zo_bad, zy, zy - zpy), 0.0)
+        pz = tl.where(free, uz + tl.where(zo_bad, zz, zz - zpz), 0.0)
+    else:
+        gamma = tl.load(GAMMA_IN)
+        rx = gamma * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 0, free, 0.0).to(tl.float64)
+        ry = gamma * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 1, free, 0.0).to(tl.float64)
+        rz = gamma * tl.load(SOL + 0 * STRIDE_K + rows * 3 + 2, free, 0.0).to(tl.float64)
+        for i in range(W):
+            if tl.load(OK_W + i) != 0:
+                idx = tl.load(IDX_W + i)
+                cf = tl.load(CFWD_W + i)
+                base = idx * N3 + rows * 3
+                rx += cf * tl.load(S_M + base + 0, free, 0.0)
+                ry += cf * tl.load(S_M + base + 1, free, 0.0)
+                rz += cf * tl.load(S_M + base + 2, free, 0.0)
 
-    px = tl.where(free, -rx, 0.0)
-    py = tl.where(free, -ry, 0.0)
-    pz = tl.where(free, -rz, 0.0)
+        px = tl.where(free, -rx, 0.0)
+        py = tl.where(free, -ry, 0.0)
+        pz = tl.where(free, -rz, 0.0)
     tl.store(P_AMG + rows * 3 + 0, px, valid)
     tl.store(P_AMG + rows * 3 + 1, py, valid)
     tl.store(P_AMG + rows * 3 + 2, pz, valid)

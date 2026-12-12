@@ -34,6 +34,8 @@ from .sa_amg_kernels import (
     sa_dot_parts_kernel,
     sa_eigh3x3_sym_kernel,
     sa_final_blend_reduce_kernel,
+    sa_gal_prep_yz_kernel,
+    sa_gal_zproj_dots_kernel,
     sa_lbfgs_assemble_stats_kernel,
     sa_lbfgs_build_rhs_kernel,
     sa_lbfgs_bwd_scalars_kernel,
@@ -701,7 +703,7 @@ class FusedMultigridV2Engine:
             self.d_inv_sqrt = torch.ones(n, dtype=torch.float64, device=device)
             self.kstat = torch.zeros(15 * self.parts_p2, dtype=torch.float64, device=device)
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
-            self.kmeta = torch.zeros(4, dtype=torch.float64, device=device)
+            self.kmeta = torch.zeros(5, dtype=torch.float64, device=device)
             self.g_raw = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.h_sub = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.eigh_evals = torch.zeros(m, dtype=torch.float64, device=device)
@@ -714,6 +716,7 @@ class FusedMultigridV2Engine:
             self.kstep_stat = torch.zeros(4 * self.parts_p2, dtype=torch.float64, device=device)
             self.u_sub = torch.zeros(n, 3, dtype=torch.float64, device=device)
             self.g_rem = torch.zeros(n, 3, dtype=torch.float64, device=device)
+            self.g_exact_rem = torch.zeros(n, 3, dtype=torch.float64, device=device)
             self.g_rem_zeroed_f32 = torch.zeros(n, 3, dtype=torch.float32, device=device)
             self.grem_sq_parts = torch.zeros(self.parts_p2, dtype=torch.float64, device=device)
             self.z64 = torch.zeros(n, 3, dtype=torch.float64, device=device)
@@ -735,7 +738,7 @@ class FusedMultigridV2Engine:
             self.m_pad = 16
             self.win_w = 0
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
-            self.kmeta = torch.zeros(4, dtype=torch.float64, device=device)
+            self.kmeta = torch.zeros(5, dtype=torch.float64, device=device)
             self.g_rem_zeroed_f32 = self._dummy
             self.p_raw = self._dummy
             self.pmax_parts = self._dummy
@@ -994,6 +997,8 @@ class FusedMultigridV2Engine:
             step_in_frame=torch.zeros((), dtype=torch.int64, device=device),
             contact_cooldown=torch.zeros((), dtype=torch.int64, device=device),
             contact_cooldown_prev=torch.zeros((), dtype=torch.int64, device=device),
+            gal_yz_raw=torch.zeros(self.krylov_dim, dtype=torch.float64, device=device),
+            gal_stat=torch.zeros(3 * self.parts_p2, dtype=torch.float64, device=device),
             surr_valid=torch.zeros(1, dtype=torch.int32, device=device),
             flag_run_gnn=flag_run_gnn,
             flag_run_krylov=flag_run_krylov,
@@ -1739,7 +1744,7 @@ class FusedMultigridV2Engine:
             )
             v2_krylov_step_scale_kernel[(parts,)](
                 self.g64, self.u_sub_raw, self.y_step, self.d_inv_sqrt, io.pinned, self.kstep_stat, self.kmeta,
-                self.u_sub, self.g_rem, self.g_rem_zeroed_f32, self.grem_sq_parts, n, parts,
+                self.u_sub, self.g_rem, self.g_exact_rem, self.g_rem_zeroed_f32, self.grem_sq_parts, n, parts,
                 ROWS=rows, PARTS=partsp, num_warps=4,
             )
 
@@ -2335,11 +2340,15 @@ class FusedMultigridV2Engine:
             M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
         )
 
-        # 2. Build batched RHS = [q, y_last, (d_soft * u_nn)] and zero X_PCG
+        allow_gal = not b.has_cliques
+        gamma_max = 2.0 if allow_gal else 0.60
+
+        # 2. Build batched RHS = [rhs0, y_last, (d_soft * u_nn)] and zero X_PCG
         sa_lbfgs_build_rhs_kernel[sa_grid](
-            self.g64, io.krylov_y.view(m, n * 3), b.d_soft, self.update, io.pinned, b.idx_w, b.alphas_w, b.ok_w,
+            self.g64, self.g_exact_rem, io.krylov_y.view(m, n * 3), b.d_soft, self.update, io.pinned,
+            b.idx_w, b.alphas_w, b.ok_w, self.kmeta,
             b.r_pcg, b.x_pcg, n, n * 3, b.stride_k,
-            W=b.lbfgs_w, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
+            W=b.lbfgs_w, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, ALLOW_GALERKIN=allow_gal, num_warps=4,
         )
 
         # 3. Batched 2-Level 6-DOF SA-AMG PCG (adaptive n_cg: full 8 for cliques/joints, tuned for pure elastic)
@@ -2408,20 +2417,35 @@ class FusedMultigridV2Engine:
                 )
                 rz_cur, rz_next = rz_next, rz_cur
 
-        # 4. Exact O(W) L-BFGS Forward Loop + Descent Guard + Neural Residual + Backtrack + Momentum Conservation
+        # 4. Exact O(W) L-BFGS / Full-Subspace Galerkin Forward Loop + Descent Guard + Neural Residual + Backtrack
+        s_flat = io.krylov_s.view(m, n * 3)
+        y_flat = io.krylov_y.view(m, n * 3)
         sa_lbfgs_fwd_dots_kernel[(parts,)](
-            b.x_pcg, io.krylov_y.view(m, n * 3), b.idx_w, b.ok_w, b.yr_parts, b.yhy_parts,
+            b.x_pcg, y_flat, b.idx_w, b.ok_w, b.yr_parts, b.yhy_parts,
             n, n * 3, b.stride_k, partsp, W=b.lbfgs_w, ROWS=rows, num_warps=4,
         )
         sa_lbfgs_fwd_scalars_kernel[(1,)](
-            self.g_raw, b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w, b.yr_parts, b.yhy_parts,
-            b.cfwd_w, b.gamma_buf, parts, 0.15, 0.60, 0.30,
-            M=m, W=b.lbfgs_w, PARTS=partsp, num_warps=4,
+            self.g_raw, b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w, b.yr_parts, b.yhy_parts, self.kmeta,
+            b.cfwd_w, b.gamma_buf, b.gal_yz_raw, parts, 0.15, gamma_max, 0.30,
+            M=m, M_PAD=self.m_pad, W=b.lbfgs_w, PARTS=partsp, ALLOW_GALERKIN=allow_gal, num_warps=4,
         )
+        if allow_gal:
+            sa_gal_prep_yz_kernel[(parts,)](
+                b.x_pcg, io.pinned, b.gamma_buf, y_flat, io.krylov_valid, self.kmeta,
+                self.z64, b.gal_yz_raw, n, n * 3, b.stride_k, M=m, ROWS=rows, num_warps=4,
+            )
+            v2_krylov_cz_kernel[(1,)](
+                self.h_inv, b.gal_yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=self.m_pad, num_warps=4,
+            )
+            sa_gal_zproj_dots_kernel[(parts,)](
+                self.z64, s_flat, self.c_z, io.krylov_valid, self.kmeta, self.g_exact_rem, io.pinned,
+                self.z_proj, b.gal_stat, n, n * 3, M=m, PARTS=partsp, ROWS=rows, num_warps=4,
+            )
         sa_lbfgs_assemble_stats_kernel[(parts,)](
-            b.x_pcg, io.krylov_s.view(m, n * 3), self.g64, b.d_v_inv6, io.pinned, b.idx_w, b.cfwd_w, b.ok_w, b.gamma_buf,
-            b.p_amg, b.amg_stat, n, n * 3, b.stride_k, 0.30,
-            W=b.lbfgs_w, K=b.k_cols, PARTS=partsp, ROWS=rows, num_warps=4,
+            b.x_pcg, s_flat, self.g64, self.u_sub, self.z64, self.z_proj, b.gal_stat, self.kmeta,
+            b.d_v_inv6, io.pinned, b.idx_w, b.cfwd_w, b.ok_w, b.gamma_buf,
+            b.p_amg, b.amg_stat, n, n * 3, parts, b.stride_k, 0.30,
+            W=b.lbfgs_w, K=b.k_cols, PARTS=partsp, ROWS=rows, ALLOW_GALERKIN=allow_gal, num_warps=4,
         )
         need_tm_mom = has_cons_active and (not unconditional_blend)
         sa_bt_parts_kernel[(parts,)](

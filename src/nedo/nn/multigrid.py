@@ -959,7 +959,8 @@ class MultigridOptimizer(nn.Module):
     ) -> tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor,
     ]:
         """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state plus frame-boundary indicator.
 
@@ -1138,7 +1139,9 @@ class MultigridOptimizer(nn.Module):
             scale_grem = torch.where(sub_bad, torch.zeros_like(scale_mr), scale_mr)
             u_sub = u_sub * scale_u
             g_rem = (g - scale_grem * y_step).masked_fill(pin_m, 0.0)
-            return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary
+            g_exact_rem = (g - scale_u * y_step).masked_fill(pin_m, 0.0)
+            use_galerkin = (valid.sum() >= 1) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
+            return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary, g_exact_rem, use_galerkin
         finally:
             if _p:
                 _prof.pop()
@@ -1206,6 +1209,12 @@ class MultigridOptimizer(nn.Module):
         ptr: torch.Tensor,
         is_frame_boundary: torch.Tensor,
         positions: torch.Tensor | None = None,
+        S_v: torch.Tensor | None = None,
+        Y_v: torch.Tensor | None = None,
+        H_inv: torch.Tensor | None = None,
+        u_sub: torch.Tensor | None = None,
+        g_exact_rem: torch.Tensor | None = None,
+        use_galerkin: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Combine strictly O(N+E) 6-DOF SA-AMG Preconditioned L-BFGS with stiff-mode-filtered neural residual."""
         pin_m = pinned[:, None]
@@ -1233,6 +1242,12 @@ class MultigridOptimizer(nn.Module):
             u_nn=u_nn[0],
             nn_residual_scale=self.sa_amg_nn_residual,
             is_cold_start=is_cold_start,
+            S_v=S_v,
+            Y_v=Y_v,
+            H_inv=H_inv,
+            u_sub=u_sub,
+            g_exact_rem=g_exact_rem,
+            use_galerkin=use_galerkin,
         )
         p_max = p_amg.detach().norm(dim=-1).amax()
         amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
@@ -1260,7 +1275,8 @@ class MultigridOptimizer(nn.Module):
             krylov_state: tuple[
                 torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                 torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                torch.Tensor, torch.Tensor, torch.Tensor,
+                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+                torch.Tensor,
             ] | None = None
             net_gradient = gradient
             krylov_res6: torch.Tensor | None = None
@@ -1404,7 +1420,21 @@ class MultigridOptimizer(nn.Module):
             next_krylov_valid = history.krylov_valid
             next_krylov_ptr = history.krylov_ptr
             if krylov_state is not None:
-                next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
+                (
+                    next_krylov_s,
+                    next_krylov_y,
+                    next_krylov_valid,
+                    next_krylov_ptr,
+                    S_v,
+                    Y_v,
+                    H_inv,
+                    u_sub,
+                    g_rem,
+                    d_inv_sqrt,
+                    is_frame_boundary,
+                    g_exact_rem,
+                    use_galerkin,
+                ) = krylov_state
                 u_krylov = self._krylov_combine_single(
                     update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
                 )
@@ -1436,6 +1466,12 @@ class MultigridOptimizer(nn.Module):
                         next_krylov_ptr,
                         is_frame_boundary,
                         positions=positions,
+                        S_v=S_v,
+                        Y_v=Y_v,
+                        H_inv=H_inv,
+                        u_sub=u_sub,
+                        g_exact_rem=g_exact_rem,
+                        use_galerkin=use_galerkin,
                     )
                     # Posterior directional secant monotone backtrack (CUDA-graph safe, zero host syncs)
                     pin_m = pinned[:, None]

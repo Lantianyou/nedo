@@ -873,8 +873,10 @@ def v2_krylov_hinv_cnewt_kernel(
     g_sy_asym = tl.load(KMETA + 0)
     sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
     sub_bad = g_sy_asym > 0.65
+    use_galerkin = (tl.sum(v_f, 0) >= 0.5) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
     tl.store(KMETA + 2, sub_clean.to(tl.float64))
     tl.store(KMETA + 3, sub_bad.to(tl.float64))
+    tl.store(KMETA + 4, use_galerkin.to(tl.float64))
 
 
 @triton.jit
@@ -942,7 +944,7 @@ def v2_krylov_mv_step_reduce_kernel(
 @triton.jit
 def v2_krylov_step_scale_kernel(
     G64, U_SUB_RAW, Y_STEP, D_INV_SQRT, PIN, KSTEP_STAT, KMETA,
-    U_SUB, G_REM, G_REM_ZEROED_F32, GREM_SQ_PARTS, N, NPARTS,
+    U_SUB, G_REM, G_EXACT_REM, G_REM_ZEROED_F32, GREM_SQ_PARTS, N, NPARTS,
     ROWS: tl.constexpr, PARTS: tl.constexpr,
 ):
     """Apply Galerkin/min-res scaling to ``u_sub`` and compute ``g_rem`` + ``g_rem_sq_d``."""
@@ -980,6 +982,9 @@ def v2_krylov_step_scale_kernel(
     rx = tl.where(free, gx - scale_grem * wx, 0.0)
     ry = tl.where(free, gy - scale_grem * wy, 0.0)
     rz = tl.where(free, gz - scale_grem * wz, 0.0)
+    ex = tl.where(free, gx - scale_u * wx, 0.0)
+    ey = tl.where(free, gy - scale_u * wy, 0.0)
+    ez = tl.where(free, gz - scale_u * wz, 0.0)
 
     tl.store(U_SUB + rows * 3 + 0, ux, valid)
     tl.store(U_SUB + rows * 3 + 1, uy, valid)
@@ -987,6 +992,9 @@ def v2_krylov_step_scale_kernel(
     tl.store(G_REM + rows * 3 + 0, rx, valid)
     tl.store(G_REM + rows * 3 + 1, ry, valid)
     tl.store(G_REM + rows * 3 + 2, rz, valid)
+    tl.store(G_EXACT_REM + rows * 3 + 0, ex, valid)
+    tl.store(G_EXACT_REM + rows * 3 + 1, ey, valid)
+    tl.store(G_EXACT_REM + rows * 3 + 2, ez, valid)
 
     hv_f = has_valid.to(tl.float64)
     tl.store(G_REM_ZEROED_F32 + rows * 3 + 0, (rx * hv_f).to(tl.float32), valid)
