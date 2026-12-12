@@ -2340,7 +2340,7 @@ class FusedMultigridV2Engine:
             M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
         )
 
-        allow_gal = not b.has_cliques
+        allow_gal = (not b.has_cliques) and (not b.any_planar)
         gamma_max = 1.0 if allow_gal else 0.60
 
         # 2. Build batched RHS = [rhs0, y_last, (d_soft * u_nn)] and zero X_PCG

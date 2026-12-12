@@ -1369,10 +1369,10 @@ def sa_amg_lbfgs_step(
         alphas[i] = a_i
         q = q - a_i * y_w[i]
 
-    # ABD rigid-clique systems have quartic SO(3) orthogonality coupling where H_surr already embeds the
-    # live rotated 12x12 ABD Gauss-Newton Hessian + ball-joint Schur complement; keep L-BFGS (gamma_max=0.60)
-    # anchored to the live frame, while non-clique deformable systems use full-subspace Galerkin SA-AMG.
-    allow_galerkin = topo.num_cliques == 0
+    # ABD rigid-clique systems have quartic SO(3) orthogonality coupling and planar thin shells already
+    # apply 14x condition-number-guarded normal de-locking in H_surr; keep L-BFGS (gamma_max=0.60) on
+    # cliques and planar shells, and use full-subspace Galerkin SA-AMG on 1D/3D bulk deformables (rods/tets).
+    allow_galerkin = (topo.num_cliques == 0) and (not topo.any_planar)
     eff_gamma_max = (0.60 if not allow_galerkin else 1.0) if gamma_max is None else float(gamma_max)
     has_galerkin_inputs = (
         allow_galerkin
