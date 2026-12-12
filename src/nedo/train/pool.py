@@ -79,6 +79,7 @@ class EpisodePool:
         self._clean_bq = None
         self._clean_detectors = {}
         self._pending = []
+        self._last_step = int(step)
         if saved is None:
             for _ in range(config.train.pool_size):
                 self.episodes.append(self.new_episode(step))
@@ -103,7 +104,56 @@ class EpisodePool:
 
         self.prepare_pending()
 
+    @torch.no_grad()
+    def _clean_pending_body_sweep(self):
+        """Prevent multi-frame moving-body teleportation into cloth during clean IPC training.
+
+        In ``prepare_batch``, ``body_contact`` is queried directly against ``body_next`` at iter-0
+        without a body CCD sweep. On large-dt SMPL motion (up to 65 mm/frame), ``body_next`` sweeps
+        through the cloth mesh between frames, pushing hundreds of vertices to ``clearance < 0``
+        where the IPC C^2 continuation fires ``~3.3e8 N/m`` gradient spikes. Project free swept
+        vertices cleanly outside ``body_next`` (or reset if projection over-stretches edges).
+        """
+        tcfg = self.config.train
+        if not tcfg.clean_cloth_init or self.config.physics.contact_model != "ipc":
+            return
+        min_clr = float(tcfg.clean_cloth_min_clearance)
+        pending = list(self._pending)
+        self._pending.clear()
+        cleaned: list[Episode] = []
+        for ep in pending:
+            bq = ep.solver.body_query
+            if ep.state.frame > 0 and bq is not None:
+                pinned = ep.solver.model.pinned
+                bc = bq.query(ep.state.positions, ep.control.body_next, ep.control.body_current)
+                bad = (bc.clearance < min_clr) & (~pinned)
+                if bool(bad.any()):
+                    x_proj = torch.where(bad[:, None], bc.points + min_clr * bc.outward_normals, ep.state.positions)
+                    # Re-check clearance and edge sanity; if body sweep entangled cloth deeply, reset slot cleanly.
+                    bc_after = bq.query(x_proj, ep.control.body_next, ep.control.body_current)
+                    ratios = ep.solver.model.edge_ratios(x_proj)
+                    bad_edges = float((ratios > tcfg.max_edge_ratio).float().mean().item())
+                    still_pen = int(((bc_after.clearance < 0.0002) & (~pinned)).sum().item())
+                    if bad_edges > tcfg.max_bad_edge_fraction or still_pen > 0:
+                        slot = next((i for i, e in enumerate(self.episodes) if e is ep), -1)
+                        if slot >= 0:
+                            fresh = self.new_episode(step=self._last_step, replacing=ep)
+                            self.episodes[slot] = fresh
+                            self.resets += 1
+                            continue
+                    ep.state.positions = x_proj
+                    # Clamp inward velocity component on swept vertices so inertial guess stays outside body_next.
+                    vn = (ep.state.velocity * bc.outward_normals).sum(dim=-1, keepdim=True)
+                    inward = bad[:, None] & (vn < 0.0)
+                    ep.state.velocity = torch.where(inward, ep.state.velocity - vn * bc.outward_normals, ep.state.velocity)
+            cleaned.append(ep)
+        # Merge any newly created replacement episodes (already appended to self._pending by build_episode).
+        if self._pending:
+            cleaned.extend(self._pending)
+        self._pending = cleaned
+
     def prepare_pending(self):
+        self._clean_pending_body_sweep()
         prepare_batch(self._pending)
         self._pending.clear()
 
@@ -304,6 +354,7 @@ class EpisodePool:
 
     @torch.no_grad()
     def accept_many(self, completed, step):
+        self._last_step = int(step)
         ready = []
         groups = {}
         for index, result in completed:

@@ -480,8 +480,19 @@ class CoupledFamilyAdapter:
                         S_v = S_m.reshape(krylov_dim, -1) * v_mask[:, None]
                         Y_v = Y_m.reshape(krylov_dim, -1) * v_mask[:, None]
                         G_sy = S_v @ Y_v.T
-                        H_sub = 0.5 * (G_sy + G_sy.T)
                         g_sy_asym = float(((G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)).item())
+                        win_w = min(8, krylov_dim)
+                        if win_w < krylov_dim and g_sy_asym > 0.65 and int(valid_m.sum().item()) > win_w:
+                            slots = torch.arange(krylov_dim, dtype=torch.long, device=self.device)
+                            age = (ptr_m - slots - 1) % krylov_dim + 1
+                            valid_m = valid_m & (age <= win_w)
+                            krylov_bufs[row] = (S_m, Y_m, valid_m, ptr_m)
+                            v_mask = valid_m.to(torch.float64)
+                            S_v = S_m.reshape(krylov_dim, -1) * v_mask[:, None]
+                            Y_v = Y_m.reshape(krylov_dim, -1) * v_mask[:, None]
+                            G_sy = S_v @ Y_v.T
+                            g_sy_asym = float(((G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)).item())
+                        H_sub = 0.5 * (G_sy + G_sy.T)
                         evals, evecs = torch.linalg.eigh(H_sub)
                         ev_max = float(evals.amax().clamp_min(1e-12).item())
                         ev_neg = max(0.0, -float(evals.amin().item()))

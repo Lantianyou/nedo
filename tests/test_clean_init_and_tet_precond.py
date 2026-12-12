@@ -232,3 +232,147 @@ def test_krylov_h_orthogonal_step_does_not_false_reset() -> None:
     assert int(next_valid.sum().item()) == 4
 
 
+def test_krylov_stale_secant_window_eviction_restores_spd_subspace() -> None:
+    """When old nonlinear secants push g_sy_asym > 0.65, evicting to recent W=8 restores a clean SPD Galerkin step."""
+    device = torch.device("cpu")
+    net_cfg = NetworkConfig(
+        width=16,
+        depth=1,
+        multigrid=True,
+        coarse_depth=1,
+        coarse_levels=1,
+        hessian_features="diag3x3",
+        coarsen_mode="stiffness_twin_amg",
+        secant_momentum=True,
+        hessian_frame=True,
+        stiff_msg=True,
+        rodrigues_coarse=True,
+        conserve_momentum=True,
+        geom_features=True,
+        zero_dir_bias=True,
+        krylov_dim=16,
+        krylov_res_encoder=True,
+    )
+    net = build_optimizer_from_config(net_cfg, device, train=False)
+    n = 20
+    m = net.krylov_dim
+    pinned = torch.zeros(n, dtype=torch.bool, device=device)
+    pinned[0] = True
+    h6 = torch.zeros(n, 6, dtype=torch.float32, device=device)
+    h6[:, :3] = 100.0
+
+    # Fill 12 slots: slots 0..4 are stale (strongly skew against current Hessian), slots 5..11 are fresh SPD (H = 100 I).
+    S_m = torch.zeros((m, n, 3), dtype=torch.float64, device=device)
+    Y_m = torch.zeros((m, n, 3), dtype=torch.float64, device=device)
+    valid = torch.zeros((m,), dtype=torch.bool, device=device)
+    for k in range(5):
+        s = torch.zeros((n, 3), dtype=torch.float64, device=device)
+        s[1 + k, 0] = 1.0
+        # Stale secant: y_stale couples asymmetrically into the fresh slots 6..10
+        y = 100.0 * s.clone()
+        y[6 + k, 0] = 500.0
+        inv_h = 1.0 / (s * y).sum().sqrt()
+        S_m[k] = s * inv_h
+        Y_m[k] = y * inv_h
+        valid[k] = True
+    for k in range(5, 12):
+        s = torch.zeros((n, 3), dtype=torch.float64, device=device)
+        s[1 + k, 0] = 1.0
+        y = 100.0 * s
+        inv_h = 1.0 / (s * y).sum().sqrt()
+        S_m[k] = s * inv_h
+        Y_m[k] = y * inv_h
+        valid[k] = True
+    ptr = torch.tensor([12], dtype=torch.long, device=device)
+
+    # Next fresh step on vertex 13 (H = 100 I) -> brings total slots to 13 (> 8), full buffer has g_sy_asym > 0.65.
+    s_prev = torch.zeros((1, n, 3), dtype=torch.float32, device=device)
+    s_prev[0, 13, 0] = 1e-3
+    g_prev = torch.zeros((1, n, 3), dtype=torch.float32, device=device)
+    g_prev[0, 10, 0] = 10.0  # Active residual in fresh slot 9
+    g_prev[0, 13, 0] = -0.2
+    g_cur = g_prev.clone()
+    g_cur[0, 13, 0] += 100.0 * 1e-3
+
+    from nedo.state import History
+
+    hist = History(
+        g_prev,
+        s_prev,
+        torch.full((1, 1, 3), -6.0, device=device),
+        None,
+        positions=torch.zeros((1, n, 3), dtype=torch.float32, device=device),
+        krylov_s=S_m,
+        krylov_y=Y_m,
+        krylov_valid=valid,
+        krylov_ptr=ptr,
+    )
+    with torch.no_grad():
+        _, _, next_valid, _, _, _, _, u_sub, _, _, is_fb = net._krylov_prepare_single_with_flag(
+            g_cur, pinned, hist, positions=s_prev[0], hessian6=h6,
+        )
+    assert not bool(is_fb.item())
+    # Stale slots 0..4 must be evicted, leaving exactly the 8 most recent fresh slots (5..12).
+    assert int(next_valid.sum().item()) == 8
+    assert not bool(next_valid[:5].any().item())
+    assert bool(next_valid[5:13].all().item())
+    # Clean SPD Galerkin step on fresh slot 9 (vertex 10) must be non-zero and descend along -g_cur.
+    assert float(u_sub[10, 0].item()) < -0.01
+
+
+def test_clean_pending_body_sweep_projects_penetrating_frame_gt0() -> None:
+    """_clean_pending_body_sweep projects swept multi-frame cloth vertices out of body_next and clamps inward velocity."""
+    from types import SimpleNamespace
+
+    from nedo.config import PhysicsConfig
+    from nedo.train.config import TrainConfig, TrainingConfig
+    from nedo.train.pool import EpisodePool
+
+    pool = object.__new__(EpisodePool)
+    pool.config = TrainingConfig(
+        physics=PhysicsConfig(contact_model="ipc"),
+        train=TrainConfig(clean_cloth_init=True, clean_cloth_min_clearance=0.0025),
+    )
+    pool.resets = 0
+    pool._last_step = 10
+
+    # 3 vertices: v0 pinned (stays put), v1 swept -10mm inside body along +y normal, v2 clear (+5mm).
+    pos = torch.tensor([[0.0, -0.005, 0.0], [0.0, -0.010, 0.0], [0.0, 0.005, 0.0]], dtype=torch.float32)
+    vel = torch.tensor([[0.0, -1.0, 0.0], [0.1, -2.0, 0.0], [0.0, -0.5, 0.0]], dtype=torch.float32)
+    pinned = torch.tensor([True, False, False])
+
+    class _DummyBQ:
+        def query(self, x: torch.Tensor, _b_next: torch.Tensor, _b_curr: torch.Tensor):
+            pts = torch.zeros_like(x)
+            nrms = torch.zeros_like(x)
+            nrms[:, 1] = 1.0
+            clr = x[:, 1]
+            return SimpleNamespace(points=pts, outward_normals=nrms, clearance=clr)
+
+    class _DummyModel:
+        def __init__(self) -> None:
+            self.pinned = pinned
+
+        def edge_ratios(self, _x: torch.Tensor) -> torch.Tensor:
+            return torch.ones(2, dtype=torch.float32)
+
+    ep = SimpleNamespace(
+        state=SimpleNamespace(frame=1, positions=pos.clone(), velocity=vel.clone()),
+        control=SimpleNamespace(body_next=torch.zeros(1, 3), body_current=torch.zeros(1, 3)),
+        solver=SimpleNamespace(body_query=_DummyBQ(), model=_DummyModel()),
+    )
+    pool.episodes = [ep]  # type: ignore[assignment]
+    pool._pending = [ep]  # type: ignore[assignment]
+    pool._clean_pending_body_sweep()
+
+    # v0 is pinned -> unchanged; v1 projected to +0.0025m with inward vy clamped to 0 (vx=0.1 preserved); v2 untouched.
+    assert abs(float(ep.state.positions[0, 1].item()) - (-0.005)) < 1e-6
+    assert abs(float(ep.state.positions[1, 1].item()) - 0.0025) < 1e-6
+    assert abs(float(ep.state.velocity[1, 0].item()) - 0.1) < 1e-6
+    assert abs(float(ep.state.velocity[1, 1].item())) < 1e-6
+    assert abs(float(ep.state.positions[2, 1].item()) - 0.005) < 1e-6
+    assert abs(float(ep.state.velocity[2, 1].item()) - (-0.5)) < 1e-6
+
+
+
+

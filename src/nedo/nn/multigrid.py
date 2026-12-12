@@ -687,7 +687,7 @@ class MultigridOptimizer(nn.Module):
         if p_newton is not None:
             p_max = p_newton.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
             u_max = u_total[0].float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
-            c_trust = torch.where(has_valid_krylov, p_max.new_tensor(128.0), p_max.new_tensor(16.0))
+            c_trust = torch.where(has_valid_krylov, p_max.new_full((), 128.0), p_max.new_full((), 16.0))
             cap = (c_trust * p_max).clamp_max(0.08)
             need_cap = (u_max > cap) & (u_max > 1e-18)
             scale = torch.where(need_cap, cap / u_max.clamp_min(1e-18), u_max.new_ones(()))
@@ -1026,8 +1026,25 @@ class MultigridOptimizer(nn.Module):
         S_v = S_m.reshape(m, -1) * v_mask[:, None]
         Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
         G_sy = S_v @ Y_v.T
-        H_sub = 0.5 * (G_sy + G_sy.T)
         g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
+        # Nonlinear stale-secant recovery: when severe mid-frame rotation/deformation makes
+        # the full ring buffer strongly asymmetric (g_sy_asym > 0.65, where u_sub would otherwise
+        # be zeroed out), evict older slots outside the most recent W=min(8, m) local tangent
+        # window so Krylov immediately rebuilds a clean SPD subspace (CUDA-graph safe, zero syncs).
+        win_w = min(8, m)
+        if win_w < m:
+            slots = self._krylov_slots
+            assert isinstance(slots, torch.Tensor)
+            age = (ptr - slots - 1) % m + 1
+            win_valid = valid & (age <= win_w)
+            do_trim = (g_sy_asym > 0.65) & (valid.sum() > win_w)
+            valid = torch.where(do_trim, win_valid, valid)
+            v_mask = valid.to(torch.float64)
+            S_v = S_m.reshape(m, -1) * v_mask[:, None]
+            Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
+            G_sy = S_v @ Y_v.T
+            g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
+        H_sub = 0.5 * (G_sy + G_sy.T)
         if g.is_cuda and torch.cuda.is_current_stream_capturing():
             p_r = self._krylov_p_rounds
             q_r = self._krylov_q_rounds
