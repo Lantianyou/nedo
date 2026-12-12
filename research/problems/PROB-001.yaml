@@ -40,6 +40,7 @@ close_criteria:
   - "L2-MVP #1/#2/#3/#4 在 F64 Newton-CCD 下全部通过防分叉认证 [UNBLOCKED for PROB-006]"
 promotion_target:
   guard_tier: "L2-MVP (src/nedo/bench_hoi/)"
+  pr_url: "https://github.com/Lantianyou/nedo/pull/18"
   regression_tests:
     - "tests/test_abd_surface_ipc_fd.py"
     - "tests/test_abd_rigid_dat_rotational_lock.py"
