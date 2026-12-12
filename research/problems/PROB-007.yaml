@@ -1,0 +1,39 @@
+id: PROB-007
+title: "动态接触主机同步阻塞 CUDA Graph 捕获与批并行（B=16->64 @ 60Hz）吞吐"
+priority: P1
+status: open
+milestone: M2
+bucket: fused_perf
+secondary_buckets: []
+board_task_id: "msg_7d9b1f86-ca5b-470d-8245-0cf1b612e052_1"
+evidence:
+  - "src/nedo/collision/joint.py:207,214,231-233 BodyDAT.project() 含多处 .any().item() / .tolist() CPU-GPU 同步与动态分支"
+  - "现有 BenchSolver 仅支持单环境 B=1；动态变长接触对列表无法直接单图 CUDA Graph 捕获"
+  - "尚未建立动态刚柔 IPC+DAT 的 Phase-by-Phase 16.6ms 耗时剖析基线"
+repro_probe:
+  scene_id: "manip_cloth_pinch_lift, hoi_soft_pad_rigid_twist, perf_hoi_batched_16env"
+  frames: [0, 20, 40, 60]
+  K: [8, 15]
+  notes: "严格独立于物理看护集，归属 Tier-4 性能与批并行确定性套组"
+four_way_matrix:
+  f64_newton: "仅用于精度锚定"
+  eager_f32: "精度黄金对照（Fused 偏差须 <= 1e-4 m）"
+  fused_graph: "BLOCKED (动态接触分支存在 host sync，暂无法单图捕获)"
+  champion_nn: "待测 Phase-by-Phase 耗时"
+root_cause_hypothesis: >
+  先对动态刚柔 HOI 单步进行逐阶段 CUDA Event/Nsight 剖析（Broadphase / IPC Eval / SA-AMG / GNN / DAT），
+  随后将接触对与刚体 DAT 改造为定长预分配槽位 + 零主机同步 Warp/Triton 核函数，
+  并实现 packed multi-env 批并行融合路径，即可跑通无同步 CUDA Graph 捕获并分级达成 B=16 -> B=64 @ 60Hz。
+anti_seesaw_guardrails:
+  - "Fused CUDA Graph 与 Eager F32 逐帧位置偏差 <= 1e-4 m（零数值劣化）"
+  - "批并行同输入跨槽位确定性偏差 <= 1e-4 m"
+  - "所有静态图 CUDA Graph 守卫检查（.auto/repo_lint.py CUDA_GRAPH_GUARDED_METHODS）保持 100% 通过"
+close_criteria:
+  - "输出动态刚柔 HOI 场景的 Phase-by-Phase 16.6ms 耗时预算报告"
+  - "动态接触零 host-sync CUDA Graph 捕获通过，单环境 K=8~15 <= 8 ms/frame"
+  - "M3a: RTX 4090 上 B=16 并行 HOI 环境（~1.5k 节点/env）>= 60Hz；M3b: 冲刺 B=64 >= 60Hz"
+promotion_target:
+  guard_tier: "Tier-4 Performance & Determinism Suite"
+  regression_tests:
+    - "tests/test_dynamic_contact_cuda_graph_parity.py"
+    - "tests/test_batched_hoi_determinism.py"

@@ -1,0 +1,43 @@
+id: PROB-001
+title: "CoupledSystem 缺乏双向动态刚柔表面 IPC、防旋转死锁刚体 DAT 与 12x12 接触力矩块"
+priority: P0
+status: open
+milestone: M1
+bucket: physics_model
+secondary_buckets:
+  - solver_numerics
+board_task_id: "msg_efe5f3d2-3b57-4edc-b843-eb9b15c4ea51_1"
+evidence:
+  - "src/nedo/physics/coupled.py:382,630-656 硬编码 dat=False 且 cloth_stiffness=0, body_stiffness=0"
+  - "src/nedo/physics/abd/system.py:155-165,227-246 仅有 8 角点撞地面三次罚函数，无表面网格 IPC/摩擦/体间碰撞"
+  - "src/nedo/energy/contact.py:175 `if ids[corner] < cloth_vertices` 丢弃刚体侧反作用力，违反牛顿第三定律"
+  - "src/nedo/collision/dat.py:44-48 逐点截断会撕裂 ABD 刚体嵌入表面；纯标量 t_body=min(t_v) 在窄缝旋转时易触发旋转死锁"
+  - "src/nedo/bench_v2/scenes_tier2_manip.py 现有 4 个 manip 场景全为运动学写死障碍物与专用解析 SDF"
+repro_probe:
+  scene_id: "hoi_rigid_block_grasp_lift (L2-MVP #1 最小构型)"
+  frames: [0, 20, 40, 60]
+  K: [8, 15, 30]
+  notes: "需同步构造偏心单点撞击 ABD 自由块与窄缝旋转无死锁两个最小单元测试"
+four_way_matrix:
+  f64_newton: "BLOCKED (当前 CoupledSystem 无双向表面 IPC 势能实现)"
+  eager_f32: "BLOCKED"
+  fused_graph: "BLOCKED"
+  champion_nn: "BLOCKED"
+root_cause_hypothesis: >
+  利用 ABD 仿射线性运动特性，为每个 ABD 刚体挂载嵌入式表面三角网格，将局部面积/边长加权 C^2 VT+EE IPC
+  与库仑摩擦的梯度及 12x12 满接触力矩 Hessian 经重心雅可比 J_b 精确回传至 4 个 ABD 节点，
+  并实现防旋转死锁的刚体级一致 DAT（支持切向/枢轴重投影），同时将 12x12 ABD 接触块注入 SA-AMG 局部块，
+  即可在统一图上实现零穿透、满足牛顿第三定律的双向刚柔动力学耦合。
+anti_seesaw_guardrails:
+  - "Core 13 K=15/30 13/13 PASS，0 违约，零数值退化"
+  - "src/nedo/eval/ 与 src/nedo/bench_v2/ 保持零修改"
+close_criteria:
+  - "双向表面 IPC 梯度与 12x12 Hessian 通过 float64 有限差分校验（相对误差 < 1e-6）"
+  - "牛顿第三定律合力与合力矩反对称代数恒等式单测误差 < 1e-6"
+  - "刚体级一致 DAT 在窄缝旋转探针中 0 穿透、0 隧穿、ABD 正交误差 < 5e-3 且 disp_ratio in [0.70, 1.30]（无旋转死锁）"
+  - "L2-MVP #1/#2/#3/#4 在 F64 Newton-CCD 下全部通过防分叉认证"
+promotion_target:
+  guard_tier: "L2-MVP (src/nedo/bench_hoi/)"
+  regression_tests:
+    - "tests/test_abd_surface_ipc_fd.py"
+    - "tests/test_abd_rigid_dat_rotational_lock.py"

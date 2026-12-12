@@ -1,0 +1,38 @@
+id: PROB-006
+title: "L1 Wave-2 / L2 HOI-MVP / L3 Holdout 场景缺失与 Float64 防分叉认证协议未落地"
+priority: P1
+status: open
+milestone: M1
+bucket: physics_model
+secondary_buckets: []
+board_task_id: "msg_a0110754-8b56-467d-919c-1f6601bb9290_1"
+evidence:
+  - "src/nedo/bench_v2/manifest.py:825-990 中 Wave-2 (4 场景) 与 Tier-3 密封 Holdout (6 场景) 全部 implemented=False"
+  - "src/nedo/bench_v2/reference.py:587-604 仅验证单条轨迹残差与零穿透，缺少选择性微扰分叉测试、半步长收敛检查与静态抓取蠕变审计"
+  - "缺少低摩擦必滑脱负控金丝雀，无法拦截高阻尼/假粘滞作弊"
+repro_probe:
+  scene_id: "L2-MVP 4 scenes + L1 Wave-2 4 scenes"
+  frames: "full rollout (60~150f)"
+  K: [15, 30]
+  notes: "L2/L3-HOI 独立建于 src/nedo/bench_hoi/ + .auto/bench_hoi_lock.sha256，不触碰锁定的 bench_v2"
+four_way_matrix:
+  f64_newton: "待生成防分叉 SHA256 认证参考缓存"
+  eager_f32: "待参考落盘后建立基线"
+  fused_graph: "待参考落盘后建立基线"
+  champion_nn: "待参考落盘后建立基线"
+root_cause_hypothesis: >
+  按 ADR-001 建立物理隔离的 src/nedo/bench_hoi/ 模块与防分叉 4 重认证脚本
+  （无滞后不动点自洽 + 静态抓取蠕变审计 + 选择性微扰/半步长探针 + UNIQUE/MULTI_BRANCH 证书分类），
+  先完成 L2-MVP 4 场景（含低摩擦必滑脱负控金丝雀）与 L1 Wave-2 4 场景认证落盘，
+  再按棘轮扩容至 L2 全量 8 场景与 L3 10 场景密封 Holdout。
+anti_seesaw_guardrails:
+  - "src/nedo/eval/、src/nedo/bench_v2/ 与两份现有 .auto/*_lock.sha256 在 L2 建设期保持零改动"
+  - "L3 密封 Holdout 物理隔离存放，autoresearch 严禁加载"
+close_criteria:
+  - "src/nedo/bench_hoi/ 框架 + 防分叉认证器 + .auto/bench_hoi_lock.sha256 落盘并通过 repo_lint"
+  - "L2-MVP 4 场景（#1/#2/#3/#4）100% 通过防分叉 Float64 认证并生成 SHA256 证书缓存"
+  - "负控金丝雀 #4 验证：低摩擦参考必须滑脱，人为注入 10x 假粘滞的作弊求解器必须被 Stage-1 拦截"
+promotion_target:
+  guard_tier: "L1 + L2-MVP -> L2-Full + L3"
+  regression_tests:
+    - "tests/test_bench_hoi_lock_and_gates.py"

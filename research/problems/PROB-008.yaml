@@ -1,0 +1,35 @@
+id: PROB-008
+title: "程序化 HOI 动态刚柔接触与关节 PD 伺服训练数据生成器缺失（L2 OOD 断层）"
+priority: P1
+status: open
+milestone: M2
+bucket: nn_training
+secondary_buckets: []
+board_task_id: "msg_de6290b0-1711-48c1-b315-233d9276c3af_1"
+evidence:
+  - "src/nedo/train/multiphysics/ 现有训练族（cloth/proc_cloth/tet/rod/abd/coupled）中 coupled 与 abd 均不含双向表面 IPC 接触、关节限位与隐式 PD 伺服"
+  - "训练分布缺乏高压紧 stick-slip、软指腹对夹旋转、偏心刚体接触与负控滑移场景，直接评测 L2 必然 OOD"
+repro_probe:
+  scene_id: "L2-MVP 4 scenes (hoi_rigid_block_grasp_lift, hoi_soft_pad_rigid_twist, hoi_peg_in_hole_compliant, hoi_canary_low_fric_slip)"
+  frames: "snapshot_frames + rollout"
+  K: [8, 15]
+  notes: "严禁把 L2/L3 看护集几何与种子放进训练生成器，保证严格程序化分布泛化"
+four_way_matrix:
+  f64_newton: "1.00x (L2-MVP certified ref)"
+  eager_f32: "待 PROB-001/002/003/004 落地后测量"
+  fused_graph: "待测"
+  champion_nn: "预期未经 HOI 分布训练前在 L2-MVP 存在明显 OOD 缺口"
+root_cause_hypothesis: >
+  在 src/nedo/train/multiphysics/ 新增程序化 HOI 训练族生成器（随机连杆数/关节限位/PD 刚度/软指腹模量/自由刚体形状与惯量/宽范围摩擦系数 mu in [0.05, 0.8]/动态接触对），
+  配合 BPTT unroll 与动态接触特征监督，可将神经网络泛化边界从运动学障碍物拓展到真实双向刚柔 HOI 操作，
+  同时通过宽范围 mu 采样保证高摩擦抓稳与低摩擦必滑脱双态准确。
+anti_seesaw_guardrails:
+  - "Core 13 与 Wave-1 零退化（分层 Pareto 护栏 100% 通过）"
+  - "训练集与 L2/L3 看护集拓扑/尺寸/随机种子严格隔离（零数据泄露）"
+close_criteria:
+  - "程序化 HOI 训练族通过 CPU preflight 与多卡 DDP 稳定训练验证（0 NaN / 0 穿透）"
+  - "L2-MVP 4 场景在 K=15 下全部通过 Stage-1 硬门禁（含负控滑脱金丝雀），且 Newton-Parity <= 2.0x"
+promotion_target:
+  guard_tier: "L2 (HOI) + L3 (Sealed Holdout)"
+  regression_tests:
+    - "tests/test_hoi_curriculum_generator.py"

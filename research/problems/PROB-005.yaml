@@ -1,0 +1,38 @@
+id: PROB-005
+title: "Autoresearch 单标量 composite_score 诱发 friction_time <-> manip 跨组跷跷板"
+priority: P0
+status: open
+milestone: M0
+bucket: nn_training
+secondary_buckets:
+  - solver_numerics
+board_task_id: "msg_ba5c9555-abcd-4b5e-a833-e64719739f7d_1"
+evidence:
+  - "autoresearch newton_parity_wave1 实测：t007 将 friction_time 从 73.57x 降至 10.81x，却把 manip 从 14.40x 拉坏至 20.84x (+44.7%) 并晋升为 Champion"
+  - "t002 将 nonlin_lowfreq 降至 4.73x 时 friction_time 反弹至 52.07x，呈现典型跷跷板"
+  - "research/autoresearch/program_newton_parity.md 当前以单标量 composite_score 决定晋升，违背 gates.py 铁律 #3"
+repro_probe:
+  scene_id: "Extended Wave-1 (10 scenes) + Core 13 (13 scenes)"
+  frames: "all snapshot_frames + full rollout"
+  K: [15, 30]
+  notes: "用已完成的 8 个 autoresearch trial 历史得分离线回放验证分层 Pareto 门禁过滤效果"
+four_way_matrix:
+  f64_newton: "1.00x"
+  eager_f32: "N/A (评审闸门与训练平衡问题)"
+  fused_graph: "N/A"
+  champion_nn: "t007: nonlin=5.97x, contact=1.01x, fric=10.81x, manip=20.84x"
+root_cause_hypothesis: >
+  (1) 单标量聚合允许一组大幅改善掩盖另一未达标组的严重退化；改用分层 Pareto 门禁
+  （绿区组 <=1.5x 放行；未达标组退化 >10% 禁止晋升 Champion，仅记为 SCOUT）可从机制上阻断伪晋级；
+  (2) 配合 PROB-003/002 数值基座修复与补充高压紧 stick-slip + 对夹旋转耦合训练分布，
+  可实现多组同向改进而非此消彼长。
+anti_seesaw_guardrails:
+  - "Core 13 K=15/30 13/13 PASS"
+  - "离线回放确认 t007 因 manip +44.7% 被正确拦截为 SCOUT，t000 保留合法晋升"
+close_criteria:
+  - "分层 Pareto 护栏合入 scripts/research/autoresearch.py 并通过单元测试"
+  - "Wave-1 K=30 达成 >= 3/4 组 <= 2.0x Newton-Parity（且 manip <= 10.0x 无退化），满足 Wave-2 晋级条件"
+promotion_target:
+  guard_tier: "Autoresearch Governance + L0"
+  regression_tests:
+    - "tests/test_autoresearch.py (add tiered Pareto anti-seesaw gate tests)"

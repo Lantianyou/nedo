@@ -1,0 +1,40 @@
+id: PROB-002
+title: "静态图 SA-AMG 缺失动态接触跨体连通性，导致低 K 跨体抓取与旋转收敛滞后"
+priority: P0
+status: open
+milestone: M0
+bucket: solver_numerics
+secondary_buckets:
+  - nn_training
+board_task_id: "msg_8fb71f43-2c0c-47c6-901e-6618b749c3ad_1"
+evidence:
+  - "src/nedo/bench_v2/solvers.py:568-584 仅在 reset_scene() 基于 h_rest 一次性建图，无动态接触边"
+  - "src/nedo/nn/sa_amg.py:14-15 显式将 IPC 接触刚度锁死在对角块，粗网格不含跨体接触耦合"
+  - "Champion ar_newton_parity_wave1_t007 在 manip 组 K=15 达 98.86x、K=30 达 20.84x Newton-Parity"
+  - "外部前沿 Stiff-GIPC MAS 证明高刚度接触下必须把活跃接触连通性注入多级预条件器"
+repro_probe:
+  scene_id: "manip_soft_grasp_rotate, manip_cloth_pinch_lift, hoi_soft_pad_rigid_twist"
+  frames: [20, 40, 60, 80]
+  K: [8, 15, 30]
+  notes: "在 PROB-003 切向摩擦 Hessian 补齐后，对动态接触边注入 SA-AMG 粗化做严格单变量对照"
+four_way_matrix:
+  f64_newton: "1.00x (reference baseline)"
+  eager_f32: "PENDING_PROBE (需在 PROB-003 修复后补测基线)"
+  fused_graph: "PENDING_PROBE"
+  champion_nn: "manip K=15: 98.86x, K=30: 20.84x (t007)"
+root_cause_hypothesis: >
+  在强压紧软指腹抓取与多层夹持场景中，活跃接触界面在手与物（或相邻布层）之间产生强法向/切向刚度耦合，
+  但静态 rest 图上两体完全不连通，SA-AMG 粗化与 GNN 消息传递无法在单轮迭代内跨越接触界面传播力与力矩。
+  通过定长槽位向 SA-AMG 传入活跃接触边及其 3x3 局部刚度块（含 ABD 12x12 块），同时保持零族 ID 与严格 O(3) 等变，
+  可显著缩小低 K 跨体操作与 Newton 的收敛代差。
+anti_seesaw_guardrails:
+  - "Core 13 K=15/30 13/13 PASS，0 违约"
+  - "分层 Pareto 护栏：绿区组保持 <= 1.5x Newton，任何未达标组退化 <= 10%"
+  - "严格保持零族 ID、零绝对坐标、O(3) 等变与 CUDA Graph 零 host-sync 捕获安全"
+close_criteria:
+  - "不重训条件下，仅启用动态接触边进 SA-AMG 使 manip / L2-MVP 探针 Eager K=15 能量缺口下降 >= 3x"
+  - "联合微调后 manip 组 K=30 <= 2.0x Newton、K=15 <= 15.0x Newton"
+promotion_target:
+  guard_tier: "L0 (Wave-1) + L2 (HOI)"
+  regression_tests:
+    - "tests/test_sa_amg_dynamic_contact_equivariance.py"
