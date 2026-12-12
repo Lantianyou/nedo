@@ -966,25 +966,16 @@ def build_exact_coupled_surrogate(
     k_contact = k33_non_clq - k_el
     contact_active = is_contact_v.any()
     # Rotation-invariant O(3) planar-shell contact barrier detector:
-    # For a smooth 2D cloth membrane (even under large elastic stretching), the 3x3 elastic stiffness
-    # tensor has a distinct soft out-of-plane normal mode (vol_iso = 27*det(K)/tr(K)^3 <= 0.955,
-    # k_el_tr/k_rest_tr <= 2.1, ||K||_F^2/tr(K)^2 <= 0.615). An external plate or inter-layer IPC
-    # barrier adds strictly PSD normal stiffness: either raising vol_iso > 0.965 alongside trace growth,
-    # spiking k_el_tr > 3.0 * k_rest_tr, or pushing ||K||_F^2/tr(K)^2 > 0.625 when pre-pinched at frame 0.
+    # For a smooth 2D cloth membrane, tr(K_elastic) is SO(3)-invariant (k_el_tr / k_rest_tr <= 1.01)
+    # and ||K||_F^2 / tr(K)^2 <= 0.50 at ANY 3D rotation. An external normal plate or inter-layer IPC
+    # barrier adds strictly PSD normal stiffness, either raising k_el_tr > 1.10 * k_rest_tr (new contact)
+    # or pushing ||K||_F^2 / tr(K)^2 > 0.58 when already pinched at frame 0 (e.g. narrow slot).
     if topo.any_planar:
         tr_k = (k33_non_clq[:, 0, 0] + k33_non_clq[:, 1, 1] + k33_non_clq[:, 2, 2]).clamp_min(1e-12)
-        det_k = (
-            k33_non_clq[:, 0, 0] * (k33_non_clq[:, 1, 1] * k33_non_clq[:, 2, 2] - k33_non_clq[:, 1, 2].square())
-            - k33_non_clq[:, 0, 1]
-            * (k33_non_clq[:, 0, 1] * k33_non_clq[:, 2, 2] - k33_non_clq[:, 1, 2] * k33_non_clq[:, 0, 2])
-            + k33_non_clq[:, 0, 2]
-            * (k33_non_clq[:, 0, 1] * k33_non_clq[:, 1, 2] - k33_non_clq[:, 1, 1] * k33_non_clq[:, 0, 2])
-        )
         frob2_k = (k33_non_clq * k33_non_clq).sum(dim=(-1, -2))
-        iso_spike = (27.0 * det_k > 0.965 * (tr_k * tr_k * tr_k)) & (k_el_tr > 1.10 * k_rest_tr)
-        strong_spike = k_el_tr > 3.0 * k_rest_tr
-        rank1_spike = (frob2_k > 0.625 * (tr_k * tr_k)) & (tr_k > 15.0 * m_d)
-        planar_barrier = topo.has_normal_space & (iso_spike | strong_spike | rank1_spike)
+        rank1_spike = (frob2_k > 0.58 * (tr_k * tr_k)) & (tr_k > 15.0 * m_d)
+        trace_spike = k_el_tr > 1.10 * k_rest_tr
+        planar_barrier = topo.has_normal_space & (trace_spike | rank1_spike)
         contact_active = contact_active | planar_barrier.any()
     if topo.num_cliques > 0:
         clq_contact = (k_tr > k_cap) & topo.in_clique
@@ -1382,7 +1373,7 @@ def sa_amg_lbfgs_step(
     # live rotated 12x12 ABD Gauss-Newton Hessian + ball-joint Schur complement; keep L-BFGS (gamma_max=0.60)
     # anchored to the live frame, while non-clique deformable systems use full-subspace Galerkin SA-AMG.
     allow_galerkin = topo.num_cliques == 0
-    eff_gamma_max = (0.60 if not allow_galerkin else 2.0) if gamma_max is None else float(gamma_max)
+    eff_gamma_max = (0.60 if not allow_galerkin else 1.0) if gamma_max is None else float(gamma_max)
     has_galerkin_inputs = (
         allow_galerkin
         and use_galerkin is not None
