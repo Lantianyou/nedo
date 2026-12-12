@@ -267,17 +267,17 @@ autoresearch-dry-run spec="research/autoresearch/newton_parity_wave1.yaml" state
     {{py}} scripts/research/autoresearch.py run --spec {{quote(spec)}} --state-dir {{quote(state_dir)}} --max-trials {{trials}} --dry-run --clear-stop
 
 # Run or resume a live multi-lane autoresearch campaign (respects peer sessions on lane0/eval)
-autoresearch-run spec="research/autoresearch/newton_parity_wave1.yaml" state_dir="$HOME/.local/share/nedo/autoresearch/newton_parity_wave1" *args="":
+autoresearch-run spec="research/autoresearch/newton_parity_wave1.yaml" state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") *args="":
     {{py}} scripts/research/autoresearch.py run --spec {{quote(spec)}} --state-dir {{quote(state_dir)}} {{args}}
 
 # Show live champion vs anchor Newton-Parity table and GPU saturation telemetry
-autoresearch-status state_dir="$HOME/.local/share/nedo/autoresearch/newton_parity_wave1" *args="":
+autoresearch-status state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") *args="":
     {{py}} scripts/research/autoresearch.py status --state-dir {{quote(state_dir)}} {{args}}
 
 # Request a graceful stop so active trials finish training and evaluation cleanly
-autoresearch-stop state_dir="$HOME/.local/share/nedo/autoresearch/newton_parity_wave1" reason="manual":
+autoresearch-stop state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") reason="manual":
     {{py}} scripts/research/autoresearch.py stop --state-dir {{quote(state_dir)}} --reason {{quote(reason)}}
 
 # Enqueue a Tier-1 config or Tier-2 worktree code-patch proposal into an active campaign
-autoresearch-propose file state_dir="$HOME/.local/share/nedo/autoresearch/newton_parity_wave1":
+autoresearch-propose file state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1"):
     {{py}} scripts/research/autoresearch.py propose --state-dir {{quote(state_dir)}} --file {{quote(file)}}
