@@ -1,0 +1,231 @@
+# NeDO Autoresearch Campaign: Wave-1 Extended 10 Newton-Parity Climb
+# Strictly orthogonal to solver/fused work (src/nedo/nn/fused/** is hard-forbidden).
+# Preferred lanes: lane1..lane3 (12 GPUs); overflows to lane0 (16 GPUs) only when idle & unlocked.
+
+campaign_name: newton_parity_wave1
+program_md: research/autoresearch/program_newton_parity.md
+
+init_weights: /data/shared/runs/unified/namg_v2_r055_4dc/weights_ema_000750.pt
+anchor_core_summary: /data/shared/runs/unified/bench/6d2d72e_r055_750_standard/bench_summary.json
+anchor_ext_summary: /data/shared/runs/unified/bench/6d2d72e_r055_750_extended/bench_summary.json
+
+preferred_lanes:
+  - lane1
+  - lane2
+  - lane3
+overflow_lanes:
+  - lane0
+allow_overflow: true
+
+eval_profiles:
+  - standard
+  - extended
+
+noise_floor_pct: 5.23
+warm_start_from_champion: true
+seed: 202612
+max_trials: 24
+wave_size: 4
+
+# Base GeneralistConfig cloned from verified namg_v2_r055_4dc (474k params, SA-AMG + Krylov + BodyDAT)
+# with fast 500-step autoresearch cadence (~8.5 min per 4-GPU DDP trial).
+base_config:
+  families: cloth,proc_cloth,tet,rod,abd,coupled
+  batch_spec: cloth=12,proc_cloth=6,tet=16,rod=10,abd=12,coupled=14
+  pool_spec: cloth=32,proc_cloth=32,tet=48,rod=32,abd=40,coupled=48
+  weight_spec: cloth=6.0,proc_cloth=4.5,tet=2.0,rod=2.0,abd=1.0,coupled=3.5
+  family_grad_norm_spec: cloth=asinh,proc_cloth=l2,tet=l2,rod=l2,abd=l2,coupled=l2
+  proc_cloth_min_verts: 150
+  proc_cloth_max_verts: 2000
+  data_root: /data/shared/datasets
+  wide_cloth_material: true
+  multi_dt_cloth: true
+  dat_ipc: true
+  cloth_contact_model: ipc
+  cloth_dat: "true"
+  cloth_dat_ste: tangent
+  cloth_dat_unproj_weight: 0.1
+  clean_cloth_init: true
+  contact_ramp_steps: 10000
+  tet_max_hetero_ratio: 10000000.0
+  tet_loss_mode: precond_h025
+  tet_bptt_unroll: true
+  sync_k_steps: true
+  coupled_loss_mode: precond_h025
+  bptt_unroll: true
+  coupled_stiff_max: 100000000.0
+  coupled_k_max: 100000000.0
+  coupled_mag_weight: true
+  width: 128
+  depth: 1
+  coarse_depth: 6
+  coarse_levels: 2
+  latent_dim: 16
+  hessian_features: diag3x3
+  coarsen_mode: stiffness_twin_amg
+  target_coarsen_ratio: 10.0
+  amg_ratio_threshold: 10.0
+  offset_min: -9.0
+  offset_max: 2.0
+  coarse_skip: true
+  interface_features: true
+  spectral_film: true
+  secant_momentum: true
+  hessian_frame: true
+  stiff_msg: true
+  rodrigues_coarse: true
+  conserve_momentum: true
+  geom_features: true
+  zero_dir_bias: true
+  krylov_dim: 28
+  krylov_pre_residual: true
+  krylov_res_encoder: true
+  sa_amg_nn_residual: 0.55
+  sa_amg_cotrain: true
+  compile: true
+  steps: 500
+  unroll_steps: 10
+  iter_budgets: "6,8,10,12,15"
+  grad_norm_mode: l2
+  grad_asinh_scale: 1.0
+  eq_family_grad: true
+  lr_max: 1.5e-5
+  lr_min: 1.0e-6
+  warmup: 50
+  grad_clip: 1.0
+  ema_decay: 0.995
+  horizon_step_offset: 8000
+  log_every: 50
+  conflict_every: 1000
+  save_every: 250
+
+seed_proposals:
+  - name: fric_contact_focus
+    tier: config
+    hypothesis: "Upweight cloth/proc_cloth/coupled contact and DAT unproj weight (0.25) with K=8..20 focus to cut friction_time (68x->Newton) and manip energy gap."
+    overrides:
+      weight_spec.cloth: 8.0
+      weight_spec.proc_cloth: 5.5
+      weight_spec.coupled: 4.5
+      cloth_dat_unproj_weight: 0.25
+      iter_budgets: "8,12,15,20"
+      unroll_steps: 8
+      lr_max: 2.5e-5
+      warmup: 40
+      ema_decay: 0.992
+
+  - name: precond_h050_stiff_manip
+    tier: config
+    hypothesis: "Switch tet and coupled backward loss to precond_h050 and upweight coupled=5.0/tet=3.5 to close nonlin_lowfreq and manip_soft_grasp_rotate Newton gap."
+    overrides:
+      tet_loss_mode: precond_h050
+      coupled_loss_mode: precond_h050
+      weight_spec.coupled: 5.0
+      weight_spec.tet: 3.5
+      iter_budgets: "8,10,15,20"
+      unroll_steps: 10
+      lr_max: 2.0e-5
+      warmup: 40
+      ema_decay: 0.992
+
+  - name: sa_res035_deep_unroll
+    tier: config
+    hypothesis: "Reduce SA-AMG neural residual to 0.35 with deeper unroll (12) and K=6..30 curriculum to curb overshoot on K=15/30 Extended scenes."
+    overrides:
+      sa_amg_nn_residual: 0.35
+      unroll_steps: 12
+      iter_budgets: "6,10,15,25,30"
+      lr_max: 2.0e-5
+      warmup: 50
+      ema_decay: 0.992
+
+  - name: balanced_k15_k30_polish
+    tier: config
+    hypothesis: "High-LR (3e-5) balanced multi-family polish at sa_res=0.45 with K=8..30 mix and faster EMA (0.990) to escape the 750-step plateau within 500 steps."
+    overrides:
+      sa_amg_nn_residual: 0.45
+      cloth_dat_unproj_weight: 0.18
+      weight_spec.cloth: 7.0
+      weight_spec.proc_cloth: 5.0
+      weight_spec.tet: 2.5
+      weight_spec.rod: 2.5
+      weight_spec.abd: 1.5
+      weight_spec.coupled: 4.5
+      iter_budgets: "8,12,15,25,30"
+      lr_max: 3.0e-5
+      warmup: 40
+      ema_decay: 0.990
+
+search_space:
+  lr_max:
+    type: float
+    low: 8.0e-6
+    high: 5.0e-5
+    log: true
+  sa_amg_nn_residual:
+    type: float
+    low: 0.25
+    high: 0.65
+    step: 0.05
+  cloth_dat_unproj_weight:
+    type: float
+    low: 0.05
+    high: 0.35
+    step: 0.05
+  unroll_steps:
+    type: int
+    low: 6
+    high: 14
+    step: 2
+  ema_decay:
+    type: categorical
+    choices: [0.985, 0.990, 0.992, 0.995]
+  tet_loss_mode:
+    type: categorical
+    choices: [precond_h025, precond_h050]
+  coupled_loss_mode:
+    type: categorical
+    choices: [precond_h025, precond_h050]
+  iter_budgets:
+    type: categorical
+    choices:
+      - "6,8,10,12,15"
+      - "8,12,15,20"
+      - "6,10,15,25,30"
+      - "8,12,15,25,30"
+      - "10,15,20,30"
+  weight_spec.cloth:
+    type: float
+    low: 4.0
+    high: 10.0
+    step: 1.0
+  weight_spec.proc_cloth:
+    type: float
+    low: 3.0
+    high: 7.0
+    step: 0.5
+  weight_spec.tet:
+    type: float
+    low: 1.5
+    high: 4.0
+    step: 0.5
+  weight_spec.coupled:
+    type: float
+    low: 2.5
+    high: 6.0
+    step: 0.5
+
+tier2_code:
+  enabled: true
+  allowed_paths:
+    - src/nedo/train/multiphysics/**
+    - src/nedo/nn/multigrid.py
+    - src/nedo/nn/features.py
+    - src/nedo/nn/coarsening.py
+    - src/nedo/nn/sa_amg.py
+  forbidden_paths:
+    - src/nedo/eval/**
+    - src/nedo/bench_v2/**
+    - .auto/*_lock.sha256
+    - src/nedo/nn/fused/**
+    - AGENTS.md
