@@ -11,11 +11,12 @@ import torch
 from pydantic import TypeAdapter
 
 from .config import NetworkConfig
+from .manifest import CheckpointLineage
 
 if TYPE_CHECKING:
     from .nn import OptimizerNetwork
 
-CHECKPOINT_SCHEMA_VERSION = 2
+CHECKPOINT_SCHEMA_VERSION = 3
 
 _FLAT_NETWORK_CONFIG_KEYS = frozenset({"width", "depth", "initial_scale", "multigrid"})
 _MULTIGRID_CONFIG_KEYS: tuple[str, ...] = tuple(
@@ -54,10 +55,25 @@ def inference_weights(checkpoint: dict[str, Any]) -> dict[str, Any]:
         for key in _MULTIGRID_CONFIG_KEYS:
             if key in net_config and net_config[key] == getattr(defaults, key):
                 net_config.pop(key)
-    return {
+    out: dict[str, Any] = {
         "network": network,
         "config": {"network": net_config},
     }
+    if "schema_version" in checkpoint:
+        out["schema_version"] = checkpoint["schema_version"]
+    raw_lineage = checkpoint.get("lineage")
+    if isinstance(raw_lineage, Mapping):
+        lineage = CheckpointLineage.model_validate(raw_lineage).model_copy(update={"variant": "inference"})
+        out["lineage"] = lineage.model_dump(mode="json")
+    return out
+
+
+def extract_lineage(checkpoint: Mapping[str, Any]) -> CheckpointLineage | None:
+    """Validate and return checkpoint lineage metadata if present, else ``None``."""
+    raw = checkpoint.get("lineage")
+    if raw is None:
+        return None
+    return CheckpointLineage.model_validate(raw)
 
 
 def load_optimizer(
@@ -155,6 +171,7 @@ __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
     "adapt_optimizer_state_dict",
     "build_optimizer_from_config",
+    "extract_lineage",
     "inference_weights",
     "load_checkpoint",
     "load_optimizer",

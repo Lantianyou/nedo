@@ -6,7 +6,19 @@ from pathlib import Path
 
 import torch
 
+from ..checkpoint import CHECKPOINT_SCHEMA_VERSION
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
+from ..manifest import (
+    RunManifest,
+    canonical_config_hash,
+    capture_environment,
+    detect_git_state,
+    infer_algorithm_id,
+    make_run_id,
+    sha256_file,
+    utc_now_iso,
+    write_manifest,
+)
 from ..nn import build_optimizer
 from .batch import TrainingBatch
 from .pool import EpisodePool
@@ -174,69 +186,119 @@ def train(config, output, *, resume=None, steps=None):
         batch = TrainingBatch(network, **dat_kwargs)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
+    parent_path = Path(resume) if resume is not None else (
+        Path(config.train.init_weights) if config.train.init_weights is not None else None
+    )
+    parent_sha = sha256_file(parent_path) if (parent_path is not None and parent_path.is_file()) else None
+    git_sha, git_dirty = detect_git_state()
+    cfg_dict = config.to_dict()
+    n_params = sum(p.numel() for p in network.parameters())
+    manifest_path = output / "run_manifest.json"
+    manifest = RunManifest(
+        run_id=make_run_id(output.name, git_sha),
+        run_name=output.name,
+        run_kind="train_cloth",
+        algorithm_id=infer_algorithm_id(config.network),
+        git_sha=git_sha,
+        git_dirty=git_dirty,
+        config_hash=canonical_config_hash(cfg_dict),
+        network_config=dict(cfg_dict["network"]),
+        train_args=dict(cfg_dict.get("train", {})),
+        families=["cloth"],
+        seed=int(config.seed),
+        n_params=n_params,
+        parent_checkpoint=str(parent_path) if parent_path is not None else None,
+        parent_checkpoint_sha256=parent_sha,
+        environment=capture_environment(world_size=1),
+        artifacts={"train_log": "train.jsonl"},
+    )
+    write_manifest(manifest_path, manifest)
+
     started = time.monotonic()
     start_event = {
         "event": "start",
+        "run_id": manifest.run_id,
         "device": str(device),
         "sequences": len(pool.dataset),
-        "parameters": sum(p.numel() for p in network.parameters()),
+        "parameters": n_params,
         "step": start,
     }
     print(json.dumps(start_event), flush=True)
 
-    for step in range(start + 1, total_steps + 1):
-        log_step = step == 1 or step % config.train.log_every == 0 or step == total_steps
-        scale = contact_scale(config, step)
-        rate = learning_rate(config.train, step)
-        optim.set_lr(rate)
+    try:
+        for step in range(start + 1, total_steps + 1):
+            log_step = step == 1 or step % config.train.log_every == 0 or step == total_steps
+            scale = contact_scale(config, step)
+            rate = learning_rate(config.train, step)
+            optim.set_lr(rate)
 
-        selected = torch.randperm(len(pool.episodes), generator=generator)[:config.train.batch_size].tolist()
-        completed, losses, finite = batch.iterate_and_backward(
-            pool.episodes, selected,
-            body_stiffness=config.physics.body_contact_stiffness * scale,
-            cloth_stiffness=config.physics.cloth_contact_stiffness * scale)
-        accepted = {index for index, _ in completed}
-        for index in selected:
-            if index not in accepted:
-                pool.reset(index, step)
+            selected = torch.randperm(len(pool.episodes), generator=generator)[:config.train.batch_size].tolist()
+            completed, losses, finite = batch.iterate_and_backward(
+                pool.episodes, selected,
+                body_stiffness=config.physics.body_contact_stiffness * scale,
+                cloth_stiffness=config.physics.cloth_contact_stiffness * scale)
+            accepted = {index for index, _ in completed}
+            for index in selected:
+                if index not in accepted:
+                    pool.reset(index, step)
 
-        gradients = [p.grad for p in network.parameters() if p.grad is not None]
-        if completed and finite:
-            # Average after backward because NormalizeBackward cancels loss scaling.
-            # Rejected samples contribute zero to this mean.
-            optim.step(gradients, len(selected))
-            pool.accept_many(completed, step)
-        elif not finite:
-            for index, _ in completed:
-                pool.reset(index, step)
-        pool.prepare_pending()
+            gradients = [p.grad for p in network.parameters() if p.grad is not None]
+            if completed and finite:
+                # Average after backward because NormalizeBackward cancels loss scaling.
+                # Rejected samples contribute zero to this mean.
+                optim.step(gradients, len(selected))
+                pool.accept_many(completed, step)
+            elif not finite:
+                for index, _ in completed:
+                    pool.reset(index, step)
+            pool.prepare_pending()
 
-        if log_step:
-            values = losses.detach().tolist() if losses is not None else []
-            record = {
-                "step": step,
-                "loss": sum(values) / len(values) if values else None,
-                "accepted": len(completed) if finite else 0,
-                "learning_rate": rate,
-                "contact_scale": scale,
-                "resets": pool.resets,
-                "seconds": time.monotonic() - started,
-                **batch.last_dat_stats,
-            }
-            line = json.dumps(record)
-            print(line, flush=True)
-            with (output / "train.jsonl").open("a") as handle:
-                handle.write(line + "\n")
+            if log_step:
+                values = losses.detach().tolist() if losses is not None else []
+                record = {
+                    "step": step,
+                    "loss": sum(values) / len(values) if values else None,
+                    "accepted": len(completed) if finite else 0,
+                    "learning_rate": rate,
+                    "contact_scale": scale,
+                    "resets": pool.resets,
+                    "seconds": time.monotonic() - started,
+                    **batch.last_dat_stats,
+                }
+                line = json.dumps(record)
+                print(line, flush=True)
+                with (output / "train.jsonl").open("a") as handle:
+                    handle.write(line + "\n")
 
-        if step % config.train.save_every == 0 or step == total_steps:
-            payload = {
-                "config": config.to_dict(),
-                "step": step,
-                "network": network.state_dict(),
-                "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
-                "pool": pool.checkpoint(),
-                "sampler_rng": generator.get_state(),
-            }
-            save_checkpoint(output / "checkpoint.pt", payload)
-            save_checkpoint(output / f"weights_{step:06d}.pt", inference_weights(payload))
+            if step % config.train.save_every == 0 or step == total_steps:
+                lineage = manifest.make_checkpoint_lineage(step=step, variant="raw")
+                payload = {
+                    "schema_version": CHECKPOINT_SCHEMA_VERSION,
+                    "config": cfg_dict,
+                    "step": step,
+                    "network": network.state_dict(),
+                    "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
+                    "pool": pool.checkpoint(),
+                    "sampler_rng": generator.get_state(),
+                    "lineage": lineage.model_dump(mode="json"),
+                }
+                ckpt_path = output / "checkpoint.pt"
+                weights_path = output / f"weights_{step:06d}.pt"
+                save_checkpoint(ckpt_path, payload)
+                save_checkpoint(weights_path, inference_weights(payload))
+                manifest = manifest.model_copy(
+                    update={
+                        "latest_step": step,
+                        "latest_checkpoint": weights_path.name,
+                        "latest_checkpoint_sha256": sha256_file(weights_path),
+                    },
+                )
+                write_manifest(manifest_path, manifest)
+    except Exception:
+        manifest = manifest.model_copy(update={"status": "failed", "finished_at": utc_now_iso()})
+        write_manifest(manifest_path, manifest)
+        raise
+
+    manifest = manifest.model_copy(update={"status": "completed", "finished_at": utc_now_iso()})
+    write_manifest(manifest_path, manifest)
     return output / "checkpoint.pt"

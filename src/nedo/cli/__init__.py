@@ -97,20 +97,25 @@ def render_cmd(
 def inspect_cmd(
     weights: Annotated[Path, typer.Argument(help="Checkpoint (.pt) file to inspect.")],
 ) -> None:
-    """Inspect a NeDO checkpoint's architecture, parameter count, config, and fused backend."""
-    from ..checkpoint import load_checkpoint, load_optimizer
+    """Inspect a NeDO checkpoint's architecture, parameter count, config, lineage, and fused backend."""
+    from ..checkpoint import extract_lineage, load_checkpoint, load_optimizer
+    from ..manifest import sha256_file
     from ..nn import fused_backend
 
     ckpt = load_checkpoint(weights)
     net = load_optimizer(weights, device="cpu", eval_mode=True)
     n_params = sum(p.numel() for p in net.parameters())
     backend = fused_backend(net)
+    lineage = extract_lineage(ckpt)
     info = {
         "path": str(weights),
+        "checkpoint_sha256": sha256_file(weights),
+        "schema_version": ckpt.get("schema_version"),
         "architecture": type(net).__name__,
         "parameters": n_params,
         "fused_backend": None if backend is None else backend.__name__,
         "network_config": ckpt.get("config", {}).get("network", {}),
+        "lineage": None if lineage is None else lineage.model_dump(mode="json"),
     }
     typer.echo(json.dumps(info, indent=2))
 

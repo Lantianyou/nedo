@@ -15,9 +15,20 @@ import torch
 import torch.distributed as dist
 
 from nedo import profile as _prof
-from nedo.checkpoint import adapt_optimizer_state_dict, save_checkpoint
+from nedo.checkpoint import CHECKPOINT_SCHEMA_VERSION, adapt_optimizer_state_dict, save_checkpoint
 from nedo.checkpoint import build_optimizer_from_config as build_from_config
 from nedo.config import NetworkConfig
+from nedo.manifest import (
+    RunManifest,
+    canonical_config_hash,
+    capture_environment,
+    detect_git_state,
+    infer_algorithm_id,
+    make_run_id,
+    sha256_file,
+    utc_now_iso,
+    write_manifest,
+)
 
 from .adapters import (
     ABDFamilyAdapter,
@@ -541,6 +552,8 @@ def main():
 
     optimizers = _build_optimizers(network, lr=args.lr_max)
 
+    manifest_path = out_dir / "run_manifest.json"
+    manifest: RunManifest | None = None
     if rank == 0:
         cfg_meta = {
             "args": vars(args),
@@ -551,36 +564,91 @@ def main():
             "fam_weights": fam_weights,
         }
         (out_dir / "config.json").write_text(json.dumps(cfg_meta, indent=2) + "\n")
+        parent_ckpt = str(args.init_weights) if args.init_weights else None
+        parent_sha = sha256_file(parent_ckpt) if (parent_ckpt and Path(parent_ckpt).is_file()) else None
+        git_sha, git_dirty = detect_git_state()
+        manifest = RunManifest(
+            run_id=make_run_id(out_dir.name, git_sha),
+            run_name=out_dir.name,
+            run_kind="train_generalist",
+            algorithm_id=infer_algorithm_id(net_cfg),
+            git_sha=git_sha,
+            git_dirty=git_dirty,
+            config_hash=canonical_config_hash(cfg_meta),
+            network_config=dict(net_cfg.__dict__),
+            train_args={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+            families=list(families),
+            seed=int(args.seed),
+            n_params=int(n_params),
+            parent_checkpoint=parent_ckpt,
+            parent_checkpoint_sha256=parent_sha,
+            environment=capture_environment(world_size=world_size),
+            artifacts={
+                "config": "config.json",
+                "train_log": "train.jsonl",
+                "grad_conflict": "grad_conflict.jsonl",
+            },
+        )
+        write_manifest(manifest_path, manifest)
         print(
-            f"[start] families={families} world_size={world_size} params={n_params:,} "
+            f"[start] run_id={manifest.run_id} alg={manifest.algorithm_id} families={families} "
+            f"world_size={world_size} params={n_params:,} "
             f"width={args.width} cd={args.coarse_depth} hess={args.hessian_features} "
             f"amg={args.coarsen_mode} cskip={args.coarse_skip} eqgrad={args.eq_family_grad} dat_ipc={args.dat_ipc}",
             flush=True,
         )
 
-    def _save_ckpt(step_idx: int):
+    def _save_ckpt(step_idx: int) -> None:
+        nonlocal manifest
         if rank != 0:
             return
-        payload = {
+        raw_lineage = (
+            manifest.make_checkpoint_lineage(step=step_idx, variant="raw").model_dump(mode="json")
+            if manifest is not None
+            else None
+        )
+        payload: dict[str, object] = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
             "step": step_idx,
             "network": network.state_dict(),
             "config": {"network": net_cfg.__dict__},
             "args": vars(args),
         }
+        if raw_lineage is not None:
+            payload["lineage"] = raw_lineage
+        primary_ckpt_path = out_dir / "weights_latest.pt"
         if ema is not None:
             ema_sd = ema.state_dict()
             payload["ema_network"] = ema_sd
-            ema_payload = {
+            ema_lineage = (
+                manifest.make_checkpoint_lineage(step=step_idx, variant="ema").model_dump(mode="json")
+                if manifest is not None
+                else None
+            )
+            ema_payload: dict[str, object] = {
+                "schema_version": CHECKPOINT_SCHEMA_VERSION,
                 "step": step_idx,
                 "network": ema_sd,
                 "raw_network": payload["network"],
                 "config": {"network": net_cfg.__dict__},
                 "args": vars(args),
             }
+            if ema_lineage is not None:
+                ema_payload["lineage"] = ema_lineage
             save_checkpoint(out_dir / f"weights_ema_{step_idx:06d}.pt", ema_payload)
-            save_checkpoint(out_dir / "weights_ema_latest.pt", ema_payload)
+            primary_ckpt_path = out_dir / "weights_ema_latest.pt"
+            save_checkpoint(primary_ckpt_path, ema_payload)
         save_checkpoint(out_dir / f"weights_{step_idx:06d}.pt", payload)
         save_checkpoint(out_dir / "weights_latest.pt", payload)
+        if manifest is not None:
+            manifest = manifest.model_copy(
+                update={
+                    "latest_step": step_idx,
+                    "latest_checkpoint": primary_ckpt_path.name,
+                    "latest_checkpoint_sha256": sha256_file(primary_ckpt_path),
+                },
+            )
+            write_manifest(manifest_path, manifest)
 
     t0 = time.perf_counter()
     log_path = out_dir / "train.jsonl"
@@ -588,128 +656,137 @@ def main():
     running: dict[str, _FamilyRunningStats] = {f: _FamilyRunningStats() for f in families}
     skipped_steps = 0
 
-    with _prof.trace_context(
-        args.profile_trace,
-        wait=prof_wait,
-        warmup=prof_warmup,
-        active=prof_active,
-        rank=rank,
-    ) as prof_handle:
-        for step in range(1, args.steps + 1):
-            _step_cm = _prof.nvtx_range("train.step") if _prof.ENABLED else None
-            if _step_cm is not None:
-                _step_cm.__enter__()
-            try:
-                lr = _lr_at(step - 1, args.steps, args.lr_max, args.lr_min, warmup=args.warmup)
-                for opt in optimizers:
-                    for pg in opt.param_groups:
-                        pg["lr"] = lr
-                    opt.zero_grad(set_to_none=True)
+    try:
+        with _prof.trace_context(
+            args.profile_trace,
+            wait=prof_wait,
+            warmup=prof_warmup,
+            active=prof_active,
+            rank=rank,
+        ) as prof_handle:
+            for step in range(1, args.steps + 1):
+                _step_cm = _prof.nvtx_range("train.step") if _prof.ENABLED else None
+                if _step_cm is not None:
+                    _step_cm.__enter__()
+                try:
+                    lr = _lr_at(step - 1, args.steps, args.lr_max, args.lr_min, warmup=args.warmup)
+                    for opt in optimizers:
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr
+                        opt.zero_grad(set_to_none=True)
 
-                measure_conflict = (len(families) > 1) and (args.conflict_every > 0) and (step % args.conflict_every == 0)
-                # Always separate per-family grads when multiple families run so post-backward family weights work
-                # (pre-backward scaling of loss_f is cancelled by Normalize*Backward).
-                need_separate_grads = len(families) > 1
+                    measure_conflict = (len(families) > 1) and (args.conflict_every > 0) and (step % args.conflict_every == 0)
+                    # Always separate per-family grads when multiple families run so post-backward family weights work
+                    # (pre-backward scaling of loss_f is cancelled by Normalize*Backward).
+                    need_separate_grads = len(families) > 1
 
-                fam_grads: dict[str, list[torch.Tensor]] = {}
-                any_valid = False
-                all_grads_finite = True
+                    fam_grads: dict[str, list[torch.Tensor]] = {}
+                    any_valid = False
+                    all_grads_finite = True
 
-                for f in families:
-                    if _prof.ENABLED:
-                        with _prof.nvtx_range(f"train.fam.{f}.fwd"):
+                    for f in families:
+                        if _prof.ENABLED:
+                            with _prof.nvtx_range(f"train.fam.{f}.fwd"):
+                                loss_f, st = adapters[f].forward_loss(step + args.horizon_step_offset)
+                        else:
                             loss_f, st = adapters[f].forward_loss(step + args.horizon_step_offset)
-                    else:
-                        loss_f, st = adapters[f].forward_loss(step + args.horizon_step_offset)
-                    r_stat = running[f]
-                    r_stat.rho_K.append(float(st["rho_K"]))
-                    r_stat.monotone_rate.append(float(st["monotone_rate"]))
-                    r_stat.loss.append(float(st["loss"]))
-                    r_stat.resets = int(st["resets"])
-                    if "clip_frac" in st:
-                        r_stat.clip_frac.append(float(st["clip_frac"]))
-                        r_stat.dat_refreshes.append(float(st["dat_refreshes"]))
-                        r_stat.body_pen_verts.append(float(st["body_pen_verts"]))
+                        r_stat = running[f]
+                        r_stat.rho_K.append(float(st["rho_K"]))
+                        r_stat.monotone_rate.append(float(st["monotone_rate"]))
+                        r_stat.loss.append(float(st["loss"]))
+                        r_stat.resets = int(st["resets"])
+                        if "clip_frac" in st:
+                            r_stat.clip_frac.append(float(st["clip_frac"]))
+                            r_stat.dat_refreshes.append(float(st["dat_refreshes"]))
+                            r_stat.body_pen_verts.append(float(st["body_pen_verts"]))
 
-                    if loss_f is None or not bool(torch.isfinite(loss_f)):
+                        if loss_f is None or not bool(torch.isfinite(loss_f)):
+                            if need_separate_grads:
+                                fam_grads[f] = [torch.zeros_like(pt) for pt in params]
+                            continue
+
                         if need_separate_grads:
-                            fam_grads[f] = [torch.zeros_like(pt) for pt in params]
-                        continue
-
-                    if need_separate_grads:
-                        for pt in params:
-                            pt.grad = None
-                        if _prof.ENABLED:
-                            with _prof.nvtx_range(f"train.fam.{f}.bwd"):
+                            for pt in params:
+                                pt.grad = None
+                            if _prof.ENABLED:
+                                with _prof.nvtx_range(f"train.fam.{f}.bwd"):
+                                    loss_f.backward()
+                            else:
                                 loss_f.backward()
+                            fam_ok = all(pt.grad is None or bool(torch.isfinite(pt.grad).all()) for pt in params)
+                            if not fam_ok:
+                                all_grads_finite = False
+                                fam_grads[f] = [torch.zeros_like(pt) for pt in params]
+                            else:
+                                fam_grads[f] = [
+                                    (pt.grad.detach().clone() if pt.grad is not None else torch.zeros_like(pt))
+                                    for pt in params
+                                ]
+                                any_valid = True
                         else:
-                            loss_f.backward()
-                        fam_ok = all(pt.grad is None or bool(torch.isfinite(pt.grad).all()) for pt in params)
-                        if not fam_ok:
-                            all_grads_finite = False
-                            fam_grads[f] = [torch.zeros_like(pt) for pt in params]
-                        else:
-                            fam_grads[f] = [
-                                (pt.grad.detach().clone() if pt.grad is not None else torch.zeros_like(pt))
-                                for pt in params
-                            ]
+                            if _prof.ENABLED:
+                                with _prof.nvtx_range(f"train.fam.{f}.bwd"):
+                                    loss_f.backward()
+                            else:
+                                loss_f.backward()
                             any_valid = True
-                    else:
-                        if _prof.ENABLED:
-                            with _prof.nvtx_range(f"train.fam.{f}.bwd"):
-                                loss_f.backward()
+
+                    if need_separate_grads and any_valid and all_grads_finite:
+                        if measure_conflict and rank == 0:
+                            rec = _compute_conflict_record(step, fam_grads, layer_groups)
+                            with open(conflict_path, "a") as fh:
+                                fh.write(json.dumps(rec) + "\n")
+
+                        # Recombine per-family gradients into p.grad
+                        if args.eq_family_grad:
+                            norms = {}
+                            for f in families:
+                                s = sum(float(g.float().square().sum().item()) for g in fam_grads[f])
+                                norms[f] = math.sqrt(max(0.0, s))
+                            active_norms = [v for v in norms.values() if v > 1e-12]
+                            mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
+                            scales = {
+                                f: (fam_weights[f] * (mean_norm / norms[f]) if norms[f] > 1e-12 else 0.0)
+                                for f in families
+                            }
                         else:
-                            loss_f.backward()
-                        any_valid = True
+                            scales = fam_weights
 
-                if need_separate_grads and any_valid and all_grads_finite:
-                    if measure_conflict and rank == 0:
-                        rec = _compute_conflict_record(step, fam_grads, layer_groups)
-                        with open(conflict_path, "a") as fh:
-                            fh.write(json.dumps(rec) + "\n")
+                        for idx_p, pt in enumerate(params):
+                            acc = torch.zeros_like(pt)
+                            for f in families:
+                                sc = scales[f]
+                                if sc > 0.0:
+                                    acc.add_(fam_grads[f][idx_p], alpha=sc)
+                            pt.grad = acc
 
-                    # Recombine per-family gradients into p.grad
-                    if args.eq_family_grad:
-                        norms = {}
-                        for f in families:
-                            s = sum(float(g.float().square().sum().item()) for g in fam_grads[f])
-                            norms[f] = math.sqrt(max(0.0, s))
-                        active_norms = [v for v in norms.values() if v > 1e-12]
-                        mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
-                        scales = {
-                            f: (fam_weights[f] * (mean_norm / norms[f]) if norms[f] > 1e-12 else 0.0)
-                            for f in families
-                        }
+                    # Fault-tolerant DDP finiteness sync: bad ranks contribute 0 gradient instead of
+                    # aborting the entire cluster step (critical at 16-24 GPUs).
+                    local_ok = any_valid and all_grads_finite and all(
+                        (pt.grad is None or bool(torch.isfinite(pt.grad).all())) for pt in params
+                    )
+                    if world_size > 1:
+                        ok_t = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
+                        dist.all_reduce(ok_t, op=dist.ReduceOp.SUM)
+                        valid_ranks = int(ok_t.item())
+                        global_ok = valid_ranks > 0
                     else:
-                        scales = fam_weights
+                        valid_ranks = 1 if local_ok else 0
+                        global_ok = local_ok
 
-                    for idx_p, pt in enumerate(params):
-                        acc = torch.zeros_like(pt)
-                        for f in families:
-                            sc = scales[f]
-                            if sc > 0.0:
-                                acc.add_(fam_grads[f][idx_p], alpha=sc)
-                        pt.grad = acc
-
-                # Fault-tolerant DDP finiteness sync: bad ranks contribute 0 gradient instead of
-                # aborting the entire cluster step (critical at 16-24 GPUs).
-                local_ok = any_valid and all_grads_finite and all(
-                    (pt.grad is None or bool(torch.isfinite(pt.grad).all())) for pt in params
-                )
-                if world_size > 1:
-                    ok_t = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
-                    dist.all_reduce(ok_t, op=dist.ReduceOp.SUM)
-                    valid_ranks = int(ok_t.item())
-                    global_ok = valid_ranks > 0
-                else:
-                    valid_ranks = 1 if local_ok else 0
-                    global_ok = local_ok
-
-                if global_ok:
-                    if _prof.ENABLED:
-                        with _prof.nvtx_range("train.ddp_allreduce"):
+                    if global_ok:
+                        if _prof.ENABLED:
+                            with _prof.nvtx_range("train.ddp_allreduce"):
+                                _allreduce_grads(params, world_size, local_ok=local_ok, valid_ranks=valid_ranks)
+                            with _prof.nvtx_range("train.opt_step"):
+                                if args.grad_clip > 0.0:
+                                    torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
+                                for opt in optimizers:
+                                    opt.step()
+                                if ema is not None:
+                                    ema.update(network)
+                        else:
                             _allreduce_grads(params, world_size, local_ok=local_ok, valid_ranks=valid_ranks)
-                        with _prof.nvtx_range("train.opt_step"):
                             if args.grad_clip > 0.0:
                                 torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
                             for opt in optimizers:
@@ -717,73 +794,74 @@ def main():
                             if ema is not None:
                                 ema.update(network)
                     else:
-                        _allreduce_grads(params, world_size, local_ok=local_ok, valid_ranks=valid_ranks)
-                        if args.grad_clip > 0.0:
-                            torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
+                        skipped_steps += 1
                         for opt in optimizers:
-                            opt.step()
-                        if ema is not None:
-                            ema.update(network)
-                else:
-                    skipped_steps += 1
-                    for opt in optimizers:
-                        opt.zero_grad(set_to_none=True)
+                            opt.zero_grad(set_to_none=True)
 
-                if step % args.log_every == 0 or step == 1:
-                    elapsed = time.perf_counter() - t0
-                    if rank == 0:
-                        rec: dict[str, object] = {
-                            "step": step,
-                            "lr": lr,
-                            "seconds": elapsed,
-                            "world_size": world_size,
-                            "skipped": skipped_steps,
-                            "families": {},
-                        }
-                        fam_rec: dict[str, dict[str, float | int]] = {}
-                        rec["families"] = fam_rec
-                        parts = []
-                        for f in families:
-                            r = running[f]
-                            rho_m = float(np.mean(r.rho_K)) if r.rho_K else 0.0
-                            mono_m = float(np.mean(r.monotone_rate)) if r.monotone_rate else 0.0
-                            loss_m = float(np.mean(r.loss)) if r.loss else 0.0
-                            fam_rec[f] = {
-                                "loss": loss_m,
-                                "rho_K": rho_m,
-                                "monotone_rate": mono_m,
-                                "resets": r.resets,
+                    if step % args.log_every == 0 or step == 1:
+                        elapsed = time.perf_counter() - t0
+                        if rank == 0:
+                            rec: dict[str, object] = {
+                                "step": step,
+                                "lr": lr,
+                                "seconds": elapsed,
+                                "world_size": world_size,
+                                "skipped": skipped_steps,
+                                "families": {},
                             }
-                            extra_s = ""
-                            if r.clip_frac:
-                                cf_m = float(np.mean(r.clip_frac))
-                                dr_m = float(np.mean(r.dat_refreshes))
-                                bp_m = float(np.mean(r.body_pen_verts))
-                                fam_rec[f]["clip_frac"] = cf_m
-                                fam_rec[f]["dat_refreshes"] = dr_m
-                                fam_rec[f]["body_pen_verts"] = bp_m
-                                extra_s = f",cf={cf_m:.3f},dr={dr_m:.1f},bp={bp_m:.0f}"
-                                r.clip_frac.clear()
-                                r.dat_refreshes.clear()
-                                r.body_pen_verts.clear()
-                            parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r.resets}{extra_s}")
-                            r.rho_K.clear()
-                            r.monotone_rate.clear()
-                            r.loss.clear()
-                        with open(log_path, "a") as fh:
-                            fh.write(json.dumps(rec) + "\n")
-                        print(
-                            f"[step {step:6d}/{args.steps}] lr={lr:.2e} t={elapsed:6.1f}s skip={skipped_steps} | "
-                            + " | ".join(parts),
-                            flush=True,
-                        )
+                            fam_rec: dict[str, dict[str, float | int]] = {}
+                            rec["families"] = fam_rec
+                            parts = []
+                            for f in families:
+                                r = running[f]
+                                rho_m = float(np.mean(r.rho_K)) if r.rho_K else 0.0
+                                mono_m = float(np.mean(r.monotone_rate)) if r.monotone_rate else 0.0
+                                loss_m = float(np.mean(r.loss)) if r.loss else 0.0
+                                fam_rec[f] = {
+                                    "loss": loss_m,
+                                    "rho_K": rho_m,
+                                    "monotone_rate": mono_m,
+                                    "resets": r.resets,
+                                }
+                                extra_s = ""
+                                if r.clip_frac:
+                                    cf_m = float(np.mean(r.clip_frac))
+                                    dr_m = float(np.mean(r.dat_refreshes))
+                                    bp_m = float(np.mean(r.body_pen_verts))
+                                    fam_rec[f]["clip_frac"] = cf_m
+                                    fam_rec[f]["dat_refreshes"] = dr_m
+                                    fam_rec[f]["body_pen_verts"] = bp_m
+                                    extra_s = f",cf={cf_m:.3f},dr={dr_m:.1f},bp={bp_m:.0f}"
+                                    r.clip_frac.clear()
+                                    r.dat_refreshes.clear()
+                                    r.body_pen_verts.clear()
+                                parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r.resets}{extra_s}")
+                                r.rho_K.clear()
+                                r.monotone_rate.clear()
+                                r.loss.clear()
+                            with open(log_path, "a") as fh:
+                                fh.write(json.dumps(rec) + "\n")
+                            print(
+                                f"[step {step:6d}/{args.steps}] lr={lr:.2e} t={elapsed:6.1f}s skip={skipped_steps} | "
+                                + " | ".join(parts),
+                                flush=True,
+                            )
 
-                if step % args.save_every == 0 or step == args.steps:
-                    _save_ckpt(step)
-            finally:
-                if _step_cm is not None:
-                    _step_cm.__exit__(None, None, None)
-            prof_handle.step()
+                    if step % args.save_every == 0 or step == args.steps:
+                        _save_ckpt(step)
+                finally:
+                    if _step_cm is not None:
+                        _step_cm.__exit__(None, None, None)
+                prof_handle.step()
+    except Exception:
+        if rank == 0 and manifest is not None:
+            manifest = manifest.model_copy(update={"status": "failed", "finished_at": utc_now_iso()})
+            write_manifest(manifest_path, manifest)
+        raise
+
+    if rank == 0 and manifest is not None:
+        manifest = manifest.model_copy(update={"status": "completed", "finished_at": utc_now_iso()})
+        write_manifest(manifest_path, manifest)
 
     if world_size > 1:
         dist.destroy_process_group()

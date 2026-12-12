@@ -21,7 +21,7 @@ check-fast:
     {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
-    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_config_and_specs.py tests/test_profiling.py
+    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py
 
 # Run CPU-only unit tests (no CUDA GPU required)
 test-cpu:

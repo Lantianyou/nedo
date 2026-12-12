@@ -32,6 +32,11 @@ _OPTIONAL_GATE_FIELDS = (
     "non_freeze_pass",
     "n_violations",
     "wall_s",
+    "run_id",
+    "algorithm_id",
+    "config_hash",
+    "parent_ckpt_sha256",
+    "ckpt_sha256",
 )
 
 
@@ -89,6 +94,11 @@ class ExperimentRow(BaseModel):
     non_freeze_pass: bool | None = None
     n_violations: _NonNegativeInt | None = None
     wall_s: _NonNegativeFloat | None = None
+    run_id: str | None = None
+    algorithm_id: str | None = None
+    config_hash: str | None = None
+    parent_ckpt_sha256: str | None = None
+    ckpt_sha256: str | None = None
 
     def to_ledger_dict(self) -> dict[str, Any]:
         """Serialize preserving core None columns while omitting unset optional gate fields."""
@@ -223,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--explosions", type=int, default=None)
     ap.add_argument("--inv-tet-frames", type=int, default=None)
     ap.add_argument("--metrics-json", default=None, help="Local or remote (/data/...) summary JSON path")
+    ap.add_argument("--manifest", default=None, help="Local or remote (/data/...) run_manifest.json path")
     ap.add_argument("--note", default="")
     args = ap.parse_args(argv)
 
@@ -238,6 +249,29 @@ def main(argv: list[str] | None = None) -> int:
     non_freeze_pass: bool | None = None
     n_violations: int | None = None
     wall_s: float | None = None
+    run_id: str | None = None
+    algorithm_id: str | None = None
+    config_hash: str | None = None
+    parent_ckpt_sha256: str | None = None
+    ckpt_sha256: str | None = None
+
+    if args.manifest:
+        m_payload = _load_json_local_or_remote(args.manifest)
+        if m_payload is None:
+            print(f"ERROR: could not read manifest JSON from {args.manifest}", file=sys.stderr)
+            return 1
+        if isinstance(m_payload.get("run_id"), str):
+            run_id = str(m_payload["run_id"])
+        if isinstance(m_payload.get("algorithm_id"), str):
+            algorithm_id = str(m_payload["algorithm_id"])
+        if isinstance(m_payload.get("config_hash"), str):
+            config_hash = str(m_payload["config_hash"])
+        if isinstance(m_payload.get("parent_checkpoint_sha256"), str):
+            parent_ckpt_sha256 = str(m_payload["parent_checkpoint_sha256"])
+        if isinstance(m_payload.get("latest_checkpoint_sha256"), str):
+            ckpt_sha256 = str(m_payload["latest_checkpoint_sha256"])
+        if sha is None and isinstance(m_payload.get("git_sha"), str) and m_payload["git_sha"] != "unknown":
+            sha = str(m_payload["git_sha"])[:7]
 
     if args.metrics_json:
         payload = _load_json_local_or_remote(args.metrics_json)
@@ -294,6 +328,11 @@ def main(argv: list[str] | None = None) -> int:
         non_freeze_pass=non_freeze_pass,
         n_violations=n_violations,
         wall_s=wall_s,
+        run_id=run_id,
+        algorithm_id=algorithm_id,
+        config_hash=config_hash,
+        parent_ckpt_sha256=parent_ckpt_sha256,
+        ckpt_sha256=ckpt_sha256,
     )
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
     with LEDGER.open("a", encoding="utf-8") as fh:
