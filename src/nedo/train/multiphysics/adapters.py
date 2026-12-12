@@ -41,6 +41,7 @@ from nedo.train.pool import EpisodePool
 from .abd import ABDCurriculumSampler, ABDEpisodePool
 from .abd import PackedBatch as ABDPackedBatch
 from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
+from .hoi_manip import HOIManipFamilyAdapter as HOIManipFamilyAdapter
 from .krylov_cotrain import KrylovRingBatch, precond_grad_scalar, precond_grad_sym3x3
 from .optim import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
