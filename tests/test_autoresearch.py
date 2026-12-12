@@ -625,3 +625,59 @@ def test_tiered_pareto_gate_offline_historical_replay_wave1() -> None:
     assert imp_bal > 5.23
     assert champion is t_balanced
     assert best_ratios["contact_filter"] == pytest.approx(1.0073)
+
+
+@pytest.mark.cpu
+def test_engine_serializes_concurrent_train_submissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure multi-lane train launches serialize submit.py calls to prevent sync_sha.sh races (t014)."""
+    import threading
+    import time
+
+    spec_path = REPO_ROOT / "research" / "autoresearch" / "newton_parity_wave1.yaml"
+    engine = ar.AutoresearchEngine(
+        ar.load_campaign_spec(spec_path),
+        spec_path,
+        tmp_path / "ar_serial",
+        dry_run=False,
+        log_to_ledger=False,
+        sync_board=False,
+    )
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def _fake_run(*args, **kwargs):
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return subprocess.CompletedProcess(args[0], returncode=1, stdout="", stderr="expected mock stop")
+
+    monkeypatch.setattr(ar.subprocess, "run", _fake_run)
+    errors: list[str] = []
+
+    def _worker(lane: str, num: int) -> None:
+        rec = ar.TrialRecord(
+            trial_id=f"race_t{num:03d}",
+            trial_num=num,
+            campaign="newton_parity_wave1",
+            hypothesis="race check",
+            lane=lane,
+            parent_ckpt=engine.spec.init_weights,
+        )
+        try:
+            engine._run_training(rec, {}, None)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    t1 = threading.Thread(target=_worker, args=("lane1", 1))
+    t2 = threading.Thread(target=_worker, args=("lane2", 2))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert len(errors) == 2
+    assert max_active == 1

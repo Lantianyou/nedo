@@ -11,7 +11,9 @@ evidence:
   - "autoresearch newton_parity_wave1 实测：t007 将 friction_time 从 73.57x 降至 10.81x，却把 manip 从 14.40x 拉坏至 20.84x (+44.7%) 并晋升为 Champion"
   - "t002 将 nonlin_lowfreq 降至 4.73x 时 friction_time 反弹至 52.07x，呈现典型跷跷板"
   - "research/autoresearch/program_newton_parity.md 原以单标量 composite_score 决定晋升，违背 gates.py 铁律 #3"
-  - "Stage-1 已在 scripts/research/autoresearch.py 落地分层 Pareto 反跷跷板门禁（check_tiered_pareto_guard + decide_ratchet），并在 tests/test_autoresearch.py 通过离线历史回放（t007 拦截为 SCOUT，t000/t013 对照 anchor 合法晋升，绿区 contact_filter 1.01x->1.08x 放行）"
+  - "Stage-1 已在 scripts/research/autoresearch.py 落地分层 Pareto 反跷跷板门禁（check_tiered_pareto_guard + decide_ratchet），经 PR #13 (6b3d4bb) 合入 main，并在 tests/test_autoresearch.py 通过离线历史回放（t007 拦截为 SCOUT，t000/t013 对照 anchor 合法晋升，绿区 contact_filter 1.01x->1.08x 放行）"
+  - "Stage-2 根因定位：ar_newton_parity_wave1_t014 在 lane1 失败系与 lane2 (t015) 同毫秒并发调用 sync_sha.sh 672fd17425 导致竞态退出，进而使 lane1 worker 线程提前结束闲置；已在 AutoresearchEngine._run_training 加 _submit_lock 串行化 submit.py train 启动"
+  - "Stage-2 闲置 GPU 盘活：已基于最新 origin/main (6b3d4bb) 通过 submit.py queue add --target lane1 --auto-bench funnel 在 lane1 (gpu-130:4,5,6,7) 投产摩擦 stick-slip + 操控均衡训练 prob005_t013_fric_manip_bal_v1（pgid=166192，T3 workflow 6279eb9b1826de77913906e87fa45dac，screen_scene=fric_stick_slip K=30，从 t013 热启）"
 repro_probe:
   scene_id: "Extended Wave-1 (10 scenes) + Core 13 (13 scenes)"
   frames: "all snapshot_frames + full rollout"
