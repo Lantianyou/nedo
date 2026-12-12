@@ -48,6 +48,7 @@ from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
 from .packed_eval import PackedClothNoContactBatch, PackedRodBatch
+from .proc_cloth import BucklingPinTrajectory, ProceduralBucklingSampler
 from .tet import TetEpisodePool
 
 
@@ -657,6 +658,7 @@ class _ProcClothEpisode:
     budget: int
     horizon: int
     sa_cache: SAAMGStateCache = field(default_factory=lambda: SAAMGStateCache(max_entries=2))
+    pin_trajectory: BucklingPinTrajectory | None = None
 
 
 class ProcClothFamilyAdapter:
@@ -682,6 +684,11 @@ class ProcClothFamilyAdapter:
         sync_k_steps: bool = True,
         sa_amg_cotrain: bool = False,
         sa_amg_nn_residual: float = 0.0,
+        buckling_prob: float = 0.0,
+        prebuckled_prob: float = 0.45,
+        loss_mode: str = "global",
+        bptt_unroll: bool = False,
+        cold_reset_prob: float = 0.0,
     ):
         self.network = network
         self.device = device
@@ -691,6 +698,13 @@ class ProcClothFamilyAdapter:
         self.sync_k_steps = bool(sync_k_steps)
         self.sa_amg_cotrain = bool(sa_amg_cotrain)
         self.sa_amg_nn_residual = float(sa_amg_nn_residual)
+        valid_loss_modes = ("global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050")
+        if loss_mode not in valid_loss_modes:
+            raise ValueError(f"Unknown proc_cloth loss_mode: {loss_mode!r}")
+        self.loss_mode = loss_mode
+        self.bptt_unroll = bool(bptt_unroll)
+        self.buckling_prob = float(np.clip(buckling_prob, 0.0, 1.0))
+        self.cold_reset_prob = float(np.clip(cold_reset_prob, 0.0, 1.0))
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = grad_asinh_scale
         self.rng = np.random.default_rng(seed)
@@ -699,6 +713,17 @@ class ProcClothFamilyAdapter:
             seed=seed,
             vert_range=vert_range,
             max_verts=max(max_verts_mesh, vert_range[1]),
+        )
+        self.buckling_sampler = (
+            ProceduralBucklingSampler(
+                seed=seed + 1337,
+                vert_range=(min(vert_range[0], 100), min(vert_range[1], 700)),
+                max_verts=max(max_verts_mesh, vert_range[1]),
+                prebuckled_prob=prebuckled_prob,
+                device=device,
+            )
+            if self.buckling_prob > 0.0
+            else None
         )
         self._sample_counter = 0
         self.resets = 0
@@ -710,7 +735,15 @@ class ProcClothFamilyAdapter:
     def _make_episode(self, step: int) -> _ProcClothEpisode:
         idx = self._sample_counter
         self._sample_counter += 1
-        s = self.sampler.sample(idx).to(self.device)
+        pin_trajectory: BucklingPinTrajectory | None = None
+        forced_horizon: int | None = None
+        if self.buckling_sampler is not None and float(self.rng.random()) < self.buckling_prob:
+            spec = self.buckling_sampler.sample(idx)
+            s = spec.sample
+            pin_trajectory = spec.pin_trajectory
+            forced_horizon = spec.horizon
+        else:
+            s = self.sampler.sample(idx).to(self.device)
         m = s.model
         energy = Energy(m, self.solver_cfg)
         pos = s.x0.clone()
@@ -743,15 +776,19 @@ class ProcClothFamilyAdapter:
             amg_ratio_threshold=self.network.amg_ratio_threshold,
         )
         hist = self.network.initial_history(pos[None])
-        horizons = [1, 2, 4, 8, 16]
-        cnt = min(1 + step // 2000, len(horizons))
-        horizon = horizons[int(self.rng.integers(0, cnt))]
+        if forced_horizon is not None:
+            horizon = forced_horizon
+        else:
+            horizons = [1, 2, 4, 8, 16]
+            cnt = min(1 + step // 2000, len(horizons))
+            horizon = horizons[int(self.rng.integers(0, cnt))]
         budget = self.iteration_budgets[int(self.rng.integers(0, len(self.iteration_budgets)))]
         return _ProcClothEpisode(
             sample=s, energy=energy, empty_pairs=self.empty_pairs, graph=graph,
             positions=pos, velocity=vel, candidate=inert.clone(), inertial=inert,
             history=hist, inertia_diag=inertia_diag,
             frame=0, iteration=0, budget=budget, horizon=horizon,
+            pin_trajectory=pin_trajectory,
         )
 
     def _reset(self, slot: int, step: int):
@@ -786,14 +823,27 @@ class ProcClothFamilyAdapter:
         log_scale = torch.cat([e.history.log_scale for e in group]).detach()
         has_latent = getattr(net, "latent_dim", 0) > 0
         latent = torch.cat([e.history.latent[0] for e in group]).detach() if has_latent else None
+        need_loss_hess = self.loss_mode != "global"
         need_hess = (
             getattr(net, "hessian_features", "none") != "none"
             or self.sa_amg_cotrain
+            or need_loss_hess
         )
         krylov_dim = int(getattr(net, "krylov_dim", 0))
         krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
         krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
         use_sa_cotrain = self.sa_amg_cotrain and self.sa_amg_nn_residual > 0.0 and krylov_dim > 0
+
+        def _precond_proc_grad(g_raw: torch.Tensor, h6: torch.Tensor | None) -> torch.Tensor:
+            if h6 is None or self.loss_mode == "global":
+                return g_raw
+            if self.loss_mode == "precond_h025":
+                return precond_grad_scalar(g_raw, h6, 0.25, pinned=pinned)
+            if self.loss_mode == "precond_h050":
+                return precond_grad_scalar(g_raw, h6, 0.50, pinned=pinned)
+            if self.loss_mode == "precond_3x3_h025":
+                return precond_grad_sym3x3(g_raw, h6, 0.25, pinned=pinned)
+            return precond_grad_sym3x3(g_raw, h6, 0.50, pinned=pinned)
         num_eps = len(group)
         max_size = max(sizes)
         S_pad: torch.Tensor | None = None
@@ -960,13 +1010,14 @@ class ProcClothFamilyAdapter:
                 for row, (ep, sz) in enumerate(zip(group, sizes)):
                     sl_sa = slice(off_sa, off_sa + sz)
                     off_sa += sz
+                    x_rest_ep = ep.sample.model.rest if ep.pin_trajectory is not None else ep.sample.x0
                     p_ep, _p_amg, _ca = sa_amg_cotrain_step(
                         raw_gradient=true_raw_grad[sl_sa],
                         hessian6=hess6[sl_sa],
                         inertia_diag=inertia_diag[sl_sa],
                         pinned=pinned[sl_sa],
                         graph=ep.graph,
-                        x_rest=ep.sample.x0,
+                        x_rest=x_rest_ep,
                         S_m=S_pad[row, :, :sz],
                         Y_m=Y_pad[row, :, :sz],
                         valid=valid_pad[row],
@@ -982,10 +1033,15 @@ class ProcClothFamilyAdapter:
                     )
                     p_parts.append(p_ep)
                 updates_free = torch.cat(p_parts, dim=0).masked_fill(pin_mask, 0.0)
+            cand_det_k = cand.detach()
             proposal = cand + updates_free
+            local_proposal = (cand_det_k + updates_free) if self.bptt_unroll else proposal
 
             with torch.no_grad():
-                after, proposal_grad, next_hess6 = eval_group(proposal.detach(), need_hess and (k + 1 < k_steps))
+                after, proposal_grad, next_hess6 = eval_group(
+                    proposal.detach(),
+                    need_hess and (need_loss_hess or (k + 1 < k_steps)),
+                )
                 assert after is not None and proposal_grad is not None
                 prop_ok = torch.segment_reduce(
                     torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
@@ -998,20 +1054,37 @@ class ProcClothFamilyAdapter:
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
 
-            e_term = _TotalEnergyNormalized.apply(
-                proposal,
-                torch.where(step_ok, after, torch.zeros_like(after)),
-                _sanitize_episode_grad(proposal_grad, step_ok, node_ids),
+            loss_hess6 = next_hess6 if next_hess6 is not None else hess6
+            clean_prop_grad = _precond_proc_grad(_sanitize_episode_grad(proposal_grad, step_ok, node_ids), loss_hess6)
+            after_clean = torch.where(step_ok, after, torch.zeros_like(after))
+            e_local = _TotalEnergyNormalized.apply(
+                local_proposal,
+                after_clean,
+                clean_prop_grad,
                 node_ids, lengths, tuple(sizes),
                 self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned,
             )
-            w_loss = weights[k] * _safe_masked_mean(e_term, episode_ok & step_ok)
+            local_mean = _safe_masked_mean(e_local, episode_ok & step_ok)
+            if self.bptt_unroll and k == k_steps - 1:
+                e_term = _TotalEnergyNormalized.apply(
+                    proposal,
+                    after_clean,
+                    clean_prop_grad,
+                    node_ids, lengths, tuple(sizes),
+                    self.grad_norm_mode, self.grad_asinh_scale, None, None, pinned,
+                )
+                w_loss = 0.5 * weights[k] * local_mean + 0.5 * _safe_masked_mean(e_term, episode_ok & step_ok)
+            else:
+                w_loss = (0.5 if self.bptt_unroll else 1.0) * weights[k] * local_mean
             total_loss = w_loss if total_loss is None else (total_loss + w_loss)
 
             episode_ok = episode_ok & step_ok
             ok_nodes = episode_ok[node_ids, None]
-            actual_step = torch.where(ok_nodes & torch.isfinite(updates_free), updates_free.detach(), torch.zeros_like(cand))
-            cand = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), cand)
+            actual_step = torch.where(ok_nodes & torch.isfinite(updates_free), updates_free.detach(), torch.zeros_like(cand_det_k))
+            if self.bptt_unroll:
+                cand = torch.where(ok_nodes & torch.isfinite(proposal.detach()), proposal, cand_det_k)
+            else:
+                cand = torch.where(ok_nodes & torch.isfinite(proposal), proposal.detach(), cand_det_k)
             grad = _sanitize_episode_grad(proposal_grad.detach(), episode_ok, node_ids)
             if next_hess6 is not None:
                 hess6 = torch.where(ok_nodes & torch.isfinite(next_hess6), next_hess6, hess6)
@@ -1096,11 +1169,17 @@ class ProcClothFamilyAdapter:
                         self._reset(slot, step)
                     else:
                         ep.inertial = ep.positions + dt * ep.velocity
-                        if ep.sample.pin_targets is not None and bool(ep.sample.pins.any()):
+                        if ep.pin_trajectory is not None and bool(ep.sample.pins.any()):
+                            ep.inertial[ep.sample.pins] = ep.pin_trajectory.targets_at(
+                                ep.pin_trajectory.start_frame + ep.frame + 1,
+                            )
+                        elif ep.sample.pin_targets is not None and bool(ep.sample.pins.any()):
                             ep.inertial[ep.sample.pins] = ep.sample.pin_targets
                         elif bool(ep.sample.pins.any()):
                             ep.inertial[ep.sample.pins] = ep.positions[ep.sample.pins]
                         ep.candidate = ep.inertial.clone()
+                        if self.cold_reset_prob > 0.0 and float(self.rng.random()) < self.cold_reset_prob:
+                            ep.history = self.network.initial_history(ep.positions[None])
 
         stats = {
             **activity.report(scalars[5:]),
