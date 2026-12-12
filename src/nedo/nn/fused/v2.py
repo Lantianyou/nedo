@@ -680,7 +680,7 @@ class FusedMultigridV2Engine:
             self.d_inv_sqrt = torch.ones(n, dtype=torch.float64, device=device)
             self.kstat = torch.zeros(15 * self.parts_p2, dtype=torch.float64, device=device)
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
-            self.kmeta = torch.zeros(5, dtype=torch.float64, device=device)
+            self.kmeta = torch.zeros(6, dtype=torch.float64, device=device)
             self.g_raw = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.h_sub = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.eigh_evals = torch.zeros(m, dtype=torch.float64, device=device)
@@ -715,7 +715,7 @@ class FusedMultigridV2Engine:
             self.m_pad = 16
             self.win_w = 0
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
-            self.kmeta = torch.zeros(5, dtype=torch.float64, device=device)
+            self.kmeta = torch.zeros(6, dtype=torch.float64, device=device)
             self.g_rem_zeroed_f32 = self._dummy
             self.p_raw = self._dummy
             self.pmax_parts = self._dummy
@@ -1049,7 +1049,7 @@ class FusedMultigridV2Engine:
             bt_parts=torch.zeros(5 * self.parts_p2, dtype=torch.float64, device=device),
             h_tr_max_parts=torch.zeros(self.parts_p2, dtype=torch.float64, device=device),
             h_tr_min_parts=torch.full((self.parts_p2,), 1e30, dtype=torch.float64, device=device),
-            blend_meta=torch.zeros(8, dtype=torch.float64, device=device),
+            blend_meta=torch.zeros(9, dtype=torch.float64, device=device),
         )
         self._auto_graphs.clear()
         self.cuda_graph = None

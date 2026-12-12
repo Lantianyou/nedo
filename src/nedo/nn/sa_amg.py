@@ -815,6 +815,19 @@ class SAAMGStateCache:
             return state.contact_cooldown
         return None
 
+    def peek_any_planar(
+        self,
+        graph: MeshGraph,
+        num_vertices: int,
+        device: torch.device,
+    ) -> bool:
+        """Zero-sync lookup of whether the cached topology has planar thin-shell vertices."""
+        g_key = (id(graph), int(graph.row_ptr.data_ptr()), int(graph.neighbors.data_ptr()), num_vertices)
+        state = self._by_graph.get(g_key)
+        if state is not None and state.contact_cooldown.device == device:
+            return bool(state.topo.any_planar)
+        return False
+
     def get_or_build(
         self,
         graph: MeshGraph,

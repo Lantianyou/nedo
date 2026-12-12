@@ -1375,18 +1375,36 @@ class MultigridOptimizer(nn.Module):
                     if history.ext_force_seen is not None:
                         ext_unpinned = (~pinned.any()) & history.ext_force_seen.any()
                         contact_active = contact_active | ext_unpinned
+                    g_sq_d = (d_inv_sqrt * g_bt).square().sum()
+                    g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
+                    G_sy_chk = S_v @ Y_v.T
+                    g_sy_asym_chk = (G_sy_chk - G_sy_chk.T).norm() / G_sy_chk.norm().clamp_min(1e-18)
+                    v_cnt_chk = next_krylov_valid.sum()
                     if p_trust is not None:
                         # Contact-gated scale-invariant Krylov trust cap + valley-crossing overshoot guard:
-                        # under active contact, bound nominal cold/warm steps to (1.0, 4.0) * ||H_{3x3}^{-1} g||_max
+                        # under active contact, bound cold/unverified warm steps to (1.0, 4.0) * ||H_{3x3}^{-1} g||_max
                         # (and (0.5, 1.5) with no log_scale inflation right after a valley crossing g_curr . s_prev > 0),
-                        # plus 4x backtrack log_scale damping (-ln 4) on barrier impacts. Zero effect on smooth scenes.
+                        # plus 4x backtrack log_scale damping (-ln 4) on barrier impacts. When the Krylov secant
+                        # subspace is verified tightly symmetric SPD (>=2 valid secants, g_sy_asym < 0.10, SPD eigh),
+                        # relax the nominal cap to 32.0 * ||H_{3x3}^{-1} g||_max so thin-shell low-frequency subspace
+                        # Newton steps are not strangled by membrane-dominated diagonal blocks.
                         p_max_c = p_trust.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
                         u_kr_max = u_krylov[0].detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
                         ov_kr = contact_active & did_ov_krylov
+                        any_planar_c = self._sa_amg_cache.peek_any_planar(graph, vertices, raw_gradient.device)
+                        gal_spd_c = (
+                            use_galerkin & (v_cnt_chk >= 2) & (g_sy_asym_chk < 0.10)
+                            if any_planar_c
+                            else torch.zeros_like(use_galerkin)
+                        )
                         c_nom = torch.where(
-                            next_krylov_valid.any(),
-                            p_max_c.new_full((), 4.0),
-                            p_max_c.new_full((), 1.0),
+                            gal_spd_c,
+                            p_max_c.new_full((), 32.0),
+                            torch.where(
+                                next_krylov_valid.any(),
+                                p_max_c.new_full((), 4.0),
+                                p_max_c.new_full((), 1.0),
+                            ),
                         )
                         c_ov = torch.where(
                             next_krylov_valid.any(),
@@ -1405,10 +1423,6 @@ class MultigridOptimizer(nn.Module):
                             damped_ls_c,
                             torch.where(ov_kr, ls_no_grow, ls_krylov),
                         )
-                    g_sq_d = (d_inv_sqrt * g_bt).square().sum()
-                    g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
-                    G_sy_chk = S_v @ Y_v.T
-                    g_sy_asym_chk = (G_sy_chk - G_sy_chk.T).norm() / G_sy_chk.norm().clamp_min(1e-18)
                     h6_chk = hessian6.detach().double()
                     h_tr_chk = ((h6_chk[:, 0].abs() + h6_chk[:, 1].abs() + h6_chk[:, 2].abs()) / 3.0).clamp_min(1e-12)
                     secant_f32_lim = (
@@ -1416,7 +1430,7 @@ class MultigridOptimizer(nn.Module):
                         / h_tr_chk.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
                     ) > 1e7
                     exact_polish = (
-                        (next_krylov_valid.sum() >= 2)
+                        (v_cnt_chk >= 2)
                         & (g_sy_asym_chk < 1e-2)
                         & (g_rem_sq_d < 1e-4 * g_sq_d)
                         & (g_sq_d > 1e-24)
