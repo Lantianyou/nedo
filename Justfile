@@ -18,11 +18,11 @@ install-hooks:
 
 # Fast local pre-flight check (lint + typecheck + exam locks + repo invariants + CPU tests)
 check-fast:
-    {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py .auto/eval_lock.py .auto/repo_lint.py
+    {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py scripts/research/aim_sync.py scripts/research/optuna_sweep.py .auto/eval_lock.py .auto/repo_lint.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
     {{py}} .auto/repo_lint.py --check-docs
-    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py
+    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py tests/test_aim_sync.py tests/test_optuna_sweep.py
 
 # Run CPU-only unit tests (no CUDA GPU required)
 test-cpu:
@@ -108,6 +108,28 @@ cluster-ledger:
 # Append a structured experiment row via script (supports local or /data/... summary JSON)
 log-exp *args:
     {{py}} scripts/research/log_exp.py {{args}}
+
+# Zero-invasion sidecar sync from NFS run logs into a local SSD Aim repository
+aim-sync *args:
+    {{py}} scripts/research/aim_sync.py {{args}}
+
+# Bootstrap isolated Python 3.11 Aim sidecar venv & local SSD repo on gpu-130 (avoids NFS RocksDB locks)
+aim-setup-remote host="gpu-130" aim_dir="/data/local/aim":
+    ssh -o ConnectTimeout=10 {{host}} "mkdir -p {{aim_dir}}/repo && uv venv --python 3.11 {{aim_dir}}/.venv && uv pip install --python {{aim_dir}}/.venv/bin/python 'aim>=3.21' PyYAML && {{aim_dir}}/.venv/bin/aim init --repo {{aim_dir}}/repo"
+    @echo "[aim] ready on {{host}}:{{aim_dir}} — run sync via: ssh {{host}} '{{aim_dir}}/.venv/bin/python <checkout>/scripts/research/aim_sync.py --runs-root /data/shared/runs/unified --aim-repo {{aim_dir}}/repo'"
+    @echo "[aim] UI forward: ssh -L 43800:127.0.0.1:43800 {{host}} '{{aim_dir}}/.venv/bin/aim up --repo {{aim_dir}}/repo --host 127.0.0.1 --port 43800'"
+
+# Run Optuna 4-lane cluster HPO worker (pass --dry-run to validate spec locally without GPUs)
+optuna-run *args:
+    {{py}} scripts/research/optuna_sweep.py run {{args}}
+
+# Print Optuna study leaderboard, Pareto frontier, and fANOVA parameter importances
+optuna-status *args:
+    {{py}} scripts/research/optuna_sweep.py status {{args}}
+
+# Export best Optuna trial as a canonical GeneralistConfig YAML preset
+optuna-export-best *args:
+    {{py}} scripts/research/optuna_sweep.py export-best {{args}}
 
 # Create an isolated jj workspace sharing the main .venv (zero duplicate 6GB venv)
 ws-new name rev="main":

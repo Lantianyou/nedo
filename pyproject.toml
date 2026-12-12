@@ -19,6 +19,7 @@ dependencies = [
     "typer>=0.15",
     "pydantic>=2.10",
     "tyro>=0.9",
+    "optuna>=4.0",
 ]
 
 [project.optional-dependencies]
@@ -78,7 +79,7 @@ python-version = "3.12"
 root = ["src", "."]
 
 [tool.ty.src]
-include = ["src", "tests", "examples", "scripts/research/log_exp.py"]
+include = ["src", "tests", "examples", "scripts/research/log_exp.py", "scripts/research/aim_sync.py", "scripts/research/optuna_sweep.py"]
 exclude = [
     "**/.venv",
     "**/__pycache__",
