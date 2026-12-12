@@ -189,13 +189,20 @@ def _eigh_sym_jacobi(mat: torch.Tensor, sweeps: int = 6) -> tuple[torch.Tensor, 
 
 
 def _spd_project_small(mat: torch.Tensor) -> torch.Tensor:
-    """Project small batched symmetric matrices (B, D, D) to PSD (zero cuSOLVER under CUDA-graph capture)."""
+    """Project small batched symmetric matrices (B, D, D) to PSD (zero cuSOLVER/cuBLAS under CUDA-graph capture)."""
+    if mat.is_cuda and mat.dtype == torch.float64 and mat.ndim == 3 and tuple(mat.shape[1:]) == (9, 9):
+        from .fused.jacobi import spd_project_9x9_batched_wp
+
+        wp_out = spd_project_9x9_batched_wp(mat)
+        if wp_out is not None:
+            return wp_out
     sym = 0.5 * (mat + mat.transpose(-1, -2))
     if sym.is_cuda and torch.cuda.is_current_stream_capturing():
         ev, vec = _eigh_sym_jacobi(sym, sweeps=6)
     else:
         ev, vec = torch.linalg.eigh(sym)
-    return torch.bmm(vec * ev.clamp_min(0.0)[:, None, :], vec.transpose(-1, -2))
+    scaled = vec * ev.clamp_min(0.0)[:, None, :]
+    return (scaled[:, :, None, :] * vec[:, None, :, :]).sum(dim=-1)
 
 
 def _build_sheared_abd_h12(
@@ -225,12 +232,14 @@ def _build_sheared_abd_h12(
     a_signed = _align_axes_so3(vec_m[:, :, :, 2], prev_axes)
     a_orth = _polar_orthonormalize_3x3(a_signed)
 
-    c2_l2 = c_ak2.median(dim=-1).values.clamp_min(1e-12)  # (B,)
+    # Exact deterministic 3-scalar median (zero non-deterministic CUDA median warning)
+    c2_l2 = (c_ak2.sum(dim=-1) - c_ak2.max(dim=-1).values - c_ak2.min(dim=-1).values).clamp_min(1e-12)  # (B,)
     ak_norm = (c_ak2 / c2_l2[:, None]).clamp(0.25, 4.0).sqrt()
     a_rows = a_signed * ak_norm[:, :, None]  # (B, 3, 3), row k = col k of A
     a_mat = a_rows.transpose(1, 2)  # (B, 3, 3)
-    aat = torch.bmm(a_mat, a_mat.transpose(1, 2))
-    s_mat = torch.bmm(a_mat.transpose(1, 2), a_mat) - eye3[None]
+    # Zero-cuBLAS elementwise 3x3 Gram products (100% CUDA-graph safe)
+    aat = (a_mat[:, :, None, :] * a_mat[:, None, :, :]).sum(dim=-1)
+    s_mat = (a_rows[:, :, None, :] * a_rows[:, None, :, :]).sum(dim=-1) - eye3[None]
     # Keep pure off-diagonal shear S_off (zero diagonal avoids false rotational braking on orthonormal frames)
     s_off = s_mat - torch.diag_embed(torch.diagonal(s_mat, dim1=-2, dim2=-1))
 
@@ -278,8 +287,9 @@ def _polar_orthonormalize_3x3(a_signed: torch.Tensor, iters: int = 5) -> torch.T
     bad = det.abs() < 1e-6
     x = torch.where(bad[:, None, None], eye3.expand(b, 3, 3), x)
     for _ in range(iters):
-        xtx = torch.bmm(x.transpose(-1, -2), x)
-        x = 0.5 * torch.bmm(x, 3.0 * eye3 - xtx)
+        xtx = (x[:, :, :, None] * x[:, :, None, :]).sum(dim=1)
+        rhs = 3.0 * eye3 - xtx
+        x = 0.5 * (x[:, :, :, None] * rhs[:, None, :, :]).sum(dim=2)
     return x
 
 

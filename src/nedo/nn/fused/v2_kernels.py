@@ -555,11 +555,11 @@ def v2_krylov_stats_kernel(
 
 @triton.jit
 def v2_krylov_decide_kernel(
-    KSTAT, VALID, PTR, KSCALAR, NPARTS,
+    KSTAT, VALID, PTR, KSCALAR, G_RAW, SG_RAW, NPARTS,
     M: tl.constexpr, M_PAD: tl.constexpr, PARTS: tl.constexpr, HAS_POS: tl.constexpr,
     HAS_SA_AMG: tl.constexpr = False,
 ):
-    """Single-block reduction of Krylov frame-boundary / push decisions + ring metadata update.
+    """Single-block reduction of Krylov frame-boundary / push decisions + ring metadata & Gram/SG zeroing.
 
     ``KSCALAR`` float64[8]:
         0: is_frame_boundary (0/1), 1: is_new_frame (0/1), 2: push_ok (0/1),
@@ -635,6 +635,16 @@ def v2_krylov_decide_kernel(
     tl.store(PTR, ptr_new)
     v_sum_after = tl.sum(v_new.to(tl.int32), 0)
 
+    # Zero SG_RAW unconditionally and zero affected G_RAW entries for incremental atomic Gram update.
+    z1 = tl.zeros((M_PAD,), tl.float64)
+    tl.store(SG_RAW + slots, z1, sm)
+    if is_nf:
+        m2 = sm[:, None] & sm[None, :]
+        tl.store(G_RAW + slots[:, None] * M + slots[None, :], tl.zeros((M_PAD, M_PAD), tl.float64), m2)
+    elif push_ok:
+        tl.store(G_RAW + ptr_after_reset * M + slots, z1, sm)
+        tl.store(G_RAW + slots * M + ptr_after_reset, z1, sm)
+
     tl.store(KSCALAR + 0, is_fb.to(tl.float64))
     tl.store(KSCALAR + 1, is_nf.to(tl.float64))
     tl.store(KSCALAR + 2, push_ok.to(tl.float64))
@@ -646,27 +656,65 @@ def v2_krylov_decide_kernel(
 
 
 @triton.jit
-def v2_krylov_ring_update_kernel(
-    S64, Y64, S_M, Y_M, KSCALAR, N3, M: tl.constexpr, ROWS: tl.constexpr,
+def v2_krylov_ring_gram_sg_kernel(
+    S64, Y64, G64, S_M, Y_M, VALID, KSCALAR, G_RAW, SG_RAW,
+    N3, M: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """In-place ring buffer update: zeroes all M slots ONLY on frame reset, writes 1 slot on push."""
-    is_nf = tl.load(KSCALAR + 1) > 0.5
+    """Fused single-slot ring push + incremental Gram row/col update + ``SG_RAW = S_M @ g`` (zero cuBLAS!).
+
+    Never zeroes 100+ MB of ``S_M``/``Y_M`` on frame reset (all readers mask by ``VALID``), and skips
+    every invalid slot so early iterations read only the active secant vectors.
+    """
     push_ok = tl.load(KSCALAR + 2) > 0.5
+    has_valid = tl.load(KSCALAR + 7) > 0.5
+    if (not push_ok) and (not has_valid):
+        return
+
     pid = tl.program_id(0)
     idx = pid * ROWS + tl.arange(0, ROWS)
     valid = idx < N3
-    if is_nf:
-        z = tl.zeros((ROWS,), tl.float64)
-        for slot in range(M):
-            tl.store(S_M + slot * N3 + idx, z, valid)
-            tl.store(Y_M + slot * N3 + idx, z, valid)
-    elif push_ok:
+    gv = tl.load(G64 + idx, valid, 0.0)
+
+    if push_ok:
         inv_h = tl.load(KSCALAR + 3)
         slot = tl.load(KSCALAR + 4).to(tl.int64)
         sv = tl.load(S64 + idx, valid, 0.0) * inv_h
         yv = tl.load(Y64 + idx, valid, 0.0) * inv_h
         tl.store(S_M + slot * N3 + idx, sv, valid)
         tl.store(Y_M + slot * N3 + idx, yv, valid)
+        for j in range(M):
+            if tl.load(VALID + j) != 0:
+                if j == slot:
+                    tl.atomic_add(G_RAW + slot * M + slot, tl.sum(sv * yv, 0))
+                    tl.atomic_add(SG_RAW + slot, tl.sum(sv * gv, 0))
+                else:
+                    sj = tl.load(S_M + j * N3 + idx, valid, 0.0)
+                    yj = tl.load(Y_M + j * N3 + idx, valid, 0.0)
+                    tl.atomic_add(G_RAW + slot * M + j, tl.sum(sv * yj, 0))
+                    tl.atomic_add(G_RAW + j * M + slot, tl.sum(sj * yv, 0))
+                    tl.atomic_add(SG_RAW + j, tl.sum(sj * gv, 0))
+    else:
+        for j in range(M):
+            if tl.load(VALID + j) != 0:
+                sj = tl.load(S_M + j * N3 + idx, valid, 0.0)
+                tl.atomic_add(SG_RAW + j, tl.sum(sj * gv, 0))
+
+
+@triton.jit
+def v2_krylov_gram_full_kernel(
+    S_M, Y_M, VALID, G_RAW, N3, M: tl.constexpr, ROWS: tl.constexpr,
+):
+    """Graph-safe full Gram rebuild ``G_RAW[i, j] = S_M[i] . Y_M[j]`` for externally supplied Krylov state."""
+    pid = tl.program_id(0)
+    idx = pid * ROWS + tl.arange(0, ROWS)
+    valid = idx < N3
+    for i in range(M):
+        if tl.load(VALID + i) != 0:
+            si = tl.load(S_M + i * N3 + idx, valid, 0.0)
+            for j in range(M):
+                if tl.load(VALID + j) != 0:
+                    yj = tl.load(Y_M + j * N3 + idx, valid, 0.0)
+                    tl.atomic_add(G_RAW + i * M + j, tl.sum(si * yj, 0))
 
 
 @triton.jit
@@ -788,10 +836,10 @@ def v2_krylov_trim_hsub_kernel(
 
 @triton.jit
 def v2_krylov_hinv_cnewt_kernel(
-    EVALS, EVECS, SG_RAW, VALID, KMETA, H_INV, C_NEWT,
+    EVALS, EVECS, SG_RAW, VALID, KMETA, H_INV, C_NEWT, YZ_RAW,
     M: tl.constexpr, M_PAD: tl.constexpr,
 ):
-    """Single-block Weyl-guarded spectral inversion ``H_inv`` and ``c_newt = H_inv @ (S_v @ g)``."""
+    """Single-block Weyl-guarded spectral inversion ``H_inv``, ``c_newt = H_inv @ (S_v @ g)``, and zero ``YZ_RAW``."""
     offs = tl.arange(0, M_PAD)
     mi = offs < M
     m2 = mi[:, None] & mi[None, :]
@@ -813,6 +861,7 @@ def v2_krylov_hinv_cnewt_kernel(
     sg = tl.load(SG_RAW + offs, mi, 0.0) * v_f
     c_newt = tl.sum(h_inv * sg[None, :], 1) * v_f
     tl.store(C_NEWT + offs, c_newt, mi)
+    tl.store(YZ_RAW + offs, tl.zeros((M_PAD,), tl.float64), mi)
 
     g_sy_asym = tl.load(KMETA + 0)
     sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
@@ -822,11 +871,15 @@ def v2_krylov_hinv_cnewt_kernel(
 
 
 @triton.jit
-def v2_krylov_step_reduce_kernel(
-    G64, U_SUB_RAW, Y_STEP, D_INV_SQRT, PIN, KSTEP_STAT, N,
-    ROWS: tl.constexpr, PARTS: tl.constexpr,
+def v2_krylov_mv_step_reduce_kernel(
+    S_M, Y_M, C_NEWT, VALID, KMETA, G64, D_INV_SQRT, PIN,
+    U_SUB_RAW, Y_STEP, KSTEP_STAT, N, N3,
+    M: tl.constexpr, ROWS: tl.constexpr, PARTS: tl.constexpr,
 ):
-    """Per-part reductions for D^{-1} min-res ``alpha_mr`` and ``u_sub_max``."""
+    """Fused ``u_sub_raw = S_M^T @ c_newt``, ``y_step = Y_M^T @ c_newt``, and ``alpha_mr``/``u_sub_max`` reductions.
+
+    Skips every invalid or zero-coefficient slot (zero cuBLAS, ~4-8x less HBM traffic on early K iters!).
+    """
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
@@ -834,18 +887,42 @@ def v2_krylov_step_reduce_kernel(
     ids = tl.load(D_INV_SQRT + rows, valid, 0.0)
     ids2 = ids * ids
 
+    ux = tl.zeros((ROWS,), tl.float64)
+    uy = tl.zeros((ROWS,), tl.float64)
+    uz = tl.zeros((ROWS,), tl.float64)
+    wx = tl.zeros((ROWS,), tl.float64)
+    wy = tl.zeros((ROWS,), tl.float64)
+    wz = tl.zeros((ROWS,), tl.float64)
+
+    if tl.load(KMETA + 1) > 0.5:
+        for j in range(M):
+            if tl.load(VALID + j) != 0:
+                cj = tl.load(C_NEWT + j)
+                if cj != 0.0:
+                    base = j * N3 + rows * 3
+                    ux += cj * tl.load(S_M + base + 0, valid, 0.0)
+                    uy += cj * tl.load(S_M + base + 1, valid, 0.0)
+                    uz += cj * tl.load(S_M + base + 2, valid, 0.0)
+                    wx += cj * tl.load(Y_M + base + 0, valid, 0.0)
+                    wy += cj * tl.load(Y_M + base + 1, valid, 0.0)
+                    wz += cj * tl.load(Y_M + base + 2, valid, 0.0)
+
+    tl.store(U_SUB_RAW + rows * 3 + 0, ux, valid)
+    tl.store(U_SUB_RAW + rows * 3 + 1, uy, valid)
+    tl.store(U_SUB_RAW + rows * 3 + 2, uz, valid)
+    tl.store(Y_STEP + rows * 3 + 0, wx, valid)
+    tl.store(Y_STEP + rows * 3 + 1, wy, valid)
+    tl.store(Y_STEP + rows * 3 + 2, wz, valid)
+
     gx = tl.load(G64 + rows * 3 + 0, valid, 0.0)
     gy = tl.load(G64 + rows * 3 + 1, valid, 0.0)
     gz = tl.load(G64 + rows * 3 + 2, valid, 0.0)
-    ux = -tl.load(U_SUB_RAW + rows * 3 + 0, valid, 0.0)
-    uy = -tl.load(U_SUB_RAW + rows * 3 + 1, valid, 0.0)
-    uz = -tl.load(U_SUB_RAW + rows * 3 + 2, valid, 0.0)
-    wx = tl.where(free, tl.load(Y_STEP + rows * 3 + 0, valid, 0.0), 0.0)
-    wy = tl.where(free, tl.load(Y_STEP + rows * 3 + 1, valid, 0.0), 0.0)
-    wz = tl.where(free, tl.load(Y_STEP + rows * 3 + 2, valid, 0.0), 0.0)
+    wfx = tl.where(free, wx, 0.0)
+    wfy = tl.where(free, wy, 0.0)
+    wfz = tl.where(free, wz, 0.0)
 
-    gw_d = ids2 * (gx * wx + gy * wy + gz * wz)
-    ww_d = ids2 * (wx * wx + wy * wy + wz * wz)
+    gw_d = ids2 * (gx * wfx + gy * wfy + gz * wfz)
+    ww_d = ids2 * (wfx * wfx + wfy * wfy + wfz * wfz)
     um = tl.where(valid, tl.maximum(tl.maximum(tl.abs(ux), tl.abs(uy)), tl.abs(uz)), 0.0)
     gsq_d = ids2 * (gx * gx + gy * gy + gz * gz)
 
@@ -914,15 +991,32 @@ def v2_krylov_step_scale_kernel(
 
 
 @triton.jit
-def v2_krylov_prep_z_kernel(U_NET, PIN, Z64, N, ROWS: tl.constexpr):
-    """Mask neural proposal ``u_net`` by ``pinned`` and cast to float64 for Krylov projection."""
+def v2_krylov_prep_z_yz_kernel(
+    U_NET, PIN, Y_M, VALID, KMETA, Z64, YZ_RAW, N, N3,
+    M: tl.constexpr, ROWS: tl.constexpr,
+):
+    """Mask neural proposal ``u_net`` by ``pinned``, cast to float64, and accumulate ``YZ_RAW = Y_M @ z64``."""
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
-    tl.store(Z64 + rows * 3 + 0, tl.where(free, tl.load(U_NET + rows * 3 + 0, valid, 0.0).to(tl.float64), 0.0), valid)
-    tl.store(Z64 + rows * 3 + 1, tl.where(free, tl.load(U_NET + rows * 3 + 1, valid, 0.0).to(tl.float64), 0.0), valid)
-    tl.store(Z64 + rows * 3 + 2, tl.where(free, tl.load(U_NET + rows * 3 + 2, valid, 0.0).to(tl.float64), 0.0), valid)
+    zx = tl.where(free, tl.load(U_NET + rows * 3 + 0, valid, 0.0).to(tl.float64), 0.0)
+    zy = tl.where(free, tl.load(U_NET + rows * 3 + 1, valid, 0.0).to(tl.float64), 0.0)
+    zz = tl.where(free, tl.load(U_NET + rows * 3 + 2, valid, 0.0).to(tl.float64), 0.0)
+    tl.store(Z64 + rows * 3 + 0, zx, valid)
+    tl.store(Z64 + rows * 3 + 1, zy, valid)
+    tl.store(Z64 + rows * 3 + 2, zz, valid)
+
+    if tl.load(KMETA + 1) > 0.5:
+        for j in range(M):
+            if tl.load(VALID + j) != 0:
+                base = j * N3 + rows * 3
+                dot = (
+                    zx * tl.load(Y_M + base + 0, free, 0.0)
+                    + zy * tl.load(Y_M + base + 1, free, 0.0)
+                    + zz * tl.load(Y_M + base + 2, free, 0.0)
+                )
+                tl.atomic_add(YZ_RAW + j, tl.sum(dot, 0))
 
 
 @triton.jit
@@ -939,22 +1033,40 @@ def v2_krylov_cz_kernel(H_INV, YZ_RAW, VALID, C_Z, M: tl.constexpr, M_PAD: tl.co
 
 
 @triton.jit
-def v2_krylov_combine_reduce_kernel(
-    Z64, Z_PROJ, G_REM, D_SQRT, KCOMB_STAT, N, ROWS: tl.constexpr, PARTS: tl.constexpr,
+def v2_krylov_zproj_combine_reduce_kernel(
+    Z64, S_M, C_Z, VALID, KMETA, G_REM, D_SQRT, Z_PROJ, KCOMB_STAT, N, N3,
+    M: tl.constexpr, ROWS: tl.constexpr, PARTS: tl.constexpr,
 ):
-    """Compute per-part ``zn_d_sq``, ``zon_d_sq``, ``zg``, and ``zo_raw_max`` for H-orthogonal combine."""
+    """Fused ``z_proj = S_M^T @ c_z`` + per-part ``zn_d_sq``, ``zon_d_sq``, ``zg``, and ``zo_raw_max``."""
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     ds = tl.load(D_SQRT + rows, valid, 0.0)
     ds2 = ds * ds
 
+    px = tl.zeros((ROWS,), tl.float64)
+    py = tl.zeros((ROWS,), tl.float64)
+    pz = tl.zeros((ROWS,), tl.float64)
+    if tl.load(KMETA + 1) > 0.5:
+        for j in range(M):
+            if tl.load(VALID + j) != 0:
+                cj = tl.load(C_Z + j)
+                if cj != 0.0:
+                    base = j * N3 + rows * 3
+                    px += cj * tl.load(S_M + base + 0, valid, 0.0)
+                    py += cj * tl.load(S_M + base + 1, valid, 0.0)
+                    pz += cj * tl.load(S_M + base + 2, valid, 0.0)
+
+    tl.store(Z_PROJ + rows * 3 + 0, px, valid)
+    tl.store(Z_PROJ + rows * 3 + 1, py, valid)
+    tl.store(Z_PROJ + rows * 3 + 2, pz, valid)
+
     zx = tl.load(Z64 + rows * 3 + 0, valid, 0.0)
     zy = tl.load(Z64 + rows * 3 + 1, valid, 0.0)
     zz = tl.load(Z64 + rows * 3 + 2, valid, 0.0)
-    ox = zx - tl.load(Z_PROJ + rows * 3 + 0, valid, 0.0)
-    oy = zy - tl.load(Z_PROJ + rows * 3 + 1, valid, 0.0)
-    oz = zz - tl.load(Z_PROJ + rows * 3 + 2, valid, 0.0)
+    ox = zx - px
+    oy = zy - py
+    oz = zz - pz
     rx = tl.load(G_REM + rows * 3 + 0, valid, 0.0)
     ry = tl.load(G_REM + rows * 3 + 1, valid, 0.0)
     rz = tl.load(G_REM + rows * 3 + 2, valid, 0.0)

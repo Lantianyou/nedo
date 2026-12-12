@@ -511,6 +511,123 @@ if _HAS_WARP:
         _wp_spd_cholesky_inv_f64_body(A_ptr, L_ptr, Inv_ptr, M)
 
 
+_WP_SPD_PROJ_9X9_SRC = """
+#if defined(__CUDA_ARCH__)
+    // Batched warp-per-matrix 9x9 float64 symmetric Jacobi PSD projection (zero cuSOLVER/cuBLAS, CUDA-Graph safe).
+    int bid = blockIdx.x;
+    int tid = threadIdx.x;
+    if (bid >= B) return;
+    int off = bid * 81;
+    __shared__ double S[81];
+    __shared__ double V[81];
+    __shared__ double sc_c, sc_s;
+    __shared__ int sc_skip;
+
+    for (int idx = tid; idx < 81; idx += 32) {
+        int r = idx / 9;
+        int c = idx % 9;
+        S[idx] = 0.5 * (A_ptr[off + r * 9 + c] + A_ptr[off + c * 9 + r]);
+        V[idx] = (r == c) ? 1.0 : 0.0;
+    }
+    __syncthreads();
+
+    for (int sw = 0; sw < 8; ++sw) {
+        for (int p = 0; p < 8; ++p) {
+            for (int q = p + 1; q < 9; ++q) {
+                if (tid == 0) {
+                    double app = S[p * 9 + p];
+                    double aqq = S[q * 9 + q];
+                    double apq = S[p * 9 + q];
+                    double thresh = 1e-15 * sqrt(fabs(app * aqq) + 1e-30);
+                    if (fabs(apq) <= thresh) {
+                        sc_skip = 1;
+                    } else {
+                        sc_skip = 0;
+                        double tau = (aqq - app) / (2.0 * apq);
+                        double t = (tau >= 0.0)
+                            ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                            : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                        double c = 1.0 / sqrt(1.0 + t * t);
+                        sc_c = c;
+                        sc_s = t * c;
+                    }
+                }
+                __syncthreads();
+                if (sc_skip) continue;
+                double c = sc_c;
+                double s = sc_s;
+                if (tid < 9) {
+                    int k = tid;
+                    double skp = S[k * 9 + p];
+                    double skq = S[k * 9 + q];
+                    if (k != p && k != q) {
+                        double np = c * skp - s * skq;
+                        double nq = s * skp + c * skq;
+                        S[k * 9 + p] = np;
+                        S[p * 9 + k] = np;
+                        S[k * 9 + q] = nq;
+                        S[q * 9 + k] = nq;
+                    }
+                    double vkp = V[k * 9 + p];
+                    double vkq = V[k * 9 + q];
+                    V[k * 9 + p] = c * vkp - s * vkq;
+                    V[k * 9 + q] = s * vkp + c * vkq;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    double app = S[p * 9 + p];
+                    double aqq = S[q * 9 + q];
+                    double apq = S[p * 9 + q];
+                    double c2 = c * c;
+                    double s2 = s * s;
+                    double cs2 = 2.0 * c * s * apq;
+                    S[p * 9 + p] = c2 * app - cs2 + s2 * aqq;
+                    S[q * 9 + q] = s2 * app + cs2 + c2 * aqq;
+                    S[p * 9 + q] = 0.0;
+                    S[q * 9 + p] = 0.0;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    for (int idx = tid; idx < 81; idx += 32) {
+        int i = idx / 9;
+        int j = idx % 9;
+        if (j >= i) {
+            double sum = 0.0;
+            for (int k = 0; k < 9; ++k) {
+                double ev = S[k * 9 + k];
+                if (ev > 0.0) {
+                    sum += ev * V[i * 9 + k] * V[j * 9 + k];
+                }
+            }
+            out_ptr[off + i * 9 + j] = sum;
+            out_ptr[off + j * 9 + i] = sum;
+        }
+    }
+#endif
+"""
+
+if _HAS_WARP:
+
+    @wp.func_native(_WP_SPD_PROJ_9X9_SRC)
+    def _wp_spd_proj_9x9_body(
+        A_ptr: wp.array(dtype=wp.float64),
+        out_ptr: wp.array(dtype=wp.float64),
+        B: int,
+    ):
+        pass
+
+    @wp.kernel(enable_backward=False)
+    def _wp_spd_proj_9x9_kernel(
+        A_ptr: wp.array(dtype=wp.float64),
+        out_ptr: wp.array(dtype=wp.float64),
+        B: int,
+    ):
+        _wp_spd_proj_9x9_body(A_ptr, out_ptr, B)
+
+
 if _HAS_TRITON:
 
     @triton.jit
@@ -750,4 +867,38 @@ def spd_cholesky_inv_f64(
         out.copy_(torch.where((info != 0)[:, None, None], eye[None].expand_as(inv_res), inv_res))
     else:
         out.copy_(torch.where(info != 0, eye, inv_res))
+    return out
+
+
+_WP_SPD9_READY: set[int] = set()
+
+
+def spd_project_9x9_batched_wp(A: torch.Tensor) -> torch.Tensor | None:
+    """Batched warp-per-matrix 9x9 float64 symmetric Jacobi PSD projection (zero cuSOLVER/cuBLAS)."""
+    b = int(A.shape[0])
+    if (not _HAS_WARP) or (not A.is_cuda) or A.dtype != torch.float64 or b < 1 or tuple(A.shape[1:]) != (9, 9):
+        return None
+    dev_idx = int(A.device.index or 0)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing and (dev_idx not in _WP_SPD9_READY):
+        return None
+    from ...warp_utils import warp_stream
+
+    if not capturing:
+        wp.init()
+    out = torch.empty_like(A)
+    ws = warp_stream(A.device)
+    wp.launch(
+        _wp_spd_proj_9x9_kernel,
+        dim=b * 32,
+        block_dim=32,
+        inputs=[
+            wp.from_torch(A.contiguous().view(-1)),
+            wp.from_torch(out.view(-1)),
+            b,
+        ],
+        stream=ws,
+    )
+    if not capturing:
+        _WP_SPD9_READY.add(dev_idx)
     return out
