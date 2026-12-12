@@ -334,3 +334,294 @@ def test_submit_bench_accepts_extended_profile_and_retry_eval_rescues_ckpt(
     assert bench_profiles_called == ["standard"]
     assert out.decision == "DISCARD"
     assert "core13_guard_regression" in out.decision_reason
+
+
+@pytest.mark.cpu
+def test_tiered_pareto_gate_green_zone_and_gap_group_rules() -> None:
+    core_ok = _make_summary(name="ok", k15_pass=True, k30_pass=True, gm_k15=3.2e-5, gm_k30=4.5e-6)
+    inc_ext = _make_summary(
+        name="inc",
+        k15_pass=True,
+        k30_pass=True,
+        np_k15={"nonlin_lowfreq": 90.0, "contact_filter": 1.05, "friction_time": 9000.0, "manip": 85.0},
+        np_k30={"nonlin_lowfreq": 5.91, "contact_filter": 1.01, "friction_time": 73.57, "manip": 14.40},
+    )
+    inc = ar.score_bench_summaries(core_ok, inc_ext)
+
+    # 1) Green-zone contact_filter 1.01x -> 1.08x (<= 1.5x) must NOT be falsely blocked.
+    green_ok_ext = _make_summary(
+        name="green_ok",
+        k15_pass=True,
+        k30_pass=True,
+        np_k15={"nonlin_lowfreq": 80.0, "contact_filter": 1.08, "friction_time": 7000.0, "manip": 75.0},
+        np_k30={"nonlin_lowfreq": 4.90, "contact_filter": 1.08, "friction_time": 24.0, "manip": 6.50},
+    )
+    dec, reason, imp = ar.decide_ratchet(ar.score_bench_summaries(core_ok, green_ok_ext), inc)
+    assert dec == "KEEP", f"expected KEEP for green-zone 1.01->1.08, got {dec}: {reason}"
+    assert imp > 5.23
+
+    # 2) Green-zone group in (1.5x, 2.0x]: <= 15% regression vs best passes, > 15% or > 2.0x blocks to SCOUT.
+    inc_hi_green = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="inc_hi",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 80.0, "contact_filter": 1.60, "friction_time": 5000.0, "manip": 60.0},
+            np_k30={"nonlin_lowfreq": 5.0, "contact_filter": 1.60, "friction_time": 20.0, "manip": 10.0},
+        ),
+    )
+    # 1.60 -> 1.80 (+12.5% <= 15%, <= 2.0x) -> KEEP
+    green_band_ok = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="gb_ok",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 60.0, "contact_filter": 1.75, "friction_time": 3000.0, "manip": 45.0},
+            np_k30={"nonlin_lowfreq": 3.5, "contact_filter": 1.80, "friction_time": 12.0, "manip": 7.0},
+        ),
+    )
+    dec_gb, _, _ = ar.decide_ratchet(green_band_ok, inc_hi_green)
+    assert dec_gb == "KEEP"
+
+    # 1.60 -> 1.90 (+18.75% > 15%, above 1.5x) -> blocked to SCOUT
+    green_band_reg = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="gb_reg",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 60.0, "contact_filter": 1.85, "friction_time": 3000.0, "manip": 45.0},
+            np_k30={"nonlin_lowfreq": 3.5, "contact_filter": 1.90, "friction_time": 12.0, "manip": 7.0},
+        ),
+    )
+    dec_gr, reason_gr, _ = ar.decide_ratchet(green_band_reg, inc_hi_green)
+    assert dec_gr == "SCOUT"
+    assert "pareto_seesaw_blocked" in reason_gr
+    assert "contact_filter" in reason_gr
+
+    # Historical best prevents slow creep inside (1.5x, 2.0x]: best=1.55, inc=1.70, cand=1.85 (+19.4% vs best).
+    inc_mid_green = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="inc_mid",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 80.0, "contact_filter": 1.70, "friction_time": 5000.0, "manip": 60.0},
+            np_k30={"nonlin_lowfreq": 5.0, "contact_filter": 1.70, "friction_time": 20.0, "manip": 10.0},
+        ),
+    )
+    creep_cand = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="creep",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 55.0, "contact_filter": 1.80, "friction_time": 2500.0, "manip": 40.0},
+            np_k30={"nonlin_lowfreq": 3.2, "contact_filter": 1.85, "friction_time": 10.0, "manip": 6.5},
+        ),
+    )
+    dec_cr, reason_cr, _ = ar.decide_ratchet(
+        creep_cand, inc_mid_green, best_group_ratios={"contact_filter": 1.55}
+    )
+    assert dec_cr == "SCOUT"
+    assert "pareto_seesaw_blocked" in reason_cr
+    assert "contact_filter" in reason_cr
+
+    # Green-zone exit: 1.01x -> 2.05x (> 2.0x) -> blocked to SCOUT
+    green_exit = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="g_exit",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 50.0, "contact_filter": 2.1, "friction_time": 2000.0, "manip": 40.0},
+            np_k30={"nonlin_lowfreq": 3.0, "contact_filter": 2.05, "friction_time": 8.0, "manip": 5.0},
+        ),
+    )
+    dec_ge, reason_ge, _ = ar.decide_ratchet(green_exit, inc)
+    assert dec_ge == "SCOUT"
+    assert "green_exit" in reason_ge
+
+    # 3) Unmet gap group 10% boundary: 14.40 -> 15.84 (+10.0%) passes, 14.40 -> 15.85 (+10.07%) blocks to SCOUT.
+    gap_boundary_ok = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="gap_ok",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 80.0, "contact_filter": 1.05, "friction_time": 5000.0, "manip": 80.0},
+            np_k30={"nonlin_lowfreq": 4.50, "contact_filter": 1.05, "friction_time": 18.0, "manip": 15.84},
+        ),
+    )
+    dec_b_ok, _, _ = ar.decide_ratchet(gap_boundary_ok, inc)
+    assert dec_b_ok == "KEEP"
+
+    gap_boundary_fail = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="gap_fail",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 80.0, "contact_filter": 1.05, "friction_time": 5000.0, "manip": 80.0},
+            np_k30={"nonlin_lowfreq": 4.50, "contact_filter": 1.05, "friction_time": 18.0, "manip": 15.85},
+        ),
+    )
+    dec_b_fail, reason_b_fail, _ = ar.decide_ratchet(gap_boundary_fail, inc)
+    assert dec_b_fail == "SCOUT"
+    assert "pareto_seesaw_blocked" in reason_b_fail
+    assert "manip" in reason_b_fail
+
+    # 4) Even a Wave-2 group-count milestone cannot sneak past a >10% gap regression.
+    wave2_seesaw = ar.score_bench_summaries(
+        core_ok,
+        _make_summary(
+            name="w2_seesaw",
+            k15_pass=True,
+            k30_pass=True,
+            np_k15={"nonlin_lowfreq": 20.0, "contact_filter": 1.02, "friction_time": 2000.0, "manip": 95.0},
+            np_k30={"nonlin_lowfreq": 1.80, "contact_filter": 1.02, "friction_time": 15.0, "manip": 21.0},
+        ),
+    )
+    assert wave2_seesaw.n_groups_le_2x_newton_k30 == 2
+    dec_w2, reason_w2, _ = ar.decide_ratchet(wave2_seesaw, inc)
+    assert dec_w2 == "SCOUT"
+    assert "pareto_seesaw_blocked" in reason_w2
+    assert "manip" in reason_w2
+
+    # 5) Core 13 non-zero violations must DISCARD even if stage1_pass flags are True.
+    core_sneaky_viol = _make_summary(name="bad_c", k15_pass=True, k30_pass=True, k15_viols=1, k30_viols=0)
+    dec_cv, reason_cv, _ = ar.decide_ratchet(ar.score_bench_summaries(core_sneaky_viol, green_ok_ext), inc)
+    assert dec_cv == "DISCARD"
+    assert "core13_guard_regression" in reason_cv
+
+
+@pytest.mark.cpu
+def test_tiered_pareto_gate_offline_historical_replay_wave1() -> None:
+    """Offline replay of real newton_parity_wave1 history (anchor, t000..t013) from PROB-005."""
+    core_ok = _make_summary(name="core_ok", k15_pass=True, k30_pass=True, gm_k15=3.2e-5, gm_k30=4.5e-6)
+
+    def _hist(
+        name: str,
+        *,
+        k15_viols: int,
+        k30_viols: int,
+        np_k15: dict[str, float],
+        np_k30: dict[str, float],
+    ) -> ar.ScoreBreakdown:
+        return ar.score_bench_summaries(
+            core_ok,
+            _make_summary(
+                name=name,
+                k15_pass=(k15_viols == 0),
+                k30_pass=(k30_viols == 0),
+                k15_viols=k15_viols,
+                k30_viols=k30_viols,
+                np_k15=np_k15,
+                np_k30=np_k30,
+            ),
+        )
+
+    anchor = _hist(
+        "anchor",
+        k15_viols=1,
+        k30_viols=0,
+        np_k15={"nonlin_lowfreq": 101.8173, "contact_filter": 1.0572, "friction_time": 13913.76, "manip": 96.331},
+        np_k30={"nonlin_lowfreq": 5.9110, "contact_filter": 1.0073, "friction_time": 73.5725, "manip": 14.4046},
+    )
+    t000 = _hist(
+        "t000",
+        k15_viols=0,
+        k30_viols=0,
+        np_k15={"nonlin_lowfreq": 114.4455, "contact_filter": 1.0079, "friction_time": 15283.5239, "manip": 91.5947},
+        np_k30={"nonlin_lowfreq": 5.8596, "contact_filter": 1.0113, "friction_time": 18.2722, "manip": 15.5621},
+    )
+    t002 = _hist(
+        "t002",
+        k15_viols=1,
+        k30_viols=0,
+        np_k15={"nonlin_lowfreq": 73.4759, "contact_filter": 1.0271, "friction_time": 28756.9804, "manip": 87.5897},
+        np_k30={"nonlin_lowfreq": 4.7297, "contact_filter": 1.0083, "friction_time": 52.0682, "manip": 16.1482},
+    )
+    t007 = _hist(
+        "t007",
+        k15_viols=0,
+        k30_viols=0,
+        np_k15={"nonlin_lowfreq": 90.7808, "contact_filter": 1.0091, "friction_time": 10446.8877, "manip": 98.8621},
+        np_k30={"nonlin_lowfreq": 5.9685, "contact_filter": 1.0074, "friction_time": 10.8104, "manip": 20.8413},
+    )
+    t013 = _hist(
+        "t013",
+        k15_viols=0,
+        k30_viols=0,
+        np_k15={"nonlin_lowfreq": 88.7803, "contact_filter": 1.0082, "friction_time": 8580.3248, "manip": 80.9657},
+        np_k30={"nonlin_lowfreq": 4.9684, "contact_filter": 1.0372, "friction_time": 24.5321, "manip": 6.2066},
+    )
+
+    # Direct vs anchor checks:
+    # - t000 (manip +8.0% <= 10%, fric -75.2%, nonlin -0.9%, contact 1.01 <= 1.5) -> KEEP
+    dec_t000, _, imp_t000 = ar.decide_ratchet(t000, anchor)
+    assert dec_t000 == "KEEP"
+    assert imp_t000 > 5.23
+
+    # - t007 (manip 14.40 -> 20.84, +44.7% > 10%) -> blocked as SCOUT despite higher composite
+    dec_t007_vs_anchor, reason_t007_anchor, imp_t007_anchor = ar.decide_ratchet(t007, anchor)
+    assert dec_t007_vs_anchor == "SCOUT"
+    assert imp_t007_anchor > 5.23
+    assert "pareto_seesaw_blocked" in reason_t007_anchor
+    assert "manip" in reason_t007_anchor
+
+    # - t013 vs anchor (all 3 gap groups improved sharply, contact 1.04 <= 1.5) -> KEEP
+    dec_t013_vs_anchor, _, imp_t013_anchor = ar.decide_ratchet(t013, anchor)
+    assert dec_t013_vs_anchor == "KEEP"
+    assert imp_t013_anchor > 5.23
+
+    # Sequential replay (anchor -> t000 -> t002 -> t007 -> t013 -> balanced successor):
+    champion = anchor
+    best_ratios = dict(anchor.ext10_newton_ratios_k30)
+
+    def _step(cand: ar.ScoreBreakdown) -> tuple[str, str, float]:
+        nonlocal champion
+        dec, reason, imp = ar.decide_ratchet(cand, champion, best_group_ratios=best_ratios)
+        if dec == "KEEP":
+            champion = cand
+            for g, v in cand.ext10_newton_ratios_k30.items():
+                best_ratios[g] = min(best_ratios.get(g, v), v)
+        return dec, reason, imp
+
+    assert _step(t000)[0] == "KEEP"
+    assert champion is t000
+
+    # t002 regressed K=15 violations (1 > 0) -> DISCARD
+    dec_t002, reason_t002, _ = _step(t002)
+    assert dec_t002 == "DISCARD"
+    assert "ext10_k15_violation_regression" in reason_t002
+
+    # t007 vs t000 (manip 15.56 -> 20.84, +33.9% > 10%) -> SCOUT; champion remains t000!
+    dec_t007, reason_t007, _ = _step(t007)
+    assert dec_t007 == "SCOUT"
+    assert "pareto_seesaw_blocked" in reason_t007
+    assert "manip" in reason_t007
+    assert champion is t000
+
+    # t013 vs t000 (manip improved 15.56 -> 6.21, but friction_time regressed 18.27 -> 24.53, +34.3% > 10%) -> SCOUT
+    dec_t013, reason_t013, _ = _step(t013)
+    assert dec_t013 == "SCOUT"
+    assert "pareto_seesaw_blocked" in reason_t013
+    assert "friction_time" in reason_t013
+    assert champion is t000
+
+    # Balanced candidate improving all gap groups while contact_filter jitters 1.01 -> 1.08 -> KEEP!
+    t_balanced = _hist(
+        "t_balanced",
+        k15_viols=0,
+        k30_viols=0,
+        np_k15={"nonlin_lowfreq": 78.0, "contact_filter": 1.06, "friction_time": 6500.0, "manip": 70.0},
+        np_k30={"nonlin_lowfreq": 4.20, "contact_filter": 1.08, "friction_time": 12.50, "manip": 5.80},
+    )
+    dec_bal, _, imp_bal = _step(t_balanced)
+    assert dec_bal == "KEEP"
+    assert imp_bal > 5.23
+    assert champion is t_balanced
+    assert best_ratios["contact_filter"] == pytest.approx(1.0073)

@@ -26,12 +26,16 @@
    - Allowed files ONLY: `src/nedo/train/multiphysics/**`, `src/nedo/nn/multigrid.py`, `src/nedo/nn/features.py`, `src/nedo/nn/coarsening.py`, `src/nedo/nn/sa_amg.py`.
    - Every Tier-2 patch runs inside an isolated git worktree (`ar/<campaign>/<trial_id>`), must pass path guardrails + `ruff` + `ty` + `eval_lock` + `repo_lint` + CPU pytest before syncing to NFS, and is auto-deleted on DISCARD or preserved for PR review on KEEP.
 
-## Ratchet Rule
+## Ratchet Rule (Tiered Pareto Anti-Seesaw Gate · `NEDO_HOI_SPEC.md` §5.2)
 
-1. Core 13 `K=15` and `K=30` MUST both remain `stage1_pass=True` (any regression -> immediate `DISCARD`).
-2. Extended 10 violation counts (`K=15`, `K=30`) MUST NOT regress.
-3. Promote to **KEEP / NEW CHAMPION** iff:
-   - Strictly fewer Extended 10 `K=30` violations or strictly more groups at `<= 2.0x` Newton-Parity (without composite regression > `5.23%`), OR
+1. **Stage-1 Hard Redlines (Zero Tolerance -> immediate `DISCARD`)**:
+   - Core 13 `K=15` and `K=30` MUST both remain `stage1_pass=True` with `0` violations (`13/13 PASS`).
+   - Extended 10 violation counts (`K=15`, `K=30`) MUST NOT regress relative to the current incumbent.
+2. **Tiered Pareto Anti-Seesaw Guardrails (Extended 10 `K=30` per-group ratios vs Newton)**:
+   - **Green-zone groups (incumbent `<= 2.0x` Newton)**: pass if candidate stays `<= 1.5x`, OR stays `<= 2.0x` with `<= 15%` regression vs historical champion best (`<= 1.15x` best). Prevents noise in already-solved groups (e.g. `contact_filter` `1.01x -> 1.08x`) from blocking cross-group wins.
+   - **Unmet gap groups (incumbent `> 2.0x` Newton)**: **strictly forbidden to regress more than `10%` relative to current incumbent (`candidate / incumbent > 1.10x`)**. Any candidate that improves `composite_score` (or structural milestones) while breaching this guardrail is forcibly demoted to **`SCOUT`** (recording `pareto_seesaw_blocked` and the offending group deltas) and **never promoted to Champion** (blocking `t007`-style `manip` `+44.7%` seesaws).
+3. **Promote to `KEEP / NEW CHAMPION`** iff Stage-1 passes, Tiered Pareto guard passes with zero breaches, AND:
+   - Strictly fewer Extended 10 `K=30` violations or strictly more groups at `<= 2.0x` Newton-Parity (without composite regression `> 5.23%`), OR
    - Composite Newton-Parity score improves by `> 5.23%` over current incumbent.
 
 ## Commands
