@@ -6,6 +6,7 @@ milestone: M0
 bucket: solver_numerics
 secondary_buckets: []
 board_task_id: "msg_6b47be90-023a-4b0e-b724-9547147ecc24_1"
+pr_url: "https://github.com/Lantianyou/nedo/pull/23"
 evidence:
   - "src/nedo/energy/cloth_hessian.py:38 原明文标注 'Friction is ignored'，现已补齐精确 C^2 切向摩擦 SPD 3x3 投影块（Warp _friction_hessian_sym6 + PyTorch float64/float32 friction_hessian_sym6，正交秩 1 和构造在 float32 下严格保证 PSD），并在 physical.py/solver.py/graph.py/adapters.py 打通参考位置传播且避免无参考查询伪造 stick 刚度"
   - "首轮消融证实：多层面片自接触对 H_pair=(w w^T)⊗H_fric 具刚体共动零空间 1，仅加对角 w_c^2 H_fric 会在 manip_cloth_pinch_lift 锁死捏举共动（K=30 退化至 7.39e-4）；改为默认启用精确 body-contact 切向摩擦对角块、cloth-pair 对角摩擦设为 opt-in（默认 0.0，耦合非对角交由 PROB-002 动态接触边），同步提速 fric_stick_slip 且无跷跷板退化"
