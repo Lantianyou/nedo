@@ -29,6 +29,7 @@ from .math import (
     solve_sym3x3_blocks,
     spd_project_sym3x3,
 )
+from .surface_ipc import ABDSurfaceMesh
 
 # ----------------------------------------------------------------------------------------------
 # Graph builder and diagnostics
@@ -131,6 +132,7 @@ class ABDSystem:
         ground_radius: float = 0.0,
         lumped_mass: bool = False,
         pinned: torch.Tensor | None = None,
+        surface_mesh: ABDSurfaceMesh | None = None,
         dtype: torch.dtype = torch.float64,
         device=None,
     ):
@@ -168,6 +170,9 @@ class ABDSystem:
         self.pinned = pinned.reshape(-1).to(dtype=torch.bool, device=self.extents.device)
         if self.pinned.numel() != self.num_bodies * 4:
             raise ValueError(f"pinned must have length {self.num_bodies * 4}, got {self.pinned.numel()}")
+        self.surface_mesh: ABDSurfaceMesh | None = (
+            None if surface_mesh is None else surface_mesh.to(dtype=dtype, device=self.extents.device)
+        )
 
     # -- properties ----------------------------------------------------------------------------
     @property
@@ -175,7 +180,24 @@ class ABDSystem:
         return self.num_bodies * 4
 
     def to(self, dtype: torch.dtype, device=None) -> ABDSystem:
-        return _convert(self, dtype, device)
+        out = _convert(self, dtype, device)
+        if out.surface_mesh is not None:
+            out.surface_mesh = out.surface_mesh.to(dtype=dtype, device=device)
+        return out
+
+    def attach_surface_mesh(self, surface_mesh: ABDSurfaceMesh | None) -> None:
+        """Attach (or clear) an embedded triangle surface mesh on this ABD system."""
+        self.surface_mesh = (
+            None
+            if surface_mesh is None
+            else surface_mesh.to(dtype=self.extents.dtype, device=self.extents.device)
+        )
+
+    def embed_surface(self, q: torch.Tensor) -> torch.Tensor:
+        """Map ABD 4-node state ``q (B*4, 3)`` to embedded surface vertices ``(V_s, 3)``."""
+        if self.surface_mesh is None:
+            raise ValueError("ABDSystem has no attached surface_mesh; call attach_surface_mesh() first")
+        return self.surface_mesh.embed(q, self.lengths)
 
     def rest_positions(self, centers: torch.Tensor) -> torch.Tensor:
         """Rest node layout ``q[b,k] = p_b + L_b e_k`` for COM positions ``centers`` ``(B, 3)``."""

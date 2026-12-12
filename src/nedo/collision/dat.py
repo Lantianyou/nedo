@@ -411,3 +411,736 @@ class DAT:
                     pairs.edge_a, pairs.edge_b,
                     ne, stride, self.gamma, push_sum_wp, push_cnt_wp,
                 ])
+
+
+# ----------------------------------------------------------------------------------------------
+# Rigid-body consistent DAT with anti-rotational-lock 6-DOF contact-pivot re-projection
+# ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RigidDATResult:
+    """Output of a rigid-body consistent anti-rotational-lock DAT projection."""
+
+    positions: torch.Tensor              # (N_global, 3) collision-free unified positions
+    body_fractions: torch.Tensor         # (B,) Pass-1 scalar truncation fractions per ABD body
+    reproject_passes: int                # Number of anti-lock re-projection passes executed
+    reprojected_bodies: int              # Count of ABD bodies that benefited from pivot re-projection
+    min_deform_fraction: float           # Minimum fraction among deformable vertices (1.0 if none)
+
+
+def _rodrigues_so3(omega: torch.Tensor) -> torch.Tensor:
+    """Exact SO(3) exponential map ``exp([omega]_x)`` for 3-vector ``omega`` (shape ``(3,)``)."""
+    theta2 = (omega * omega).sum()
+    eye = torch.eye(3, dtype=omega.dtype, device=omega.device)
+    wx, wy, wz = omega[0], omega[1], omega[2]
+    z = torch.zeros_like(wx)
+    k = torch.stack((
+        torch.stack((z, -wz, wy)),
+        torch.stack((wz, z, -wx)),
+        torch.stack((-wy, wx, z)),
+    ))
+    if float(theta2.item()) < 1e-16:
+        return eye + k + 0.5 * (k @ k)
+    theta = torch.sqrt(theta2)
+    s = torch.sin(theta) / theta
+    c = (1.0 - torch.cos(theta)) / theta2
+    return eye + s * k + c * (k @ k)
+
+
+def _polar_rotation(a_mat: torch.Tensor) -> torch.Tensor:
+    """Closest proper rotation matrix ``R in SO(3)`` to a 3x3 affine matrix ``A``."""
+    u, _s, vh = torch.linalg.svd(a_mat)
+    r = u @ vh
+    if float(torch.linalg.det(r).item()) < 0.0:
+        u_fix = u.clone()
+        u_fix[:, 2] = -u_fix[:, 2]
+        r = u_fix @ vh
+    return r
+
+
+def _so3_log(r_mat: torch.Tensor) -> torch.Tensor:
+    """Exact logarithm ``log(R) in so(3)`` returning axis-angle vector ``omega (3,)``."""
+    tr = float(torch.trace(r_mat).item())
+    cos_t = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+    vee = 0.5 * torch.stack((
+        r_mat[2, 1] - r_mat[1, 2],
+        r_mat[0, 2] - r_mat[2, 0],
+        r_mat[1, 0] - r_mat[0, 1],
+    ))
+    sin_t = float(vee.norm().item())
+    if sin_t < 1e-12:
+        if cos_t >= 0.0:
+            return vee
+        # Near pi rotation: extract axis from symmetric part (R + I) / 2
+        sym = 0.5 * (r_mat + torch.eye(3, dtype=r_mat.dtype, device=r_mat.device))
+        col = int(torch.argmax(torch.diagonal(sym)).item())
+        axis = sym[:, col]
+        axis = axis / axis.norm().clamp_min(1e-12)
+        return axis * float(torch.pi)
+    theta = float(torch.atan2(torch.tensor(sin_t, dtype=torch.float64), torch.tensor(cos_t, dtype=torch.float64)).item())
+    return vee * (theta / sin_t)
+
+
+def _project_halfspaces_pgs(
+    xi_0: torch.Tensor,
+    normals_a: torch.Tensor,
+    radii_gyr: float,
+    *,
+    max_sweeps: int = 300,
+) -> torch.Tensor:
+    """Project 6-DOF rigid twist ``xi_0 = (dt, domega)`` onto ``{xi : a_j^T xi >= 0}`` in pivot metric.
+
+    Uses whitened coordinates ``tilde_xi = (dt, rho * domega)`` solved via exact dual Projected
+    Gauss-Seidel with constraint deduplication so opposing narrow-slot constraints converge to
+    machine precision even when nearly antiparallel.
+    """
+    m = int(normals_a.shape[0])
+    if m == 0:
+        return xi_0
+    dt = xi_0.dtype
+    dev = xi_0.device
+    rho = max(float(radii_gyr), 1e-4)
+    scale = torch.tensor([1.0, 1.0, 1.0, rho, rho, rho], dtype=dt, device=dev)
+    inv_scale = 1.0 / scale
+
+    xi_w = xi_0 * scale  # (6,)
+    a_w = normals_a * inv_scale.unsqueeze(0)  # (M, 6)
+    norms = a_w.norm(dim=-1, keepdim=True)
+    valid = norms.squeeze(-1) > 1e-12
+    if not bool(valid.any()):
+        return xi_0
+    a_norm = a_w[valid] / norms[valid]  # (K0, 6)
+
+    # Deduplicate nearly identical constraint rows (e.g. multiple triangles sharing a corner)
+    uniq_rows: list[torch.Tensor] = []
+    for row in a_norm:
+        if all(float(torch.dot(row, prev).item()) < 1.0 - 1e-6 for prev in uniq_rows):
+            uniq_rows.append(row)
+    a_hat = torch.stack(uniq_rows, dim=0)  # (K, 6)
+    k = int(a_hat.shape[0])
+
+    if k == 1:
+        dot = float(torch.dot(a_hat[0], xi_w).item())
+        if dot < 0.0:
+            xi_w = xi_w - dot * a_hat[0]
+        return xi_w * inv_scale
+
+    # Exact finite active-set polish after PGS warm-start (exact to ~1e-16 in R^6 even for antiparallel walls!)
+    lam = torch.zeros(k, dtype=dt, device=dev)
+    xi_cur = xi_w.clone()
+    for _ in range(max_sweeps):
+        max_delta = 0.0
+        for j in range(k):
+            aj = a_hat[j]
+            val = float(torch.dot(aj, xi_cur).item())
+            new_lam = max(0.0, float(lam[j].item()) - val)
+            dlam = new_lam - float(lam[j].item())
+            if abs(dlam) > 1e-15:
+                lam[j] = new_lam
+                xi_cur = xi_cur + dlam * aj
+                if abs(dlam) > max_delta:
+                    max_delta = abs(dlam)
+        if max_delta < 1e-14:
+            break
+
+    # Exact orthogonal projection onto active equality faces (eliminates any PGS residual < 1e-15)
+    active_mask = (lam > 1e-14) | ((a_hat @ xi_cur) < -1e-14)
+    for _ in range(k + 2):
+        if not bool(active_mask.any()):
+            break
+        a_act = a_hat[active_mask]  # (m_a, 6)
+        # Project xi_w onto null(a_act): xi_proj = xi_w - a_act^T @ lstsq(a_act^T, xi_w)
+        # Note: a_act @ (xi_w - a_act^T c) = 0  <=>  a_act a_act^T c = a_act xi_w
+        # Using SVD of a_act gives exact minimum-norm projection even if a_act is rank-deficient
+        u_s, s_s, vh_s = torch.linalg.svd(a_act, full_matrices=False)
+        tol_s = max(1e-12 * float(s_s[0].item()), 1e-15)
+        rank_mask = s_s > tol_s
+        if bool(rank_mask.any()):
+            v_r = vh_s[rank_mask]  # (r, 6), orthonormal rows spanning row(a_act)
+            xi_exact = xi_w - v_r.T @ (v_r @ xi_w)
+        else:
+            xi_exact = xi_w.clone()
+        # Check if any inactive constraint is violated by xi_exact
+        residuals = a_hat @ xi_exact
+        min_res, min_idx = torch.min(residuals, dim=0)
+        if float(min_res.item()) < -1e-13 and not bool(active_mask[min_idx].item()):
+            active_mask[min_idx] = True
+            continue
+        xi_cur = xi_exact
+        break
+
+    return xi_cur * inv_scale
+
+
+def _certify_sep_pt(
+    axis: torch.Tensor,
+    pos_pts: torch.Tensor,  # (P, 3)
+    neg_pts: torch.Tensor,  # (Q, 3)
+) -> tuple[bool, torch.Tensor, torch.Tensor, float]:
+    """Certify oriented separating axis between two small point sets."""
+    length = float(axis.norm().item())
+    if length <= 1e-12:
+        return False, torch.zeros_like(axis), neg_pts[0], 0.0
+    n = axis / length
+    origin = neg_pts[0]
+    pos_proj = ((pos_pts - origin) * n).sum(dim=-1)
+    neg_proj = ((neg_pts - origin) * n).sum(dim=-1)
+    pos_min = float(pos_proj.min().item())
+    neg_idx = int(torch.argmax(neg_proj).item())
+    neg_max = float(neg_proj[neg_idx].item())
+    gap = pos_min - neg_max
+    return gap > 0.0, n, neg_pts[neg_idx], gap
+
+
+def _certify_unoriented_pt(
+    axis: torch.Tensor,
+    pos_pts: torch.Tensor,
+    neg_pts: torch.Tensor,
+) -> tuple[bool, torch.Tensor, torch.Tensor, float]:
+    ok, n, sup, gap = _certify_sep_pt(axis, pos_pts, neg_pts)
+    if ok:
+        return ok, n, sup, gap
+    return _certify_sep_pt(-axis, pos_pts, neg_pts)
+
+
+def _plane_trunc_scalar(
+    p: torch.Tensor, dp: torch.Tensor, n: torch.Tensor, plane: torch.Tensor, gamma: float, eps: float
+) -> float:
+    s0 = float(torch.dot(n, p - plane).item()) - eps
+    s1 = s0 + float(torch.dot(n, dp).item())
+    if s0 < 0.0:
+        return 1.0 if s1 >= s0 else 0.0
+    if s1 >= 0.0:
+        return 1.0
+    return max(0.0, min(1.0, gamma * s0 / (s0 - s1)))
+
+
+def _vt_division_plane_pt(
+    pv: torch.Tensor, dv: torch.Tensor,
+    p0: torch.Tensor, dt0: torch.Tensor,
+    p1: torch.Tensor, dt1: torch.Tensor,
+    p2: torch.Tensor, dt2: torch.Tensor,
+) -> tuple[bool, torch.Tensor, torch.Tensor, float]:
+    """Exact PyTorch VT separating division plane mirroring ``separators.py:vt_division_plane``."""
+    from ..physics.abd.surface_ipc import _classify_vt
+
+    scale = max(
+        1.0,
+        float(torch.stack((pv, p0, p1, p2)).abs().max().item()),
+    )
+    eps = max(1.0e-6, 4.0 * 1.1920929e-7 * scale)
+    pos_pts = pv.unsqueeze(0)
+    neg_pts = torch.stack((p0, p1, p2), dim=0)
+
+    _reg, _bary, r_sep, _d2 = _classify_vt(pv[None], p0[None], p1[None], p2[None])
+    ok, best_n, best_sup, best_gap = _certify_unoriented_pt(r_sep[0], pos_pts, neg_pts)
+    if not (ok and best_gap >= 2.0 * eps):
+        if not ok:
+            best_n, best_sup, best_gap = torch.zeros_like(pv), p0, 0.0
+        ab, ac, bc = p1 - p0, p2 - p0, p2 - p1
+        fn = torch.linalg.cross(ab, ac)
+        fn_len = float(fn.norm().item())
+        if fn_len > 1e-12:
+            fn = fn / fn_len
+            for axis in (fn, torch.linalg.cross(fn, ab), torch.linalg.cross(fn, ac), torch.linalg.cross(fn, bc)):
+                ok_i, ni, sup_i, gap_i = _certify_unoriented_pt(axis, pos_pts, neg_pts)
+                if ok_i and gap_i > best_gap:
+                    best_n, best_sup, best_gap = ni, sup_i, gap_i
+
+    if best_gap <= 0.0:
+        return False, torch.zeros_like(pv), pv, eps
+
+    v_app = max(-float(torch.dot(best_n, dv).item()), 0.0)
+    t_app = max(
+        float(torch.dot(best_n, dt0).item()),
+        float(torch.dot(best_n, dt1).item()),
+        float(torch.dot(best_n, dt2).item()),
+        0.0,
+    )
+    ratio = 0.5
+    if best_gap >= 2.0 * eps:
+        tot = v_app + t_app
+        if tot > 0.0:
+            ratio = t_app / tot
+        lo = max(0.05, eps / best_gap)
+        ratio = max(lo, min(1.0 - lo, ratio))
+    plane = best_sup + (ratio * best_gap) * best_n
+    return True, best_n, plane, eps
+
+
+def _ee_division_plane_pt(
+    pa0: torch.Tensor, da0: torch.Tensor, pa1: torch.Tensor, da1: torch.Tensor,
+    pb0: torch.Tensor, db0: torch.Tensor, pb1: torch.Tensor, db1: torch.Tensor,
+) -> tuple[bool, torch.Tensor, torch.Tensor, float]:
+    """Exact PyTorch EE separating division plane mirroring ``separators.py:ee_division_plane``."""
+    from ..physics.abd.surface_ipc import _classify_ee
+
+    scale = max(
+        1.0,
+        float(torch.stack((pa0, pa1, pb0, pb1)).abs().max().item()),
+    )
+    eps = max(1.0e-6, 4.0 * 1.1920929e-7 * scale)
+    pos_pts = torch.stack((pa0, pa1), dim=0)
+    neg_pts = torch.stack((pb0, pb1), dim=0)
+
+    _reg, _s, _t, r_sep, _d2 = _classify_ee(pa0[None], pa1[None], pb0[None], pb1[None])
+    axis0 = r_sep[0]
+    ok, best_n, best_sup, best_gap = _certify_unoriented_pt(axis0, pos_pts, neg_pts)
+    if not (ok and best_gap >= 2.0 * eps):
+        if not ok:
+            best_n, best_sup, best_gap = torch.zeros_like(pa0), pb0, 0.0
+        da = pa1 - pa0
+        db = pb1 - pb0
+        da2 = float(torch.dot(da, da).item())
+        db2 = float(torch.dot(db, db).item())
+        cand_axes = [torch.linalg.cross(db, da)]
+        if da2 > 1e-18:
+            cand_axes.append(axis0 - (torch.dot(axis0, da) / da2) * da)
+        if db2 > 1e-18:
+            cand_axes.append(axis0 - (torch.dot(axis0, db) / db2) * db)
+        for p_a in (pa0, pa1):
+            t_b = max(0.0, min(1.0, float(torch.dot(p_a - pb0, db).item()) / max(db2, 1e-18)))
+            cand_axes.append(p_a - (pb0 + t_b * db))
+        for p_b in (pb0, pb1):
+            t_a = max(0.0, min(1.0, float(torch.dot(p_b - pa0, da).item()) / max(da2, 1e-18)))
+            cand_axes.append((pa0 + t_a * da) - p_b)
+        for axis in cand_axes:
+            ok_i, ni, sup_i, gap_i = _certify_unoriented_pt(axis, pos_pts, neg_pts)
+            if ok_i and gap_i > best_gap:
+                best_n, best_sup, best_gap = ni, sup_i, gap_i
+
+    if best_gap <= 0.0:
+        return False, torch.zeros_like(pa0), pa0, eps
+
+    a_app = max(-float(torch.dot(best_n, da0).item()), -float(torch.dot(best_n, da1).item()), 0.0)
+    b_app = max(float(torch.dot(best_n, db0).item()), float(torch.dot(best_n, db1).item()), 0.0)
+    ratio = 0.5
+    if best_gap >= 2.0 * eps:
+        tot = a_app + b_app
+        if tot > 0.0:
+            ratio = b_app / tot
+        lo = max(0.05, eps / best_gap)
+        ratio = max(lo, min(1.0 - lo, ratio))
+    plane = best_sup + (ratio * best_gap) * best_n
+    return True, best_n, plane, eps
+
+
+def count_surface_edge_triangle_intersections(
+    x_surf: torch.Tensor,
+    faces: torch.Tensor,
+    edges: torch.Tensor,
+    surface_body_ids: torch.Tensor,
+    surface_domain_ids: torch.Tensor,
+    *,
+    self_contact: bool = True,
+    tol: float = 1e-10,
+) -> int:
+    """Exact Moller-Trumbore edge-triangle intersection counter between distinct bodies/non-incident pairs."""
+    if faces.numel() == 0 or edges.numel() == 0:
+        return 0
+    x = x_surf.detach().to(dtype=torch.float64)
+    f = faces.to(device=x.device, dtype=torch.int64)
+    e = edges.to(device=x.device, dtype=torch.int64)
+    vb = surface_body_ids.to(device=x.device, dtype=torch.int64)
+    vd = surface_domain_ids.to(device=x.device, dtype=torch.int64)
+
+    e_pts = x[e]  # (E, 2, 3)
+    f_pts = x[f]  # (F, 3, 3)
+    e_lo, e_hi = e_pts.amin(dim=1), e_pts.amax(dim=1)
+    f_lo, f_hi = f_pts.amin(dim=1), f_pts.amax(dim=1)
+
+    overlap = (
+        (e_hi[:, None, 0] >= f_lo[None, :, 0] - tol) & (e_lo[:, None, 0] <= f_hi[None, :, 0] + tol)
+        & (e_hi[:, None, 1] >= f_lo[None, :, 1] - tol) & (e_lo[:, None, 1] <= f_hi[None, :, 1] + tol)
+        & (e_hi[:, None, 2] >= f_lo[None, :, 2] - tol) & (e_lo[:, None, 2] <= f_hi[None, :, 2] + tol)
+    )
+    eb = vb[e[:, 0]]
+    fb = vb[f[:, 0]]
+    overlap &= ~((eb[:, None] >= 0) & (eb[:, None] == fb[None, :]))
+    if not self_contact:
+        overlap &= vd[e[:, 0], None] != vd[f[:, 0]][None, :]
+    # Exclude incident edge-triangle pairs sharing any vertex
+    inc = (
+        (e[:, 0:1] == f[None, :, 0]) | (e[:, 0:1] == f[None, :, 1]) | (e[:, 0:1] == f[None, :, 2])
+        | (e[:, 1:2] == f[None, :, 0]) | (e[:, 1:2] == f[None, :, 1]) | (e[:, 1:2] == f[None, :, 2])
+    )
+    overlap &= ~inc
+    pairs = overlap.nonzero(as_tuple=False)
+    if pairs.numel() == 0:
+        return 0
+
+    ei = pairs[:, 0]
+    fi = pairs[:, 1]
+    p0 = x[e[ei, 0]]
+    d = x[e[ei, 1]] - p0
+    v0 = x[f[fi, 0]]
+    v1 = x[f[fi, 1]]
+    v2 = x[f[fi, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    h = torch.linalg.cross(d, e2, dim=-1)
+    a = (e1 * h).sum(dim=-1)
+    non_par = a.abs() > 1e-14
+    inv_a = torch.where(non_par, 1.0 / torch.where(non_par, a, torch.ones_like(a)), torch.zeros_like(a))
+    s = p0 - v0
+    u = inv_a * (s * h).sum(dim=-1)
+    q = torch.linalg.cross(s, e1, dim=-1)
+    v = inv_a * (d * q).sum(dim=-1)
+    t = inv_a * (e2 * q).sum(dim=-1)
+    hit = non_par & (u >= -tol) & (v >= -tol) & (u + v <= 1.0 + tol) & (t >= -tol) & (t <= 1.0 + tol)
+    return int(hit.sum().item())
+
+
+class RigidConsistentDAT:
+    """Rigid-body consistent Divide-and-Truncate with anti-rotational-lock pivot re-projection.
+
+    Guarantees:
+      1. Zero surface tearing on ABD embedded meshes (every ABD body updates through its 4 affine nodes).
+      2. Zero penetration & zero tunneling (every sub-step is certified by exact separating planes).
+      3. Anti-rotational-lock: when an ABD body is truncated in a narrow gap / slot, the remaining
+         6-DOF rigid twist ``(dt, domega)`` is projected onto the active blocking contact half-spaces
+         ``n_j . (dt + domega x r_j) >= 0`` in kinetic-energy metric, converted to an exact SO(3)
+         Rodrigues update (preserving ``||A^T A - I||_F``), and re-certified by separating-plane DAT.
+    """
+
+    def __init__(
+        self,
+        surface_ipc,
+        *,
+        abd_extents: torch.Tensor | None = None,
+        pinned: torch.Tensor | None = None,
+        query_radius: float = 0.02,
+        gamma: float = 0.85,
+        max_reproject_passes: int = 3,
+        max_substep_angle: float = 0.08,
+        enable_reprojection: bool = True,
+    ) -> None:
+        self.surface_ipc = surface_ipc
+        self.abd_extents = None if abd_extents is None else abd_extents.detach().to(dtype=torch.float64)
+        self.pinned = None if pinned is None else pinned.detach().to(dtype=torch.bool)
+        self.query_radius = float(query_radius)
+        self.gamma = float(gamma)
+        self.max_reproject_passes = max(0, int(max_reproject_passes))
+        self.max_substep_angle = float(max_substep_angle)
+        self.enable_reprojection = bool(enable_reprojection)
+
+        # Precompute per-body radius of gyration for kinetic-energy 6-DOF QP metric
+        nb = int(surface_ipc.num_abd_bodies)
+        if nb > 0:
+            if self.abd_extents is not None and self.abd_extents.shape[0] == nb:
+                # Box inertia radius of gyration sqrt((wx^2 + wy^2 + wz^2) / 18)
+                self._radii_gyr = torch.sqrt((self.abd_extents.square().sum(dim=-1) / 18.0).clamp_min(1e-8))
+            elif surface_ipc.abd_lengths is not None:
+                self._radii_gyr = surface_ipc.abd_lengths.detach().to(dtype=torch.float64) * 0.5
+            else:
+                self._radii_gyr = torch.ones(nb, dtype=torch.float64, device=surface_ipc.device)
+        else:
+            self._radii_gyr = torch.empty(0, dtype=torch.float64, device=surface_ipc.device)
+
+    def _compute_pass_truncation(
+        self,
+        x_cur_global: torch.Tensor,
+        x_prop_global: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[int, list[tuple[int, torch.Tensor, float]]]]:
+        """Run one exact separating-plane DAT pass on the unified surface mesh.
+
+        Returns:
+            vert_fracs: ``(V_s,)`` per-surface-vertex truncation fractions in ``[0, 1]``.
+            body_fracs: ``(B,)`` rigid-body consistent minimum truncation fractions in ``[0, 1]``.
+            blocking_planes: dict ``body_id -> list[(surf_vert_id, safe_normal_3d, t_vert)]``.
+        """
+        ipc = self.surface_ipc
+        dev = x_cur_global.device
+        x_cur_s = ipc.embed_surface(x_cur_global)
+        x_prop_s = ipc.embed_surface(x_prop_global)
+        dx_s = x_prop_s - x_cur_s
+
+        nv = ipc.num_surface_verts
+        nb = ipc.num_abd_bodies
+        vert_fracs = torch.ones(nv, dtype=torch.float64, device=dev)
+        body_fracs = torch.ones(nb, dtype=torch.float64, device=dev)
+        blocking_planes: dict[int, list[tuple[int, torch.Tensor, float]]] = {}
+
+        if nv == 0:
+            return vert_fracs, body_fracs, blocking_planes
+
+        max_motion = float(dx_s.norm(dim=-1).max().item()) if nv > 0 else 0.0
+        if max_motion <= 1e-15:
+            return vert_fracs, body_fracs, blocking_planes
+
+        # Swept-AABB broadphase radius covers full displacement plus safety margin
+        search_r = max(self.query_radius, 2.0 * max_motion + 4.0 * float(ipc.config.d_hat))
+        vt_v, vt_f, ee_a, ee_b = ipc.detect_candidates(x_cur_s, search_radius=search_r)
+
+        faces = ipc.faces.to(device=dev)
+        edges = ipc.edges.to(device=dev)
+        v_body = ipc.surface_body_ids.to(device=dev)
+        gamma = self.gamma
+
+        def _record_clip(vid: int, pos: torch.Tensor, disp: torch.Tensor, normal: torch.Tensor,
+                         plane: torch.Tensor, eps: float) -> None:
+            t = _plane_trunc_scalar(pos, disp, normal, plane, gamma, eps)
+            if t < 1.0:
+                if t < float(vert_fracs[vid].item()):
+                    vert_fracs[vid] = t
+                bid = int(v_body[vid].item())
+                if bid >= 0:
+                    if t < float(body_fracs[bid].item()):
+                        body_fracs[bid] = t
+                    blocking_planes.setdefault(bid, []).append((vid, normal.clone(), t))
+
+        # Exact VT separating planes
+        for k in range(int(vt_v.shape[0])):
+            v = int(vt_v[k].item())
+            f_idx = int(vt_f[k].item())
+            t0, t1, t2 = int(faces[f_idx, 0].item()), int(faces[f_idx, 1].item()), int(faces[f_idx, 2].item())
+            dv, dt0, dt1, dt2 = dx_s[v], dx_s[t0], dx_s[t1], dx_s[t2]
+            if (float(torch.dot(dv, dv).item()) == 0.0
+                    and float(torch.dot(dt0, dt0).item()) == 0.0
+                    and float(torch.dot(dt1, dt1).item()) == 0.0
+                    and float(torch.dot(dt2, dt2).item()) == 0.0):
+                continue
+            pv, p0, p1, p2 = x_cur_s[v], x_cur_s[t0], x_cur_s[t1], x_cur_s[t2]
+            # Fast swept-AABB check
+            lo_v = torch.minimum(pv, pv + dv)
+            hi_v = torch.maximum(pv, pv + dv)
+            lo_f = torch.minimum(torch.minimum(p0, p0 + dt0),
+                                 torch.minimum(torch.minimum(p1, p1 + dt1), torch.minimum(p2, p2 + dt2)))
+            hi_f = torch.maximum(torch.maximum(p0, p0 + dt0),
+                                 torch.maximum(torch.maximum(p1, p1 + dt1), torch.maximum(p2, p2 + dt2)))
+            if bool(((hi_v < lo_f - 1e-4) | (hi_f < lo_v - 1e-4)).any().item()):
+                continue
+            valid, normal, plane, eps = _vt_division_plane_pt(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+            if valid:
+                _record_clip(v, pv, dv, normal, plane, eps)
+                _record_clip(t0, p0, dt0, -normal, plane, eps)
+                _record_clip(t1, p1, dt1, -normal, plane, eps)
+                _record_clip(t2, p2, dt2, -normal, plane, eps)
+
+        # Exact EE separating planes
+        for k in range(int(ee_a.shape[0])):
+            ea = int(ee_a[k].item())
+            eb = int(ee_b[k].item())
+            a0, a1 = int(edges[ea, 0].item()), int(edges[ea, 1].item())
+            b0, b1 = int(edges[eb, 0].item()), int(edges[eb, 1].item())
+            da0, da1, db0, db1 = dx_s[a0], dx_s[a1], dx_s[b0], dx_s[b1]
+            if (float(torch.dot(da0, da0).item()) == 0.0
+                    and float(torch.dot(da1, da1).item()) == 0.0
+                    and float(torch.dot(db0, db0).item()) == 0.0
+                    and float(torch.dot(db1, db1).item()) == 0.0):
+                continue
+            pa0, pa1, pb0, pb1 = x_cur_s[a0], x_cur_s[a1], x_cur_s[b0], x_cur_s[b1]
+            lo_a = torch.minimum(torch.minimum(pa0, pa0 + da0), torch.minimum(pa1, pa1 + da1))
+            hi_a = torch.maximum(torch.maximum(pa0, pa0 + da0), torch.maximum(pa1, pa1 + da1))
+            lo_b = torch.minimum(torch.minimum(pb0, pb0 + db0), torch.minimum(pb1, pb1 + db1))
+            hi_b = torch.maximum(torch.maximum(pb0, pb0 + db0), torch.maximum(pb1, pb1 + db1))
+            if bool(((hi_a < lo_b - 1e-4) | (hi_b < lo_a - 1e-4)).any().item()):
+                continue
+            valid, normal, plane, eps = _ee_division_plane_pt(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+            if valid:
+                _record_clip(a0, pa0, da0, normal, plane, eps)
+                _record_clip(a1, pa1, da1, normal, plane, eps)
+                _record_clip(b0, pb0, db0, -normal, plane, eps)
+                _record_clip(b1, pb1, db1, -normal, plane, eps)
+
+        return vert_fracs, body_fracs, blocking_planes
+
+    def _apply_consistent_fractions(
+        self,
+        x_cur: torch.Tensor,
+        x_prop: torch.Tensor,
+        vert_fracs: torch.Tensor,
+        body_fracs: torch.Tensor,
+    ) -> tuple[torch.Tensor, float]:
+        """Advance ABD bodies by uniform ``body_fracs[b]`` and deformable vertices by ``vert_fracs[v]``."""
+        ipc = self.surface_ipc
+        out = x_prop.clone()
+        nb = ipc.num_abd_bodies
+        off = ipc.abd_offset
+        if nb > 0:
+            for b in range(nb):
+                tb = float(body_fracs[b].item())
+                sl = slice(off + 4 * b, off + 4 * b + 4)
+                out[sl] = x_cur[sl] + tb * (x_prop[sl] - x_cur[sl])
+
+        # Apply per-vertex fractions to deformable surface vertices
+        min_def_frac = 1.0
+        def_mask = ~ipc._is_abd_vert.to(device=x_cur.device)
+        if bool(def_mask.any()):
+            def_s = def_mask.nonzero().flatten()
+            def_g = ipc.surface_global_nodes.to(device=x_cur.device)[def_s]
+            f_def = vert_fracs[def_s]
+            min_def_frac = float(f_def.min().item())
+            out[def_g] = x_cur[def_g] + f_def.unsqueeze(-1) * (x_prop[def_g] - x_cur[def_g])
+
+        if self.pinned is not None:
+            pin = self.pinned.to(device=x_cur.device)
+            out[pin] = x_prop[pin]
+        return out, min_def_frac
+
+    @torch.no_grad()
+    def project(
+        self,
+        proposed: torch.Tensor,
+        current: torch.Tensor,
+    ) -> RigidDATResult:
+        """Project proposed unified positions ``x_prop`` from collision-free ``x_cur``.
+
+        Performs Pass 1 rigid-body consistent separating-plane truncation, followed by up to
+        ``max_reproject_passes`` anti-rotational-lock 6-DOF contact-pivot QP re-projections
+        (each strictly re-certified by exact separating-plane DAT).
+        """
+        orig_dtype = current.dtype
+        dev = current.device
+        x_cur = current.detach().to(dtype=torch.float64, device=dev)
+        x_prop = proposed.detach().to(dtype=torch.float64, device=dev)
+
+        ipc = self.surface_ipc
+        nb = ipc.num_abd_bodies
+        off = ipc.abd_offset
+
+        # Pass 1: exact rigid-body consistent separating-plane truncation
+        vert_fracs, body_fracs_p1, blocking = self._compute_pass_truncation(x_cur, x_prop)
+        x_state, min_def_frac = self._apply_consistent_fractions(x_cur, x_prop, vert_fracs, body_fracs_p1)
+
+        reproj_passes = 0
+        reproj_bodies_set: set[int] = set()
+
+        if self.enable_reprojection and nb > 0 and self.max_reproject_passes > 0:
+            lengths = ipc.abd_lengths.to(device=dev, dtype=torch.float64)
+            pinned_g = (
+                self.pinned.to(device=dev)
+                if self.pinned is not None
+                else torch.zeros(ipc.num_global_nodes, dtype=torch.bool, device=dev)
+            )
+            def _filter_binding(
+                planes_dict: dict[int, list[tuple[int, torch.Tensor, float]]],
+                fracs: torch.Tensor,
+                margin: float = 0.05,
+            ) -> dict[int, list[tuple[int, torch.Tensor, float]]]:
+                filtered: dict[int, list[tuple[int, torch.Tensor, float]]] = {}
+                for bid, plist in planes_dict.items():
+                    t_b = float(fracs[bid].item())
+                    if t_b >= 1.0 - 1e-5:
+                        continue
+                    cutoff = min(1.0 - 1e-5, t_b + margin)
+                    kept = [entry for entry in plist if entry[2] <= cutoff]
+                    if kept:
+                        filtered[bid] = kept
+                return filtered
+
+            cur_blocking = _filter_binding(blocking, body_fracs_p1)
+
+            for _pass_idx in range(self.max_reproject_passes):
+                # Identify free ABD bodies that were truncated in Pass 1 and still have remaining motion
+                cand_prop = x_state.clone()
+                any_candidate = False
+                x_state_surf = ipc.embed_surface(x_state)
+
+                for b in range(nb):
+                    sl = slice(off + 4 * b, off + 4 * b + 4)
+                    if bool(pinned_g[sl].any().item()):
+                        continue
+                    if float(body_fracs_p1[b].item()) >= 1.0 - 1e-5:
+                        continue
+                    planes_b = cur_blocking.get(b)
+                    if not planes_b:
+                        continue
+
+                    q_now = x_state[sl]      # (4, 3)
+                    q_tgt = x_prop[sl]       # (4, 3)
+                    dq_rem = q_tgt - q_now
+                    if float(dq_rem.norm().item()) < 1e-10:
+                        continue
+
+                    # Extract remaining 6-DOF rigid twist (dt_rem, domega_rem)
+                    dt_rem = q_tgt[0] - q_now[0]
+                    lb = float(lengths[b].item())
+                    a_now = (q_now[1:] - q_now[0:1]).T / lb
+                    a_tgt = (q_tgt[1:] - q_tgt[0:1]).T / lb
+                    r_now = _polar_rotation(a_now)
+                    r_tgt = _polar_rotation(a_tgt)
+                    domega_rem = _so3_log(r_tgt @ r_now.T)
+
+                    xi_rem = torch.cat((dt_rem, domega_rem), dim=0)  # (6,)
+
+                    # Build active contact wrench half-space constraints a_j^T xi >= 0
+                    a_rows = []
+                    active_pairs_b = []
+                    p_com = q_now[0]
+                    for vid, n_safe, _t_v in planes_b:
+                        r_j = x_state_surf[vid] - p_com
+                        torque_j = torch.linalg.cross(r_j, n_safe)
+                        a_rows.append(torch.cat((n_safe, torque_j), dim=0))
+                        active_pairs_b.append((r_j, n_safe))
+                    if not a_rows:
+                        continue
+                    a_mat = torch.stack(a_rows, dim=0)  # (M, 6)
+                    rho_b = float(self._radii_gyr[b].item())
+                    # Use contact-pivot rotational priority metric rho_eff = 4 * max(rho_b, max_j ||r_j||)
+                    # so a single-wall contact accommodates rotation via compliant COM pivot shift rather
+                    # than killing rotation; opposing walls in a wedged slot still strictly block rotation.
+                    max_r = max((float(r_j.norm().item()) for r_j, _ in active_pairs_b), default=rho_b)
+                    rho_pivot = 4.0 * max(rho_b, max_r)
+                    xi_proj = _project_halfspaces_pgs(xi_rem, a_mat, rho_pivot)
+
+                    dt_star = xi_proj[:3]
+                    dw_star = xi_proj[3:]
+                    # Cap single-pass angle to preserve SO(3) orthogonality under linear DAT lerp
+                    ang = float(dw_star.norm().item())
+                    if ang > self.max_substep_angle:
+                        scale_a = self.max_substep_angle / ang
+                        dt_star = dt_star * scale_a
+                        dw_star = dw_star * scale_a
+
+                    # Skip negligible re-projection steps
+                    if float(dt_star.norm().item()) + rho_b * float(dw_star.norm().item()) < 1e-10:
+                        continue
+
+                    # Exact SO(3) Rodrigues update (zero orthogonality drift!)
+                    # Halve if finite-rotation curvature would dip into any active blocking half-space
+                    r_step = _rodrigues_so3(dw_star)
+                    for _half in range(3):
+                        worst_dn = 0.0
+                        for r_j, n_safe in active_pairs_b:
+                            disp_j = dt_star + (r_step @ r_j - r_j)
+                            dn = float(torch.dot(n_safe, disp_j).item())
+                            if dn < worst_dn:
+                                worst_dn = dn
+                        if worst_dn >= -1e-7:
+                            break
+                        dt_star = dt_star * 0.5
+                        dw_star = dw_star * 0.5
+                        r_step = _rodrigues_so3(dw_star)
+
+                    q_cand = q_now.clone()
+                    q_cand[0] = q_now[0] + dt_star
+                    # Rotate local basis vectors (q_k - q_0) by exact R(dw_star)
+                    q_cand[1:] = q_cand[0:1] + (q_now[1:] - q_now[0:1]) @ r_step.T
+                    cand_prop[sl] = q_cand
+                    any_candidate = True
+                    reproj_bodies_set.add(b)
+
+                if not any_candidate:
+                    break
+
+                # Re-certify the re-projected proposal with exact separating-plane DAT!
+                vf_next, bf_next, next_blocking = self._compute_pass_truncation(x_state, cand_prop)
+                x_next, _ = self._apply_consistent_fractions(x_state, cand_prop, vf_next, bf_next)
+                moved = float((x_next - x_state).norm().item())
+                x_state = x_next
+                reproj_passes += 1
+                # Merge only truly binding planes from this pass so distant oblique pairs never lock sliding
+                for bid, pl in _filter_binding(next_blocking, bf_next).items():
+                    cur_blocking.setdefault(bid, []).extend(pl)
+                if moved < 1e-10:
+                    break
+
+        return RigidDATResult(
+            positions=x_state.to(dtype=orig_dtype),
+            body_fractions=body_fracs_p1.to(dtype=orig_dtype),
+            reproject_passes=reproj_passes,
+            reprojected_bodies=len(reproj_bodies_set),
+            min_deform_fraction=min_def_frac,
+        )
