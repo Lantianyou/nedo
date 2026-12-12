@@ -515,8 +515,8 @@ def sa_surr_edge_scale_ac_kernel(
 
 @triton.jit
 def sa_surr_dv_inv_ac_diag_kernel(
-    SA_EID, SA_BDEG, W_E6, INERT, K_CONTACT6, DV_EXTRA6, IN_CLIQUE, R_LIVE, PIN, F2C, BLOCK_CMASK,
-    D_V_INV6, D_SOFT, A_BLK, N, E_SENT, F_PAD, C_CNT,
+    SA_EID, SA_BDEG, W_E6, INERT, K_CONTACT6, DV_EXTRA6, IN_CLIQUE, HAS_NORMAL, IS_JOINT_U8,
+    R_LIVE, PIN, F2C, BLOCK_CMASK, D_V_INV6, D_SOFT, A_BLK, N, E_SENT, F_PAD, C_CNT,
     BM: tl.constexpr, HAS_EXTRA_DV: tl.constexpr, HAS_DSOFT: tl.constexpr,
 ):
     """Assemble exact 3x3 vertex diagonal inverse ``D_v_inv6`` + block-reduced mass/contact ``A_c`` diag."""
@@ -565,11 +565,15 @@ def sa_surr_dv_inv_ac_diag_kernel(
     tl.store(D_V_INV6 + rows * 6 + 5, i12, valid)
 
     if HAS_DSOFT:
-        e0_d, _e1_d, _e2_d, _v0x, _v0y, _v0z, _v1x, _v1y, _v1z, _v2x, _v2y, _v2z = _eigh3x3_f64(
+        e0_d, e1_d, _e2_d, _v0x, _v0y, _v0z, _v1x, _v1y, _v1z, _v2x, _v2y, _v2z = _eigh3x3_f64(
             d00, d11, d22, d01, d02, d12,
         )
+        has_n_d = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
+        is_jv_d = valid & (tl.load(IS_JOINT_U8 + rows, valid, 0) != 0)
         in_clq_d = valid & (tl.load(IN_CLIQUE + rows, valid, 0) != 0)
-        d_soft = tl.where(in_clq_d, m_d, tl.maximum(e0_d, m_d))
+        e0_c = tl.maximum(e0_d, m_d)
+        soft_shell = has_n_d & (~is_jv_d) & (~in_clq_d) & (e1_d > 5.0 * e0_c)
+        d_soft = tl.where(soft_shell, e0_c, 0.0)
         tl.store(D_SOFT + rows, d_soft, valid)
 
     # Diagonal mass + contact contribution to A_c: B_i^T (M_i I + K_contact_i) B_i (block-reduced via BLOCK_CMASK)

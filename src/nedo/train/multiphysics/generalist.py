@@ -531,8 +531,6 @@ def main():
                 coupling_max=args.coupled_k_max,
                 mag_weight=args.coupled_mag_weight,
                 sync_k_steps=args.sync_k_steps,
-                sa_amg_cotrain=args.sa_amg_cotrain,
-                sa_amg_nn_residual=args.sa_amg_nn_residual,
             )
 
     optimizers = _build_optimizers(network, lr=args.lr_max)

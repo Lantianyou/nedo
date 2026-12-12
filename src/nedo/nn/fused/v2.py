@@ -1912,7 +1912,8 @@ class FusedMultigridV2Engine:
             )
 
         sa_surr_dv_inv_ac_diag_kernel[sa_grid](
-            b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.dv_extra6, b.in_clique_u8,
+            b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.dv_extra6,
+            b.in_clique_u8, b.has_normal_u8, b.is_joint_u8,
             b.r_live, io.pinned, b.f2c, b.block_cmask, b.d_v_inv6, b.d_soft, b.a_blk,
             n, b.n_e, b.sa_f_pad, b.c_cnt,
             BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques), HAS_DSOFT=(b.k_cols > 2), num_warps=4,

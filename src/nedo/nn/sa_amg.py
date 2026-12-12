@@ -1072,18 +1072,24 @@ class SAAMGSolver:
 
     @property
     def d_soft(self) -> torch.Tensor:
-        """O(3)-invariant soft-curvature spectral scale: lambda_min(D_v) on non-cliques, m_d on ABD cliques.
+        """O(3)-invariant soft-shell spectral scale: lambda_min(D_v) on anisotropic thin shells, 0 elsewhere.
 
-        Applying ``H_surr^{-1} (d_soft * u_nn)`` delivers O(1) pass-through on soft bending, buckling,
-        shear, and 6-DOF rigid-body modes while attenuating 10^5-10^8 stiff constraint leaks by 10^{-3}-10^{-7}.
+        Activates strictly on planar thin-shell vertices with a soft out-of-plane mode
+        (``lambda_1(D_v) > 5 * max(lambda_0(D_v), m_d)``), delivering O(1) bending/buckling neural
+        residual pass-through via ``H_surr^{-1} (d_soft * u_nn)`` while preserving exact SE(3)
+        angular momentum conservation on 3D solids and rigid ABD cliques.
         """
         if self._d_soft_cache is None:
             ev_d, _ = _eigh3x3_fast(self.d_v)
-            self._d_soft_cache = torch.where(
-                self.topo.in_clique,
-                self.m_d,
-                ev_d[:, 0].clamp_min(self.m_d),
+            e0_c = ev_d[:, 0].clamp_min(self.m_d)
+            e1 = ev_d[:, 1].clamp_min(0.0)
+            soft_shell = (
+                self.topo.has_normal_space
+                & (~self.topo.is_joint_v)
+                & (~self.topo.in_clique)
+                & (e1 > 5.0 * e0_c)
             )
+            self._d_soft_cache = torch.where(soft_shell, e0_c, torch.zeros_like(self.m_d))
         return self._d_soft_cache
 
     def solve_batched(self, rhs: torch.Tensor, *, n_cg: int = 10) -> torch.Tensor:

@@ -378,22 +378,46 @@ def test_sa_amg_soft_filter_adjoint_and_sheared_abd_jacobi():
     psd_jac = torch.bmm(v_jac * ev_jac.clamp_min(0.0)[:, None, :], v_jac.transpose(-1, -2))
     assert float((psd_ref - psd_jac).abs().max()) < 1e-10
 
-    # 2. Exact SPD adjoint finite-difference check of sa_amg_filter_diff on coupled toy
-    graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
-    cache = SAAMGStateCache()
-    st = cache.get_or_build(graph, x_rest, h6, m_diag, is_cold_start=True)
-    w_e, k_ct, jk, abd_h12, a_orth, _, _ = build_exact_coupled_surrogate(
-        h6, st.k_rest_tr, m_diag, st.topo, st.prev_axes,
+    # 2. Exact SPD adjoint finite-difference check of sa_amg_filter_diff on a stiff planar thin shell
+    side = 5
+    n_sh = side * side
+    u_sh, v_sh = [], []
+    for r_i in range(side):
+        for c_i in range(side):
+            idx = r_i * side + c_i
+            if c_i + 1 < side:
+                u_sh.extend((idx, idx + 1))
+                v_sh.extend((idx + 1, idx))
+            if r_i + 1 < side:
+                u_sh.extend((idx, idx + side))
+                v_sh.extend((idx + side, idx))
+    edges_sh = torch.tensor([u_sh, v_sh], dtype=torch.long, device=dev)
+    gx = torch.arange(side, dtype=torch.float32, device=dev)
+    yy, xx = torch.meshgrid(gx, gx, indexing="ij")
+    x_sh = torch.stack((xx.reshape(-1) * 0.05, torch.zeros(n_sh, device=dev), yy.reshape(-1) * 0.05), dim=-1)
+    h6_sh = torch.tensor([[1.5e4, 8.0e3, 1.5e4, 0.0, 0.0, 0.0]], device=dev).expand(n_sh, 6).clone()
+    m_sh = torch.ones(n_sh, device=dev)
+    pin_sh = torch.zeros(n_sh, dtype=torch.bool, device=dev)
+    pin_sh[0] = True
+    graph_sh = build_graph(
+        edges_sh, n_sh, multigrid=True, coarsen_mode="stiffness_twin_amg",
+        vertex_stiffness=torch.full((n_sh,), 1.2e4, device=dev),
     )
-    solver = SAAMGSolver(m_diag, pinned, st.topo, w_e, k_ct, jk, abd_h12, a_orth)
-    u = torch.randn_like(x_rest, dtype=torch.float64, requires_grad=True)
-    w_probe = torch.randn_like(x_rest, dtype=torch.float64)
+    cache = SAAMGStateCache()
+    st = cache.get_or_build(graph_sh, x_sh, h6_sh, m_sh, is_cold_start=True)
+    w_e, k_ct, jk, abd_h12, a_orth, _, _ = build_exact_coupled_surrogate(
+        h6_sh, st.k_rest_tr, m_sh, st.topo, st.prev_axes,
+    )
+    solver = SAAMGSolver(m_sh, pin_sh, st.topo, w_e, k_ct, jk, abd_h12, a_orth)
+    assert float(solver.d_soft.max()) > 10.0
+    u = torch.randn_like(x_sh, dtype=torch.float64, requires_grad=True)
+    w_probe = torch.randn_like(x_sh, dtype=torch.float64)
     y = sa_amg_filter_diff(u, solver, n_cg=16)
     loss = (y * w_probe).sum()
     loss.backward()
     assert u.grad is not None and torch.isfinite(u.grad).all()
     eps = 1e-5
-    d_vec = torch.randn_like(x_rest, dtype=torch.float64)
+    d_vec = torch.randn_like(x_sh, dtype=torch.float64)
     with torch.no_grad():
         lp = (sa_amg_filter_diff(u.detach() + eps * d_vec, solver, n_cg=16) * w_probe).sum()
         lm = (sa_amg_filter_diff(u.detach() - eps * d_vec, solver, n_cg=16) * w_probe).sum()
@@ -401,22 +425,28 @@ def test_sa_amg_soft_filter_adjoint_and_sheared_abd_jacobi():
     ad_dir = float((u.grad * d_vec).sum())
     assert abs(fd_dir - ad_dir) / max(abs(fd_dir), 1e-8) < 1e-4
 
-    # 3. Smoke test sa_amg_cotrain_step backward flow into u_nn
-    n = int(x_rest.shape[0])
-    g = torch.randn(n, 3, device=dev)
-    g[pinned] = 0.0
-    u_nn = torch.randn(n, 3, device=dev, requires_grad=True)
+    # 3. Verify d_soft is strictly 0 on 3D coupled solid/rigid toy (SE(3) protection) & cotrain step on shell
+    graph_c, x_c, h6_c, m_c, pin_c = _make_coupled_toy(dev)
+    st_c = SAAMGStateCache().get_or_build(graph_c, x_c, h6_c, m_c, is_cold_start=True)
+    w_ec, k_ctc, jkc, abd_c, a_oc, _, _ = build_exact_coupled_surrogate(
+        h6_c, st_c.k_rest_tr, m_c, st_c.topo, st_c.prev_axes,
+    )
+    assert float(SAAMGSolver(m_c, pin_c, st_c.topo, w_ec, k_ctc, jkc, abd_c, a_oc).d_soft.abs().max()) == 0.0
+
+    g_sh = torch.randn(n_sh, 3, device=dev)
+    g_sh[pin_sh] = 0.0
+    u_nn = torch.randn(n_sh, 3, device=dev, requires_grad=True)
     p_tot, p_amg, _ = sa_amg_cotrain_step(
-        raw_gradient=g, hessian6=h6, inertia_diag=m_diag, pinned=pinned,
-        graph=graph, x_rest=x_rest,
-        S_m=torch.zeros(4, n, 3, dtype=torch.float64, device=dev),
-        Y_m=torch.zeros(4, n, 3, dtype=torch.float64, device=dev),
+        raw_gradient=g_sh, hessian6=h6_sh, inertia_diag=m_sh, pinned=pin_sh,
+        graph=graph_sh, x_rest=x_sh,
+        S_m=torch.zeros(4, n_sh, 3, dtype=torch.float64, device=dev),
+        Y_m=torch.zeros(4, n_sh, 3, dtype=torch.float64, device=dev),
         valid=torch.zeros(4, dtype=torch.bool, device=dev),
         ptr=torch.zeros(1, dtype=torch.long, device=dev),
         step_in_frame=0, cache=SAAMGStateCache(), u_nn=u_nn, nn_residual_scale=0.5,
     )
     assert torch.isfinite(p_tot).all() and torch.isfinite(p_amg).all()
-    assert float(p_tot[pinned].detach().abs().max()) == 0.0
+    assert float(p_tot[pin_sh].detach().abs().max()) == 0.0
     p_tot.square().sum().backward()
     assert u_nn.grad is not None and float(u_nn.grad.abs().max()) > 0.0
 
