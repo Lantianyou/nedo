@@ -927,7 +927,15 @@ class FusedMultigridV2Engine:
         flag_run_krylov = torch.zeros(1, dtype=torch.int32, device=device)
         flag_run_sa = torch.ones(1, dtype=torch.int32, device=device)
         flag_rebuild_surr = torch.ones(1, dtype=torch.int32, device=device)
-        use_f32_pcg = (b_cnt == 0) and (j_cnt == 0) and (not self._exact_parity_mode)
+        # Small/medium planar thin shells (N <= 512) use exact float64 PCG so 50x edge-aligned
+        # de-locking never loses conditioning digits in float32; large shells (N > 512) and
+        # full-rank non-planar meshes keep fast float32 PCG.
+        use_f32_pcg = (
+            (b_cnt == 0)
+            and (j_cnt == 0)
+            and ((not topo.any_planar) or (n > 512))
+            and (not self._exact_parity_mode)
+        )
         pcg_dtype = torch.float32 if use_f32_pcg else torch.float64
         rc_stripes = 8 if sa_parts >= 32 else 1
 
@@ -965,6 +973,9 @@ class FusedMultigridV2Engine:
             edge_same_cmask=edge_same_cmask_t,
             in_clique_u8=topo.in_clique.to(torch.uint8).contiguous(),
             has_normal_u8=topo.has_normal_space.to(torch.uint8).contiguous(),
+            n_rest=topo.n_rest.clone().contiguous(),
+            n_live=torch.zeros(n, 3, dtype=torch.float64, device=device),
+            v_shell_u8=torch.zeros(n, dtype=torch.uint8, device=device),
             is_joint_u8=topo.is_joint_v.to(torch.uint8).contiguous(),
             clique_nodes_i32=topo.clique_nodes.to(torch.int32).contiguous(),
             joint_nodes5_i32=topo.joint_nodes5.to(torch.int32).contiguous(),
@@ -1057,10 +1068,11 @@ class FusedMultigridV2Engine:
         if (b_cnt == 0) and (e_cnt > 0) and topo.has_surface_deg:
             b = self._sa_bufs
             sa_planar_normal_kernel[(b.sa_parts,)](
-                b.r_live, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
+                b.r_live, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8, b.n_rest,
                 n, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
             )
             b.has_normal_u8.copy_(topo.has_normal_space.to(torch.uint8))
+            b.n_rest.copy_(topo.n_rest)
 
     def _update_sa_geometry_inplace(
         self,
@@ -1086,16 +1098,18 @@ class FusedMultigridV2Engine:
                 )
                 if b.n_e > 0 and topo.has_surface_deg:
                     sa_planar_normal_kernel[(b.sa_parts,)](
-                        x_c, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
+                        x_c, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8, b.n_rest,
                         self.vertices, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
                     )
                 else:
                     b.has_normal_u8.zero_()
+                    b.n_rest.zero_()
             else:
                 if not topo.update_geometry_inplace(x_rest):
                     return False
                 b.r_live.copy_(topo.r_rest)
                 b.has_normal_u8.copy_(topo.has_normal_space.to(torch.uint8))
+                b.n_rest.copy_(topo.n_rest)
                 b.clique_nodes_i32.copy_(topo.clique_nodes.to(torch.int32))
                 b.prev_axes.copy_(topo.clique_r0_axes)
                 if b.has_joints:
@@ -1984,7 +1998,11 @@ class FusedMultigridV2Engine:
             wp.capture_if(
                 b.flag_run_krylov_wp, lambda: _run_stage3_krylov(direct_out=True, contact_guard=True), stream=ws,
             )
-            wp.capture_if(b.flag_rebuild_surr_wp, lambda: self._sa_amg_build_surrogate_io(has_pos=has_pos), stream=ws)
+            wp.capture_if(
+                b.flag_rebuild_surr_wp,
+                lambda: self._sa_amg_build_surrogate_io(has_pos=has_pos, has_hist_pos=has_hist_pos),
+                stream=ws,
+            )
             wp.capture_if(
                 b.flag_run_sa_wp,
                 lambda: self._sa_amg_solve_only_io(
@@ -2004,7 +2022,7 @@ class FusedMultigridV2Engine:
                 allow_gnn_skip=allow_gnn_skip,
                 surr_interval=surr_interval,
             )
-            self._sa_amg_build_surrogate_io(has_pos=has_pos)
+            self._sa_amg_build_surrogate_io(has_pos=has_pos, has_hist_pos=has_hist_pos)
             self._sa_amg_solve_only_io(
                 has_cons_active=has_cons_active,
                 allow_gnn_skip=allow_gnn_skip,
@@ -2021,7 +2039,7 @@ class FusedMultigridV2Engine:
                 allow_gnn_skip=allow_gnn_skip,
                 surr_interval=surr_interval,
             )
-            self._sa_amg_build_surrogate_io(has_pos=has_pos)
+            self._sa_amg_build_surrogate_io(has_pos=has_pos, has_hist_pos=has_hist_pos)
             self._sa_amg_solve_only_io(
                 has_cons_active=has_cons_active,
                 allow_gnn_skip=False,
@@ -2178,7 +2196,7 @@ class FusedMultigridV2Engine:
             num_warps=4,
         )
 
-    def _sa_amg_build_surrogate_io(self, *, has_pos: bool) -> None:
+    def _sa_amg_build_surrogate_io(self, *, has_pos: bool, has_hist_pos: bool = False) -> None:
         """Build O(N+E) sparse coupled SPD surrogate H_surr, D_v_inv6, and 6C x 6C coarse Galerkin inverse."""
         io = self.io
         b = self._sa_bufs
@@ -2231,10 +2249,14 @@ class FusedMultigridV2Engine:
             b.r_live.index_fill_(0, topo.clique_nodes[:, 0], 0.0)
             b.r_live[topo.clique_nodes[:, 1:4]] = topo.clique_r0_lens[:, :, None] * a_orth
 
+        has_pos_ref = has_pos or has_hist_pos
+        pos_src = io.positions if has_pos else io.hist_positions
         if b.any_planar and b.n_e > 0:
+            shell_alpha = 1.0 if has_pos_ref else 0.07
             sa_surr_planar_delock_kernel[(parts,)](
-                b.k_el6, io.inertia_diag, b.has_normal_u8, b.is_joint_u8, b.is_contact_u8, b.k_tr_max_parts,
-                b.k_el_c, b.k_inv6, n, parts, 0.07, 1e-3, 1000.0,
+                b.k_el6, io.inertia_diag, b.has_normal_u8, b.is_joint_u8, b.in_clique_u8, b.is_contact_u8,
+                b.k_tr_max_parts, b.blend_meta, b.k_el_c, b.k_inv6, b.n_live, b.v_shell_u8,
+                n, parts, shell_alpha, 1e-3, 1000.0, 1000.0,
                 PARTS=partsp, ROWS=rows, num_warps=4,
             )
         # Extra diagonal blocks + ABD 12x12 inverse + joint Galerkin blocks (only when B > 0 or J > 0)
@@ -2302,7 +2324,9 @@ class FusedMultigridV2Engine:
             )
             sa_surr_edge_scale_ac_kernel[e_grid](
                 b.u_e, b.v_e, b.w_raw6, b.s_vert, b.w_e6, b.r_live, io.pinned, b.f2c, b.edge_same_cmask, b.a_blk,
-                b.n_e, b.c_cnt, ROWS=256, PCG_F32=b.use_f32_pcg, num_warps=4,
+                pos_src, b.n_rest, b.n_live, b.v_shell_u8, b.blend_meta,
+                b.n_e, b.c_cnt, 0.02, 0.02, ROWS=256, PCG_F32=b.use_f32_pcg,
+                EDGE_DELOCK=(b.any_planar and has_pos_ref), num_warps=4,
             )
 
         sa_surr_dv_inv_ac_diag_kernel[sa_grid](
