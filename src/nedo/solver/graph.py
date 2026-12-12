@@ -300,6 +300,7 @@ class IterationGraph:
             pair_counts=self.pair_counts,
             body_stiffness=self.body_stiffness,
             cloth_stiffness=self.cloth_stiffness,
+            current=self.state.positions,
             out=(self.hess6, self.inertia_diag),
         )
 
@@ -608,6 +609,7 @@ class IterationGraph:
                         pair_counts=self.pair_counts,
                         body_stiffness=self.body_stiffness,
                         cloth_stiffness=self.cloth_stiffness,
+                        current=self.state.positions,
                     )
                     net_kwargs["hessian6"] = hess6
                     net_kwargs["inertia_diag"] = inertia_diag

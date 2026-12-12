@@ -4,6 +4,7 @@ from torch.autograd.function import once_differentiable
 
 from ..config import SolverConfig
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
+from .cloth_hessian import record_friction_reference
 from .contact import CONTACT_MODEL_IDS
 from .kernels import (
     EnergyTrajectory,
@@ -163,6 +164,7 @@ class Energy:
     def _evaluate(self, candidate, inertial, current, body_contact=None,
                   *, cloth_pairs, cloth_stiffness=None, body_stiffness=None,
                   compute_gradients=True):
+        record_friction_reference(self.model, candidate, current)
         traj = self.build_trajectory(body_contact, cloth_pairs, body_stiffness, cloth_stiffness)
         values = candidate.new_zeros((8, self.bins))
         if compute_gradients:
@@ -186,6 +188,7 @@ class Energy:
     def gradient(self, candidate, inertial, current, body_contact=None,
                  *, cloth_pairs, cloth_stiffness=None, body_stiffness=None,
                  pair_counts=None):
+        record_friction_reference(self.model, candidate, current)
         model = self.model
         config = model.config
         material = model.material
