@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 
 import pytest
 import torch
 import torch.distributed as dist
 
-from nedo.train.multiphysics import generalist
+from nedo.train.multiphysics import family, generalist
 from nedo.train.multiphysics.health import FamilySignal, UpdateGuard, gradient_norm, rank_consensus, reduce_signals
 
 pytestmark = pytest.mark.cpu
@@ -87,7 +88,8 @@ def run_tiny(monkeypatch, tmp_path, *args, signal=1.0, stop_at=None, masked=Fals
             return loss, dict(loss=1, rho_K=1, monotone_rate=1, resets=0, zero_residual_jacobian=masked)
 
     monkeypatch.setattr(generalist, "build_from_config", lambda *a, **kw: torch.nn.Linear(1, 1))
-    monkeypatch.setattr(generalist, "RodFamilyAdapter", Adapter)
+    rod = family.family_spec("rod")
+    monkeypatch.setitem(family._REGISTRY, "rod", replace(rod, factory=lambda ctx: Adapter(ctx.network, ctx.device)))
     monkeypatch.setattr(generalist, "_parameter_groups", lambda *a: {})
     monkeypatch.setattr(generalist, "_build_optimizers", lambda model, lr: [torch.optim.SGD(model.parameters(), lr)])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
