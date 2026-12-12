@@ -235,7 +235,7 @@ def solve_frame_f64_newton_ccd(
 
     # Outer rounds advance moving rigid bodies AND converge lagged-load IPC friction fixed-point g(x; x)=0
     has_moving_body = b_cur is not None and b_tgt is not None and float((b_tgt - b_cur).abs().max().item()) > 1e-6
-    outer_rounds = 16 if (has_moving_body or hasattr(problem, "_eval_energy_f64_differentiable")) else 2
+    outer_rounds = 28 if (has_moving_body or hasattr(problem, "_eval_energy_f64_differentiable")) else 2
     info: dict[str, float] = {}
     e_polish_start = e0
     for outer in range(outer_rounds):
@@ -248,9 +248,9 @@ def solve_frame_f64_newton_ccd(
             grad_inf_tol=grad_inf_tol,
         )
         # Only try advancing rigid body before the final polish rounds so x_cur is always
-        # strictly converged at the final rigid body pose b_cur.
+        # strictly converged (including lagged friction) at the final rigid body pose b_cur.
         body_moved = False
-        if outer < outer_rounds - 2 and b_cur is not None and b_tgt is not None and float((b_tgt - b_cur).abs().max().item()) > 1e-6:
+        if outer < outer_rounds - 6 and b_cur is not None and b_tgt is not None and float((b_tgt - b_cur).abs().max().item()) > 1e-6:
             prev_b = b_cur.clone()
             for _ in range(4):
                 proj = problem.project_dat(x_cur.float(), x_cur.float(), b_cur.float(), b_tgt.float(), ctx)
@@ -260,6 +260,12 @@ def solve_frame_f64_newton_ccd(
                 if float((b_tgt - b_cur).abs().max().item()) < 1e-6:
                     break
             body_moved = float((b_cur - prev_b).abs().max().item()) >= 1e-7
+            if body_moved and ctx.body_dat is not None:
+                ctx.body_dat.detect(ctx.body_dat.pack(x_cur.float(), b_cur.float()))
+                ctx.collision_snapshot = ctx.body_dat.cloth_snapshot
+                ctx.body_curr = b_cur.float()
+                if isinstance(problem, ClothIPCProblem) and ctx.body_prev is not None:
+                    ctx.body_contact = problem._query_body_contact(x_cur.float(), b_cur.float(), ctx.body_prev, ctx, refit=True)
 
         if not body_moved:
             # Check true self-consistent gradient g(x; x) (unlagged) before exiting outer loop
@@ -268,7 +274,7 @@ def solve_frame_f64_newton_ccd(
             g_true_inf = float(g_chk.masked_fill(pinned[:, None], 0.0).abs().max().item()) if bool(free.any()) else 0.0
             hd_chk = ((h_chk[free, 0] + h_chk[free, 1] + h_chk[free, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
             pre_g_true = float((g_chk[free] * hd_chk.rsqrt()).square().mean().sqrt().item()) if bool(free.any()) else 0.0
-            if g_true_inf <= grad_inf_tol or pre_g_true <= 1e-8:
+            if g_true_inf <= grad_inf_tol or pre_g_true <= 4e-8:
                 break
 
     # Final evaluation at frozen converged active set
@@ -297,9 +303,29 @@ def compute_dense_hessian_f64(
     free_idx: torch.Tensor,
     *,
     batch_chunk: int = 256,
+    i64: torch.Tensor | None = None,
+    c64: torch.Tensor | None = None,
+    ctx: StepContext | None = None,
+    x_lag: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute exact float64 dense Hessian `(3*n_free, 3*n_free)` via batched autograd (chunked for large m)."""
-    del problem
+    """Compute exact float64 dense Hessian `(3*n_free, 3*n_free)` via `torch.func.jacrev(grad)` or batched autograd."""
+    diff_fn: Any = getattr(problem, "_eval_energy_f64_differentiable", None)
+    if callable(diff_fn) and i64 is not None and c64 is not None and ctx is not None:
+        try:
+            x_base = x_req.detach()
+            n_free = int(free_idx.numel())
+            m = n_free * 3
+            all_free = n_free == int(x_base.shape[0])
+
+            def _e_free(x_free: torch.Tensor) -> torch.Tensor:
+                x_full = x_free if all_free else x_base.index_copy(0, free_idx, x_free)
+                return diff_fn(x_full, i64, c64, ctx, x_lag=x_lag)
+
+            h_t = torch.func.jacrev(torch.func.grad(_e_free))(x_base if all_free else x_base[free_idx])
+            h_mat = h_t.reshape(m, m)
+            return 0.5 * (h_mat + h_mat.T)
+        except Exception:
+            pass
     with torch.enable_grad():
         g_flat = g_graph[free_idx].reshape(-1)
         m = int(g_flat.numel())
@@ -383,8 +409,15 @@ def _newton_cg_ccd_loop(
             break
 
         if use_dense:
-            h_mat = compute_dense_hessian_f64(problem, x_req, g_graph, free_idx)
-            d_flat = _solve_spd_dense_step(h_mat, g[free_idx].reshape(-1), lam)
+            h_mat = compute_dense_hessian_f64(
+                problem, x_req, g_graph, free_idx, i64=i64, c64=c64, ctx=ctx, x_lag=x_lag
+            )
+            g_free_flat = g[free_idx].reshape(-1)
+            h_diag = h_mat.diagonal().abs().clamp_min(1e-12)
+            pre_g_inner = float((g_free_flat * h_diag.rsqrt()).square().mean().sqrt().item())
+            if _it > 0 and pre_g_inner <= 2e-8:
+                break
+            d_flat = _solve_spd_dense_step(h_mat, g_free_flat, lam)
             d = torch.zeros_like(x)
             d[free_idx] = d_flat.reshape(-1, 3)
         else:
