@@ -281,3 +281,23 @@ autoresearch-stop state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/
 # Enqueue a Tier-1 config or Tier-2 worktree code-patch proposal into an active campaign
 autoresearch-propose file state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1"):
     {{py}} scripts/research/autoresearch.py propose --state-dir {{quote(state_dir)}} --file {{quote(file)}}
+
+# Certify NeDO-HOI L2-MVP Float64 references with 4-check anti-bifurcation protocol
+hoi-certify *args="":
+    {{py}} scripts/bench_hoi.py certify {{args}}
+
+# Run NeDO-HOI L2-MVP multi-solver Guard Set benchmark (classical + NeDO checkpoints + canary cheater)
+hoi-bench *args="":
+    {{py}} scripts/bench_hoi.py bench {{args}}
+
+# Run NeDO-HOI executable Problem-Set diagnostic probes (PROB-001/003/004/005/007)
+hoi-probes *args="":
+    {{py}} scripts/bench_hoi.py probes {{args}}
+
+# Generate procedural NeDO-HOI multi-axis dataset (PROB-008)
+hoi-dataset *args="":
+    {{py}} scripts/bench_hoi.py dataset {{args}}
+
+# Run full NeDO-HOI certify + bench + probes + dataset pipeline end-to-end
+hoi-all *args="":
+    {{py}} scripts/bench_hoi.py all {{args}}
