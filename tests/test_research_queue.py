@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts/cluster"))
 import board
+import compare_sweeps
 import follow
 import preflight
 import submit
@@ -302,3 +303,26 @@ def test_fresh_lock_without_metadata_is_not_stale(monkeypatch):
 
     monkeypatch.setattr(submit, "_ssh", collision)
     assert not submit._try_claim_lane("lane0", "probe", "/checkout")
+
+
+def test_compare_fresh_matched_evidence_only():
+    def record(label, *, duration=4, seed=42, cached=False):
+        spec = configuration(param="alpha_n=1", seed=seed, replicate=label)
+        job = spec["job"]
+        out = sweep.location(job)
+        out.mkdir(parents=True)
+        sweep.write(out / "plan.json", spec)
+        point = success(sweep.task_list(spec)[0])
+        point.update(slot="gpu-130:1", gpu="4090", dispatched=0.2, finished=duration, cached=cached)
+        point["rows"][0].update(calls=4, penetrations=0, gap=0, rotation_deg=0, disp=duration / 4)
+        sweep.write(out / "summary.json", dict(status="complete", job=job, results=[point], wall_s=duration))
+        return job
+
+    control = record("control")
+    result = compare_sweeps.compare([control, record("fresh", duration=2)])["runs"][1]
+    assert result["speedup"] == 2 and not result["guard_changes"]
+    assert result["max_abs_delta"]["disp"] == 0.5
+    with pytest.raises(ValueError, match="Cached"):
+        compare_sweeps.compare([control, record("cache", cached=True)])
+    with pytest.raises(ValueError, match="Mismatched"):
+        compare_sweeps.compare([control, record("other", seed=43)])

@@ -123,8 +123,9 @@ cluster-ledger:
     ssh -o ConnectTimeout=10 gpu-130 'cat /data/shared/runs/unified/experiments.jsonl 2>/dev/null || true' | duckdb -c "SELECT ts, name, git_sha, profile, stage1_pass, tier0_pass, ipc_zero_pen_pass, non_freeze_pass, n_violations, wall_s FROM read_json('/dev/stdin', format='newline_delimited', columns={ts:'VARCHAR',name:'VARCHAR',git_sha:'VARCHAR',profile:'VARCHAR',stage1_pass:'BOOLEAN',tier0_pass:'BOOLEAN',ipc_zero_pen_pass:'BOOLEAN',non_freeze_pass:'BOOLEAN',n_violations:'INTEGER',wall_s:'DOUBLE'}) ORDER BY ts DESC LIMIT 20;"
 
 # Append a structured experiment row via script (supports local or /data/... summary JSON)
+[positional-arguments]
 log-exp *args:
-    {{py}} scripts/research/log_exp.py {{args}}
+    {{py}} scripts/research/log_exp.py "$@"
 
 # Create an isolated jj workspace sharing the main .venv (zero duplicate 6GB venv)
 ws-new name rev="nedo/unified":
@@ -207,3 +208,8 @@ install-workflow:
 # Reconnect T3 to a submitted training run without relaunching it
 follow-training name:
     {{py}} scripts/cluster/follow.py start {{quote(name)}}
+
+# Compare complete, uncached runs with matching inputs and GPU models
+[positional-arguments]
+compare-sweeps +jobs:
+    {{py}} scripts/cluster/compare_sweeps.py "$@"

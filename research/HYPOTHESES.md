@@ -22,6 +22,8 @@
 - **Hardened `eval-v2.2` + SHA256 Exam Lock + Immutable NFS SHA Checkouts + Unified 13-Scene Benchmark (`bench_v2.0-unified`)**.
 
 ## Falsified / Discarded Blacklist (Do Not Re-Run Blindly)
+- **Identical pass labels imply identical trajectories**. The matched `nedo-shell-*` timing runs agreed on each membrane gate but differed in displacement ratio and energy gap. Compare raw values and repeat borderline cases before interpreting a physical improvement. These eager runs provide no fused-backend claim.
+- **Successful delivery means a viable solver**. The `t3_flow_*` one-step cloth smoke tests delivered checkpoints but failed the confirmed large-stiffness displacement gate. Use them only as transport tests. They do not evaluate the effect of a full training schedule.
 - **Naive surface pushout `bc.points + min_clr * normal` in `GarmentDataset`**: Leaves `11/32` body penetrations and stretches cloth edges up to `13.52×`. Always use damped elastic relaxation against `body_next`.
 - **Relaxing cloth `iter 0` against `body[0]` instead of `body[1]`**: Leaves `bp=11,307` on step 1 because `prepare_batch` evaluates against `body_next`.
 - **Training without `--clean-cloth-init` (`u1_tet_1e6_precond_twin_2k`)**: Fails `cnt_bilateral_pinch` (`disp=2.238`) even with the Newton trust-region guard active.

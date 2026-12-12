@@ -1,6 +1,6 @@
 # NeDO Autoresearch Program (`research/PROGRAM.md`)
 
-> Modeled on Karpathy's `autoresearch` ratchet + T3 Code native Hub-and-Spoke orchestration (`delegate_task` with `isolation: "worktree"`, all-Neon) over the 3-node 23×4090 cluster.
+> Modeled on Karpathy's `autoresearch` ratchet + T3 Code durable workflows and isolated research worktrees over the 3-node 23×4090 cluster.
 
 ## 1. Mission
 Advance NeDO's unified physics-preconditioned learned dynamics solver (`nedo/unified`) on the locked `bench_v2` / `eval-v2.2` physical gates — eliminating stiff articulated freezing, rod locking, and contact penetration while preserving single-family accuracy and RTX 4090 E2E latency.
@@ -13,7 +13,8 @@ Advance NeDO's unified physics-preconditioned learned dynamics solver (`nedo/uni
   - `lane3`: `gpu-133:4,5,6,7`
 - **Eval pool (6 GPUs)**: `gpu-131:1,2,6` + `gpu-133:1,2,3`
 - **Exclusive latency GPU**: `gpu-133:0`
-- **Fixed wall-clock funnel**:
+- **Before DDP** use [the research playbooks](PLAYBOOKS.md) to freeze the control, verify the mechanism, and run one-factor development diagnostics. An agent owns a hypothesis. The cluster assigns devices only when work is ready. The scheduler can lend idle DDP lanes to short sweeps, drains in-flight points when training queues, and excludes the latency card from sweeps.
+- **Promotion funnel**
   - **Stage 1 (`just scout` — `--profile fast`, ~60–90s eval after 10–15 min train)**: Fast canary + target physical axis. Discard immediately unless the target axis improves beyond the `±5.23%` noise floor with 0 explosions.
   - **Stage 2 (`just gate` — `--profile standard`, after 30–60 min train)**: Only Stage 1 survivors run full `bench_v2` / `eval-v2.2` + 300f rollout + latency check.
 
@@ -33,11 +34,13 @@ Otherwise the experiment is `DISCARD`:
 - `src/nedo/bench_v2/*`
 - Manual edits to numerical columns in `research/EXPERIMENTS.jsonl`
 
-## 5. T3 Operating Pattern (No `/swarm` Needed)
-1. Open one top-level thread in T3 Code `nedo` (defaults to Gemini 4 Neon High + worktree mode).
-2. Read only 3 sources: `research/PROGRAM.md`, `research/HYPOTHESES.md`, and `just leaderboard`.
-3. Ask the Coordinator to fan out 2–4 orthogonal hypotheses using T3 `delegate_task(isolation="worktree", mode="async")` (Neon calling Neon).
-4. Review results from `EXPERIMENTS.jsonl` / `just cluster-ledger`, merge only the single verified winner into `nedo/unified`, and settle finished threads via T3.
+## 5. T3 operating pattern
+
+1. Bootstrap with this program, `research/HYPOTHESES.md`, and `just leaderboard`. Use `just board list` to identify duplicates and unmet prerequisites before starting any GPU work.
+2. Claim one question per owner. Independent edits can use isolated T3 worktrees. Keep a shared control and label deliberate replication explicitly. Give a second owner a different method or an independent verification question.
+3. Follow [PLAYBOOKS.md](PLAYBOOKS.md). Run `just sweep` for independent parameter values or `just queue-screen` for training. T3 continues submitted work while the coordinator handles another question. The executor posts JSON evidence and a review task.
+4. Compare the evidence against the frozen control. After two negative variants with the same premise, test the premise directly. Log each decision, close the review with evidence, and apply the ratchet above.
+5. Measure time to first usable result, time to decision, actual occupied devices, repeat drift and failed work separately. A peak utilization sample cannot establish useful throughput.
 
 ## 6. Human Checkpoints
 Humans retain exclusive control over:
