@@ -1,0 +1,45 @@
+# NeDO Autoresearch Program: Wave-1 Extended 10 Newton-Parity
+
+> Inspired by Karpathy's `autoresearch` loop, adapted for NeDO's 3-node, 23-GPU RTX 4090 cluster and locked `bench_v2` evaluation contract. See [PLAYBOOKS.md](../PLAYBOOKS.md) and [BENCH_V2_EXTENDED_SPEC.md](../../docs/BENCH_V2_EXTENDED_SPEC.md).
+
+## Mission & Strict Orthogonality
+
+- **Primary Goal**: Drive NeDO V2's learned checkpoint quality to satisfy the **Wave 1 -> Wave 2 Promotion Rule** (`>= 3 of 4` active Extended 10 groups at `<= 2.0x` Newton-Parity ratio) with **zero Core 13 regressions** (`13/13 PASS` at both `K=15` and `K=30`).
+- **Baseline Anchor** (`namg_v2_r055_4dc@750` on `6d2d72e`):
+  - Core 13: `K=15` & `K=30` both `13/13 PASS`.
+  - Extended 10 `ratios_vs_newton` (`K=30` / `K=15`):
+    - `contact_filter`: `1.02x` / `1.01x` (already `<= 2.0x`)
+    - `nonlin_lowfreq`: `5.64x` / `101.87x`
+    - `manip`: `21.04x` / `83.62x`
+    - `friction_time`: `68.19x` / `16922.47x`
+- **Strict Orthogonality Contract**:
+  - **NEVER modify** `src/nedo/nn/fused/**` (owned by concurrent inference/solver stabilization work).
+  - **NEVER modify** locked evaluation paths (`src/nedo/eval/**`, `src/nedo/bench_v2/**`, `.auto/*_lock.sha256`).
+  - **Lane Coexistence**: Prefer `lane1`, `lane2`, `lane3` (12 GPUs); leave `scout0`/`scout1` (6 eval GPUs) and `solo0` free for benchmarks and peer probes; only overflow onto `lane0` when all 4 GPUs on `lane0` are free and unlocked.
+
+## Dual-Tier Mutation Surface
+
+1. **Tier 1 (Config & Curriculum Evolution — default fast loop)**:
+   - Mutates validated `GeneralistConfig` fields (loss preconditioning `precond_h025/h050`, family weights, `sa_amg_nn_residual`, `cloth_dat_unproj_weight`, `iter_budgets`, `unroll_steps`, `lr_max`, `ema_decay`) with fixed 500-step 4-GPU DDP runs (~8.5 min/trial).
+   - Warm-starts from the current promoted champion checkpoint once a candidate beats the incumbent beyond the `+-5.23%` noise floor.
+2. **Tier 2 (Isolated Worktree Code Mutations — scoped to `train/nn`)**:
+   - Allowed files ONLY: `src/nedo/train/multiphysics/**`, `src/nedo/nn/multigrid.py`, `src/nedo/nn/features.py`, `src/nedo/nn/coarsening.py`, `src/nedo/nn/sa_amg.py`.
+   - Every Tier-2 patch runs inside an isolated git worktree (`ar/<campaign>/<trial_id>`), must pass path guardrails + `ruff` + `ty` + `eval_lock` + `repo_lint` + CPU pytest before syncing to NFS, and is auto-deleted on DISCARD or preserved for PR review on KEEP.
+
+## Ratchet Rule
+
+1. Core 13 `K=15` and `K=30` MUST both remain `stage1_pass=True` (any regression -> immediate `DISCARD`).
+2. Extended 10 violation counts (`K=15`, `K=30`) MUST NOT regress.
+3. Promote to **KEEP / NEW CHAMPION** iff:
+   - Strictly fewer Extended 10 `K=30` violations or strictly more groups at `<= 2.0x` Newton-Parity (without composite regression > `5.23%`), OR
+   - Composite Newton-Parity score improves by `> 5.23%` over current incumbent.
+
+## Commands
+
+```bash
+just autoresearch-plan
+just autoresearch-dry-run
+just autoresearch-run
+just autoresearch-status
+just autoresearch-stop
+```

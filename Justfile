@@ -19,12 +19,12 @@ install-hooks:
 
 # Fast local pre-flight check (lint + typecheck + exam locks + repo invariants + CPU tests)
 check-fast:
-    {{ruff}} check src tests examples scripts/cluster/*.py scripts/research/log_exp.py scripts/research/aim_sync.py scripts/research/optuna_sweep.py .auto/eval_lock.py .auto/repo_lint.py
+    {{ruff}} check src tests examples scripts/cluster/*.py scripts/research/log_exp.py scripts/research/aim_sync.py scripts/research/optuna_sweep.py scripts/research/autoresearch.py scripts/research/autoresearch_worktree.py .auto/eval_lock.py .auto/repo_lint.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
     {{py}} .auto/repo_lint.py --check-docs
     {{pytest}} -q tests/test_sa_amg_krylov.py
-    {{pytest}} -q -m cpu tests/test_harness_invariants.py tests/test_cluster_submit.py tests/test_research_queue.py tests/test_autobench.py tests/test_training_health.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py tests/test_aim_sync.py tests/test_optuna_sweep.py
+    {{pytest}} -q -m cpu tests/test_harness_invariants.py tests/test_cluster_submit.py tests/test_research_queue.py tests/test_autobench.py tests/test_training_health.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py tests/test_aim_sync.py tests/test_optuna_sweep.py tests/test_autoresearch.py
 
 # Run CPU-only unit tests (no CUDA GPU required)
 test-cpu:
@@ -257,3 +257,27 @@ follow-training name:
 [positional-arguments]
 compare-sweeps +jobs:
     {{py}} scripts/cluster/compare_sweeps.py "$@"
+
+# Preview a NeDO Autoresearch campaign plan, seed wave, and live free DDP lanes
+autoresearch-plan spec="research/autoresearch/newton_parity_wave1.yaml" *args="":
+    {{py}} scripts/research/autoresearch.py plan --spec {{quote(spec)}} {{args}}
+
+# Run a zero-GPU local dry-run of the multi-lane autoresearch loop
+autoresearch-dry-run spec="research/autoresearch/newton_parity_wave1.yaml" state_dir="/tmp/nedo_ar_dry" trials="6":
+    {{py}} scripts/research/autoresearch.py run --spec {{quote(spec)}} --state-dir {{quote(state_dir)}} --max-trials {{trials}} --dry-run --clear-stop
+
+# Run or resume a live multi-lane autoresearch campaign (respects peer sessions on lane0/eval)
+autoresearch-run spec="research/autoresearch/newton_parity_wave1.yaml" state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") *args="":
+    {{py}} scripts/research/autoresearch.py run --spec {{quote(spec)}} --state-dir {{quote(state_dir)}} {{args}}
+
+# Show live champion vs anchor Newton-Parity table and GPU saturation telemetry
+autoresearch-status state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") *args="":
+    {{py}} scripts/research/autoresearch.py status --state-dir {{quote(state_dir)}} {{args}}
+
+# Request a graceful stop so active trials finish training and evaluation cleanly
+autoresearch-stop state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") reason="manual":
+    {{py}} scripts/research/autoresearch.py stop --state-dir {{quote(state_dir)}} --reason {{quote(reason)}}
+
+# Enqueue a Tier-1 config or Tier-2 worktree code-patch proposal into an active campaign
+autoresearch-propose file state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1"):
+    {{py}} scripts/research/autoresearch.py propose --state-dir {{quote(state_dir)}} --file {{quote(file)}}
