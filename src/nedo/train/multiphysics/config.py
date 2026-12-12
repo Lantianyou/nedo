@@ -220,6 +220,8 @@ class GeneralistConfig:
     """Enable anti-rotational-lock RigidConsistentDAT projection in HOIManipFamilyAdapter."""
     hoi_manip_krylov_cotrain: bool = False
     """Enable in-loop differentiable Galerkin Neural Krylov co-training in HOIManipFamilyAdapter."""
+    hoi_manip_dynamic_contact_amg: bool = False
+    """Enable live DynamicContactPack + DynamicContactSAAMG training-inference parity in HOIManipFamilyAdapter."""
     hoi_manip_bptt_unroll: bool = True
     """Enable balanced local + terminal telescoping BPTT in HOIManipFamilyAdapter."""
 

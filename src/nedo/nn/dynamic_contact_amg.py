@@ -41,7 +41,6 @@ from .sa_amg import (
     _eigh_sym_jacobi,
     _inv3x3_batch,
     _skew,
-    _spd_safeguard3x3,
 )
 
 # ----------------------------------------------------------------------------------------------
@@ -136,6 +135,33 @@ def empty_contact_pack(
 # ----------------------------------------------------------------------------------------------
 # O(3)-equivariant SPD projection & permutation helpers (zero host syncs, CUDA-graph safe)
 # ----------------------------------------------------------------------------------------------
+
+
+def _psd_safeguard3x3(k: torch.Tensor) -> torch.Tensor:
+    """Strictly O(3)-equivariant scale-tolerant Descartes PSD safeguard for rank-1/2/3 contact 3x3 blocks.
+
+    Rank-1 normal barriers ``k_n (n n^T)`` and rank-2 tangential friction blocks ``k_t (I - n n^T)``
+    have exact mathematical ``det = 0`` (and ``I2 = 0`` for rank-1). Floating-point rotation roundoff
+    can yield ``det = -1e-13 * s^3``; using scale-invariant tolerance ``-1e-9 * s^k`` prevents false
+    fallback to isotropic ``(I1/3) I_3`` (which would break O(3) equivariance and inject fake
+    tangential stiffness into pure-normal low-friction contacts).
+    """
+    k_sym = 0.5 * (k + k.transpose(-1, -2))
+    a00, a11, a22 = k_sym[:, 0, 0], k_sym[:, 1, 1], k_sym[:, 2, 2]
+    a01, a02, a12 = k_sym[:, 0, 1], k_sym[:, 0, 2], k_sym[:, 1, 2]
+    i1 = a00 + a11 + a22
+    i2 = (a00 * a11 - a01 * a01) + (a00 * a22 - a02 * a02) + (a11 * a22 - a12 * a12)
+    i3 = (
+        a00 * (a11 * a22 - a12 * a12)
+        - a01 * (a01 * a22 - a12 * a02)
+        + a02 * (a01 * a12 - a11 * a02)
+    )
+    s = (i1.abs() / 3.0).clamp_min(1e-12)
+    tol = 1e-9
+    ok = (i1 >= -tol * s) & (i2 >= -tol * s * s) & (i3 >= -tol * s * s * s)
+    eye3 = torch.eye(3, dtype=k_sym.dtype, device=k_sym.device)[None]
+    iso_fallback = (i1 / 3.0).clamp_min(0.0)[:, None, None] * eye3
+    return torch.where(ok[:, None, None], k_sym, iso_fallback)
 
 
 def _spd_project_12x12(mat: torch.Tensor) -> torch.Tensor:
@@ -429,7 +455,7 @@ def extract_surface_ipc_contact_pack(
     if nodes_parts:
         st_nodes = torch.cat(nodes_parts, dim=0)
         st_weights = torch.cat(weights_parts, dim=0)
-        st_k33 = _spd_safeguard3x3(torch.cat(k33_parts, dim=0))
+        st_k33 = _psd_safeguard3x3(torch.cat(k33_parts, dim=0))
         st_valid = torch.ones((st_nodes.shape[0],), dtype=torch.bool, device=dev)
     else:
         st_nodes = torch.zeros((0, 8), dtype=torch.long, device=dev)
@@ -592,7 +618,7 @@ def extract_cloth_ipc_contact_pack(
     if nodes_parts:
         st_nodes = torch.cat(nodes_parts, dim=0)
         st_weights = torch.cat(weights_parts, dim=0)
-        st_k33 = _spd_safeguard3x3(torch.cat(k33_parts, dim=0))
+        st_k33 = _psd_safeguard3x3(torch.cat(k33_parts, dim=0))
         st_valid = torch.ones((st_nodes.shape[0],), dtype=torch.bool, device=dev)
     else:
         st_nodes = torch.zeros((0, 4), dtype=torch.long, device=dev)
@@ -686,7 +712,7 @@ def _accumulate_dynamic_contact_diags(
     ):
         st_nodes = contact_pack.stencil_nodes.detach().to(device=device, dtype=torch.long)
         st_w_raw = contact_pack.stencil_weights.detach().to(device=device, dtype=torch.float64)
-        st_k_raw = _spd_safeguard3x3(contact_pack.stencil_k33.detach().to(device=device, dtype=torch.float64))
+        st_k_raw = _psd_safeguard3x3(contact_pack.stencil_k33.detach().to(device=device, dtype=torch.float64))
         if contact_pack.stencil_valid is not None:
             vmask = contact_pack.stencil_valid.detach().to(device=device, dtype=torch.float64)
             st_weights = st_w_raw * vmask[:, None]
@@ -739,7 +765,7 @@ def _accumulate_dynamic_contact_diags(
     ):
         e_u = contact_pack.edge_u.detach().to(device=device, dtype=torch.long)
         e_v = contact_pack.edge_v.detach().to(device=device, dtype=torch.long)
-        e_k_raw = _spd_safeguard3x3(contact_pack.edge_k33.detach().to(device=device, dtype=torch.float64))
+        e_k_raw = _psd_safeguard3x3(contact_pack.edge_k33.detach().to(device=device, dtype=torch.float64))
         if contact_pack.edge_valid is not None:
             emask = contact_pack.edge_valid.detach().to(device=device, dtype=torch.float64)
             e_k33 = e_k_raw * emask[:, None, None]
@@ -826,7 +852,7 @@ def build_dynamic_contact_surrogate(
     eye3 = torch.eye(3, dtype=torch.float64, device=dev)
     h33 = unpack_sym3x3(h6.detach().double())
     m_d = m_diag.detach().double().clamp_min(1e-12)
-    k33_total = _spd_safeguard3x3(h33 - m_d[:, None, None] * eye3[None])
+    k33_total = _psd_safeguard3x3(h33 - m_d[:, None, None] * eye3[None])
 
     # 0. Accumulate dynamic contact diagonal & exact 12x12 ABD contact blocks
     (
@@ -842,7 +868,7 @@ def build_dynamic_contact_surrogate(
     ) = _accumulate_dynamic_contact_diags(n, topo, contact_pack, dev)
 
     # Subtract dynamic contact diagonal BEFORE ABD frame recovery and elastic edge assembly!
-    k33 = _spd_safeguard3x3(k33_total - dyn_diag)
+    k33 = _psd_safeguard3x3(k33_total - dyn_diag)
     k_tr = ((k33[:, 0, 0] + k33[:, 1, 1] + k33[:, 2, 2]) / 3.0).clamp_min(0.0)
     dyn_tr = ((dyn_diag[:, 0, 0] + dyn_diag[:, 1, 1] + dyn_diag[:, 2, 2]) / 3.0).clamp_min(0.0)
 
@@ -881,7 +907,7 @@ def build_dynamic_contact_surrogate(
         )
 
     # 3. Rest-capped elastic edges w_e and residual world/external diagonal contact k_contact_rem
-    k33_non_clq = _spd_safeguard3x3(k33_after_joints * (~topo.in_clique).double()[:, None, None])
+    k33_non_clq = _psd_safeguard3x3(k33_after_joints * (~topo.in_clique).double()[:, None, None])
     k_el_tr = ((k33_non_clq[:, 0, 0] + k33_non_clq[:, 1, 1] + k33_non_clq[:, 2, 2]) / 3.0).clamp_min(0.0)
     k_cap = contact_mult * k_rest_tr
     is_ext_contact_v = k_el_tr > k_cap
@@ -1062,6 +1088,7 @@ class DynamicContactSAAMGSolver:
         self.d_v = d_v
         self.d_v_inv = _inv3x3_batch(d_v + (1e-6 * d_tr)[:, None, None] * eye3[None])
         self._d_soft_cache: torch.Tensor | None = None
+        self._nn_weight_cache: torch.Tensor | None = None
 
         # 2. Exact 12x12 ABD clique Cholesky factors (Primal-Dual Rigid Contact Torque Condensation!)
         self.abd_l12: torch.Tensor | None = None
@@ -1316,23 +1343,23 @@ class DynamicContactSAAMGSolver:
         if topo.u_e.numel() > 0:
             diff = x[topo.u_e] - x[topo.v_e]
             f = torch.bmm(self.w_e, diff)
-            y.index_add_(0, topo.u_e, f)
-            y.index_add_(0, topo.v_e, -f)
+            y = y.index_add(0, topo.u_e, f)
+            y = y.index_add(0, topo.v_e, -f)
         if self.joint_k.numel() > 0:
             x5 = x[topo.joint_nodes5]
             diff_j = (topo.joint_w5[:, :, None, None] * x5).sum(dim=1)
             fj = self.joint_k[:, None, None] * diff_j
             fj_all = (topo.joint_w5[:, :, None, None] * fj[:, None, :, :]).reshape(-1, 3, k_col)
-            y.index_add_(0, topo.joint_nodes5_flat, fj_all)
+            y = y.index_add(0, topo.joint_nodes5_flat, fj_all)
         if self.abd_h12 is not None and topo.num_cliques > 0:
             x_c = x[topo.clique_nodes].reshape(topo.num_cliques, 12, k_col)
             h12_tot = self.abd_h12 if self.abd_extra_h12 is None else (self.abd_h12 + self.abd_extra_h12)
             y_c = torch.bmm(h12_tot, x_c).reshape(topo.num_cliques * 4, 3, k_col)
-            y.index_add_(0, topo.clique_nodes.reshape(-1), y_c)
+            y = y.index_add(0, topo.clique_nodes.reshape(-1), y_c)
         elif self.abd_extra_h12 is not None and topo.num_cliques > 0:
             x_c = x[topo.clique_nodes].reshape(topo.num_cliques, 12, k_col)
             y_c = torch.bmm(self.abd_extra_h12, x_c).reshape(topo.num_cliques * 4, 3, k_col)
-            y.index_add_(0, topo.clique_nodes.reshape(-1), y_c)
+            y = y.index_add(0, topo.clique_nodes.reshape(-1), y_c)
         if (
             self.st_nodes is not None
             and self.st_weights is not None
@@ -1344,7 +1371,7 @@ class DynamicContactSAAMGSolver:
             r_st = (self.st_weights[:, :, None, None] * x_st).sum(dim=1)  # (M_st, 3, K)
             f_st = torch.bmm(self.st_k33, r_st)  # (M_st, 3, K)
             f_all = (self.st_weights[:, :, None, None] * f_st[:, None, :, :]).reshape(-1, 3, k_col)
-            y.index_add_(0, self.st_nodes.reshape(-1), f_all)
+            y = y.index_add(0, self.st_nodes.reshape(-1), f_all)
         if (
             self.e_u is not None
             and self.e_v is not None
@@ -1353,8 +1380,8 @@ class DynamicContactSAAMGSolver:
         ):
             diff_c = x[self.e_u] - x[self.e_v]
             f_c = torch.bmm(self.e_k33, diff_c)
-            y.index_add_(0, self.e_u, f_c)
-            y.index_add_(0, self.e_v, -f_c)
+            y = y.index_add(0, self.e_u, f_c)
+            y = y.index_add(0, self.e_v, -f_c)
         return y.masked_fill(~self.free_m[:, :, None], 0.0)
 
     def block_smooth_batched(self, r: torch.Tensor) -> torch.Tensor:
@@ -1363,8 +1390,8 @@ class DynamicContactSAAMGSolver:
         if self.abd_l12 is not None and self.topo.num_cliques > 0:
             k_col = r.shape[-1]
             rc = r[self.topo.clique_nodes].reshape(self.topo.num_cliques, 12, k_col)
-            xc = torch.cholesky_solve(rc, self.abd_l12).reshape(self.topo.num_cliques, 4, 3, k_col)
-            out[self.topo.clique_nodes] = xc
+            xc = torch.cholesky_solve(rc, self.abd_l12).reshape(self.topo.num_cliques * 4, 3, k_col)
+            out = out.index_copy(0, self.topo.clique_nodes.reshape(-1), xc)
         return out.masked_fill(~self.free_m[:, :, None], 0.0)
 
     def vcycle_batched(self, r: torch.Tensor) -> torch.Tensor:
@@ -1375,7 +1402,7 @@ class DynamicContactSAAMGSolver:
         res = r - self.spmv_batched(x0)
         r_loc = torch.bmm(self.b_i_t, res)
         rc = torch.zeros((self.c_cnt, 6, k_col), dtype=torch.float64, device=self.dev)
-        rc.index_add_(0, self.f2c, r_loc)
+        rc = rc.index_add(0, self.f2c, r_loc)
         ec = torch.cholesky_solve(rc.reshape(6 * self.c_cnt, k_col), self.l_ac).reshape(self.c_cnt, 6, k_col)
         dx_c = torch.bmm(self.b_i, ec[self.f2c])
         x1 = (x0 + dx_c).masked_fill(~self.free_m[:, :, None], 0.0)
@@ -1397,6 +1424,35 @@ class DynamicContactSAAMGSolver:
             )
             self._d_soft_cache = torch.where(soft_shell, e0_c, torch.zeros_like(self.m_d))
         return self._d_soft_cache
+
+    @property
+    def nn_filter_weight(self) -> torch.Tensor:
+        """O(3)-invariant soft-mode spectral weight for neural residual filtering across all topologies.
+
+        - Planar thin-shell vertices (``has_normal_space``): matches ``d_soft`` (soft bending eigenvalue).
+        - Non-planar 3D vertices (Tet/Rod): smallest SPD diagonal eigenvalue ``e0_c >= m_d`` so
+          ``H_surr_dyn^{-1} (w * u_nn)`` preserves soft elastic & tangential modes while suppressing
+          stiff barrier-normal violations.
+        - ABD rigid-body 4-cliques (``in_clique``): inertia scale ``m_d`` so ``H_surr_dyn^{-1} (m_d * u_nn)``
+          projects neural updates onto the orthogonality-preserving 6-DOF rigid-body subspace.
+        """
+        if self._nn_weight_cache is None:
+            ev_d, _ = _eigh3x3_fast(self.d_v)
+            e0_c = ev_d[:, 0].clamp_min(self.m_d)
+            non_planar_w = torch.where(self.topo.in_clique, self.m_d, e0_c)
+            if self.topo.any_planar:
+                e1 = ev_d[:, 1].clamp_min(0.0)
+                soft_shell = (
+                    self.topo.has_normal_space
+                    & (~self.topo.is_joint_v)
+                    & (~self.topo.in_clique)
+                    & (e1 > 5.0 * e0_c)
+                )
+                planar_w = torch.where(soft_shell, e0_c, torch.zeros_like(self.m_d))
+                self._nn_weight_cache = torch.where(self.topo.has_normal_space, planar_w, non_planar_w)
+            else:
+                self._nn_weight_cache = non_planar_w
+        return self._nn_weight_cache
 
     def solve_batched(self, rhs: torch.Tensor, *, n_cg: int = 12) -> torch.Tensor:
         """Zero-sync, CUDA-graph-safe batched 2-level Dynamic-Contact SA-AMG PCG on (N, 3, K)."""
@@ -1561,9 +1617,10 @@ def dynamic_contact_sa_amg_step(
     y_last = y_w[-1]
     has_last = ok_w[-1]
     use_nn_filt = (u_nn is not None) and (nn_residual_scale > 0.0)
+    f_nn: torch.Tensor | None = None
     if use_nn_filt:
         assert u_nn is not None
-        f_nn = (solver.d_soft[:, None] * u_nn.double()).masked_fill(pin_m, 0.0)
+        f_nn = (solver.nn_filter_weight[:, None] * u_nn.double()).masked_fill(pin_m, 0.0)
         rhs = torch.stack((rhs0, y_last, f_nn), dim=-1)
         sol = solver.solve_batched(rhs, n_cg=n_cg)
         r0 = sol[:, :, 0]
@@ -1616,16 +1673,33 @@ def dynamic_contact_sa_amg_step(
     p_fb = -init_step * torch.bmm(solver.d_v_inv, g[:, :, None])[:, :, 0]
     p = torch.where(uphill, p_fb, p)
 
-    if u_nn_filt is not None:
+    if u_nn_filt is not None and f_nn is not None:
         gu_f = (u_nn_filt.detach() * g).sum()
         g_n2 = (g * g).sum()
         u_desc = torch.where(gu_f < 0.0, u_nn_filt, torch.zeros_like(u_nn_filt))
         p_max = p.detach().norm(dim=-1).amax()
         u_max = u_desc.detach().norm(dim=-1).amax()
-        u_cap = (nn_residual_scale * p_max).clamp_max(0.04)
-        u_sc = torch.where(
-            (u_max > u_cap) & (u_max > 1e-18), u_cap / u_max.clamp_min(1e-18), torch.ones_like(u_max)
-        )
+        if topo.any_planar:
+            u_cap = (nn_residual_scale * p_max).clamp_max(0.04)
+            u_sc = torch.where(
+                (u_max > u_cap) & (u_max > 1e-18), u_cap / u_max.clamp_min(1e-18), torch.ones_like(u_max)
+            )
+        else:
+            # Zero-extra-SpMV exact quadratic trust scaling for non-planar 3D rigid/Tet HOI:
+            # u^T H_surr u == u^T f_nn since H_surr u = f_nn. Bounds neural residual strictly
+            # below surrogate curvature overshoot and scales cleanly to zero as ||g|| -> 0.
+            uhu_f = (u_desc.detach() * f_nn.detach()).sum()
+            alpha_q = torch.where(
+                (gu_f < 0.0) & (uhu_f > 1e-24),
+                (-gu_f / uhu_f.clamp_min(1e-24)).clamp(0.0, 1.0),
+                torch.zeros_like(uhu_f),
+            )
+            eff_scale = 0.25 * float(nn_residual_scale) * alpha_q
+            u_cap = (0.25 * float(nn_residual_scale) * p_max).clamp_max(0.04)
+            u_cap_sc = torch.where(
+                (u_max > u_cap) & (u_max > 1e-18), u_cap / u_max.clamp_min(1e-18), torch.ones_like(u_max)
+            )
+            u_sc = torch.minimum(eff_scale, u_cap_sc)
         p = p + torch.where(g_n2 > 1e-24, u_sc, torch.zeros_like(u_sc)) * u_desc
 
     p = p.masked_fill(pin_m, 0.0)
@@ -1999,11 +2073,131 @@ class DynamicContactNeuralRunner:
         return u_out, next_history
 
 
+def dynamic_contact_amg_train_step(
+    *,
+    u_nn: torch.Tensor,
+    raw_gradient: torch.Tensor,
+    hessian6: torch.Tensor,
+    inertia_diag: torch.Tensor,
+    pinned: torch.Tensor,
+    graph: MeshGraph,
+    x_rest: torch.Tensor | None,
+    S_m: torch.Tensor,
+    Y_m: torch.Tensor,
+    valid: torch.Tensor,
+    ptr: torch.Tensor,
+    is_frame_boundary: torch.Tensor,
+    cache: SAAMGStateCache,
+    contact_pack: DynamicContactPack | None = None,
+    live_positions: torch.Tensor | None = None,
+    nn_residual_scale: float = 0.5,
+    is_cold_start: bool = False,
+    n_cg: int = 8,
+    init_step: float = 0.65,
+    enable_stiff_contact_reagg: bool = True,
+    reagg_strength_thresh: float = 0.25,
+) -> torch.Tensor:
+    """Differentiable training-inference parity wrapper pairing DynamicContactSAAMG with neural residual ``u_nn``.
+
+    Computes the dynamic-contact SA-AMG + L-BFGS base step ``p_base`` under ``torch.no_grad()``
+    and filters the trainable neural proposal ``u_nn`` through the exact same SPD operator
+    ``H_surr_dyn^{-1} (nn_filter_weight * u_nn)`` with full autograd flow into ``u_nn`` (and
+    detached trust-region scaling matching inference).
+    """
+    dev = raw_gradient.device
+    pin_m = pinned[:, None]
+    out_dtype = u_nn.dtype
+
+    with torch.no_grad():
+        p_base, contact_active = dynamic_contact_sa_amg_step(
+            raw_gradient=raw_gradient,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            pinned=pinned,
+            graph=graph,
+            x_rest=x_rest,
+            S_m=S_m,
+            Y_m=Y_m,
+            valid=valid,
+            ptr=ptr,
+            is_frame_boundary=is_frame_boundary,
+            cache=cache,
+            contact_pack=contact_pack,
+            live_positions=live_positions,
+            u_nn=None,
+            nn_residual_scale=0.0,
+            is_cold_start=is_cold_start,
+            n_cg=n_cg,
+            init_step=init_step,
+            enable_stiff_contact_reagg=enable_stiff_contact_reagg,
+            reagg_strength_thresh=reagg_strength_thresh,
+        )
+        p_max = p_base.norm(dim=-1).amax()
+        amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
+        p_scale = torch.where(
+            (p_max > amg_cap) & (p_max > 1e-18), amg_cap / p_max.clamp_min(1e-18), torch.ones_like(p_max)
+        )
+        p_base = (p_base * p_scale).masked_fill(pin_m, 0.0)
+
+        # Build the exact same SPD operator for differentiable filtering of u_nn
+        state = cache.get_or_build(
+            graph, x_rest, hessian6, inertia_diag, max_coarse=16, is_cold_start=False,
+        )
+        topo = state.topo
+        ref_axes = state.prev_axes
+        if live_positions is not None and topo.num_cliques > 0:
+            x_l = live_positions.detach().double()
+            q0_l = x_l[topo.clique_nodes[:, 0]]
+            ref_axes = torch.stack(
+                [
+                    (x_l[topo.clique_nodes[:, k + 1]] - q0_l)
+                    / (x_l[topo.clique_nodes[:, k + 1]] - q0_l).norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                    for k in range(3)
+                ],
+                dim=1,
+            )
+        surr = build_dynamic_contact_surrogate(
+            hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, contact_pack=contact_pack,
+        )
+        solver = DynamicContactSAAMGSolver(
+            inertia_diag,
+            pinned,
+            topo,
+            surr,
+            live_positions=live_positions,
+            enable_stiff_contact_reagg=enable_stiff_contact_reagg,
+            reagg_strength_thresh=reagg_strength_thresh,
+        )
+        w_nn = solver.nn_filter_weight.detach()
+
+    # Differentiable SPD-filtered neural residual u_nn_filt = H_surr_dyn^{-1} (w_nn * u_nn)
+    f_nn = (w_nn[:, None] * u_nn.double()).masked_fill(pin_m, 0.0)
+    u_nn_filt = solver.vcycle_batched(f_nn[:, :, None])[:, :, 0]
+
+    with torch.no_grad():
+        g_d = raw_gradient.detach().double().masked_fill(pin_m, 0.0)
+        g_n2 = (g_d * g_d).sum()
+        p_max_b = p_base.norm(dim=-1).amax()
+        u_max = u_nn_filt.detach().norm(dim=-1).amax()
+        scale_nom = 0.25 * max(float(nn_residual_scale), 0.1)
+        u_cap = (scale_nom * p_max_b.clamp_min(1e-5)).clamp_max(0.04)
+        u_sc = torch.where(
+            (u_max > u_cap) & (u_max > 1e-18),
+            u_cap / u_max.clamp_min(1e-18),
+            torch.full_like(u_max, scale_nom),
+        )
+        u_sc = torch.where(g_n2 > 1e-24, u_sc, torch.zeros_like(u_sc))
+
+    out = (p_base + u_sc * u_nn_filt).masked_fill(pin_m, 0.0)
+    return out.to(device=dev, dtype=out_dtype)
+
+
 __all__ = [
     "DynamicContactNeuralRunner",
     "DynamicContactPack",
     "DynamicContactSAAMGSolver",
     "build_dynamic_contact_surrogate",
+    "dynamic_contact_amg_train_step",
     "dynamic_contact_sa_amg_step",
     "empty_contact_pack",
     "extract_cloth_ipc_contact_pack",

@@ -352,3 +352,61 @@ def test_hoi_preset_yaml_and_opt_in_config_backward_compat(tmp_path: Path) -> No
     assert cli_cfg.hoi_manip_loss_mode == "precond_3x3_h050"
     assert cli_cfg.hoi_manip_rigid_dat is False
     assert cli_cfg.hoi_manip_krylov_cotrain is True
+    assert default_cfg.hoi_manip_dynamic_contact_amg is False
+
+    cli_dyn = parse_generalist_config(
+        [
+            "--out",
+            str(tmp_path / "hoi_dyn"),
+            "--families",
+            "hoi_manip",
+            "--hoi-manip-dynamic-contact-amg",
+        ]
+    )
+    assert cli_dyn.hoi_manip_dynamic_contact_amg is True
+
+
+@pytest.mark.cpu
+def test_hoi_adapter_dynamic_contact_amg_gradient_flow_and_parity() -> None:
+    """HOIManipFamilyAdapter(..., use_dynamic_contact_amg=True) preserves finite BPTT gradient flow & zero penetrations."""
+    dev = torch.device("cpu")
+    net = _small_net(dev, krylov_dim=6)
+    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+
+    adapter = HOIManipFamilyAdapter(
+        net,
+        dev,
+        pool_size=4,
+        batch_size=2,
+        unroll_steps=2,
+        grad_norm_mode="asinh",
+        grad_asinh_scale=1.0,
+        seed=202612,
+        loss_mode="precond_3x3_h025",
+        dat_unproj_weight=0.15,
+        dat_waste_weight=0.08,
+        dat_gamma=0.85,
+        use_rigid_dat=True,
+        krylov_cotrain=False,
+        use_dynamic_contact_amg=True,
+        bptt_unroll=True,
+        iteration_budgets=(3, 4),
+        sync_k_steps=False,
+    )
+
+    for step in range(1, 3):
+        opt.zero_grad(set_to_none=True)
+        loss, stats = adapter.forward_loss(step=step)
+        assert loss is not None and bool(torch.isfinite(loss)), f"step={step}: non-finite loss={loss}"
+        loss.backward()
+        total_gnorm = 0.0
+        for name, p in net.named_parameters():
+            if p.grad is not None:
+                assert bool(torch.isfinite(p.grad).all()), f"step={step}: NaN/Inf grad in {name}"
+                total_gnorm += float(p.grad.norm().item())
+        assert total_gnorm > 0.0, f"step={step}: zero gradient flow through DynamicContactSAAMG training hook"
+        assert stats["valid_frac"] == pytest.approx(1.0)
+        opt.step()
+
+    for ep in adapter.episodes:
+        assert ep.sample.system.count_surface_intersections(ep.positions) == 0

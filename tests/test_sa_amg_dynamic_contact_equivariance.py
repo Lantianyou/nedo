@@ -612,3 +612,91 @@ def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
 
     rel_cap = float((p_cap - p_eager).norm() / p_eager.norm().clamp_min(1e-12))
     assert math.isfinite(rel_cap) and rel_cap < 1e-4, f"CUDAGraph replay mismatch: rel_err={rel_cap:.3e}"
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reflection", [False, True])
+def test_nonplanar_neural_residual_o3_equivariance_and_distinct_participation(reflection: bool) -> None:
+    """Non-planar ABD+Tet neural residual must be O(3)-equivariant and genuinely differentiate u_nn."""
+    dev = torch.device("cpu")
+    prob = _build_synthetic_hoi_problem(dev, seed=77)
+    graph = prob["graph"]
+    x_rest = prob["x_rest"]
+    x_live = prob["x_live"]
+    pinned = prob["pinned"]
+    m_diag = prob["inertia_diag"]
+    h6 = prob["h6"]
+    grad = prob["grad"]
+    pack = prob["pack"]
+    assert isinstance(x_rest, torch.Tensor) and isinstance(x_live, torch.Tensor)
+    assert isinstance(pinned, torch.Tensor) and isinstance(m_diag, torch.Tensor)
+    assert isinstance(h6, torch.Tensor) and isinstance(grad, torch.Tensor)
+    assert isinstance(pack, DynamicContactPack)
+    assert pack.stencil_k33 is not None and pack.edge_k33 is not None and pack.abd_contact_h12 is not None
+
+    # Construct two distinct downhill neural proposals u_nn_a != u_nn_b (guaranteed gu_f < 0)
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    noise = 0.0004 * torch.randn_like(grad, generator=gen)
+    u_base = -0.01 * grad / grad.norm().clamp_min(1e-6)
+    u_a = (u_base + noise).masked_fill(pinned[:, None], 0.0)
+    u_b = (u_base - noise).masked_fill(pinned[:, None], 0.0)
+
+    q_mat = _random_o3(seed=203 if not reflection else 303, reflection=reflection, device=dev)
+    trans = torch.tensor([-5.2, 11.4, 2.7], dtype=torch.float64, device=dev)
+    x_rest_q = x_rest @ q_mat.T + trans[None]
+    x_live_q = x_live @ q_mat.T + trans[None]
+    grad_q = grad @ q_mat.T
+    u_a_q = u_a @ q_mat.T
+    h6_q = _rotate_h6(h6, q_mat)
+    pack_q = DynamicContactPack(
+        stencil_nodes=pack.stencil_nodes,
+        stencil_weights=pack.stencil_weights,
+        stencil_k33=q_mat[None] @ pack.stencil_k33 @ q_mat.T[None],
+        stencil_valid=pack.stencil_valid,
+        edge_u=pack.edge_u,
+        edge_v=pack.edge_v,
+        edge_k33=q_mat[None] @ pack.edge_k33 @ q_mat.T[None],
+        edge_valid=pack.edge_valid,
+        abd_contact_h12=_rotate_h12(pack.abd_contact_h12, q_mat),
+        abd_node_indices=pack.abd_node_indices,
+    )
+
+    S_m = torch.zeros((4, 12, 3), dtype=torch.float64)
+    Y_m = torch.zeros((4, 12, 3), dtype=torch.float64)
+    valid = torch.zeros((4,), dtype=torch.bool)
+    ptr = torch.zeros((1,), dtype=torch.long)
+    is_fb = torch.tensor(True)
+
+    p0, _ = dynamic_contact_sa_amg_step(
+        raw_gradient=grad, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
+        x_rest=x_rest, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
+        cache=SAAMGStateCache(), contact_pack=pack, live_positions=x_live,
+        u_nn=None, nn_residual_scale=0.0, is_cold_start=True, n_cg=12,
+    )
+    pa, _ = dynamic_contact_sa_amg_step(
+        raw_gradient=grad, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
+        x_rest=x_rest, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
+        cache=SAAMGStateCache(), contact_pack=pack, live_positions=x_live,
+        u_nn=u_a, nn_residual_scale=0.55, is_cold_start=True, n_cg=12,
+    )
+    pb, _ = dynamic_contact_sa_amg_step(
+        raw_gradient=grad, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
+        x_rest=x_rest, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
+        cache=SAAMGStateCache(), contact_pack=pack, live_positions=x_live,
+        u_nn=u_b, nn_residual_scale=0.55, is_cold_start=True, n_cg=12,
+    )
+    pa_q, _ = dynamic_contact_sa_amg_step(
+        raw_gradient=grad_q, hessian6=h6_q, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
+        x_rest=x_rest_q, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
+        cache=SAAMGStateCache(), contact_pack=pack_q, live_positions=x_live_q,
+        u_nn=u_a_q, nn_residual_scale=0.55, is_cold_start=True, n_cg=12,
+    )
+
+    # Neural residual genuinely participates and distinguishes u_a vs u_b
+    assert float((pa - p0).norm() / p0.norm().clamp_min(1e-12)) > 1e-4
+    assert float((pa - pb).norm() / pa.norm().clamp_min(1e-12)) > 1e-5
+    # Strict O(3) equivariance holds with neural residual active
+    pa_rot = pa @ q_mat.T
+    rel_o3 = float((pa_q - pa_rot).norm() / pa_rot.norm().clamp_min(1e-12))
+    assert rel_o3 < 1e-5, f"Neural residual O(3) equivariance failed (reflection={reflection}): {rel_o3:.3e}"
+    assert float((pa * grad).sum().item()) < 0.0
