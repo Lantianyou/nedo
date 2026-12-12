@@ -1,12 +1,146 @@
 from dataclasses import dataclass, replace
 
 import torch
+import warp as wp
 
 from ..state import ContactPairs, ContactSnapshot
-from ..warp_utils import KernelLauncher, from_torch
+from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .dat import DAT
 from .hash import Detector, query_bipartite
+from .separators import ee_division_plane, plane_truncation_t, vt_division_plane
 from .topology import contact_filter_keys, mesh_topology
+
+
+@wp.func
+def _aabbs_separated_joint(lo0: wp.vec3, hi0: wp.vec3, lo1: wp.vec3, hi1: wp.vec3) -> bool:
+    return (
+        hi0[0] < lo1[0]
+        or hi1[0] < lo0[0]
+        or hi0[1] < lo1[1]
+        or hi1[1] < lo0[1]
+        or hi0[2] < lo1[2]
+        or hi1[2] < lo0[2]
+    )
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _vt_kinematic_push_counted(
+    origin: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    vert_bounds: wp.array2d[wp.vec3],
+    face_bounds: wp.array2d[wp.vec3],
+    faces: wp.array2d[wp.int32],
+    vertex_ids: wp.array[wp.int32],
+    face_ids: wp.array[wp.int32],
+    pair_counts: wp.array[int],
+    nv: int,
+    nf: int,
+    stride: int,
+    gamma: float,
+    push_sum: wp.array[wp.vec3],
+    push_cnt: wp.array[float],
+):
+    count = int(0)
+    if pair_counts.shape[0] > 0:
+        count = wp.min(int(pair_counts[0]), vertex_ids.shape[0])
+    else:
+        count = vertex_ids.shape[0]
+    for pair in range(wp.tid(), count, stride):
+        v = int(vertex_ids[pair])
+        f = int(face_ids[pair])
+        if v < nv or f >= nf:
+            continue
+        if _aabbs_separated_joint(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
+            continue
+        dv = displacement[v]
+        if wp.length_sq(dv) <= 1.0e-18:
+            continue
+        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
+        dt0, dt1, dt2 = displacement[t0], displacement[t1], displacement[t2]
+        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
+        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+        if valid:
+            tv = plane_truncation_t(pv, dv, normal, plane, gamma, eps)
+            if tv < 1.0:
+                v_app = wp.max(-wp.dot(normal, dv), 0.0)
+                excess = (1.0 - tv) * v_app
+                if excess > 0.0:
+                    push_vec = (-normal) * (1.15 * excess)
+                    wp.atomic_add(push_sum, t0, push_vec)
+                    wp.atomic_add(push_sum, t1, push_vec)
+                    wp.atomic_add(push_sum, t2, push_vec)
+                    wp.atomic_add(push_cnt, t0, 1.0)
+                    wp.atomic_add(push_cnt, t1, 1.0)
+                    wp.atomic_add(push_cnt, t2, 1.0)
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _ee_kinematic_push_counted(
+    origin: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    edge_bounds: wp.array2d[wp.vec3],
+    edges: wp.array2d[wp.int32],
+    edge_a: wp.array[wp.int32],
+    edge_b: wp.array[wp.int32],
+    pair_counts: wp.array[int],
+    ne: int,
+    stride: int,
+    gamma: float,
+    push_sum: wp.array[wp.vec3],
+    push_cnt: wp.array[float],
+):
+    count = int(0)
+    if pair_counts.shape[0] > 1:
+        count = wp.min(int(pair_counts[1]), edge_a.shape[0])
+    else:
+        count = edge_a.shape[0]
+    for pair in range(wp.tid(), count, stride):
+        ea = int(edge_a[pair])
+        eb = int(edge_b[pair])
+        is_ab = (ea < ne) and (eb >= ne)
+        is_ba = (eb < ne) and (ea >= ne)
+        if not (is_ab or is_ba):
+            continue
+        if _aabbs_separated_joint(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
+            continue
+        a0, a1 = edges[ea, 0], edges[ea, 1]
+        b0, b1 = edges[eb, 0], edges[eb, 1]
+        da0, da1, db0, db1 = displacement[a0], displacement[a1], displacement[b0], displacement[b1]
+        if is_ab:
+            if wp.length_sq(db0) <= 1.0e-18 and wp.length_sq(db1) <= 1.0e-18:
+                continue
+        else:
+            if wp.length_sq(da0) <= 1.0e-18 and wp.length_sq(da1) <= 1.0e-18:
+                continue
+        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
+        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+        if valid:
+            if is_ab:
+                tb0 = plane_truncation_t(pb0, db0, -normal, plane, gamma, eps)
+                tb1 = plane_truncation_t(pb1, db1, -normal, plane, gamma, eps)
+                tb = wp.min(tb0, tb1)
+                if tb < 1.0:
+                    b_app = wp.max(wp.max(wp.dot(normal, db0), wp.dot(normal, db1)), 0.0)
+                    excess = (1.0 - tb) * b_app
+                    if excess > 0.0:
+                        push_vec = normal * (1.15 * excess)
+                        wp.atomic_add(push_sum, a0, push_vec)
+                        wp.atomic_add(push_sum, a1, push_vec)
+                        wp.atomic_add(push_cnt, a0, 1.0)
+                        wp.atomic_add(push_cnt, a1, 1.0)
+            else:
+                ta0 = plane_truncation_t(pa0, da0, normal, plane, gamma, eps)
+                ta1 = plane_truncation_t(pa1, da1, normal, plane, gamma, eps)
+                ta = wp.min(ta0, ta1)
+                if ta < 1.0:
+                    a_app = wp.max(wp.max(-wp.dot(normal, da0), -wp.dot(normal, da1)), 0.0)
+                    excess = (1.0 - ta) * a_app
+                    if excess > 0.0:
+                        push_vec = (-normal) * (1.15 * excess)
+                        wp.atomic_add(push_sum, b0, push_vec)
+                        wp.atomic_add(push_sum, b1, push_vec)
+                        wp.atomic_add(push_cnt, b0, 1.0)
+                        wp.atomic_add(push_cnt, b1, 1.0)
 
 
 @dataclass(frozen=True)
@@ -15,6 +149,52 @@ class JointBodyConfig:
     self_contact: bool = False
     pair_contact_stiffness: float = 0.0
     pair_contact_radius: float | None = None
+
+
+class FixedContactSlots:
+    """Fixed-capacity preallocated GPU contact buffers for zero-sync CUDA Graph replay."""
+
+    def __init__(
+        self,
+        num_vertices: int,
+        max_vt: int,
+        max_ee: int,
+        *,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        self.max_vt = max(1, int(max_vt))
+        self.max_ee = max(1, int(max_ee))
+        self.reference = torch.zeros((num_vertices, 3), dtype=dtype, device=device)
+        self.vertex_ids = torch.zeros(self.max_vt, dtype=torch.int32, device=device)
+        self.face_ids = torch.zeros(self.max_vt, dtype=torch.int32, device=device)
+        self.edge_a = torch.zeros(self.max_ee, dtype=torch.int32, device=device)
+        self.edge_b = torch.zeros(self.max_ee, dtype=torch.int32, device=device)
+        self.pair_counts = torch.zeros(2, dtype=torch.int32, device=device)
+        self._counts_cpu = torch.zeros(2, dtype=torch.int32, pin_memory=(device.type == "cuda"))
+        self.pairs = ContactPairs(self.vertex_ids, self.face_ids, self.edge_a, self.edge_b)
+        self.snapshot = ContactSnapshot(self.reference, self.pairs)
+
+    @torch.no_grad()
+    def load(self, snapshot: ContactSnapshot) -> None:
+        """Copy dynamic contact snapshot into fixed-capacity GPU buffers without changing addresses."""
+        pairs = snapshot.contacts
+        n_vt = int(pairs.vertex_ids.numel())
+        n_ee = int(pairs.edge_a.numel())
+        if n_vt > self.max_vt or n_ee > self.max_ee:
+            raise ValueError(
+                f"Dynamic contacts ({n_vt} VT, {n_ee} EE) exceed fixed slot capacity ({self.max_vt}, {self.max_ee})"
+            )
+        self.reference.copy_(snapshot.reference)
+        if n_vt > 0:
+            self.vertex_ids[:n_vt].copy_(pairs.vertex_ids)
+            self.face_ids[:n_vt].copy_(pairs.face_ids)
+        if n_ee > 0:
+            self.edge_a[:n_ee].copy_(pairs.edge_a)
+            self.edge_b[:n_ee].copy_(pairs.edge_b)
+        self._counts_cpu[0] = n_vt
+        self._counts_cpu[1] = n_ee
+        self.pair_counts.copy_(self._counts_cpu, non_blocking=True)
 
 
 @dataclass(frozen=True)
@@ -77,10 +257,40 @@ class BodyDAT:
         self._cloth_pinned = pinned.to(device=body.device, dtype=torch.bool) if pinned is not None else None
         self._push_sum = torch.zeros((self.nv, 3), dtype=rest.dtype, device=body.device)
         self._push_cnt = torch.zeros((self.nv,), dtype=rest.dtype, device=body.device)
+        self._push_sum_wp = from_torch(self._push_sum, dtype=wp.vec3)
+        self._push_cnt_wp = from_torch(self._push_cnt)
+        self._kin_push_launcher = KernelLauncher(max_blocks=self.dat.launcher.max_blocks)
+        self._zero_pair_counts = torch.zeros(2, dtype=torch.int32, device=body.device)
+        self._full_pair_counts = torch.zeros(2, dtype=torch.int32, device=body.device)
+        self._push_pair_counts = torch.zeros(2, dtype=torch.int32, device=body.device)
+        self._stage2_pair_counts = torch.zeros(2, dtype=torch.int32, device=body.device)
+        self._needs_refresh_buf = torch.zeros(1, dtype=torch.int32, device=body.device)
+        self._body_moved_buf = torch.zeros(1, dtype=torch.int32, device=body.device)
+        self._out_positions_buf = torch.empty_like(rest)
         self.snapshot = None
         self.cloth_snapshot = None
+        self.cross_pairs = None
         self.updates = 0
         self.detections = 0
+
+    @property
+    def needs_refresh_tensor(self) -> torch.Tensor:
+        """Device-resident int32 tensor (shape ``(1,)``) indicating if DAT hit refresh radius."""
+        return self._needs_refresh_buf
+
+    @property
+    def body_moved_tensor(self) -> torch.Tensor:
+        """Device-resident int32 tensor (shape ``(1,)``) indicating if any body vertex moved."""
+        return self._body_moved_buf
+
+    @property
+    def last_body_moved(self) -> bool:
+        """Host-side boolean view of ``body_moved_tensor`` (reads GPU only when accessed)."""
+        return bool(self._body_moved_buf.item())
+
+    @last_body_moved.setter
+    def last_body_moved(self, value: bool) -> None:
+        self._body_moved_buf.fill_(1 if value else 0)
 
     def _build_detector_mesh(self, cloth, body, body_faces, body_edges, filter_rings):
         # Keep oversized collider primitives (e.g. ground planes) out of the fine spatial hash grid.
@@ -172,6 +382,10 @@ class BodyDAT:
 
         pairs = ContactPairs(vt_v, vt_f, ee_a, ee_b)
         self.snapshot = ContactSnapshot(reference, pairs)
+        self._full_pair_counts.copy_(
+            torch.tensor((int(vt_v.numel()), int(ee_a.numel())), dtype=torch.int32),
+            non_blocking=True,
+        )
 
         cloth_vt = (pairs.vertex_ids < self.nv) & (pairs.face_ids < self.nf)
         cloth_ee = (pairs.edge_a < self.ne) & (pairs.edge_b < self.ne)
@@ -185,53 +399,292 @@ class BodyDAT:
         self.detections += 1
 
     @torch.no_grad()
-    def project(self, cloth, body, cloth_proposal, body_proposal, *, current=None):
+    def _kinematic_cloth_push_counted(
+        self,
+        snapshot: ContactSnapshot,
+        current: torch.Tensor,
+        pair_counts: torch.Tensor,
+    ) -> None:
+        """Zero-sync GPU counted kinematic push (executes 0 loop iterations when pair_counts == 0)."""
+        self._push_sum.zero_()
+        self._push_cnt.zero_()
+        pairs = snapshot.contacts
+        vt_cap = pairs.vertex_ids.numel()
+        ee_cap = pairs.edge_a.numel()
+        if not (vt_cap or ee_cap):
+            return
+        max_threads = self._kin_push_launcher.max_blocks * 256
+        origin_arg = (current, wp.vec3)
+        with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
+            if vt_cap:
+                stride = min(vt_cap, max_threads) if max_threads else vt_cap
+                self._kin_push_launcher.launch(
+                    _vt_kinematic_push_counted,
+                    stride,
+                    inputs=[
+                        origin_arg,
+                        self.dat._disp_wp,
+                        self.dat._vert_bounds_wp,
+                        self.dat._face_bounds_wp,
+                        self.dat._faces_wp,
+                        pairs.vertex_ids,
+                        pairs.face_ids,
+                        pair_counts,
+                        self.nv,
+                        self.nf,
+                        stride,
+                        self.dat.gamma,
+                        self._push_sum_wp,
+                        self._push_cnt_wp,
+                    ],
+                )
+            if ee_cap:
+                stride = min(ee_cap, max_threads) if max_threads else ee_cap
+                self._kin_push_launcher.launch(
+                    _ee_kinematic_push_counted,
+                    stride,
+                    inputs=[
+                        origin_arg,
+                        self.dat._disp_wp,
+                        self.dat._edge_bounds_wp,
+                        self.dat._edges_wp,
+                        pairs.edge_a,
+                        pairs.edge_b,
+                        pair_counts,
+                        self.ne,
+                        stride,
+                        self.dat.gamma,
+                        self._push_sum_wp,
+                        self._push_cnt_wp,
+                    ],
+                )
+
+    @torch.no_grad()
+    def _project_core(
+        self,
+        cloth: torch.Tensor,
+        body: torch.Tensor,
+        cloth_proposal: torch.Tensor,
+        body_proposal: torch.Tensor,
+        snapshot: ContactSnapshot,
+        pair_counts: torch.Tensor,
+        *,
+        current: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Pure GPU, zero host-sync joint DAT projection with branchless kinematic-yield Stage 2."""
         if current is None:
             current = torch.cat((cloth, body), out=self._current_buf)
-        if self.snapshot is None or (self.config.refresh_interval is not None
-                                      and self.updates >= self.config.refresh_interval):
-            self.detect(current)
         proposal = torch.cat((cloth_proposal, body_proposal), out=self._proposal_buf)
         track_from = -1 if self.has_unused_vertices else self.nv
-        result = self.dat.project(self.snapshot, proposal, current, track_moved_from=track_from)
-        positions = result.positions
 
-        # Kinematic-yield two-pass DAT: when a moving rigid surface primitive is truncated by an
-        # un-repelled deformable face/edge interior (e.g. a sharp kinematic finger lifting a hanging
-        # cloth edge where energy only has cloth-vertex/body-face barriers), clear the blocking
-        # deformable vertices along the exact O(3)-equivariant separating normal in Stage 2a, refresh
-        # separators, and advance the rigid body safely into the cleared space in Stage 2b.
-        # Under symmetric bilateral jams opposing pushes cancel identically to zero.
+        # Stage 1: standard joint DAT projection.
+        result_1 = self.dat.project(
+            snapshot, proposal, current, pair_counts=pair_counts, track_moved_from=track_from,
+        )
+        pos_1 = result_1.positions
+
+        # Kinematic-yield two-pass DAT without CPU-GPU sync:
+        # Compute device-only predicate for whether any moving rigid surface vertex was truncated.
         b_disp2 = self.dat._displacement[self.nv:].square().sum(dim=-1)
         b_fracs = self.dat._fractions[self.nv:]
-        if bool(((b_disp2 > 1e-16) & (b_fracs < 1.0 - 1e-5) & self.body_surface).any().item()):
-            self.dat.kinematic_cloth_push(
-                self.snapshot, current, self.nv, self.nf, self.ne, self._push_sum, self._push_cnt,
-            )
-            has_push = self._push_cnt > 0.0
-            if self._cloth_pinned is not None:
-                has_push = has_push & (~self._cloth_pinned)
-            if bool(has_push.any().item()):
-                push = torch.where(
-                    has_push[:, None],
-                    self._push_sum / self._push_cnt.clamp_min(1.0)[:, None],
-                    0.0,
-                )
-                prop_2a = torch.cat((cloth_proposal + push, body), out=self._mid_proposal_buf)
-                mid_pos = self.dat.project(self.snapshot, prop_2a, current, track_moved_from=-1).positions
-                self.detect(mid_pos)
-                prop_2b = torch.cat((mid_pos[:self.nv], body_proposal), out=self._proposal_buf)
-                result = self.dat.project(self.snapshot, prop_2b, mid_pos, track_moved_from=track_from)
-                positions = result.positions
+        body_blocked = ((b_disp2 > 1e-16) & (b_fracs < 1.0 - 1e-5) & self.body_surface).any()
 
-        self.updates += 1
+        # When body_blocked is False, push_pair_counts == [0, 0] -> zero loop work in Warp kernels.
+        torch.where(body_blocked, pair_counts, self._zero_pair_counts, out=self._push_pair_counts)
+        self._kinematic_cloth_push_counted(snapshot, current, self._push_pair_counts)
+
+        has_push = (self._push_cnt > 0.0) & body_blocked
+        if self._cloth_pinned is not None:
+            has_push = has_push & (~self._cloth_pinned)
+        any_push = has_push.any()
+        push = torch.where(
+            has_push[:, None],
+            self._push_sum / self._push_cnt.clamp_min(1.0)[:, None],
+            0.0,
+        )
+
+        # Stage 2a & 2b: gated on GPU by stage2_pair_counts == [0, 0] when any_push is False.
+        torch.where(any_push, pair_counts, self._zero_pair_counts, out=self._stage2_pair_counts)
+        prop_2a = torch.cat((cloth_proposal + push, body), out=self._mid_proposal_buf)
+        mid_pos = self.dat.project(
+            snapshot, prop_2a, current, pair_counts=self._stage2_pair_counts, track_moved_from=-1,
+        ).positions
+        prop_2b = torch.cat((mid_pos[:self.nv], body_proposal), out=self._proposal_buf)
+        result_2b = self.dat.project(
+            snapshot, prop_2b, mid_pos, pair_counts=self._stage2_pair_counts, track_moved_from=track_from,
+        )
+
+        positions = torch.where(any_push, result_2b.positions, pos_1)
+        needs_refresh_vec = torch.where(any_push, result_2b.needs_refresh, result_1.needs_refresh)
+
         if self.has_unused_vertices:
-            positions[self.nv:] = torch.where(self.body_surface[:, None], positions[self.nv:], body_proposal)
-            body_moved = (positions[self.nv:] != body).any().to(torch.int32)
-            refresh, moved = torch.stack((result.needs_refresh[0], body_moved)).tolist()
+            body_out = torch.where(self.body_surface[:, None], positions[self.nv:], body_proposal)
+            positions = torch.cat((positions[:self.nv], body_out))
+            body_moved = (body_out != body).any().to(torch.int32).reshape(1)
+            refresh_flag = needs_refresh_vec[0:1]
         else:
-            refresh, moved = result.needs_refresh.tolist()
-        if refresh:
+            refresh_flag = needs_refresh_vec[0:1]
+            body_moved = needs_refresh_vec[1:2]
+
+        self._out_positions_buf.copy_(positions)
+        self._needs_refresh_buf.copy_(refresh_flag)
+        self._body_moved_buf.copy_(body_moved)
+        return positions
+
+    @torch.no_grad()
+    def project_fixed_slots(
+        self,
+        cloth: torch.Tensor,
+        body: torch.Tensor,
+        cloth_proposal: torch.Tensor,
+        body_proposal: torch.Tensor,
+        slots: FixedContactSlots,
+        *,
+        out_cloth: torch.Tensor | None = None,
+        out_body: torch.Tensor | None = None,
+        current: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA-Graph-safe projection against fixed-capacity GPU contact slots (zero host sync)."""
+        positions = self._project_core(
+            cloth,
+            body,
+            cloth_proposal,
+            body_proposal,
+            slots.snapshot,
+            slots.pair_counts,
+            current=current,
+        )
+        c_out = positions[:self.nv]
+        b_out = positions[self.nv:]
+        if out_cloth is not None:
+            out_cloth.copy_(c_out)
+            c_out = out_cloth
+        if out_body is not None:
+            out_body.copy_(b_out)
+            b_out = out_body
+        return c_out, b_out
+
+    @torch.no_grad()
+    def project(
+        self,
+        cloth: torch.Tensor,
+        body: torch.Tensor,
+        cloth_proposal: torch.Tensor,
+        body_proposal: torch.Tensor,
+        *,
+        current: torch.Tensor | None = None,
+        pair_counts: torch.Tensor | None = None,
+        graph_capture: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if current is None:
+            current = torch.cat((cloth, body), out=self._current_buf)
+        if (not graph_capture) and (
+            self.snapshot is None
+            or (self.config.refresh_interval is not None and self.updates >= self.config.refresh_interval)
+        ):
+            self.detect(current)
+        assert self.snapshot is not None
+        active_counts = self._full_pair_counts if pair_counts is None else pair_counts
+        positions = self._project_core(
+            cloth,
+            body,
+            cloth_proposal,
+            body_proposal,
+            self.snapshot,
+            active_counts,
+            current=current,
+        )
+        self.updates += 1
+        if (
+            (not graph_capture)
+            and self.config.refresh_interval is not None
+            and self.updates >= self.config.refresh_interval
+        ):
             self.detect(positions)
-        self.last_body_moved = bool(moved)
         return positions[:self.nv], positions[self.nv:]
+
+
+class BodyDATGraph:
+    """Zero host-sync CUDA Graph wrapper around ``BodyDAT.project_fixed_slots``.
+
+    Supports dynamic contact topology changes across frames without re-capturing by updating
+    preallocated ``FixedContactSlots`` and ``pair_counts`` in place before each ``replay()``.
+    """
+
+    def __init__(
+        self,
+        body_dat: BodyDAT,
+        cloth_init: torch.Tensor,
+        body_init: torch.Tensor,
+        *,
+        max_vt: int = 4096,
+        max_ee: int = 4096,
+    ) -> None:
+        if cloth_init.device.type != "cuda":
+            raise ValueError("BodyDATGraph requires CUDA tensors")
+        self.body_dat = body_dat
+        self.device = cloth_init.device
+        self.slots = FixedContactSlots(
+            len(body_dat.model.rest),
+            max_vt=max_vt,
+            max_ee=max_ee,
+            device=self.device,
+            dtype=cloth_init.dtype,
+        )
+        self.cloth = cloth_init.detach().clone().contiguous()
+        self.body = body_init.detach().clone().contiguous()
+        self.cloth_proposal = cloth_init.detach().clone().contiguous()
+        self.body_proposal = body_init.detach().clone().contiguous()
+        self.out_cloth = torch.empty_like(self.cloth)
+        self.out_body = torch.empty_like(self.body)
+        self.needs_refresh = body_dat.needs_refresh_tensor
+        self.body_moved = body_dat.body_moved_tensor
+
+        if body_dat.snapshot is None:
+            body_dat.detect(body_dat.pack(self.cloth, self.body))
+        assert body_dat.snapshot is not None
+        self.slots.load(body_dat.snapshot)
+
+        # Warmup and capture on a dedicated side stream so Warp/PyTorch kernels are initialized.
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                self._step_body()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream):
+            self._step_body()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+
+    def _step_body(self) -> None:
+        self.body_dat.project_fixed_slots(
+            self.cloth,
+            self.body,
+            self.cloth_proposal,
+            self.body_proposal,
+            self.slots,
+            out_cloth=self.out_cloth,
+            out_body=self.out_body,
+        )
+
+    @torch.no_grad()
+    def replay(
+        self,
+        cloth: torch.Tensor,
+        body: torch.Tensor,
+        cloth_proposal: torch.Tensor,
+        body_proposal: torch.Tensor,
+        *,
+        snapshot: ContactSnapshot | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Replay captured BodyDAT projection without host synchronization."""
+        if snapshot is not None:
+            self.slots.load(snapshot)
+        self.cloth.copy_(cloth)
+        self.body.copy_(body)
+        self.cloth_proposal.copy_(cloth_proposal)
+        self.body_proposal.copy_(body_proposal)
+        self.graph.replay()
+        return self.out_cloth, self.out_body
