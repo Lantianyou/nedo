@@ -6,7 +6,7 @@ training gradients; they are never network inputs or inference-time features.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
@@ -21,6 +21,7 @@ from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
 from nedo.nn import join_multigrid_graphs as join_graphs
 from nedo.nn.network import segment_reduce
+from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_cotrain_step
 from nedo.physics.coupled import CoupledSystem
 from nedo.state import History
 from nedo.train.batch import _robust_compress_grad
@@ -148,6 +149,7 @@ class _CoupledEpisode:
     horizon: int
     ref_x_traj: torch.Tensor | None = None
     ref_v_traj: torch.Tensor | None = None
+    sa_cache: SAAMGStateCache = field(default_factory=lambda: SAAMGStateCache(max_entries=2))
 
 
 class CoupledFamilyAdapter:
@@ -176,6 +178,8 @@ class CoupledFamilyAdapter:
         coupling_max: float = 1e6,
         mag_weight: bool = False,
         sync_k_steps: bool = True,
+        sa_amg_cotrain: bool = False,
+        sa_amg_nn_residual: float = 0.0,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -197,6 +201,8 @@ class CoupledFamilyAdapter:
         self.disp_weight = float(disp_weight)
         self.bptt_unroll = bool(bptt_unroll)
         self.mag_weight = bool(mag_weight)
+        self.sa_amg_cotrain = bool(sa_amg_cotrain)
+        self.sa_amg_nn_residual = float(sa_amg_nn_residual)
         self.rng = np.random.default_rng(seed)
         self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = CoupledCurriculumSampler(
@@ -393,7 +399,11 @@ class CoupledFamilyAdapter:
             latent = torch.cat([
                 value[0] for ep in group if (value := ep.history.latent) is not None
             ]).detach()
-        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        need_hess = (
+            getattr(net, "hessian_features", "none") != "none"
+            or getattr(net, "step_anchor", "none") != "none"
+            or self.sa_amg_cotrain
+        )
         krylov_dim = int(getattr(net, "krylov_dim", 0))
         krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
         krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
@@ -586,7 +596,43 @@ class CoupledFamilyAdapter:
             )
             raw_grad = true_raw_grad
             updates_free = updates.masked_fill(pin_mask, 0.0)
-            if krylov_enabled:
+            if (
+                self.sa_amg_cotrain
+                and self.sa_amg_nn_residual > 0.0
+                and krylov_enabled
+                and hess6 is not None
+            ):
+                assert (
+                    S_pad is not None and Y_pad is not None
+                    and valid_pad is not None and ptr_pad is not None
+                )
+                p_parts: list[torch.Tensor] = []
+                off_sa = 0
+                for row, (ep, size) in enumerate(zip(group, sizes)):
+                    sl_sa = slice(off_sa, off_sa + size)
+                    off_sa += size
+                    p_ep, _p_amg, _ca = sa_amg_cotrain_step(
+                        raw_gradient=true_raw_grad[sl_sa],
+                        hessian6=hess6[sl_sa],
+                        inertia_diag=inertia_diag[sl_sa],
+                        pinned=pinned[sl_sa],
+                        graph=ep.graph,
+                        x_rest=ep.system.initial_positions,
+                        S_m=S_pad[row, :, :size],
+                        Y_m=Y_pad[row, :, :size],
+                        valid=valid_pad[row],
+                        ptr=ptr_pad[row],
+                        step_in_frame=ep.iteration + k,
+                        cache=ep.sa_cache,
+                        u_nn=updates_free[sl_sa],
+                        nn_residual_scale=self.sa_amg_nn_residual,
+                        live_positions=None,
+                        n_cg=8,
+                        is_cold_start=(ep.frame == 0 and ep.iteration + k == 0),
+                    )
+                    p_parts.append(p_ep)
+                updates_free = torch.cat(p_parts, dim=0).masked_fill(pin_mask, 0.0)
+            elif krylov_enabled:
                 assert (
                     pad_flat_idx is not None and k_S_v is not None and k_Y_v is not None
                     and k_H_inv is not None and k_u_sub is not None and k_g_rem is not None

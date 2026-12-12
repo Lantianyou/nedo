@@ -266,6 +266,11 @@ def main():
         default=0.0,
         help="Opt-in stiff-mode-filtered neural residual weight inside SA-AMG (default 0.0).",
     )
+    p.add_argument(
+        "--sa-amg-cotrain",
+        action="store_true",
+        help="Run differentiable SA-AMG L-BFGS in the training loop (coupled & proc_cloth) to co-train soft-mode neural residuals.",
+    )
     p.add_argument("--equivariant-vec", action="store_true", help="Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling")
     p.add_argument("--equiv-rigid-scale", action="store_true", help="Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8]")
     p.add_argument("--equiv-scale-gap", action="store_true", help="Dimensionless O(3)/mass-invariant Newton-step vs log_scale gap features")
@@ -474,6 +479,8 @@ def main():
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
                 sync_k_steps=args.sync_k_steps,
+                sa_amg_cotrain=args.sa_amg_cotrain,
+                sa_amg_nn_residual=args.sa_amg_nn_residual,
             )
         elif f == "tet":
             adapters[f] = TetFamilyAdapter(
