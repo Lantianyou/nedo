@@ -19,7 +19,7 @@ from ..sa_amg import (
     _spd_safeguard3x3,
 )
 from .common import build_padded_soa_table, pack_bias, pack_graph_block, pack_norm, pack_weight
-from .jacobi import jacobi_eigh_triton
+from .jacobi import jacobi_eigh_triton, spd_cholesky_inv_f64
 from .sa_amg_kernels import (
     sa_ac_sym_reg_kernel,
     sa_branch_decide_kernel,
@@ -999,12 +999,11 @@ class FusedMultigridV2Engine:
             joint_k=torch.zeros(max(j_cnt, 1), dtype=torch.float64, device=device),
             abd_h12=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
             abd_d12_inv=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
+            abd_d12_tmp=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
             a_blk=torch.zeros(c_cnt * c_cnt, 6, 6, dtype=torch.float64, device=device),
             ac=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
             ac_inv=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
             ac_inv_tmp=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
-            info_ac_tmp=torch.zeros((), dtype=torch.int32, device=device),
-            info_ac_bad=torch.zeros((), dtype=torch.bool, device=device),
             # Batched PCG workspace (layout: (K, sa_f_pad + 1, 3), last row stays 0.0 sentinel)
             x_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
             r_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
@@ -2197,8 +2196,7 @@ class FusedMultigridV2Engine:
                 d12 = 0.5 * (d12 + d12.transpose(-1, -2))
                 d12_tr = d12.diagonal(dim1=-2, dim2=-1).abs().mean(dim=-1).clamp_min(1e-12)
                 d12 = d12 + (1e-6 * d12_tr)[:, None, None] * b.eye12[None]
-                d12_inv, info12 = torch.linalg.inv_ex(d12)
-                b.abd_d12_inv.copy_(torch.where((info12 != 0)[:, None, None], b.eye12[None].expand_as(d12_inv), d12_inv))
+                spd_cholesky_inv_f64(d12, b.abd_d12_tmp, b.abd_d12_inv)
 
         if b.n_e > 0:
             e_grid = (triton.cdiv(b.n_e, 256),)
@@ -2225,9 +2223,7 @@ class FusedMultigridV2Engine:
         sa_ac_sym_reg_kernel[(triton.cdiv(b.m_c, 16),)](
             b.a_blk, b.ac, b.c_cnt, M=b.m_c, M_PAD=b.m_c_pad, num_warps=4,
         )
-        torch.linalg.inv_ex(b.ac, out=(b.ac_inv_tmp, b.info_ac_tmp))
-        torch.ne(b.info_ac_tmp, 0, out=b.info_ac_bad)
-        torch.where(b.info_ac_bad, b.eye_c, b.ac_inv_tmp, out=b.ac_inv)
+        spd_cholesky_inv_f64(b.ac, b.ac_inv_tmp, b.ac_inv)
 
     def _sa_amg_solve_only_io(
         self,

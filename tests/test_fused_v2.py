@@ -406,6 +406,24 @@ class TestFusedV2CUDA(unittest.TestCase):
                 self.assertTrue(torch.isfinite(upd).all(), f"non-finite update at frame {frame}")
             torch.cuda.synchronize(self.device)
 
+        # Verify workspace-free Cholesky inverse parity (M=96 single & B=8 M=12 batched) + singular fallback
+        from nedo.nn.fused.jacobi import spd_cholesky_inv_f64
+
+        for shape in ((96, 96), (8, 12, 12)):
+            m = shape[-1]
+            r = torch.randn(*shape, dtype=torch.float64, device=self.device, generator=gen)
+            a = r @ r.transpose(-1, -2) + 0.5 * torch.eye(m, dtype=torch.float64, device=self.device)
+            scratch = torch.empty_like(a)
+            out = torch.empty_like(a)
+            spd_cholesky_inv_f64(a, scratch, out)
+            ref = torch.linalg.inv(a)
+            self.assertLess(float((out - ref).abs().max().item()), 1e-11, f"chol inv mismatch for {shape}")
+
+        sing = torch.zeros(12, 12, dtype=torch.float64, device=self.device)
+        out_s = torch.empty_like(sing)
+        spd_cholesky_inv_f64(sing, torch.empty_like(sing), out_s)
+        self.assertTrue(torch.equal(out_s, torch.eye(12, dtype=torch.float64, device=self.device)))
+
 
 if __name__ == "__main__":
     unittest.main()

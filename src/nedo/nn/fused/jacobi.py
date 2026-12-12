@@ -391,6 +391,126 @@ if _HAS_WARP:
         _wp_jacobi_eigh_f64_body(A_ptr, evals_ptr, evecs_ptr, M, max_sweeps)
 
 
+_WP_CHOL_INV_F64_SRC = """
+#if defined(__CUDA_ARCH__)
+    // Batched 1-block-per-matrix float64 SPD Cholesky inverse: A = L L^T -> L^{-1} -> A^{-1} = L^{-T} L^{-1}.
+    // Zero cuSOLVER, zero dynamic allocations, zero shared-memory size limit, CUDA-Graph & empty_cache() safe.
+    __shared__ int s_bad;
+    __shared__ double s_inv_d;
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    int stride = M * M;
+    const double* A = A_ptr + (size_t)b * stride;
+    double* L = L_ptr + (size_t)b * stride;
+    double* Inv = Inv_ptr + (size_t)b * stride;
+
+    if (tid == 0) s_bad = 0;
+    for (int idx = tid; idx < stride; idx += bdim) {
+        L[idx] = A[idx];
+    }
+    __syncthreads();
+
+    // 1. In-place Cholesky factorization into lower triangle of L
+    for (int k = 0; k < M; ++k) {
+        if (tid == 0) {
+            double d = L[k * M + k];
+            if (!(d > 1e-30) || !isfinite(d)) {
+                s_bad = 1;
+                s_inv_d = 0.0;
+            } else {
+                double r = sqrt(d);
+                L[k * M + k] = r;
+                s_inv_d = 1.0 / r;
+            }
+        }
+        __syncthreads();
+        if (s_bad) break;
+        double inv_d = s_inv_d;
+        for (int i = k + 1 + tid; i < M; i += bdim) {
+            L[i * M + k] *= inv_d;
+        }
+        __syncthreads();
+        int rem = M - 1 - k;
+        int sq = rem * rem;
+        for (int idx = tid; idx < sq; idx += bdim) {
+            int di = idx / rem;
+            int dj = idx - di * rem;
+            if (dj <= di) {
+                int i = k + 1 + di;
+                int j = k + 1 + dj;
+                L[i * M + j] -= L[i * M + k] * L[j * M + k];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (s_bad) {
+        for (int idx = tid; idx < stride; idx += bdim) {
+            int r = idx / M;
+            int c = idx - r * M;
+            Inv[idx] = (r == c) ? 1.0 : 0.0;
+        }
+        return;
+    }
+
+    // 2. Parallel column-wise lower triangular inversion: Inv = L^{-1}
+    for (int j = tid; j < M; j += bdim) {
+        for (int i = 0; i < j; ++i) {
+            Inv[i * M + j] = 0.0;
+        }
+        double inv_jj = 1.0 / L[j * M + j];
+        Inv[j * M + j] = inv_jj;
+        for (int i = j + 1; i < M; ++i) {
+            double s = 0.0;
+            for (int k = j; k < i; ++k) {
+                s += L[i * M + k] * Inv[k * M + j];
+            }
+            Inv[i * M + j] = -s / L[i * M + i];
+        }
+    }
+    __syncthreads();
+
+    // 3. Copy L^{-1} -> L, then compute symmetric A^{-1} = L^{-T} L^{-1} into Inv
+    for (int idx = tid; idx < stride; idx += bdim) {
+        L[idx] = Inv[idx];
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < stride; idx += bdim) {
+        int i = idx / M;
+        int j = idx - i * M;
+        int start = (i > j) ? i : j;
+        double s = 0.0;
+        for (int k = start; k < M; ++k) {
+            s += L[k * M + i] * L[k * M + j];
+        }
+        Inv[idx] = s;
+    }
+#endif
+"""
+
+if _HAS_WARP:
+
+    @wp.func_native(_WP_CHOL_INV_F64_SRC)
+    def _wp_spd_cholesky_inv_f64_body(
+        A_ptr: wp.array(dtype=wp.float64),
+        L_ptr: wp.array(dtype=wp.float64),
+        Inv_ptr: wp.array(dtype=wp.float64),
+        M: int,
+    ):
+        pass
+
+    @wp.kernel(enable_backward=False)
+    def _wp_spd_cholesky_inv_f64_kernel(
+        A_ptr: wp.array(dtype=wp.float64),
+        L_ptr: wp.array(dtype=wp.float64),
+        Inv_ptr: wp.array(dtype=wp.float64),
+        M: int,
+    ):
+        _wp_spd_cholesky_inv_f64_body(A_ptr, L_ptr, Inv_ptr, M)
+
+
 if _HAS_TRITON:
 
     @triton.jit
@@ -579,3 +699,55 @@ def jacobi_eigh_triton(
         num_warps=num_warps,
     )
     return evals, evecs
+
+
+_WP_CHOL_READY: set[int] = set()
+
+
+def spd_cholesky_inv_f64(
+    A: torch.Tensor,
+    scratch: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Invert symmetric positive-definite float64 matrix ``(M, M)`` or batch ``(B, M, M)`` without cuSOLVER.
+
+    Uses a single-block-per-matrix Warp CUDA Cholesky kernel (zero workspace, zero dynamic allocations,
+    immune to ``torch.cuda.empty_cache()`` inside captured CUDA graphs). Falls back to ``torch.linalg.inv_ex``
+    only if Warp is unavailable or on CPU.
+    """
+    m = int(A.shape[-1])
+    b = 1 if A.ndim == 2 else int(A.shape[0])
+    if b == 0 or m == 0:
+        return out
+    A_c = A.contiguous()
+    dev_idx = int(A_c.device.index or 0)
+    capturing = torch.cuda.is_current_stream_capturing() if A_c.is_cuda else False
+    if _HAS_WARP and A_c.is_cuda and ((not capturing) or (dev_idx in _WP_CHOL_READY)):
+        from ...warp_utils import warp_stream
+
+        if not capturing:
+            wp.init()
+        ws = warp_stream(A_c.device)
+        wp.launch(
+            _wp_spd_cholesky_inv_f64_kernel,
+            dim=b * 128,
+            block_dim=128,
+            inputs=[
+                wp.from_torch(A_c.view(-1)),
+                wp.from_torch(scratch.view(-1)),
+                wp.from_torch(out.view(-1)),
+                m,
+            ],
+            stream=ws,
+        )
+        if not capturing:
+            _WP_CHOL_READY.add(dev_idx)
+        return out
+
+    inv_res, info = torch.linalg.inv_ex(A_c)
+    eye = torch.eye(m, dtype=torch.float64, device=A_c.device)
+    if A_c.ndim == 3:
+        out.copy_(torch.where((info != 0)[:, None, None], eye[None].expand_as(inv_res), inv_res))
+    else:
+        out.copy_(torch.where(info != 0, eye, inv_res))
+    return out
