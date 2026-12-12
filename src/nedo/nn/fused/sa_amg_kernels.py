@@ -469,6 +469,7 @@ def sa_branch_decide_kernel(
     tl.store(BLEND_META + 5, ca_eff.to(tl.float64))
     tl.store(BLEND_META + 6, use_gal_eff.to(tl.float64))
     tl.store(BLEND_META + 7, secant_f32_lim.to(tl.float64))
+    tl.store(BLEND_META + 8, any_planar_dyn.to(tl.float64))
     tl.store(FLAG_RUN_GNN, run_gnn.to(tl.int32))
     tl.store(FLAG_RUN_KRYLOV, use_krylov.to(tl.int32))
     tl.store(FLAG_RUN_SA, run_sa.to(tl.int32))
@@ -2233,7 +2234,10 @@ def sa_final_blend_reduce_kernel(
         cap_val_kr = tl.minimum(c_trust_kr * p_max_kr, 0.08)
         u_kr_max = tl.minimum(u_max_raw_kr, cap_val_kr)
         ov_kr = contact_active & (~is_fb) & (s_n2_kr > 1e-20) & (gc_s_kr > 0.0)
-        c_contact = tl.where(ov_kr, tl.where(has_valid_kr, 1.5, 0.5), tl.where(has_valid_kr, 4.0, 1.0))
+        any_planar_kr = tl.load(BLEND_META + 8) > 0.5
+        gal_spd_kr = (tl.load(KMETA + 5) > 0.5) & any_planar_kr
+        c_nom_kr = tl.where(gal_spd_kr, 32.0, tl.where(has_valid_kr, 4.0, 1.0))
+        c_contact = tl.where(ov_kr, tl.where(has_valid_kr, 1.5, 0.5), c_nom_kr)
         cap_c = tl.minimum(c_contact * p_max_kr, 0.08)
         need_cap_c = contact_active & (~did_bt_kr) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
         kr_scale = tl.where(need_cap_c, cap_c / tl.maximum(u_kr_max, 1e-18), 1.0)

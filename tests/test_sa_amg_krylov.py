@@ -565,3 +565,188 @@ def test_sa_amg_f32_secant_precision_guard_fused_parity():
             assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
                 f"step {step} max diff {(u_e - u_f).abs().max().item()}"
             )
+
+
+def _make_contact_spd_krylov_case(
+    dev: torch.device, *, asymmetric: bool = False, overshoot: bool = False, nonplanar_3d: bool = False,
+):
+    """Build a contact case where ||u_sub|| >> 4 * ||H_{3x3}^{-1} g||."""
+    torch.manual_seed(17)
+    nx, ny = 4, 4
+    n = nx * ny
+    xs, ys = torch.meshgrid(
+        torch.linspace(0.0, 0.3, nx, device=dev),
+        torch.linspace(0.0, 0.3, ny, device=dev),
+        indexing="ij",
+    )
+    zs = torch.randn(n, device=dev) * 0.15 if nonplanar_3d else torch.zeros(n, device=dev)
+    x_rest = torch.stack((xs.reshape(-1), ys.reshape(-1), zs), dim=-1)
+    edges = []
+    for i in range(nx):
+        for j in range(ny):
+            u = i * ny + j
+            if i + 1 < nx:
+                v = (i + 1) * ny + j
+                edges.append((u, v))
+                edges.append((v, u))
+            if j + 1 < ny:
+                v = i * ny + j + 1
+                edges.append((u, v))
+                edges.append((v, u))
+    if nonplanar_3d:
+        # Ensure every vertex has >=3 non-coplanar 3D neighbors (like a 3D tet mesh, any_planar=False)
+        for u in range(n):
+            for off in (3, 5, 7):
+                v = (u + off) % n
+                edges.append((u, v))
+                edges.append((v, u))
+    e_t = torch.tensor(edges, dtype=torch.long, device=dev).T.contiguous()
+    graph = MultigridOptimizer().build_graph(e_t, n)
+    pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+    pinned[0] = True
+    m_diag = torch.full((n,), 1.0, dtype=torch.float32, device=dev)
+    # Membrane-dominated diagonal Hessian (1e4) with one vertex carrying a >50x contact barrier spike
+    h6_rest = torch.zeros((n, 6), dtype=torch.float32, device=dev)
+    h6_rest[:, :3] = 1e4
+    h6_contact = h6_rest.clone()
+    h6_contact[1, :3] = 2e6  # triggers contact_active (>50x rest)
+
+    # Two mutually orthogonal soft-mode secants with stiffness k_soft = 500 (20x softer than diag 1e4),
+    # so exact subspace Newton step u_sub = -g / 500 has ||u_sub|| = 20 * ||H_{3x3}^{-1} g||!
+    s0 = torch.zeros((n, 3), dtype=torch.float64, device=dev)
+    s0[2:8, 2] = 1.0
+    s1 = torch.zeros((n, 3), dtype=torch.float64, device=dev)
+    s1[8:14, 2] = 1.0
+    k_soft = 500.0
+    y0 = k_soft * s0
+    y1 = k_soft * s1
+    if asymmetric:
+        # Inject strong off-diagonal asymmetry S^T Y != Y^T S (g_sy_asym > 0.20)
+        y1 = y1 + 0.5 * k_soft * s0
+    s0_n = s0 / float((s0 * y0).sum().sqrt())
+    y0_n = y0 / float((s0 * y0).sum().sqrt())
+    s1_n = s1 / float((s1 * y1).sum().sqrt())
+    y1_n = y1 / float((s1 * y1).sum().sqrt())
+
+    g = torch.zeros((1, n, 3), dtype=torch.float32, device=dev)
+    g[0, 2:8, 2] = 1.0  # p_max = 1 / 1e4 = 1e-4; exact u_sub_max = 1 / 500 = 2e-3 (= 20 * p_max)
+    g[0, 8:14, 2] = 0.5
+
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+    ).to(dev).eval()
+    # Prime cache with rest Hessian so h6_contact triggers contact_active
+    hist = net.initial_history(x_rest[None])
+    with torch.no_grad():
+        net(
+            gradient=torch.zeros_like(g), history=hist, pinned=pinned, graph=graph,
+            hessian6=h6_rest, inertia_diag=m_diag, positions=x_rest[None],
+        )
+
+    # Populate 2 valid Krylov secants and a non-frame-boundary previous step
+    hist = net.initial_history(x_rest[None])
+    assert hist.krylov_s is not None and hist.krylov_y is not None
+    assert hist.krylov_valid is not None and hist.krylov_ptr is not None
+    hist.krylov_s[0] = s0_n
+    hist.krylov_y[0] = y0_n
+    hist.krylov_s[1] = s1_n
+    hist.krylov_y[1] = y1_n
+    hist.krylov_valid[:2] = True
+    hist.krylov_ptr.fill_(2)
+    # Set tiny non-zero last_update so step is same-frame, with controlled sign for overshoot check
+    s_prev = torch.zeros_like(g)
+    s_prev[0, 2, 2] = 1e-6 if overshoot else -1e-6
+    hist.last_update.copy_(s_prev)
+    hist.last_gradient.copy_(g)
+    pos_cur = (x_rest + s_prev[0])[None]
+    return net, graph, x_rest, pos_cur, g, h6_rest, h6_contact, m_diag, pinned, hist
+
+
+def test_contact_krylov_spd_cap_relaxation():
+    """Verified symmetric SPD Krylov (>=2 secants, asym<0.10) relaxes contact trust cap 4x -> 32x,
+    while asymmetric secants stay at 4x and valley-crossing overshoots stay at 1.5x."""
+    dev = torch.device("cpu")
+    with torch.no_grad():
+        # 1. Symmetric SPD secants, no overshoot -> step exceeds 4 * p_max (p_max ~ 1e-4, u_sub ~ 2e-3 = 20 * p_max)
+        net, graph, _, pos_cur, g, _, h6_c, m_diag, pinned, hist = _make_contact_spd_krylov_case(dev)
+        u_spd, _ = net(
+            gradient=g, history=hist, pinned=pinned, graph=graph,
+            hessian6=h6_c, inertia_diag=m_diag, positions=pos_cur,
+        )
+        u_spd_max = float(u_spd[0].norm(dim=-1).amax().item())
+        assert u_spd_max > 1.0e-3, f"expected relaxed SPD contact step > 1e-3, got {u_spd_max}"
+
+        # 2. Asymmetric secants (asym >= 0.10) -> tightly capped at 4.0 * p_max (~4e-4)
+        net_a, graph_a, _, pos_a, g_a, _, h6_ca, m_a, pin_a, hist_a = _make_contact_spd_krylov_case(
+            dev, asymmetric=True,
+        )
+        u_asym, _ = net_a(
+            gradient=g_a, history=hist_a, pinned=pin_a, graph=graph_a,
+            hessian6=h6_ca, inertia_diag=m_a, positions=pos_a,
+        )
+        u_asym_max = float(u_asym[0].norm(dim=-1).amax().item())
+        assert u_asym_max <= 4.1e-4, f"expected asymmetric contact step <= 4*p_max (~4e-4), got {u_asym_max}"
+
+        # 3. Valley-crossing overshoot (g . s_prev > 0) -> tightly capped at 1.5 * p_max (~1.5e-4)
+        net_o, graph_o, _, pos_o, g_o, _, h6_co, m_o, pin_o, hist_o = _make_contact_spd_krylov_case(
+            dev, overshoot=True,
+        )
+        u_ov, _ = net_o(
+            gradient=g_o, history=hist_o, pinned=pin_o, graph=graph_o,
+            hessian6=h6_co, inertia_diag=m_o, positions=pos_o,
+        )
+        u_ov_max = float(u_ov[0].norm(dim=-1).amax().item())
+        assert u_ov_max <= 1.6e-4, f"expected overshoot contact step <= 1.5*p_max (~1.5e-4), got {u_ov_max}"
+
+        # 4. Non-planar 3D solid (any_planar=False) -> stays capped at 4.0 * p_max even with symmetric SPD secants
+        net_3d, graph_3d, _, pos_3d, g_3d, _, h6_3d, m_3d, pin_3d, hist_3d = _make_contact_spd_krylov_case(
+            dev, nonplanar_3d=True,
+        )
+        u_3d, _ = net_3d(
+            gradient=g_3d, history=hist_3d, pinned=pin_3d, graph=graph_3d,
+            hessian6=h6_3d, inertia_diag=m_3d, positions=pos_3d,
+        )
+        u_3d_max = float(u_3d[0].norm(dim=-1).amax().item())
+        assert u_3d_max <= 4.1e-4, f"expected non-planar 3D contact step <= 4*p_max (~4e-4), got {u_3d_max}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+def test_contact_krylov_spd_cap_fused_parity():
+    """Verify exact eager vs FusedMultigridV2Engine parity for relaxed SPD contact Krylov trust cap."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    for asym, ov, np3d in [(False, False, False), (True, False, False), (False, True, False), (False, False, True)]:
+        net, graph, x_rest, pos_cur, g, h6_rest, h6_c, m_diag, pinned, hist_e = _make_contact_spd_krylov_case(
+            dev, asymmetric=asym, overshoot=ov, nonplanar_3d=np3d,
+        )
+        fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+        with torch.no_grad():
+            # Prime fused rest cache identically
+            h0 = net.initial_history(x_rest[None])
+            fused(
+                gradient=torch.zeros_like(g), history=h0, pinned=pinned, graph=graph,
+                hessian6=h6_rest, inertia_diag=m_diag, positions=x_rest[None],
+            )
+            hist_f = net.initial_history(x_rest[None])
+            assert hist_f.krylov_s is not None and hist_e.krylov_s is not None
+            assert hist_f.krylov_y is not None and hist_e.krylov_y is not None
+            assert hist_f.krylov_valid is not None and hist_e.krylov_valid is not None
+            assert hist_f.krylov_ptr is not None and hist_e.krylov_ptr is not None
+            hist_f.krylov_s.copy_(hist_e.krylov_s)
+            hist_f.krylov_y.copy_(hist_e.krylov_y)
+            hist_f.krylov_valid.copy_(hist_e.krylov_valid)
+            hist_f.krylov_ptr.copy_(hist_e.krylov_ptr)
+            hist_f.last_update.copy_(hist_e.last_update)
+            hist_f.last_gradient.copy_(hist_e.last_gradient)
+            u_e, _ = net(
+                gradient=g, history=hist_e, pinned=pinned, graph=graph,
+                hessian6=h6_c, inertia_diag=m_diag, positions=pos_cur,
+            )
+            u_f, _ = fused(
+                gradient=g, history=hist_f, pinned=pinned, graph=graph,
+                hessian6=h6_c, inertia_diag=m_diag, positions=pos_cur,
+            )
+            assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
+                f"asym={asym} ov={ov} max diff {(u_e - u_f).abs().max().item()}"
+            )

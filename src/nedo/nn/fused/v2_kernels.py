@@ -872,12 +872,15 @@ def v2_krylov_hinv_cnewt_kernel(
     tl.store(YZ_RAW + offs, tl.zeros((M_PAD,), tl.float64), mi)
 
     g_sy_asym = tl.load(KMETA + 0)
+    v_cnt = tl.sum(v_f, 0)
     sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
     sub_bad = g_sy_asym > 0.65
-    use_galerkin = (tl.sum(v_f, 0) >= 0.5) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
+    use_galerkin = (v_cnt >= 0.5) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
+    gal_spd_contact = (v_cnt >= 1.5) & (g_sy_asym < 0.10) & (ev_neg <= 0.05 * ev_max)
     tl.store(KMETA + 2, sub_clean.to(tl.float64))
     tl.store(KMETA + 3, sub_bad.to(tl.float64))
     tl.store(KMETA + 4, use_galerkin.to(tl.float64))
+    tl.store(KMETA + 5, gal_spd_contact.to(tl.float64))
 
 
 @triton.jit
@@ -1324,7 +1327,10 @@ def v2_trust_mom_apply_kernel(
             contact_active = ca_any | ((~any_pin) & ext_any)
             u_kr_max = tl.minimum(u_max, cap_val)
             ov_kr = contact_active & (~is_fb) & (s_n2 > 1e-20) & (gc_s > 0.0)
-            c_contact = tl.where(ov_kr, tl.where(has_valid, 1.5, 0.5), tl.where(has_valid, 4.0, 1.0))
+            any_planar_c = tl.load(BLEND_META + 8) > 0.5
+            gal_spd_c = (tl.load(KMETA + 5) > 0.5) & any_planar_c
+            c_nom_c = tl.where(gal_spd_c, 32.0, tl.where(has_valid, 4.0, 1.0))
+            c_contact = tl.where(ov_kr, tl.where(has_valid, 1.5, 0.5), c_nom_c)
             cap_c = tl.minimum(c_contact * p_max, 0.08)
             need_cap_c = contact_active & (~did_bt) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
             kr_scale = tl.where(need_cap_c, cap_c / tl.maximum(u_kr_max, 1e-18), 1.0)
