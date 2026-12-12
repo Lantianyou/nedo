@@ -392,6 +392,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 dat_gamma=args.hoi_manip_dat_gamma,
                 use_rigid_dat=args.hoi_manip_rigid_dat,
                 krylov_cotrain=args.hoi_manip_krylov_cotrain,
+                use_dynamic_contact_amg=args.hoi_manip_dynamic_contact_amg,
                 bptt_unroll=args.hoi_manip_bptt_unroll,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,

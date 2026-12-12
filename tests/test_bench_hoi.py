@@ -168,3 +168,98 @@ def test_procedural_hoi_dataset_smoke(tmp_path: Path) -> None:
     assert sum(summary["family_counts"].values()) == 4
     assert (tmp_path / "ds" / "manifest.jsonl").exists()
     assert (tmp_path / "ds" / "dataset_summary.json").exists()
+
+
+@pytest.mark.cpu
+def test_hoi_structural_cliques_and_dynamic_contact_pack_invariants() -> None:
+    """Every L2-MVP scene preserves all ABD 4-cliques cleanly and extracts valid zero-sum stencils & 12x12 Hessians."""
+    from nedo.nn import build_graph
+    from nedo.nn.sa_amg import ExactCliqueTopology
+
+    for sid in L2_MVP_SCENE_IDS:
+        prob = build_hoi_scene(sid, device="cpu", num_frames=12)
+        graph = build_graph(prob.adjacency, prob.num_nodes, multigrid=False)
+        topo = ExactCliqueTopology(graph, prob.initial_positions, max_coarse=16)
+        # All ABD rigid bodies (including Body 0 in hoi_soft_pad_rigid_twist!) must be detected as 4-cliques
+        assert topo.num_cliques == prob.n_bodies, f"{sid}: expected {prob.n_bodies} cliques, got {topo.num_cliques}"
+        if prob.n_tet == 0:
+            # Pure ABD scenes must NOT fabricate fake BallJoints from dynamic contact pairs
+            assert int(topo.joint_v.numel()) == 0, f"{sid}: unexpected fake BallJoints {topo.joint_v.tolist()}"
+
+        # Activate contact and extract live DynamicContactPack
+        x = prob.initial_positions.clone()
+        if sid in ("hoi_rigid_block_grasp_lift", "hoi_canary_low_fric_slip"):
+            x[4:8, 0] += 0.0025
+            x[8:12, 0] -= 0.0025
+        ctrl = prob.control_at(2)
+        ctx = prob.prepare_step(x, None, ctrl)
+        pack = prob.extract_dynamic_contact_pack(x, prob.initial_positions, ctx)
+        assert pack.abd_contact_h12 is not None and pack.abd_contact_h12.shape == (prob.n_bodies, 12, 12)
+        # Symmetry & PSD check on 12x12 ABD blocks
+        h12 = pack.abd_contact_h12
+        assert float((h12 - h12.transpose(-1, -2)).abs().max().item()) < 1e-10
+        assert float(torch.linalg.eigvalsh(h12).min().item()) >= -1e-6
+        # Zero-sum stencil weights check (exact Newton's 3rd law rigid co-motion nullspace)
+        if pack.stencil_weights is not None and pack.stencil_weights.shape[0] > 0:
+            w_sum = pack.stencil_weights.sum(dim=-1).abs().max().item()
+            assert w_sum < 1e-10, f"{sid}: stencil weights sum != 0 ({w_sum})"
+
+
+@pytest.mark.cpu
+def test_dynamic_contact_learned_solver_checkpoint_participation() -> None:
+    """DynamicContactLearnedNeDOSolver executes cleanly and distinct network weights produce distinct steps."""
+    from nedo.bench_hoi.eval_hoi import DynamicContactLearnedNeDOSolver
+    from nedo.checkpoint import build_optimizer_from_config
+    from nedo.config import NetworkConfig
+
+    dev = torch.device("cpu")
+    prob = build_hoi_scene("hoi_rigid_block_grasp_lift", device=dev, num_frames=8)
+
+    def _make_net(seed: int):
+        torch.manual_seed(seed)
+        cfg = NetworkConfig(
+            width=32,
+            depth=1,
+            multigrid=True,
+            coarse_depth=2,
+            coarse_levels=2,
+            post_smooth=True,
+            per_vertex_scale=True,
+            local_features=True,
+            latent_dim=4,
+            hessian_features="diag3x3",
+            coarsen_mode="stiffness_twin_amg",
+            coarse_skip=True,
+            krylov_dim=6,
+            krylov_pre_residual=True,
+            krylov_res_encoder=True,
+            sa_amg_precond=True,
+            sa_amg_nn_residual=0.55,
+        )
+        net = build_optimizer_from_config(cfg, dev, train=False)
+        # Ensure non-zero output head weights (fresh MultigridOptimizer zero-inits direction heads)
+        with torch.no_grad():
+            for pname, p in net.named_parameters():
+                if "head" in pname:
+                    p.normal_(mean=0.0, std=0.2)
+        net.eval()
+        return net
+
+    s1 = DynamicContactLearnedNeDOSolver(_make_net(11), dev, name="dyn_seed11")
+    s2 = DynamicContactLearnedNeDOSolver(_make_net(29), dev, name="dyn_seed29")
+    s1.reset_scene(prob)
+    s2.reset_scene(prob)
+
+    x = prob.initial_positions.clone()
+    v = prob.initial_velocity.clone()
+    ctrl = prob.control_at(2)
+    ctx = prob.prepare_step(x, None, ctrl)
+
+    out1 = s1.solve_step(prob, x, v, None, ctrl, ctx, K=4)
+    out2 = s2.solve_step(prob, x, v, None, ctrl, ctx, K=4)
+    assert not out1.exploded and not out2.exploded
+    assert bool(torch.isfinite(out1.positions).all()) and bool(torch.isfinite(out2.positions).all())
+    assert prob.audit_penetrations(x, out1.positions, None, None).total_violations == 0
+    # Distinct network weights must genuinely participate in non-planar HOI updates
+    diff = float((out1.positions - out2.positions).abs().max().item())
+    assert diff > 1e-8, f"Expected distinct network weights to differentiate DynamicContactLearnedNeDOSolver steps, got diff={diff:.3e}"

@@ -19,7 +19,11 @@ import torch
 
 from nedo.bench_hoi.certify import certify_hoi_scene
 from nedo.bench_hoi.dataset import generate_hoi_dataset
-from nedo.bench_hoi.eval_hoi import format_hoi_scorecard_markdown, run_hoi_benchmark
+from nedo.bench_hoi.eval_hoi import (
+    build_default_hoi_solvers,
+    format_hoi_scorecard_markdown,
+    run_hoi_benchmark,
+)
 from nedo.bench_hoi.problem_probes import run_all_problem_probes
 from nedo.bench_hoi.scenes_hoi import L2_MVP_SCENE_IDS
 
@@ -57,14 +61,41 @@ def _cmd_certify(args: argparse.Namespace) -> dict[str, Any]:
     return certs
 
 
+def _parse_checkpoints(specs: list[str] | None) -> list[tuple[str, str]] | None:
+    if not specs:
+        return None
+    out: list[tuple[str, str]] = []
+    for item in specs:
+        if "=" in item:
+            name, path = item.split("=", 1)
+            out.append((name.strip(), path.strip()))
+        else:
+            p = Path(item.strip())
+            out.append((p.stem, str(p)))
+    return out
+
+
 def _cmd_bench(args: argparse.Namespace) -> dict[str, Any]:
     dev = _resolve_device(args.device)
     ref_dir = Path(args.out_dir) / "ref_cache"
     k_vals = tuple(int(k) for k in args.k)
-    print(f"[hoi-bench] running L2-MVP scenes={list(args.scenes)} K={k_vals} on {dev} ...", flush=True)
+    ckpts = _parse_checkpoints(getattr(args, "checkpoints", None))
+    learned_mode = getattr(args, "learned_mode", "both")
+    solvers = build_default_hoi_solvers(
+        dev,
+        checkpoints=ckpts,
+        include_cheater=not getattr(args, "no_cheater", False),
+        learned_mode=learned_mode,
+        include_block_jacobi=not getattr(args, "no_block_jacobi", False),
+    )
+    print(
+        f"[hoi-bench] running L2-MVP scenes={list(args.scenes)} K={k_vals} learned_mode={learned_mode} on {dev} ...",
+        flush=True,
+    )
     summary = run_hoi_benchmark(
         ref_dir,
         scene_ids=tuple(args.scenes),
+        solvers=solvers,
         K_values=k_vals,
         device=dev,
         num_frames=args.frames,
@@ -129,6 +160,20 @@ def main(argv: list[str] | None = None) -> int:
     sp_bench = sub.add_parser("bench", help="Run multi-solver HOI Guard Set benchmark")
     _add_common(sp_bench)
     sp_bench.add_argument("--k", nargs="+", type=int, default=[15], help="Iteration budgets K to evaluate")
+    sp_bench.add_argument(
+        "--learned-mode",
+        choices=("both", "dynamic", "static"),
+        default="both",
+        help="Evaluate checkpoints with both static & dynamic-contact SA-AMG (default), dynamic only, or static only",
+    )
+    sp_bench.add_argument(
+        "--checkpoints",
+        nargs="+",
+        default=None,
+        help="Optional list of checkpoints as `name=path` or `path`",
+    )
+    sp_bench.add_argument("--no-cheater", action="store_true", help="Omit CheatingViscousGraspSolver canary")
+    sp_bench.add_argument("--no-block-jacobi", action="store_true", help="Omit BlockJacobiPCGSolver baseline")
 
     sp_probes = sub.add_parser("probes", help="Run Problem-Set quantitative diagnostic probes")
     _add_common(sp_probes)
@@ -144,6 +189,10 @@ def main(argv: list[str] | None = None) -> int:
     sp_all = sub.add_parser("all", help="Run certify + bench + probes + dataset end-to-end")
     _add_common(sp_all)
     sp_all.add_argument("--k", nargs="+", type=int, default=[15], help="Iteration budgets K to evaluate")
+    sp_all.add_argument("--learned-mode", choices=("both", "dynamic", "static"), default="both")
+    sp_all.add_argument("--checkpoints", nargs="+", default=None)
+    sp_all.add_argument("--no-cheater", action="store_true")
+    sp_all.add_argument("--no-block-jacobi", action="store_true")
     sp_all.add_argument("--dataset-dir", default=None, help="Optional explicit dataset directory")
     sp_all.add_argument("--episodes", type=int, default=32, help="Number of randomized HOI episodes")
     sp_all.add_argument("--dataset-frames", type=int, default=24, help="Frames per procedural episode")

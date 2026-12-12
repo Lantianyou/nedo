@@ -16,7 +16,20 @@ from ..bench_v2.solvers import (
     DampedNewtonCCDSolver,
     LearnedNeDOSolver,
     StepOutcome,
+    _check_eps_reached,
+    _DATTracker,
+    _init_candidate,
+    _sync,
 )
+from ..checkpoint import load_optimizer
+from ..nn import build_graph as build_foundation_graph
+from ..nn.dynamic_contact_amg import (
+    DynamicContactNeuralRunner,
+    DynamicContactPack,
+    extract_cloth_ipc_contact_pack,
+    extract_surface_ipc_contact_pack,
+)
+from ..state import History
 from .certify import HOIRefCertificate, certify_hoi_scene
 from .gates import (
     HOISceneEvalReport,
@@ -82,6 +95,390 @@ class CheatingViscousGraspSolver:
                 dat_diag=out.dat_diag,
             )
         return out
+
+
+def _extract_problem_contact_pack(
+    problem: Any,
+    x_cand: torch.Tensor,
+    x_prev: torch.Tensor,
+    ctx: Any,
+) -> DynamicContactPack | None:
+    """Extract live dynamic contact stencils + 12x12 ABD blocks from any supported HOI/IPC problem."""
+    if hasattr(problem, "extract_dynamic_contact_pack"):
+        return problem.extract_dynamic_contact_pack(x_cand, x_prev, ctx)
+    sys = getattr(problem, "system", None)
+    if sys is not None and getattr(sys, "surface_ipc_engine", None) is not None:
+        return extract_surface_ipc_contact_pack(
+            sys.surface_ipc_engine,
+            x_cand,
+            x_prev,
+            abd_contact_h12=getattr(sys, "last_abd_contact_hess12", None),
+            include_abd_h12=True,
+        )
+    if hasattr(problem, "model") and getattr(ctx, "cloth_snapshot", None) is not None:
+        return extract_cloth_ipc_contact_pack(problem, x_cand, x_prev, ctx)
+    return None
+
+
+class DynamicContactLearnedNeDOSolver:
+    """Production dynamic-contact SA-AMG + MultigridOptimizer adapter for two-way rigid-soft HOI.
+
+    Implements the ``BenchSolver`` protocol (``reset_scene``, ``solve_step``) by wrapping any
+    ``MultigridOptimizer`` checkpoint with :class:`DynamicContactNeuralRunner` and live
+    :class:`DynamicContactPack` extraction (two-way contact stencils + 12x12 ABD contact/servo
+    Hessians + O(3)-equivariant neural residual update + anti-lock DAT + monotone safeguard).
+    """
+
+    def __init__(
+        self,
+        network: Any,
+        device: torch.device,
+        *,
+        name: str = "learned_nedo_dynamic_contact",
+        n_cg: int = 12,
+        init_step: float = 0.65,
+        enable_stiff_contact_reagg: bool = True,
+        reagg_strength_thresh: float = 0.25,
+        use_line_search: bool = True,
+        max_ls_steps: int = 6,
+    ) -> None:
+        self.name = name
+        self.is_learned = True
+        self.network = network
+        self.device = torch.device(device)
+        self.n_cg = int(n_cg)
+        self.init_step = float(init_step)
+        self.enable_stiff_contact_reagg = bool(enable_stiff_contact_reagg)
+        self.reagg_strength_thresh = float(reagg_strength_thresh)
+        self.use_line_search = bool(use_line_search)
+        self.max_ls_steps = int(max_ls_steps)
+        self.use_hess = getattr(network, "hessian_features", "none") != "none"
+        self.graph: Any = None
+        self.runner: DynamicContactNeuralRunner | None = None
+        self.history: History | None = None
+        self._rest_positions: torch.Tensor | None = None
+        self._max_log_scale: float | None = None
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        ckpt_path: str | Path,
+        device: torch.device | str = "cuda",
+        *,
+        name: str | None = None,
+        n_cg: int = 12,
+        init_step: float = 0.65,
+        enable_stiff_contact_reagg: bool = True,
+        reagg_strength_thresh: float = 0.25,
+        use_line_search: bool = True,
+    ) -> DynamicContactLearnedNeDOSolver:
+        dev = torch.device(device)
+        net = load_optimizer(str(ckpt_path), dev)
+        net.eval()
+        label = name if name is not None else f"{Path(ckpt_path).stem}_dyn"
+        return cls(
+            net,
+            dev,
+            name=label,
+            n_cg=n_cg,
+            init_step=init_step,
+            enable_stiff_contact_reagg=enable_stiff_contact_reagg,
+            reagg_strength_thresh=reagg_strength_thresh,
+            use_line_search=use_line_search,
+        )
+
+    @torch.no_grad()
+    def reset_scene(self, problem: Any) -> None:
+        ctx0 = problem.prepare_step(problem.initial_positions, problem.initial_body(), problem.control_at(0))
+        _, _, h_rest = problem.eval_f32(
+            problem.initial_positions,
+            problem.initial_positions,
+            problem.initial_positions,
+            ctx0,
+            need_energy=False,
+            need_grad=False,
+            need_hess=True,
+        )
+        assert h_rest is not None
+        v_stiff = ((h_rest[:, 0] + h_rest[:, 1] + h_rest[:, 2]) / 3.0).clamp_min(1e-6)
+        self.graph = build_foundation_graph(
+            problem.adjacency,
+            problem.num_nodes,
+            multigrid=getattr(self.network, "multigrid", False),
+            coarse_levels=getattr(self.network, "coarse_levels", 2),
+            coarsen_mode=getattr(self.network, "coarsen_mode", "fixed"),
+            target_coarsen_ratio=getattr(self.network, "target_coarsen_ratio", 10.0),
+            vertex_stiffness=v_stiff,
+            amg_ratio_threshold=getattr(self.network, "amg_ratio_threshold", 10.0),
+        )
+        self.runner = DynamicContactNeuralRunner(
+            self.network,
+            n_cg=self.n_cg,
+            init_step=self.init_step,
+            enable_stiff_contact_reagg=self.enable_stiff_contact_reagg,
+            reagg_strength_thresh=self.reagg_strength_thresh,
+        )
+        self.runner.reset_cache()
+        self._rest_positions = problem.initial_positions[None].detach().clone()
+        self.history = self.network.initial_history(self._rest_positions)
+        if problem.dat_enabled:
+            q_r = float(problem.manifest.material_params.get("query_radius", 0.02))
+            gam = float(problem.manifest.material_params.get("dat_gamma", 0.85))
+            self._max_log_scale = math.log(0.5 * gam * q_r)
+        else:
+            self._max_log_scale = None
+
+    def _reset_frame_secants(self) -> None:
+        """Clear per-frame Krylov/L-BFGS secant buffer at frame start while keeping latent/log_scale warm."""
+        assert self.history is not None
+        h = self.history
+        ks = None if h.krylov_s is None else torch.zeros_like(h.krylov_s)
+        ky = None if h.krylov_y is None else torch.zeros_like(h.krylov_y)
+        kv = None if h.krylov_valid is None else torch.zeros_like(h.krylov_valid)
+        kp = None if h.krylov_ptr is None else torch.zeros_like(h.krylov_ptr)
+        self.history = History(
+            torch.zeros_like(h.last_gradient),
+            torch.zeros_like(h.last_update),
+            h.log_scale,
+            h.latent,
+            positions=self._rest_positions if self._rest_positions is not None else h.positions,
+            evec_init=h.evec_init,
+            evec_prev=h.evec_prev,
+            evec_valid=h.evec_valid,
+            ext_force_seen=h.ext_force_seen,
+            krylov_s=ks,
+            krylov_y=ky,
+            krylov_valid=kv,
+            krylov_ptr=kp,
+        )
+
+    @torch.no_grad()
+    def solve_step(
+        self,
+        problem: Any,
+        x_curr: torch.Tensor,
+        v_curr: torch.Tensor,
+        body_curr: torch.Tensor | None,
+        ctrl: Any,
+        ctx: Any,
+        *,
+        K: int,
+        wall_budget_ms: float | None = None,
+        target_eps: float | None = None,
+        e_init_ref: float | None = None,
+        e_star_ref: float | None = None,
+    ) -> StepOutcome:
+        assert self.history is not None and self.graph is not None and self.runner is not None
+        device = problem.device
+        pinned = problem.pinned
+        free = ~pinned
+        x_c = x_curr.to(device=device, dtype=torch.float32)
+        v_c = v_curr.to(device=device, dtype=torch.float32)
+        inertial = problem.predict(x_c, v_c, ctrl)
+        b_tgt = ctrl.body_next.to(device=device, dtype=torch.float32) if ctrl.body_next is not None else body_curr
+        tracker = _DATTracker(free) if problem.dat_enabled else None
+
+        self._reset_frame_secants()
+
+        _sync(device)
+        t0 = time.perf_counter()
+
+        cand, b_pos = _init_candidate(problem, x_c, inertial, body_curr, ctrl, ctx, tracker)
+        time_to_eps: float | None = None
+        exploded = False
+        iters_run = 0
+        max_iters = K if wall_budget_ms is None else max(K, 500)
+
+        has_lag_eval = hasattr(problem, "eval_lagged_energy_f64")
+        for it in range(max_iters):
+            if has_lag_eval:
+                e_before_t, grad64, h6_64 = problem.eval_f64(
+                    cand,
+                    inertial,
+                    x_c,
+                    ctx,
+                    need_grad=True,
+                    need_hess_diag=self.use_hess,
+                )
+                assert grad64 is not None
+                grad = grad64.float()
+                h6 = None if h6_64 is None else h6_64.float()
+            else:
+                e_before_t, grad, h6 = problem.eval_f32(
+                    cand,
+                    inertial,
+                    x_c,
+                    ctx,
+                    need_energy=(self.use_line_search or problem.dat_enabled),
+                    need_grad=True,
+                    need_hess=self.use_hess,
+                )
+            assert grad is not None
+            if not bool(torch.isfinite(grad).all()):
+                exploded = True
+                break
+            e_before = float(e_before_t.item()) if e_before_t is not None else 0.0
+
+            cpack = _extract_problem_contact_pack(problem, cand, x_c, ctx)
+
+            upd, next_hist = self.runner(
+                gradient=grad[None],
+                history=self.history,
+                pinned=pinned,
+                graph=self.graph,
+                hessian6=h6 if self.use_hess else None,
+                inertia_diag=problem.inertia_diag if self.use_hess else None,
+                positions=cand,
+                contact_pack=cpack,
+            )
+            dx = upd[0].masked_fill(pinned[:, None], 0.0)
+            x_prop = cand + dx
+            if ctrl.pin_targets is not None and bool(pinned.any()):
+                x_prop[pinned] = cand[pinned]
+
+            if problem.dat_enabled:
+                proj = problem.project_dat(x_prop, cand, b_pos, b_tgt, ctx)
+                x_dat = proj.positions
+                b_dat = proj.body_positions
+                p_safe = (x_dat - cand).masked_fill(pinned[:, None], 0.0)
+                x_new = x_dat
+                b_new = b_dat
+                has_lag_eval = hasattr(problem, "eval_lagged_energy_f64")
+                if has_lag_eval:
+                    e_after = float(problem.eval_lagged_energy_f64(x_dat, inertial, x_c, ctx, cand))
+                else:
+                    e_after_t, _, _ = problem.eval_f32(
+                        x_dat, inertial, x_c, ctx, need_energy=True, need_grad=False, need_hess=False
+                    )
+                    e_after = float(e_after_t.item()) if e_after_t is not None else e_before
+
+                # Monotone Armijo safeguard on the consistent fixed-lag variational energy E(x; x_lag=cand)
+                # along the already-DAT-safe direction p_safe (0 extra DAT calls!)
+                if self.use_line_search and math.isfinite(e_before):
+                    slope = float((grad.double() * p_safe.double()).sum().item())
+                    if slope < 0.0 and (not math.isfinite(e_after) or e_after > e_before + 1e-4 * slope + 1e-10 * max(abs(e_before), 1.0)):
+                        alpha = 0.5
+                        accepted = False
+                        for _ls in range(self.max_ls_steps):
+                            x_try = cand + alpha * p_safe
+                            if ctrl.pin_targets is not None and bool(pinned.any()):
+                                x_try[pinned] = cand[pinned]
+                            if has_lag_eval:
+                                e_try = float(problem.eval_lagged_energy_f64(x_try, inertial, x_c, ctx, cand))
+                            else:
+                                e_try_t, _, _ = problem.eval_f32(
+                                    x_try, inertial, x_c, ctx, need_energy=True, need_grad=False, need_hess=False
+                                )
+                                e_try = float(e_try_t.item()) if e_try_t is not None else float("inf")
+                            if math.isfinite(e_try) and e_try <= e_before + 1e-4 * alpha * slope + 1e-10 * max(abs(e_before), 1.0):
+                                x_new = x_try
+                                e_after = e_try
+                                accepted = True
+                                break
+                            alpha *= 0.5
+                        if not accepted and (not math.isfinite(e_after) or e_after > e_before):
+                            x_new = cand
+                            e_after = e_before
+
+                b_pos = b_new
+                if tracker is not None:
+                    tracker.record(
+                        cand, x_prop, x_new, proj.clipped_mask, proj.contact_normals, proj.needs_refresh, e_before, e_after
+                    )
+                log_scale = (
+                    next_hist.log_scale
+                    if self._max_log_scale is None
+                    else next_hist.log_scale.clamp_max(self._max_log_scale)
+                )
+                self.history = History(
+                    next_hist.last_gradient,
+                    (x_new - cand)[None],
+                    log_scale,
+                    next_hist.latent,
+                    positions=self._rest_positions if self._rest_positions is not None else next_hist.positions,
+                    evec_init=next_hist.evec_init,
+                    evec_prev=next_hist.evec_prev,
+                    evec_valid=next_hist.evec_valid,
+                    ext_force_seen=next_hist.ext_force_seen,
+                    krylov_s=next_hist.krylov_s,
+                    krylov_y=next_hist.krylov_y,
+                    krylov_valid=next_hist.krylov_valid,
+                    krylov_ptr=next_hist.krylov_ptr,
+                )
+            else:
+                x_new = x_prop
+                if self.use_line_search and math.isfinite(e_before):
+                    slope = float((grad.double() * dx.double()).sum().item())
+                    e_after_t, _, _ = problem.eval_f32(
+                        x_new, inertial, x_c, ctx, need_energy=True, need_grad=False, need_hess=False
+                    )
+                    e_after = float(e_after_t.item()) if e_after_t is not None else e_before
+                    if slope < 0.0 and (not math.isfinite(e_after) or e_after > e_before + 1e-4 * slope + 1e-10 * max(abs(e_before), 1.0)):
+                        alpha = 0.5
+                        for _ls in range(self.max_ls_steps):
+                            x_try = cand + alpha * dx
+                            if ctrl.pin_targets is not None and bool(pinned.any()):
+                                x_try[pinned] = cand[pinned]
+                            e_try_t, _, _ = problem.eval_f32(
+                                x_try, inertial, x_c, ctx, need_energy=True, need_grad=False, need_hess=False
+                            )
+                            e_try = float(e_try_t.item()) if e_try_t is not None else float("inf")
+                            if math.isfinite(e_try) and e_try <= e_before + 1e-4 * alpha * slope + 1e-10 * max(abs(e_before), 1.0):
+                                x_new = x_try
+                                break
+                            alpha *= 0.5
+                self.history = History(
+                    next_hist.last_gradient,
+                    (x_new - cand)[None],
+                    next_hist.log_scale,
+                    next_hist.latent,
+                    positions=self._rest_positions if self._rest_positions is not None else next_hist.positions,
+                    evec_init=next_hist.evec_init,
+                    evec_prev=next_hist.evec_prev,
+                    evec_valid=next_hist.evec_valid,
+                    ext_force_seen=next_hist.ext_force_seen,
+                    krylov_s=next_hist.krylov_s,
+                    krylov_y=next_hist.krylov_y,
+                    krylov_valid=next_hist.krylov_valid,
+                    krylov_ptr=next_hist.krylov_ptr,
+                )
+
+            cand = x_new
+            iters_run = it + 1
+            if (not bool(torch.isfinite(cand).all())) or float(cand.abs().max().item()) > 1e3:
+                exploded = True
+                break
+
+            if time_to_eps is None and target_eps is not None:
+                if _check_eps_reached(
+                    problem,
+                    cand,
+                    inertial,
+                    x_c,
+                    ctx,
+                    target_eps=target_eps,
+                    e_init_ref=e_init_ref,
+                    e_star_ref=e_star_ref,
+                ):
+                    _sync(device)
+                    time_to_eps = (time.perf_counter() - t0) * 1000.0
+
+            if wall_budget_ms is not None:
+                _sync(device)
+                if (time.perf_counter() - t0) * 1000.0 >= wall_budget_ms:
+                    break
+
+        _sync(device)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        return StepOutcome(
+            positions=cand,
+            body_positions=b_pos,
+            exploded=exploded,
+            iters_run=iters_run,
+            wall_ms=wall_ms,
+            time_to_eps_ms=time_to_eps,
+            dat_diag=None if tracker is None else tracker.finalize(),
+        )
 
 
 @torch.no_grad()
@@ -214,13 +611,24 @@ def build_default_hoi_solvers(
     *,
     checkpoints: list[tuple[str, str]] | None = None,
     include_cheater: bool = True,
+    learned_mode: str = "both",
+    include_block_jacobi: bool = True,
 ) -> list[BenchSolver]:
-    """Build classical + learned NeDO + anti-cheating canary solver suite."""
+    """Build classical + learned NeDO (static & dynamic-contact SA-AMG) + anti-cheating canary solver suite.
+
+    ``learned_mode`` controls how each checkpoint is evaluated:
+      - ``"both"`` (default): side-by-side static ``LearnedNeDOSolver`` and ``DynamicContactLearnedNeDOSolver``.
+      - ``"dynamic"``: ``DynamicContactLearnedNeDOSolver`` only.
+      - ``"static"``: legacy static ``LearnedNeDOSolver`` only.
+    """
+    if learned_mode not in ("both", "dynamic", "static"):
+        raise ValueError(f"Unknown learned_mode {learned_mode!r}; expected 'both', 'dynamic', or 'static'")
     dev = torch.device(device)
     solvers: list[BenchSolver] = [
         DampedNewtonCCDSolver(name="baseline_damped_newton_ccd", cg_iters=20),
-        BlockJacobiPCGSolver(name="baseline_block_jacobi_pcg", damping=0.5, line_search=True),
     ]
+    if include_block_jacobi:
+        solvers.append(BlockJacobiPCGSolver(name="baseline_block_jacobi_pcg", damping=0.5, line_search=True))
     ckpt_list = checkpoints
     if ckpt_list is None:
         candidates = [
@@ -232,7 +640,12 @@ def build_default_hoi_solvers(
         ckpt_list = [(name, path) for name, path in candidates if Path(path).exists()]
 
     for name, path in ckpt_list:
-        solvers.append(LearnedNeDOSolver.from_checkpoint(path, device=dev, name=name, use_fused=False))
+        if learned_mode in ("both", "static"):
+            s_name = f"{name}_static" if learned_mode == "both" else name
+            solvers.append(LearnedNeDOSolver.from_checkpoint(path, device=dev, name=s_name, use_fused=False))
+        if learned_mode in ("both", "dynamic"):
+            d_name = f"{name}_dyn" if learned_mode == "both" else name
+            solvers.append(DynamicContactLearnedNeDOSolver.from_checkpoint(path, device=dev, name=d_name))
 
     if include_cheater:
         solvers.append(CheatingViscousGraspSolver())
