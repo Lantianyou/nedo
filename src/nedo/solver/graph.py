@@ -14,6 +14,7 @@ import torch
 import triton
 import warp as wp
 
+from .. import profile as _prof
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
@@ -356,13 +357,20 @@ class IterationGraph:
         self.load(state, control)
 
     def _capture_body(self, warp_stream):
-        if self.prepare_in_graph:
-            # Warp's BVH refit needs scratch storage outside CUDA conditional nodes;
-            # the contact query itself runs inside `prepare` only when `prepare_pending == 1`.
-            self.refit_body()
-            wp.capture_if(self.prepare_pending_wp, self.prepare, stream=warp_stream)
-        wp.capture_while(self.condition_wp, self.iteration, stream=warp_stream)
-        self._launch_finish()
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("graph.capture_body")
+        try:
+            if self.prepare_in_graph:
+                # Warp's BVH refit needs scratch storage outside CUDA conditional nodes;
+                # the contact query itself runs inside `prepare` only when `prepare_pending == 1`.
+                self.refit_body()
+                wp.capture_if(self.prepare_pending_wp, self.prepare, stream=warp_stream)
+            wp.capture_while(self.condition_wp, self.iteration, stream=warp_stream)
+            self._launch_finish()
+        finally:
+            if _p:
+                _prof.pop()
 
     def mark_resident(self, state):
         self.resident = (state, state.frame)
@@ -540,90 +548,126 @@ class IterationGraph:
         control = self.control
         solver = self.solver
         current = state.candidate
-        gradient = self.energy.gradient(
-            current,
-            state.inertial,
-            state.positions,
-            self.body,
-            cloth_pairs=self.pairs,
-            pair_counts=self.pair_counts,
-            body_stiffness=self.body_stiffness,
-            cloth_stiffness=self.cloth_stiffness,
-        )
-        net_kwargs = {
-            "gradient": gradient[None],
-            "history": state.history,
-            "pinned": solver.model.pinned,
-            "graph": solver.graph,
-        }
-        if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False) or int(getattr(self.network, "krylov_dim", 0)) > 0:
-            net_kwargs["positions"] = current
-        if self.use_hess:
-            if self.lag_hessian:
-                # Device-conditional node: the Warp Hessian kernels are genuinely not launched on
-                # iterations where hess_due == 0, so wall-clock time actually drops by ~1/M.
-                net_kwargs["hessian6"] = self.hess6
-                net_kwargs["inertia_diag"] = self.inertia_diag
-                wp.capture_if(self.hess_due_wp, self._compute_hessian)
-            else:
-                hess6, inertia_diag = solver._compute_block_hessian(
-                    current,
-                    body_contact=self.body,
-                    cloth_pairs=self.pairs,
-                    pair_counts=self.pair_counts,
-                    body_stiffness=self.body_stiffness,
-                    cloth_stiffness=self.cloth_stiffness,
-                )
-                net_kwargs["hessian6"] = hess6
-                net_kwargs["inertia_diag"] = inertia_diag
-        update, history = self.network(**net_kwargs)
-        proposal = solver.constrain(current + update[0], control)
-        refresh = self.no_refresh
-        if solver.dat is not None:
-            projection = solver.dat.project(
-                self.snapshot, proposal, current, pair_counts=self.pair_counts,
-            )
-            proposal = projection.positions
-            refresh = projection.needs_refresh
-        arrays = [
-            from_torch(tensor.reshape(-1, 3), dtype=wp.vec3)
-            for tensor in (
+        _p = _prof.ENABLED
+        _pushed = False
+        try:
+            if _p:
+                _prof.push("graph.iter.grad")
+                _pushed = True
+            gradient = self.energy.gradient(
                 current,
-                proposal,
-                history.last_gradient,
-                history.log_scale,
-                state.candidate,
-                state.history.last_gradient,
-                state.history.last_update,
-                state.history.log_scale,
+                state.inertial,
+                state.positions,
+                self.body,
+                cloth_pairs=self.pairs,
+                pair_counts=self.pair_counts,
+                body_stiffness=self.body_stiffness,
+                cloth_stiffness=self.cloth_stiffness,
             )
-        ]
-        host_refresh = self.no_refresh if self.query is not None else refresh
-        max_log_scale = 1.0e30 if solver.max_log_scale is None else solver.max_log_scale
-        wp.launch(
-            _accept,
-            len(current),
-            inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
-        )
-        if self.lag_hessian:
+            if _p:
+                _prof.pop()
+                _pushed = False
+            net_kwargs = {
+                "gradient": gradient[None],
+                "history": state.history,
+                "pinned": solver.model.pinned,
+                "graph": solver.graph,
+            }
+            if getattr(self.network, "rodrigues_coarse", False) or getattr(self.network, "geom_features", False) or int(getattr(self.network, "krylov_dim", 0)) > 0:
+                net_kwargs["positions"] = current
+            if self.use_hess:
+                if _p:
+                    _prof.push("graph.iter.hess")
+                    _pushed = True
+                if self.lag_hessian:
+                    # Device-conditional node: the Warp Hessian kernels are genuinely not launched on
+                    # iterations where hess_due == 0, so wall-clock time actually drops by ~1/M.
+                    net_kwargs["hessian6"] = self.hess6
+                    net_kwargs["inertia_diag"] = self.inertia_diag
+                    wp.capture_if(self.hess_due_wp, self._compute_hessian)
+                else:
+                    hess6, inertia_diag = solver._compute_block_hessian(
+                        current,
+                        body_contact=self.body,
+                        cloth_pairs=self.pairs,
+                        pair_counts=self.pair_counts,
+                        body_stiffness=self.body_stiffness,
+                        cloth_stiffness=self.cloth_stiffness,
+                    )
+                    net_kwargs["hessian6"] = hess6
+                    net_kwargs["inertia_diag"] = inertia_diag
+                if _p:
+                    _prof.pop()
+                    _pushed = False
+            if _p:
+                _prof.push("graph.iter.net")
+                _pushed = True
+            update, history = self.network(**net_kwargs)
+            if _p:
+                _prof.pop()
+                _prof.push("graph.iter.dat")
+            proposal = solver.constrain(current + update[0], control)
+            refresh = self.no_refresh
+            if solver.dat is not None:
+                projection = solver.dat.project(
+                    self.snapshot, proposal, current, pair_counts=self.pair_counts,
+                )
+                proposal = projection.positions
+                refresh = projection.needs_refresh
+            if _p:
+                _prof.pop()
+                _prof.push("graph.iter.accept")
+            arrays = [
+                from_torch(tensor.reshape(-1, 3), dtype=wp.vec3)
+                for tensor in (
+                    current,
+                    proposal,
+                    history.last_gradient,
+                    history.log_scale,
+                    state.candidate,
+                    state.history.last_gradient,
+                    state.history.last_update,
+                    state.history.log_scale,
+                )
+            ]
+            host_refresh = self.no_refresh if self.query is not None else refresh
+            max_log_scale = 1.0e30 if solver.max_log_scale is None else solver.max_log_scale
             wp.launch(
-                _update_hess_due,
-                1,
-                inputs=[self.status_wp, int(self.hessian_interval), self.hess_due_wp],
+                _accept,
+                len(current),
+                inputs=[*arrays, self.status_wp, self.condition_wp, wp.from_torch(host_refresh), float(max_log_scale)],
             )
-        if self.state.history.latent is not None and history.latent is not None:
-            self.state.history.latent.copy_(history.latent)
-        if self.state.history.ext_force_seen is not None and history.ext_force_seen is not None:
-            self.state.history.ext_force_seen.copy_(history.ext_force_seen)
-        if self.state.history.positions is not None and history.positions is not None:
-            self.state.history.positions.copy_(history.positions)
-        if self.state.history.krylov_s is not None and history.krylov_s is not None:
-            self.state.history.krylov_s.copy_(history.krylov_s)
-            self.state.history.krylov_y.copy_(history.krylov_y)
-            self.state.history.krylov_valid.copy_(history.krylov_valid)
-            self.state.history.krylov_ptr.copy_(history.krylov_ptr)
-        if self.query is not None:
-            wp.capture_if(wp.from_torch(refresh), self.refresh)
+            if self.lag_hessian:
+                wp.launch(
+                    _update_hess_due,
+                    1,
+                    inputs=[self.status_wp, int(self.hessian_interval), self.hess_due_wp],
+                )
+            if self.state.history.latent is not None and history.latent is not None:
+                self.state.history.latent.copy_(history.latent)
+            if self.state.history.ext_force_seen is not None and history.ext_force_seen is not None:
+                self.state.history.ext_force_seen.copy_(history.ext_force_seen)
+            if self.state.history.positions is not None and history.positions is not None:
+                self.state.history.positions.copy_(history.positions)
+            if self.state.history.krylov_s is not None and history.krylov_s is not None:
+                self.state.history.krylov_s.copy_(history.krylov_s)
+                self.state.history.krylov_y.copy_(history.krylov_y)
+                self.state.history.krylov_valid.copy_(history.krylov_valid)
+                self.state.history.krylov_ptr.copy_(history.krylov_ptr)
+            if _p:
+                _prof.pop()
+                _pushed = False
+            if self.query is not None:
+                if _p:
+                    _prof.push("graph.iter.refresh")
+                    _pushed = True
+                wp.capture_if(wp.from_torch(refresh), self.refresh)
+                if _p:
+                    _prof.pop()
+                    _pushed = False
+        finally:
+            if _pushed:
+                _prof.pop()
 
     def refresh(self):
         if self.lag_hessian:
@@ -680,7 +724,11 @@ class IterationGraph:
         if self.lag_hessian:
             # Host-side round trip (graph entry or post-refresh reload) always starts with fresh curvature.
             self.hess_due.fill_(1)
-        self.graph.replay()
+        if _prof.ENABLED:
+            with _prof.nvtx_range("graph.replay"):
+                self.graph.replay()
+        else:
+            self.graph.replay()
         self.last_status = self.status.tolist()
         self._sync_detector_buffers()
         return self.last_status[ITER_INDEX], self.last_status[_REFRESH]
@@ -707,7 +755,11 @@ class IterationGraph:
                 )
             if self.lag_hessian:
                 self.hess_due.fill_(1)
-            self.graph.replay()
+            if _prof.ENABLED:
+                with _prof.nvtx_range("graph.replay"):
+                    self.graph.replay()
+            else:
+                self.graph.replay()
         self.last_status = self.status.tolist()
         self._sync_detector_buffers()
         return bool(self.last_status[_OVERFLOW] or self.last_status[_REFRESH])

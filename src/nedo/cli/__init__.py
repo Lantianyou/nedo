@@ -26,11 +26,15 @@ def infer_cmd(
     config: Annotated[Path, typer.Option("--config", "-c", help="Path to scene YAML configuration.")],
     weights: Annotated[Path, typer.Option("--weights", "-w", help="Path to pretrained checkpoint (.pt).")],
     output: Annotated[Path, typer.Option("--output", "-o", help="Output directory for rollout.npz and metrics.")],
+    profile_trace: Annotated[
+        Path | None,
+        typer.Option("--profile-trace", help="Optional output directory for PyTorch profiler trace and summary."),
+    ] = None,
 ) -> None:
     """Run a physics simulation rollout from a scene config and checkpoint."""
     from ..inference import run_rollout
 
-    run_rollout(config, weights, output)
+    run_rollout(config, weights, output, profile_trace=profile_trace)
 
 
 @app.command("train")

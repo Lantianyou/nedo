@@ -46,7 +46,7 @@ def build_cloth_model(geometry: ClothGeometry, *, material: Material, config: Ph
     faces = _tensor(geometry.faces, device, torch.long)
     pins = torch.as_tensor(np.ascontiguousarray(pinned), dtype=torch.bool, device=device)
     stitches = None
-    if len(geometry.stitch_edges):
+    if geometry.stitch_edges is not None and len(geometry.stitch_edges):
         stitches = stitch_edges_to_nedo(_tensor(geometry.stitch_edges, device, torch.long))
     builder = ModelBuilder(rest, faces, pinned=pins, stitches=stitches)
     return builder.build(material, config, filter_rings=filter_rings)

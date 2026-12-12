@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import trimesh
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 from ..collision.body import BodyContactQuery
 from ..config import resolve_device
@@ -84,7 +84,7 @@ def _model_on_device(path: Path, gender: str, device_str: str) -> dict[str, torc
 @torch.no_grad()
 def body_vertices(model_path: Path, pose: np.ndarray, shape: np.ndarray,
                   translation: np.ndarray, *, gender="female", device=None) -> tuple[torch.Tensor, torch.Tensor]:
-    from smplx.lbs import lbs
+    from smplx.lbs import lbs  # ty: ignore[import-not-found]
     dev = torch.device("cpu") if device is None else torch.device(device)
     model = _model_on_device(model_path.resolve(), gender, str(dev))
     arguments = {key: value for key, value in model.items() if key != "faces"}
@@ -95,7 +95,12 @@ def body_vertices(model_path: Path, pose: np.ndarray, shape: np.ndarray,
 
 @torch.no_grad()
 def garment_vertices(model_path, garment, pose, betas, indices=None, *, gender="female", device=None):
-    from smplx.lbs import batch_rigid_transform, batch_rodrigues, blend_shapes, vertices2joints
+    from smplx.lbs import (  # ty: ignore[import-not-found]
+        batch_rigid_transform,
+        batch_rodrigues,
+        blend_shapes,
+        vertices2joints,
+    )
 
     dev = torch.device("cpu") if device is None else torch.device(device)
     model = _model_on_device(Path(model_path).resolve(), gender, str(dev))
@@ -124,7 +129,7 @@ def garment_vertices(model_path, garment, pose, betas, indices=None, *, gender="
 
 def _body_translation(source, target):
     shift = (target.amin(0) + target.amax(0) - source.amin(0) - source.amax(0)) / 2
-    tree = cKDTree(target.numpy())
+    tree = KDTree(target.numpy())
     for _ in range(30):
         _, indices = tree.query((source + shift).numpy())
         delta = (target[indices] - source - shift).median(0).values
@@ -147,6 +152,8 @@ def smpl_weights(weights):
 def transfer_smplx(raw, canonical_root, model_path, clearance):
     model = _model(Path(model_path).resolve(), raw["gender"])
     source = trimesh.load(Path(canonical_root) / f"smplx_{raw['gender']}.obj", process=False)
+    if not isinstance(source, trimesh.Trimesh):
+        raise TypeError(f"Expected Trimesh for canonical SMPL-X mesh, got {type(source).__name__}")
     source_body = torch.tensor(np.asarray(source.vertices), dtype=torch.float32)
     source_faces = torch.tensor(np.asarray(source.faces), dtype=torch.long)
     target_body = model["v_template"]

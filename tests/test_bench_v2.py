@@ -86,6 +86,7 @@ def test_energy_contract_binding_and_parity() -> None:
         assert float(g_diff.item()) < 2e-2, f"{sid}: f32/f64 grad mismatch g_diff={float(g_diff.item()):.3e}"
 
 
+@pytest.mark.slow
 def test_batch1_certified_refs_and_sha_verification(tmp_path: Path) -> None:
     cache_dir = tmp_path / "ref_cache"
     for sid in BATCH1_SCENE_IDS:
@@ -152,6 +153,7 @@ def test_two_stage_gates_reject_freeze_and_penetration() -> None:
     assert "contact_filter" in rep.group_gm_rel_energy_gap
 
 
+@pytest.mark.slow
 def test_end_to_end_batch1_funnel_with_classical_baselines(tmp_path: Path) -> None:
     summary = run_bench_v2(
         solvers=[BlockJacobiPCGSolver(), DampedNewtonCCDSolver()],

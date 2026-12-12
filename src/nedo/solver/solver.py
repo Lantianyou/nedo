@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 import torch
 import warp as wp
 
+from .. import profile as _prof
 from ..collision import DAT, BodyContactQuery, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
@@ -253,29 +254,36 @@ class Solver:
 
     @torch.no_grad()
     def prepare(self, state: State, control: Control):
-        if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
-            self.energy.targets = control.attachment_targets
-        if self.prescribe_pins and self.has_pins:
-            state.positions = self.constrain(state.positions, control)
-        if self.body_query is not None:
-            state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
-        else:
-            state.body_contact = None
-        if state.previous_velocity is None:
-            state.previous_velocity = state.velocity.clone()
-        state.inertial, target = self.predict(state, control)
-        if self.dat is None:
-            if self.model.config.cloth_contact_stiffness == 0.0:
-                state.collision_snapshot = ContactSnapshot(target.detach(), self._empty_pairs)
+        _cm = _prof.nvtx_range("solver.prepare") if _prof.ENABLED else None
+        if _cm is not None:
+            _cm.__enter__()
+        try:
+            if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
+                self.energy.targets = control.attachment_targets
+            if self.prescribe_pins and self.has_pins:
+                state.positions = self.constrain(state.positions, control)
+            if self.body_query is not None:
+                state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
             else:
-                state.collision_snapshot = self.detect(target)
-            state.candidate = target.detach()
-        else:
-            self.init_dat_candidate(state, target)
-        state.iteration = 0
-        self.invalidate_hessian()
-        if state.history is None:
-            state.history = self.network.initial_history(state.positions[None])
+                state.body_contact = None
+            if state.previous_velocity is None:
+                state.previous_velocity = state.velocity.clone()
+            state.inertial, target = self.predict(state, control)
+            if self.dat is None:
+                if self.model.config.cloth_contact_stiffness == 0.0:
+                    state.collision_snapshot = ContactSnapshot(target.detach(), self._empty_pairs)
+                else:
+                    state.collision_snapshot = self.detect(target)
+                state.candidate = target.detach()
+            else:
+                self.init_dat_candidate(state, target)
+            state.iteration = 0
+            self.invalidate_hessian()
+            if state.history is None:
+                state.history = self.network.initial_history(state.positions[None])
+        finally:
+            if _cm is not None:
+                _cm.__exit__(None, None, None)
 
     @torch.no_grad()
     def compute_block_hessian(
@@ -319,58 +327,65 @@ class Solver:
         """
         m = self.model
         self.hessian_calls += 1
-        if m.tets is not None:
-            if self._tet_hess_cache is None:
-                tm = m.tet_material
-                scale = m.tet_stiffness_scale
-                if scale is None:
-                    scale = torch.ones(len(m.tets), dtype=candidate.dtype, device=candidate.device)
-                mu_base, lam_base = tm.lame
-                mu = (float(mu_base) * scale).contiguous()
-                lam = (float(lam_base) * scale).contiguous()
-                nv = len(candidate)
-                nt = len(m.tets)
-                dt_v = candidate.new_full((nv,), float(m.config.dt))
-                grav_v = candidate.new_full((nv,), float(m.config.gravity))
-                has_g_v = torch.zeros(nv, dtype=torch.int32, device=candidate.device)
-                gy_v = candidate.new_zeros((nv,))
-                v_lens = torch.tensor([nv], dtype=torch.int64, device=candidate.device)
-                t_lens = torch.tensor([nt], dtype=torch.int64, device=candidate.device)
-                tets_i32 = m.tets.to(torch.int32).contiguous()
-                inertia_diag = (m.vertex_mass / (float(m.config.dt) ** 2)).contiguous()
-                self._tet_hess_cache = (dt_v, grav_v, has_g_v, gy_v, tets_i32, mu, lam, v_lens, t_lens, inertia_diag)
-            dt_v, grav_v, has_g_v, gy_v, tets_i32, mu, lam, v_lens, t_lens, inertia_diag = self._tet_hess_cache
-            _, _, hess6 = eval_batched_tet_packed(
-                candidate, candidate, candidate, m.vertex_mass, dt_v, grav_v, has_g_v, gy_v,
-                tets_i32, m.tet_dm_inverse, m.tet_volume, mu, lam, v_lens, t_lens,
-                need_energy=False, need_grad=False, need_hess=True,
-                hess6_out=None if out is None else out[0],
-            )
-            add_contact_hessian6(
-                m, candidate, hess6,
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("solver.block_hessian")
+        try:
+            if m.tets is not None:
+                if self._tet_hess_cache is None:
+                    tm = m.tet_material
+                    scale = m.tet_stiffness_scale
+                    if scale is None:
+                        scale = torch.ones(len(m.tets), dtype=candidate.dtype, device=candidate.device)
+                    mu_base, lam_base = tm.lame
+                    mu = (float(mu_base) * scale).contiguous()
+                    lam = (float(lam_base) * scale).contiguous()
+                    nv = len(candidate)
+                    nt = len(m.tets)
+                    dt_v = candidate.new_full((nv,), float(m.config.dt))
+                    grav_v = candidate.new_full((nv,), float(m.config.gravity))
+                    has_g_v = torch.zeros(nv, dtype=torch.int32, device=candidate.device)
+                    gy_v = candidate.new_zeros((nv,))
+                    v_lens = torch.tensor([nv], dtype=torch.int64, device=candidate.device)
+                    t_lens = torch.tensor([nt], dtype=torch.int64, device=candidate.device)
+                    tets_i32 = m.tets.to(torch.int32).contiguous()
+                    inertia_diag = (m.vertex_mass / (float(m.config.dt) ** 2)).contiguous()
+                    self._tet_hess_cache = (dt_v, grav_v, has_g_v, gy_v, tets_i32, mu, lam, v_lens, t_lens, inertia_diag)
+                dt_v, grav_v, has_g_v, gy_v, tets_i32, mu, lam, v_lens, t_lens, inertia_diag = self._tet_hess_cache
+                _, _, hess6 = eval_batched_tet_packed(
+                    candidate, candidate, candidate, m.vertex_mass, dt_v, grav_v, has_g_v, gy_v,
+                    tets_i32, m.tet_dm_inverse, m.tet_volume, mu, lam, v_lens, t_lens,
+                    need_energy=False, need_grad=False, need_hess=True,
+                    hess6_out=None if out is None else out[0],
+                )
+                add_contact_hessian6(
+                    m, candidate, hess6,
+                    body_contact=body_contact,
+                    cloth_pairs=cloth_pairs,
+                    pair_counts=pair_counts,
+                    body_stiffness=body_stiffness,
+                    cloth_stiffness=cloth_stiffness,
+                    edge_epsilon=self.config.edge_eps,
+                )
+                if isinstance(self.energy, StitchEnergy):
+                    self.energy.add_block_hessian6(hess6)
+                return hess6, inertia_diag
+            hess6, inertia_diag = cloth_block_hessian6(
+                m, candidate,
                 body_contact=body_contact,
                 cloth_pairs=cloth_pairs,
                 pair_counts=pair_counts,
                 body_stiffness=body_stiffness,
                 cloth_stiffness=cloth_stiffness,
                 edge_epsilon=self.config.edge_eps,
+                out=out,
             )
             if isinstance(self.energy, StitchEnergy):
                 self.energy.add_block_hessian6(hess6)
             return hess6, inertia_diag
-        hess6, inertia_diag = cloth_block_hessian6(
-            m, candidate,
-            body_contact=body_contact,
-            cloth_pairs=cloth_pairs,
-            pair_counts=pair_counts,
-            body_stiffness=body_stiffness,
-            cloth_stiffness=cloth_stiffness,
-            edge_epsilon=self.config.edge_eps,
-            out=out,
-        )
-        if isinstance(self.energy, StitchEnergy):
-            self.energy.add_block_hessian6(hess6)
-        return hess6, inertia_diag
+        finally:
+            if _p:
+                _prof.pop()
 
     def network_inputs(self, state: State, candidate, *, body_stiffness=None, cloth_stiffness=None):
         gradient = self.energy.gradient(
@@ -454,22 +469,29 @@ class Solver:
 
     def iterate(self, state: State, control: Control, *, body_stiffness=None,
                 cloth_stiffness=None, compute_energy=True) -> StepResult:
-        inputs = self.network_inputs(
-            state,
-            state.candidate.detach(),
-            body_stiffness=body_stiffness,
-            cloth_stiffness=cloth_stiffness,
-        )
-        update, history = self.network_update(inputs)
-        return self.evaluate_update(
-            state,
-            control,
-            update,
-            history,
-            body_stiffness=body_stiffness,
-            cloth_stiffness=cloth_stiffness,
-            compute_energy=compute_energy,
-        )
+        _cm = _prof.nvtx_range("solver.iterate") if _prof.ENABLED else None
+        if _cm is not None:
+            _cm.__enter__()
+        try:
+            inputs = self.network_inputs(
+                state,
+                state.candidate.detach(),
+                body_stiffness=body_stiffness,
+                cloth_stiffness=cloth_stiffness,
+            )
+            update, history = self.network_update(inputs)
+            return self.evaluate_update(
+                state,
+                control,
+                update,
+                history,
+                body_stiffness=body_stiffness,
+                cloth_stiffness=cloth_stiffness,
+                compute_energy=compute_energy,
+            )
+        finally:
+            if _cm is not None:
+                _cm.__exit__(None, None, None)
 
     @torch.no_grad()
     def accept(self, state: State, result: StepResult):
@@ -496,60 +518,67 @@ class Solver:
     @torch.no_grad()
     def step(self, state: State, control: Control, *, body_stiffness=None, cloth_stiffness=None,
              compute_energy=True):
-        use_graph = (
-            self.config.cuda_graph
-            and not self.network.training
-        )
-        if use_graph:
-            from .graph import ITER_INDEX
+        _cm = _prof.nvtx_range("solver.step") if _prof.ENABLED else None
+        if _cm is not None:
+            _cm.__enter__()
+        try:
+            use_graph = (
+                self.config.cuda_graph
+                and not self.network.training
+            )
+            if use_graph:
+                from .graph import ITER_INDEX
 
-            self.inference_network()
-            graph = self.iteration_graph
-            key = (body_stiffness, cloth_stiffness)
-            if graph is not None and graph.is_resident(state, key):
-                overflowed = graph.run_resident_batch([control], do_finish_last=not compute_energy)
-                if not overflowed:
-                    return self._finalize_resident(
-                        graph, state, 1,
+                self.inference_network()
+                graph = self.iteration_graph
+                key = (body_stiffness, cloth_stiffness)
+                if graph is not None and graph.is_resident(state, key):
+                    overflowed = graph.run_resident_batch([control], do_finish_last=not compute_energy)
+                    if not overflowed:
+                        return self._finalize_resident(
+                            graph, state, 1,
+                            body_stiffness=body_stiffness,
+                            cloth_stiffness=cloth_stiffness,
+                            compute_energy=compute_energy,
+                        )
+                    # Capacity overflowed inside the resident graph: rebuild and finish on host.
+                    state.iteration = graph.last_status[ITER_INDEX]
+                    state.positions = graph.state.positions.clone()
+                    state.velocity = graph.state.velocity.clone()
+                    state.previous_velocity = graph.state.previous_velocity.clone()
+                    graph.store(state, materialize_snapshot=False)
+                    if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
+                        self.energy.targets = control.attachment_targets
+                    state.collision_snapshot = self.detect(state.candidate)
+                    return self._step_graph(
+                        state, control,
                         body_stiffness=body_stiffness,
                         cloth_stiffness=cloth_stiffness,
                         compute_energy=compute_energy,
                     )
-                # Capacity overflowed inside the resident graph: rebuild and finish on host.
-                state.iteration = graph.last_status[ITER_INDEX]
-                state.positions = graph.state.positions.clone()
-                state.velocity = graph.state.velocity.clone()
-                state.previous_velocity = graph.state.previous_velocity.clone()
-                graph.store(state, materialize_snapshot=False)
-                if control.attachment_targets is not None and isinstance(self.energy, StitchEnergy):
-                    self.energy.targets = control.attachment_targets
-                state.collision_snapshot = self.detect(state.candidate)
+                self.prepare(state, control)
                 return self._step_graph(
                     state, control,
                     body_stiffness=body_stiffness,
                     cloth_stiffness=cloth_stiffness,
                     compute_energy=compute_energy,
                 )
-            self.prepare(state, control)
-            return self._step_graph(
-                state, control,
-                body_stiffness=body_stiffness,
-                cloth_stiffness=cloth_stiffness,
-                compute_energy=compute_energy,
-            )
 
-        self.prepare(state, control)
-        for iteration in range(self.config.iterations):
-            is_last = iteration == self.config.iterations - 1
-            result = self.iterate(
-                state, control,
-                body_stiffness=body_stiffness,
-                cloth_stiffness=cloth_stiffness,
-                compute_energy=is_last and compute_energy,
-            )
-            self.accept(state, result)
-        self.finish(state)
-        return scalar_terms(result.terms) if compute_energy else {}
+            self.prepare(state, control)
+            for iteration in range(self.config.iterations):
+                is_last = iteration == self.config.iterations - 1
+                result = self.iterate(
+                    state, control,
+                    body_stiffness=body_stiffness,
+                    cloth_stiffness=cloth_stiffness,
+                    compute_energy=is_last and compute_energy,
+                )
+                self.accept(state, result)
+            self.finish(state)
+            return scalar_terms(result.terms) if compute_energy else {}
+        finally:
+            if _cm is not None:
+                _cm.__exit__(None, None, None)
 
     def _finalize_resident(self, graph, state, steps, *, body_stiffness, cloth_stiffness, compute_energy):
         terms = {}
@@ -589,47 +618,54 @@ class Solver:
                   compute_last_energy=False):
         if not controls:
             return {}
-        use_graph = (
-            len(controls) > 1
-            and self.config.cuda_graph
-            and not self.network.training
-        )
-        if use_graph:
-            self.inference_network()
-            key = (body_stiffness, cloth_stiffness)
-            graph = self.iteration_graph
-            if graph is None or not graph.is_resident(state, key):
-                first, *controls = controls
-                self.step(
-                    state, first,
-                    body_stiffness=body_stiffness,
-                    cloth_stiffness=cloth_stiffness,
-                    compute_energy=False,
-                )
+        _cm = _prof.nvtx_range("solver.step_many") if _prof.ENABLED else None
+        if _cm is not None:
+            _cm.__enter__()
+        try:
+            use_graph = (
+                len(controls) > 1
+                and self.config.cuda_graph
+                and not self.network.training
+            )
+            if use_graph:
+                self.inference_network()
+                key = (body_stiffness, cloth_stiffness)
                 graph = self.iteration_graph
-            if graph is not None and graph.is_resident(state, key):
-                overflowed = graph.run_resident_batch(controls, do_finish_last=not compute_last_energy)
-                if not overflowed:
-                    return self._finalize_resident(
-                        graph, state, len(controls),
+                if graph is None or not graph.is_resident(state, key):
+                    first, *controls = controls
+                    self.step(
+                        state, first,
                         body_stiffness=body_stiffness,
                         cloth_stiffness=cloth_stiffness,
-                        compute_energy=compute_last_energy,
+                        compute_energy=False,
                     )
-                # Overflowed: drop resident state and clear any outdated host snapshot before replaying.
-                graph.resident = None
-                graph.snapshot_source = None
-                state.collision_snapshot = None
+                    graph = self.iteration_graph
+                if graph is not None and graph.is_resident(state, key):
+                    overflowed = graph.run_resident_batch(controls, do_finish_last=not compute_last_energy)
+                    if not overflowed:
+                        return self._finalize_resident(
+                            graph, state, len(controls),
+                            body_stiffness=body_stiffness,
+                            cloth_stiffness=cloth_stiffness,
+                            compute_energy=compute_last_energy,
+                        )
+                    # Overflowed: drop resident state and clear any outdated host snapshot before replaying.
+                    graph.resident = None
+                    graph.snapshot_source = None
+                    state.collision_snapshot = None
 
-        terms = {}
-        for index, control in enumerate(controls, 1):
-            terms = self.step(
-                state, control,
-                body_stiffness=body_stiffness,
-                cloth_stiffness=cloth_stiffness,
-                compute_energy=compute_last_energy and index == len(controls),
-            )
-        return terms
+            terms = {}
+            for index, control in enumerate(controls, 1):
+                terms = self.step(
+                    state, control,
+                    body_stiffness=body_stiffness,
+                    cloth_stiffness=cloth_stiffness,
+                    compute_energy=compute_last_energy and index == len(controls),
+                )
+            return terms
+        finally:
+            if _cm is not None:
+                _cm.__exit__(None, None, None)
 
     def _step_graph(self, state, control, *, body_stiffness, cloth_stiffness, compute_energy):
         from .graph import IterationGraph

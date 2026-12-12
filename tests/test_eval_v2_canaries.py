@@ -9,6 +9,7 @@ import torch
 from nedo.eval.canaries import run_canary_refutation_suite
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Canary refutation tests")
 def test_eval_v2_catches_all_four_canaries(tmp_path: Path):
     res = run_canary_refutation_suite(tmp_path / "ref_cache", torch.device("cuda"), frames_override=10)
