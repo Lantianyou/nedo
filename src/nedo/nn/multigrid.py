@@ -496,47 +496,56 @@ class MultigridOptimizer(nn.Module):
                 geom_4 = torch.cat((r_hat.float(), log_sig_v), dim=-1).to(hidden.dtype)
                 if self.geom_enc_proj is not None:
                     hidden = hidden + self.geom_enc_proj(geom_4)
-        w_fine = (
-            torch.exp(0.5 * features[:, self.cond_start : self.cond_start + 1].float().clamp(-10.0, 10.0))
-            if self.stiff_msg
-            else None
-        )
+        if self.stiff_msg:
+            with torch.no_grad():
+                f_log_h_det = features[:, self.cond_start : self.cond_start + 1].detach().float()
+                w_fine: torch.Tensor | None = torch.exp(0.5 * f_log_h_det.clamp(-10.0, 10.0))
+                w_fine_inv_den: torch.Tensor | None = 1.0 / graph.neighbor_mean(w_fine).clamp_min(1e-12)
+        else:
+            f_log_h_det = None
+            w_fine = None
+            w_fine_inv_den = None
         for block in self.blocks:
-            hidden = block(hidden, graph, w_fine)
+            hidden = block(hidden, graph, w_fine, stiff_inv_den=w_fine_inv_den)
         coarse_dir = None
         rigid_dx = None
         if isinstance(graph, MultigridMeshGraph) and graph.coarse is not None:
-            w_coarse = (
-                torch.exp(0.5 * graph.restrict(features[:, self.cond_start : self.cond_start + 1].float()).clamp(-10.0, 10.0))
-                if self.stiff_msg
-                else None
-            )
+            if self.stiff_msg and f_log_h_det is not None:
+                with torch.no_grad():
+                    w_coarse: torch.Tensor | None = torch.exp(0.5 * graph.restrict(f_log_h_det).clamp(-10.0, 10.0))
+                    w_coarse_inv_den: torch.Tensor | None = 1.0 / graph.coarse.neighbor_mean(w_coarse).clamp_min(1e-12)
+            else:
+                w_coarse = None
+                w_coarse_inv_den = None
             coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
             if (
                 self.rodrigues_coarse
                 and self.restrict_torque_proj is not None
                 and r_hat is not None
             ):
-                f_g = features[:, 0:3]
-                tau_g = graph.restrict_torque(f_g, r_hat)
-                if self.hessian_features != "none":
-                    p_off = 21 if self.local_features else 9
-                    f_pn = features[:, p_off : p_off + 3]
-                    tau_pn = graph.restrict_torque(f_pn, r_hat)
-                else:
-                    tau_pn = torch.zeros_like(tau_g)
-                tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
+                with torch.no_grad():
+                    f_g = features[:, 0:3].detach()
+                    tau_g = graph.restrict_torque(f_g, r_hat.detach())
+                    if self.hessian_features != "none":
+                        p_off = 21 if self.local_features else 9
+                        f_pn = features[:, p_off : p_off + 3].detach()
+                        tau_pn = graph.restrict_torque(f_pn, r_hat.detach())
+                    else:
+                        tau_pn = torch.zeros_like(tau_g)
+                    tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
                 coarse = coarse + self.restrict_torque_proj(tau_6)
             if (
                 self.krylov_res_torque_proj is not None
                 and krylov_res6 is not None
                 and r_hat is not None
             ):
-                tau_rg = graph.restrict_torque(krylov_res6[:, :3], r_hat)
-                tau_rp = graph.restrict_torque(krylov_res6[:, 3:6], r_hat)
-                coarse = coarse + self.krylov_res_torque_proj(torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype))
+                with torch.no_grad():
+                    tau_rg = graph.restrict_torque(krylov_res6[:, :3].detach(), r_hat.detach())
+                    tau_rp = graph.restrict_torque(krylov_res6[:, 3:6].detach(), r_hat.detach())
+                    tau_kr6 = torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype)
+                coarse = coarse + self.krylov_res_torque_proj(tau_kr6)
             for _ in range(self.coarse_depth):
-                coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
+                coarse = self.coarse_block(coarse, graph.coarse, w_coarse, stiff_inv_den=w_coarse_inv_den)
             coarse_normed = self.coarse_out_norm(coarse)
             if self.coarse_update_head is not None:
                 c_raw = F.linear(
@@ -565,22 +574,23 @@ class MultigridOptimizer(nn.Module):
                 # to step up to exp(+8) above choked fine log_scale with zero H_ortho leak.
                 s_rigid = 2.0 + 6.0 * torch.tanh(raw_twist[:, 6:7].float() / 6.0)
                 if base_log_scale_per_vertex is not None:
-                    base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
+                    with torch.no_grad():
+                        base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
                 else:
                     base_ls_c = s_rigid.new_full((s_rigid.shape[0], 1), -9.0)
                 step_rigid = (base_ls_c + s_rigid).clamp(MIN_LOG_SCALE, math.log(0.25)).exp()
-                omega_scale = (step_rigid / sigma_c.float().clamp_min(0.05)).clamp_max(0.25)
+                omega_scale = (step_rigid / sigma_c.detach().float().clamp_min(0.05)).clamp_max(0.25)
                 omega_c = omega_scale.to(raw_twist.dtype) * omega_dir
                 t_rigid_c = step_rigid.to(raw_twist.dtype) * t_dir
                 rigid_dx = graph.prolongate(t_rigid_c) + rodrigues_displacement(
-                    graph.prolongate(omega_c), r_phys,
+                    graph.prolongate(omega_c), r_phys.detach(),
                 )
             prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
             hidden = hidden + self.prolong_proj(prolongated)
             if self.geom_post_proj is not None and geom_4 is not None:
                 hidden = hidden + self.geom_post_proj(geom_4)
             if self.post_block is not None:
-                hidden = self.post_block(hidden, graph, w_fine)
+                hidden = self.post_block(hidden, graph, w_fine, stiff_inv_den=w_fine_inv_den)
         return self._modulate(self.output_norm(hidden), features), coarse_dir, rigid_dx
 
     def _modulate(self, normalized: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
@@ -588,7 +598,7 @@ class MultigridOptimizer(nn.Module):
         film = self.film
         if film is None:
             return normalized
-        gamma, beta = film(features[:, self.cond_start : self.cond_start + self.cond_dim])
+        gamma, beta = film(features[:, self.cond_start : self.cond_start + self.cond_dim].detach())
         return (1.0 + gamma.to(normalized.dtype)) * normalized + beta.to(normalized.dtype)
 
     def _encode_hidden(self, features: torch.Tensor, graph: MeshGraph) -> torch.Tensor:

@@ -45,6 +45,7 @@ from .coupled import CoupledFamilyAdapter as CoupledFamilyAdapter
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
+from .packed_eval import PackedClothNoContactBatch, PackedRodBatch
 from .tet import TetEpisodePool
 
 
@@ -240,9 +241,9 @@ class ClothFamilyAdapter:
 
         cand = candidate.detach()
         e_prev = e_start
-        monotone_hits = 0
+        monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
-        clip_frac_sum = 0.0
+        clip_frac_sum_t = torch.zeros((), dtype=torch.float32, device=self.device)
         clip_frac_cnt = 0
         dat_refresh_cnt = 0
         total_loss = None
@@ -254,6 +255,7 @@ class ClothFamilyAdapter:
         next_log_scale = log_scale
         next_latent = latent
         episode_ok = torch.ones(len(selected), dtype=torch.bool, device=self.device)
+        free_cnt_f = (~pinned).sum().clamp_min(1).float()
 
         for k in range(k_steps):
             hess6 = None
@@ -298,28 +300,36 @@ class ClothFamilyAdapter:
             if has_dat:
                 with torch.no_grad():
                     prop_det = proposed.detach()
+                    cand_det_k = cand.detach()
                     proj_slices = []
+                    refresh_tensors = []
+                    dat_rows = []
                     off = 0
-                    any_refreshed = False
-                    for ep, sz in zip(group, sizes):
+                    for row_i, (ep, sz) in enumerate(zip(group, sizes)):
                         p_sl = prop_det[off:off + sz]
-                        c_sl = cand.detach()[off:off + sz]
+                        c_sl = cand_det_k[off:off + sz]
                         off += sz
                         if ep.solver.dat is not None:
                             pr = ep.solver.dat.project(ep.state.collision_snapshot, p_sl, c_sl)
-                            p_sl = pr.positions.detach()
-                            if pr.needs_refresh[0]:
-                                ep.state.collision_snapshot = ep.solver.detect(p_sl)
+                            proj_slices.append(pr.positions.detach())
+                            refresh_tensors.append(pr.needs_refresh[:1])
+                            dat_rows.append(row_i)
+                        else:
+                            proj_slices.append(p_sl)
+                    any_refreshed = False
+                    if refresh_tensors:
+                        for row_i, need_ref in zip(dat_rows, torch.cat(refresh_tensors, dim=0).cpu().tolist()):
+                            if need_ref:
+                                ep = group[row_i]
+                                ep.state.collision_snapshot = ep.solver.detect(proj_slices[row_i])
                                 cache_episode_trajectory(ep)
                                 dat_refresh_cnt += 1
                                 any_refreshed = True
-                        proj_slices.append(p_sl)
                     proj_det = torch.cat(proj_slices, dim=0)
                     diff = prop_det - proj_det
                     dnorm = diff.norm(dim=-1, keepdim=True)
                     trunc_mask = (dnorm.squeeze(-1) > 1e-7) & (~pinned)
-                    free_cnt = (~pinned).sum().clamp_min(1)
-                    clip_frac_sum += float(trunc_mask.sum().item()) / float(free_cnt.item())
+                    clip_frac_sum_t = clip_frac_sum_t + trunc_mask.sum().float() / free_cnt_f
                     clip_frac_cnt += 1
                     if self.dat_ste_mode == "tangent":
                         wall_dir = torch.where(dnorm > 1e-9, diff / dnorm.clamp_min(1e-9), torch.zeros_like(diff))
@@ -348,7 +358,7 @@ class ClothFamilyAdapter:
                     torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
                 step_ok = torch.isfinite(after) & prop_ok & grad_ok
-                monotone_hits += int((after <= e_prev + 1e-5 * e_prev.abs()).sum().item())
+                monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = after
 
@@ -382,8 +392,9 @@ class ClothFamilyAdapter:
 
         with torch.no_grad():
             rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
-            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
-            mono_rate = monotone_hits / max(1, monotone_total)
+            rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
+            ep_ok_list = episode_ok.cpu().tolist()
+            any_ep_ok = any(ep_ok_list)
 
             # Advance episodes in pool
             completed = []
@@ -391,7 +402,7 @@ class ClothFamilyAdapter:
             for idx_i, (slot, ep, sz) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + sz)
                 offset += sz
-                if not bool(episode_ok[idx_i]):
+                if not ep_ok_list[idx_i]:
                     pool.reset(slot, step)
                     continue
                 lat_i = next_latent[sl][None].detach() if next_latent is not None else None
@@ -407,25 +418,34 @@ class ClothFamilyAdapter:
                 pool.accept_many(completed, step)
             pool.prepare_pending()
 
-            body_pen_verts = 0
-            for ep in group:
-                bc = ep.state.body_contact
-                if bc is not None and getattr(bc, "clearance", None) is not None:
-                    rad = float(ep.solver.model.config.body_contact_radius)
-                    body_pen_verts += int((bc.clearance < rad).sum().item())
+            pen_parts = [
+                (bc.clearance < float(ep.solver.model.config.body_contact_radius)).sum()
+                for ep in group
+                if (bc := ep.state.body_contact) is not None and getattr(bc, "clearance", None) is not None
+            ]
+            body_pen_t = torch.stack(pen_parts).sum() if pen_parts else torch.zeros((), dtype=torch.int64, device=self.device)
+            loss_t = total_loss.detach() if total_loss is not None else rho_mean_t.new_zeros(())
+            scalars = torch.stack((
+                rho_mean_t.float(),
+                monotone_hits_t.float(),
+                clip_frac_sum_t.float(),
+                body_pen_t.float(),
+                episode_ok.float().mean(),
+                loss_t.float(),
+            )).cpu().tolist()
 
         stats = {
-            "rho_K": rho_mean,
-            "monotone_rate": mono_rate,
+            "rho_K": float(scalars[0]),
+            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
             "resets": pool.resets,
-            "valid_frac": float(episode_ok.float().mean().item()),
-            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
-            "clip_frac": (clip_frac_sum / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
+            "valid_frac": float(scalars[4]),
+            "loss": float(scalars[5]) if total_loss is not None else 0.0,
+            "clip_frac": (float(scalars[2]) / clip_frac_cnt) if clip_frac_cnt > 0 else 0.0,
             "dat_refreshes": float(dat_refresh_cnt),
-            "body_pen_verts": float(body_pen_verts),
+            "body_pen_verts": float(scalars[3]),
         }
         self._last_stats = stats
-        if not bool(episode_ok.any()):
+        if not any_ep_ok:
             return None, stats
         return total_loss, stats
 
@@ -582,32 +602,25 @@ class ProcClothFamilyAdapter:
         k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
+        packed_cloth = PackedClothNoContactBatch(
+            [ep.sample.model for ep in group],
+            stitch_edges=[ep.sample.stitch_edges for ep in group],
+            stitch_stiffness=[float(ep.sample.stitch_stiffness) for ep in group],
+            device=self.device,
+        )
+        inertial_packed = torch.cat([ep.inertial for ep in group], dim=0).detach()
+
         def eval_group(x_cat: torch.Tensor, need_h: bool):
-            es, gs, hs = [], [], []
-            off = 0
-            for ep, sz in zip(group, sizes):
-                x_i = x_cat[off:off + sz]
-                off += sz
-                e_i, _ = ep.energy.evaluate(x_i, ep.inertial, ep.positions, None, cloth_pairs=ep.empty_pairs, cloth_stiffness=0.0, body_stiffness=0.0)
-                g_i = ep.energy.gradient(x_i, ep.inertial, ep.positions, None, cloth_pairs=ep.empty_pairs, cloth_stiffness=0.0, body_stiffness=0.0)
-                h_i = cloth_block_hessian6(ep.sample.model, x_i)[0] if need_h else None
-                if len(ep.sample.stitch_edges) > 0 and ep.sample.stitch_stiffness > 0.0:
-                    es_i, gs_i, hs_i = stitch_energy_grad_hess6(x_i, ep.sample.stitch_edges, ep.sample.stitch_stiffness)
-                    e_i = e_i + es_i
-                    g_i = g_i + gs_i
-                    if need_h:
-                        h_i = h_i + hs_i
-                es.append(e_i)
-                gs.append(g_i)
-                if need_h:
-                    hs.append(h_i)
-            return torch.stack(es), torch.cat(gs, dim=0), (torch.cat(hs, dim=0) if need_h else None)
+            return packed_cloth.eval(
+                x_cat, inertial_packed, need_energy=True, need_grad=True, need_hess=need_h,
+            )
 
         with torch.no_grad():
             e_start, grad, hess6 = eval_group(cand, need_hess)
+            assert e_start is not None and grad is not None
 
         e_prev = e_start
-        monotone_hits = 0
+        monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
         total_loss = None
         after = e_start
@@ -631,6 +644,7 @@ class ProcClothFamilyAdapter:
 
             with torch.no_grad():
                 after, proposal_grad, next_hess6 = eval_group(proposal.detach(), need_hess and (k + 1 < k_steps))
+                assert after is not None and proposal_grad is not None
                 prop_ok = torch.segment_reduce(
                     torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
@@ -638,7 +652,7 @@ class ProcClothFamilyAdapter:
                     torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
                 step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
-                monotone_hits += int((after <= e_prev + 1e-5 * e_prev.abs()).sum().item())
+                monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
 
@@ -672,15 +686,30 @@ class ProcClothFamilyAdapter:
 
         with torch.no_grad():
             rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
-            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
-            mono_rate = monotone_hits / max(1, monotone_total)
+            cand_det = cand.detach()
+            row_ok_list = (
+                episode_ok
+                & torch.segment_reduce(
+                    (torch.isfinite(cand_det) & (cand_det.abs() <= 50.0)).all(-1).float(),
+                    "min", lengths=lengths, unsafe=True,
+                ).bool()
+            ).cpu().tolist()
+            rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
+            loss_t = total_loss.detach() if total_loss is not None else rho_mean_t.new_zeros(())
+            scalars = torch.stack((
+                rho_mean_t.float(),
+                monotone_hits_t.float(),
+                episode_ok.float().mean(),
+                loss_t.float(),
+                episode_ok.any().float(),
+            )).cpu().tolist()
 
             offset = 0
             for idx_i, (slot, ep, sz) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + sz)
                 offset += sz
-                c_i = cand[sl].detach()
-                if not bool(episode_ok[idx_i]) or not bool(torch.isfinite(c_i).all()) or float(c_i.abs().max()) > 50.0:
+                c_i = cand_det[sl]
+                if not row_ok_list[idx_i]:
                     self._reset(slot, step)
                     continue
                 ep.candidate = c_i
@@ -709,13 +738,13 @@ class ProcClothFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats = {
-            "rho_K": rho_mean,
-            "monotone_rate": mono_rate,
+            "rho_K": float(scalars[0]),
+            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
             "resets": self.resets,
-            "valid_frac": float(episode_ok.float().mean().item()),
-            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "valid_frac": float(scalars[2]),
+            "loss": float(scalars[3]) if total_loss is not None else 0.0,
         }
-        if not bool(episode_ok.any()):
+        if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
 
@@ -844,7 +873,7 @@ class TetFamilyAdapter:
             )
 
         e_prev = e_start
-        monotone_hits = 0
+        monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
         total_loss = None
         after = e_start
@@ -879,7 +908,7 @@ class TetFamilyAdapter:
                     torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
                 step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
-                monotone_hits += int((after <= e_prev + 1e-5 * e_prev.abs()).sum().item())
+                monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
 
@@ -932,15 +961,30 @@ class TetFamilyAdapter:
 
         with torch.no_grad():
             rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
-            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
-            mono_rate = monotone_hits / max(1, monotone_total)
+            cand_det = cand.detach()
+            row_ok_list = (
+                episode_ok
+                & torch.segment_reduce(
+                    (torch.isfinite(cand_det) & (cand_det.abs() <= 50.0)).all(-1).float(),
+                    "min", lengths=lengths, unsafe=True,
+                ).bool()
+            ).cpu().tolist()
+            rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
+            loss_t = total_loss.detach() if total_loss is not None else rho_mean_t.new_zeros(())
+            scalars = torch.stack((
+                rho_mean_t.float(),
+                monotone_hits_t.float(),
+                episode_ok.float().mean(),
+                loss_t.float(),
+                episode_ok.any().float(),
+            )).cpu().tolist()
 
             offset = 0
             for idx_i, (slot, ep, sz) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + sz)
                 offset += sz
-                c_i = cand[sl].detach()
-                if not bool(episode_ok[idx_i]) or not bool(torch.isfinite(c_i).all()) or float(c_i.abs().max()) > 50.0:
+                c_i = cand_det[sl]
+                if not row_ok_list[idx_i]:
                     pool.reset(slot, step)
                     continue
                 ep.candidate = c_i
@@ -967,13 +1011,13 @@ class TetFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats = {
-            "rho_K": rho_mean,
-            "monotone_rate": mono_rate,
+            "rho_K": float(scalars[0]),
+            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
             "resets": pool.resets,
-            "valid_frac": float(episode_ok.float().mean().item()),
-            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "valid_frac": float(scalars[2]),
+            "loss": float(scalars[3]) if total_loss is not None else 0.0,
         }
-        if not bool(episode_ok.any()):
+        if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
 
@@ -1097,27 +1141,20 @@ class RodFamilyAdapter:
         k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
+        packed_rod = PackedRodBatch([ep.sys for ep in group], device=self.device)
+        inertial_packed = torch.cat([ep.inertial for ep in group], dim=0).detach()
+
         def eval_group(x_cat: torch.Tensor, need_h: bool):
-            es, gs, hs = [], [], []
-            off = 0
-            for ep, sz in zip(group, sizes):
-                x_i = x_cat[off:off + sz]
-                off += sz
-                e_i, g_i, h_i = ep.sys.eval_all(
-                    x_i, ep.inertial, ep.positions,
-                    need_energy=True, need_grad=True, need_hess=need_h,
-                )
-                es.append(e_i)
-                gs.append(g_i)
-                if need_h:
-                    hs.append(h_i)
-            return torch.stack(es), torch.cat(gs, dim=0), (torch.cat(hs, dim=0) if need_h else None)
+            return packed_rod.eval(
+                x_cat, inertial_packed, need_energy=True, need_grad=True, need_hess=need_h,
+            )
 
         with torch.no_grad():
             e_start, grad, hess6 = eval_group(cand, need_hess)
+            assert e_start is not None and grad is not None
 
         e_prev = e_start
-        monotone_hits = 0
+        monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
         total_loss = None
         after = e_start
@@ -1141,6 +1178,7 @@ class RodFamilyAdapter:
 
             with torch.no_grad():
                 after, proposal_grad, next_hess6 = eval_group(proposal.detach(), need_hess and (k + 1 < k_steps))
+                assert after is not None and proposal_grad is not None
                 prop_ok = torch.segment_reduce(
                     torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
@@ -1148,7 +1186,7 @@ class RodFamilyAdapter:
                     torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
                 step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
-                monotone_hits += int((after <= e_prev + 1e-5 * e_prev.abs()).sum().item())
+                monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
 
@@ -1182,15 +1220,30 @@ class RodFamilyAdapter:
 
         with torch.no_grad():
             rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
-            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
-            mono_rate = monotone_hits / max(1, monotone_total)
+            cand_det = cand.detach()
+            row_ok_list = (
+                episode_ok
+                & torch.segment_reduce(
+                    (torch.isfinite(cand_det) & (cand_det.abs() <= 50.0)).all(-1).float(),
+                    "min", lengths=lengths, unsafe=True,
+                ).bool()
+            ).cpu().tolist()
+            rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
+            loss_t = total_loss.detach() if total_loss is not None else rho_mean_t.new_zeros(())
+            scalars = torch.stack((
+                rho_mean_t.float(),
+                monotone_hits_t.float(),
+                episode_ok.float().mean(),
+                loss_t.float(),
+                episode_ok.any().float(),
+            )).cpu().tolist()
 
             offset = 0
             for idx_i, (slot, ep, sz) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + sz)
                 offset += sz
-                c_i = cand[sl].detach()
-                if not bool(episode_ok[idx_i]) or not bool(torch.isfinite(c_i).all()) or float(c_i.abs().max()) > 50.0:
+                c_i = cand_det[sl]
+                if not row_ok_list[idx_i]:
                     self._reset(slot, step)
                     continue
                 ep.candidate = c_i
@@ -1219,13 +1272,13 @@ class RodFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats = {
-            "rho_K": rho_mean,
-            "monotone_rate": mono_rate,
+            "rho_K": float(scalars[0]),
+            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
             "resets": self.resets,
-            "valid_frac": float(episode_ok.float().mean().item()),
-            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "valid_frac": float(scalars[2]),
+            "loss": float(scalars[3]) if total_loss is not None else 0.0,
         }
-        if not bool(episode_ok.any()):
+        if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
 
@@ -1310,7 +1363,7 @@ class ABDFamilyAdapter:
             e_start, grad, hess6 = packed.eval(cand, inert, cur, need_energy=True, need_grad=True, need_hess=need_hess)
 
         e_prev = e_start
-        monotone_hits = 0
+        monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
         total_loss = None
         after = e_start
@@ -1344,7 +1397,7 @@ class ABDFamilyAdapter:
                     torch.isfinite(proposal_grad).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
                 step_ok = torch.isfinite(after) & prop_ok & grad_ok & torch.isfinite(next_log_scale).reshape(len(selected), -1).all(dim=-1)
-                monotone_hits += int((after <= e_prev + 1e-5 * e_prev.abs()).sum().item())
+                monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
                 e_prev = torch.where(step_ok, after, e_prev)
 
@@ -1378,15 +1431,30 @@ class ABDFamilyAdapter:
 
         with torch.no_grad():
             rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
-            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
-            mono_rate = monotone_hits / max(1, monotone_total)
+            cand_det = cand.detach()
+            row_ok_list = (
+                episode_ok
+                & torch.segment_reduce(
+                    (torch.isfinite(cand_det) & (cand_det.abs() <= 50.0)).all(-1).float(),
+                    "min", lengths=lengths, unsafe=True,
+                ).bool()
+            ).cpu().tolist()
+            rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
+            loss_t = total_loss.detach() if total_loss is not None else rho_mean_t.new_zeros(())
+            scalars = torch.stack((
+                rho_mean_t.float(),
+                monotone_hits_t.float(),
+                episode_ok.float().mean(),
+                loss_t.float(),
+                episode_ok.any().float(),
+            )).cpu().tolist()
 
             offset = 0
             for idx_i, (slot, ep, sz) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + sz)
                 offset += sz
-                c_i = cand[sl].detach()
-                if not bool(episode_ok[idx_i]) or not bool(torch.isfinite(c_i).all()) or float(c_i.abs().max()) > 50.0:
+                c_i = cand_det[sl]
+                if not row_ok_list[idx_i]:
                     pool.reset(slot, step)
                     continue
                 ep.candidate = c_i
@@ -1414,12 +1482,12 @@ class ABDFamilyAdapter:
                         ep.candidate = ep.inertial.clone()
 
         stats = {
-            "rho_K": rho_mean,
-            "monotone_rate": mono_rate,
+            "rho_K": float(scalars[0]),
+            "monotone_rate": int(scalars[1]) / max(1, monotone_total),
             "resets": pool.resets,
-            "valid_frac": float(episode_ok.float().mean().item()),
-            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "valid_frac": float(scalars[2]),
+            "loss": float(scalars[3]) if total_loss is not None else 0.0,
         }
-        if not bool(episode_ok.any()):
+        if scalars[4] <= 0.5:
             return None, stats
         return total_loss, stats
