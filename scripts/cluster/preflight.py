@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -57,10 +58,15 @@ def check(options: list[str], mode: str | None = None, *, allow_eager: bool = Fa
         norms = _parse_kv_str(args.family_grad_norm_spec, {})
         if (set(weights) | set(norms)) - set(ALL_FAMILIES) or set(norms.values()) - {"l2", "asinh"}:
             raise ValueError("Invalid per-family weight or norm")
-        if min(weights.values(), default=0) < 0 or not any(weights.get(f, 1) > 0 for f in families):
+        if any(not math.isfinite(w) or w < 0 for w in weights.values()) or not any(
+            weights.get(f, 1) > 0 for f in families
+        ):
             raise ValueError("Expected positive training weight")
         if args.sa_amg_cotrain and (
-            "proc_cloth" not in families or args.krylov_dim <= 0 or args.sa_amg_nn_residual <= 0
+            "proc_cloth" not in families
+            or not weights.get("proc_cloth", 1)
+            or args.krylov_dim <= 0
+            or args.sa_amg_nn_residual <= 0
         ):
             raise ValueError("Inactive co-training: require proc_cloth, Krylov and a positive neural residual")
         settings = vars(args).copy()
@@ -76,11 +82,6 @@ def check(options: list[str], mode: str | None = None, *, allow_eager: bool = Fa
         )
     digest(settings)  # reject nonfinite values
     return {"engine": engine.__name__ if engine else "eager", "options": settings}
-
-
-if __name__ == "__main__":
-    report = check(sys.argv[1:], allow_eager=os.environ.get("NEDO_ALLOW_EAGER") == "1")
-    print(json.dumps({"engine": report["engine"], "config_sha256": digest(report["options"])}))
 
 
 def reserve_training(root: Path, name: str, fingerprint: dict) -> str:
@@ -109,3 +110,10 @@ def reserve_training(root: Path, name: str, fingerprint: dict) -> str:
         tmp.write_text(json.dumps({"name": name, **fingerprint}))
         tmp.replace(record)
     return key
+
+
+if __name__ == "__main__":
+    options = sys.argv[1:]
+    mode = "funnel" if options[:1] == ["--funnel"] else None
+    report = check(options[1:] if mode else options, mode, allow_eager=os.environ.get("NEDO_ALLOW_EAGER") == "1")
+    print(json.dumps({"engine": report["engine"], "config_sha256": digest(report["options"])}))

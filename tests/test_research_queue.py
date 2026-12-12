@@ -1,6 +1,7 @@
 """Faults at the research / executor boundary without a real database, SSH or GPUs."""
 
 import json
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts/cluster"))
 import board
+import follow
 import preflight
 import submit
 import sweep
@@ -103,6 +105,7 @@ def configuration(**overrides):
         max_gpus=1,
         pool="auto",
         timeout=30,
+        direct=False,
         review=False,
         stop_on_pass=False,
     )
@@ -117,6 +120,7 @@ def configuration(**overrides):
 def test_reject_unmeasurable_plans():
     for kw in (
         dict(backend="fused"),
+        dict(direct=True, review=True),
         dict(K="0"),
         dict(param="alpha_n=1,1.0"),
         dict(param="alpha_n=nan"),
@@ -252,3 +256,49 @@ def test_launch_requires_reservation(monkeypatch):
     with pytest.raises(RuntimeError, match="duplicate"):
         submit.main(["train", "--name", "duplicate", "--", "--steps", "1"])
     assert commands == ["lane0"]
+
+
+def test_empty_last_bucket_does_not_hide_backlog(tmp_path, monkeypatch):
+    (tmp_path / "any-4gpu").mkdir()
+    (tmp_path / "any-4gpu" / "run.json").write_text("{}")
+    (tmp_path / "lane3").mkdir()
+    monkeypatch.setattr(submit, "QUEUE_BASE", str(tmp_path))
+    monkeypatch.setattr(
+        submit,
+        "_ssh",
+        lambda host, cmd, check: subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=check),
+    )
+    assert submit._count_queue_jobs() == {"any-4gpu": 1}
+
+
+def test_checkpoint_reads_from_publisher_and_wakes_queue(monkeypatch):
+    events = []
+    monkeypatch.setattr(follow, "kick_queue", lambda: events.append("dispatch"))
+    monkeypatch.setattr(follow, "_ssh", lambda *_: SimpleNamespace(stdout='{"host":"gpu-133"}'))
+
+    def collect(cmd, **kwargs):
+        assert cmd[-2] == "gpu-133" and "flock --shared" in cmd[-1]
+        events.append("collect")
+        return '{"name":"test","status":"complete"}'
+
+    monkeypatch.setattr(subprocess, "check_output", collect)
+    assert follow.collect("test")["status"] == "complete"
+    assert events == ["dispatch", "collect", "dispatch"]
+
+
+def test_partial_wave_does_not_fragment_second_lane(monkeypatch):
+    monkeypatch.setattr(submit, "_busy_gpu_indices", lambda _: set())
+    slots = sweep.free_slots(configuration(max_gpus=6), 6)
+    assert [lane for lane, _ in slots[:6]] == ["lane0"] * 4 + ["scout0"] * 2
+
+
+def test_fresh_lock_without_metadata_is_not_stale(monkeypatch):
+    monkeypatch.setattr(submit, "_busy_gpu_indices", lambda _: set())
+    monkeypatch.setattr(submit, "_read_lane_lock", lambda _: {})
+
+    def collision(host, cmd, **kw):
+        assert "mkdir" in cmd
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(submit, "_ssh", collision)
+    assert not submit._try_claim_lane("lane0", "probe", "/checkout")

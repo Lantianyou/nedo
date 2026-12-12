@@ -195,7 +195,8 @@ def _try_claim_lane(lane: str, run_name: str, checkout: str) -> bool:
             age = time.time() - claimed_at
             lease_host = str(lease.get("host", host) or host)
             lease_pid = int(lease.get("pid", 0) or 0)
-            if age > STALE_LOCK_GRACE_SEC and not _is_remote_pid_alive(lease_host, lease_pid):
+            # Another submitter can still be writing lease.json after mkdir.
+            if claimed_at > 0 and age > STALE_LOCK_GRACE_SEC and not _is_remote_pid_alive(lease_host, lease_pid):
                 if dev_set.isdisjoint(_busy_gpu_indices(host)):
                     _release_lane_lock(lane)
                     claimed = _atomic_mkdir()
@@ -401,11 +402,13 @@ def _attach_auto_bench(out_dir: str, checkout: str, mode: str, *, exclude: str =
     lane = _evaluation_lane(exclude)
     host, devs, _ = FLEX_LANES[lane]
     events = out_dir + "/auto_bench"
-    request = json.dumps({"checkout": checkout, "mode": mode})
+    request = json.dumps({"checkout": checkout, "mode": mode, "host": host})
     setup = "" if retry else (
         f"mkdir -p {shlex.quote(str(Path(out_dir).parent))}; mkdir {shlex.quote(out_dir)}; "
-        f"mkdir {shlex.quote(events)}; echo {shlex.quote(request)} > {shlex.quote(events + '/request.json')}; "
+        f"mkdir {shlex.quote(events)}; "
     )
+    setup += (f"echo {shlex.quote(request)} > {shlex.quote(events + '/request.tmp')}; "
+              f"mv {shlex.quote(events + '/request.tmp')} {shlex.quote(events + '/request.json')}; ")
     cmd = shlex.join([REMOTE_PYTHON, "-u", "scripts/cluster/autobench.py", "--mode", mode, "--out", out_dir,
                       "--devices", devs, "--lane-lock", _lane_lock_dir(lane)])
     _ssh(host, f"set -e; cd {shlex.quote(checkout)}; test -f scripts/cluster/autobench.py; "
@@ -474,7 +477,7 @@ def _count_queue_jobs() -> dict[str, int]:
         f"    [ -d \"$d\" ] || continue; b=$(basename \"$d\"); "
         f"    [ \"$b\" = \".claimed\" ] && continue; "
         f"    c=$(find \"$d\" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l); "
-        f"    [ \"$c\" -gt 0 ] && echo \"$b $c\"; "
+        f"    if [ \"$c\" -gt 0 ]; then echo \"$b $c\"; fi; "
         f"  done; "
         f"fi",
         check=False,
@@ -661,6 +664,8 @@ done"""
                 _release_lane_lock(lane)
                 continue
             job = json.loads(body)
+            if job.get("target") in counts:
+                counts[job["target"]] -= 1
         except Exception:
             _release_lane_lock(lane)
             raise
@@ -907,7 +912,11 @@ def main(argv: list[str] | None = None) -> int:
     p_be.set_defaults(func=cmd_bench)
 
     args = ap.parse_args(argv)
-    rc = int(args.func(args))
+    try:
+        rc = int(args.func(args))
+    finally:
+        if args.cmd in ("bench", "screen"):
+            kick_queue()
     if (not rc and getattr(args,"auto_bench",None) and not getattr(args, "enqueue_only", False)
             and (Path.home()/".local/share/nedo/runtime/follow.py").exists()):
         # Submission is already durable. A bridge outage must never re-submit training.

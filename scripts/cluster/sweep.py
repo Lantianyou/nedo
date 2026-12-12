@@ -41,6 +41,8 @@ def location(job):
 
 
 def plan(args):
+    if args.direct and args.review:
+        raise ValueError("--review requires T3")
     param, _, raw = args.param.partition("=")
     if param not in {"alpha_n", "gamma_max", "init_step", "n_cg", "baseline"}:
         raise ValueError("Use alpha_n, gamma_max, init_step, n_cg or baseline")
@@ -149,9 +151,10 @@ def free_slots(spec, count):
     with futures.ThreadPoolExecutor(max_workers=3) as ex:
         used = dict(zip(hosts, ex.map(busy, hosts)))
     result = []
+    ddp_limit = min(count, spec["max_gpus"]) // 4 * 4 if spec["pool"] == "auto" else 16
     for lane in dict.fromkeys(l for l, _ in possible):
         host, devs, _ = submit.ALL_LANES[lane]
-        if lane in submit.DDP_LANES and set(map(int, devs.split(","))) & used[host]:
+        if lane in submit.DDP_LANES and (len(result) >= ddp_limit or set(map(int, devs.split(","))) & used[host]):
             continue
         result.extend((lane, d) for d in devs.split(",") if int(d) not in used[host])
     return result
@@ -260,6 +263,7 @@ def dispatch(spec, out):
         completed=len(ordered),
         results=ordered,
         wall_s=time.time() - spec["submitted"],
+        setup_s=spec.get("setup_s"),
         dispatch_s=time.monotonic() - start,
         gpu_s=sum(r["wall_s"] for r in ordered if not r["cached"]),
         explosions=sum(row["exploded"] for r in ordered for row in r["rows"]),
@@ -305,6 +309,7 @@ def stage(job, action):
 
 
 def launch(args):
+    start = time.monotonic()
     spec = plan(args)
     if args.plan:
         return spec
@@ -319,15 +324,15 @@ def launch(args):
     with (out / "create.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = out / "plan.json"
-        if path.exists() and json.loads(path.read_text())["stop_on_pass"] != spec["stop_on_pass"]:
-            raise ValueError("Different stopping policy for same inputs. Use --replicate")
+        if path.exists():
+            previous = json.loads(path.read_text())
+            if any(previous[k] != spec[k] for k in ("stop_on_pass", "review", "pool", "max_gpus", "timeout")):
+                raise ValueError("Existing job has different execution options. Reuse its plan or set --replicate")
         board.register(job, spec["name"], args.claim)
         if not path.exists():
-            write(path, {**spec, "submitted": time.time(), "job": job})
+            write(path, {**spec, "setup_s": time.monotonic() - start, "submitted": time.time(), "job": job})
     print(f"[sweep] {job} -> {out}", file=sys.stderr, flush=True)
     if args.direct:
-        if args.review:
-            raise ValueError("--review requires T3")
         stage(job, "execute")
         return stage(job, "finish")
     info = subprocess.check_output(

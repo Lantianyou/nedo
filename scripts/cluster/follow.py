@@ -9,7 +9,7 @@ import subprocess
 
 import board
 from preflight import digest, valid_name
-from submit import LOCK_HOST
+from submit import HOSTS, LOCK_HOST, _ssh, kick_queue
 
 
 def start(name):
@@ -29,6 +29,13 @@ def collect(name):
     """Wait behind the auto-bench worker's existing NFS lock, including promotion drain."""
     valid_name(name)
     events = "/data/shared/runs/unified/" + name + "/auto_bench"
+    # Read on the publisher itself. A different NFS client can still see
+    # ENOENT just after the worker renames outcome.json and releases its lock.
+    request = json.loads(_ssh(LOCK_HOST, f"cat {events}/request.json").stdout)
+    host = request.get("host", LOCK_HOST)
+    if host not in HOSTS:
+        raise ValueError("Unknown checkpoint worker")
+    kick_queue()
     cmd = shlex.join(
         ["flock", "--shared", "--timeout", "86400", events + "/worker.lock", "cat", events + "/outcome.json"]
     )
@@ -39,7 +46,7 @@ def collect(name):
             "ConnectTimeout=8",
             "-o",
             "ServerAliveInterval=20",
-            LOCK_HOST,
+            host,
             f"test -f {events}/worker.lock && {cmd}",
         ],
         text=True,
@@ -49,6 +56,7 @@ def collect(name):
         raise ValueError("Wrong training outcome")
     job = digest({"training": name})
     board.finish(job, report["status"], events + "/outcome.json")
+    kick_queue()
     return report
 
 
