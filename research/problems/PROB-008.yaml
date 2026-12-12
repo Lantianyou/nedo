@@ -33,5 +33,6 @@ close_criteria:
   - "L2-MVP 4 场景在 K=15 下全部通过 Stage-1 硬门禁（含负控滑脱金丝雀），且 Newton-Parity <= 2.0x [PENDING: awaits PROB-006 bench_hoi L2-MVP + DDP training]"
 promotion_target:
   guard_tier: "L2 (HOI) + L3 (Sealed Holdout)"
+  pr_url: "https://github.com/Lantianyou/nedo/pull/20"
   regression_tests:
     - "tests/test_hoi_curriculum_generator.py"
