@@ -1,0 +1,94 @@
+# Track 2 Experiment 2B: Exact Energy-Metric Anisotropic 3x3 Hessian Preconditioning (alpha=0.50,
+# H_i^{-1/2} g_i) + Upweighted Procedural Bilateral Contact-Friction & Cloth Manipulation Curriculum.
+
+families: cloth,proc_cloth,tet,rod,abd,coupled,contact_manip
+batch_spec: cloth=10,proc_cloth=6,tet=14,rod=10,abd=10,coupled=14,contact_manip=14
+pool_spec: cloth=32,proc_cloth=32,tet=48,rod=32,abd=40,coupled=48,contact_manip=56
+weight_spec: cloth=6.0,proc_cloth=4.5,tet=2.0,rod=2.0,abd=1.0,coupled=4.0,contact_manip=12.0
+family_grad_norm_spec: cloth=asinh,proc_cloth=l2,tet=l2,rod=l2,abd=l2,coupled=l2,contact_manip=asinh
+proc_cloth_min_verts: 150
+proc_cloth_max_verts: 2000
+data_root: /data/shared/datasets
+wide_cloth_material: true
+multi_dt_cloth: true
+
+# Cloth IPC + DAT: stable high-monotone + exact energy-metric 3x3 preconditioning
+dat_ipc: true
+cloth_contact_model: ipc
+cloth_dat: "true"
+cloth_dat_ste: tangent
+cloth_dat_unproj_weight: 0.25
+cloth_dat_waste_weight: 0.05
+cloth_dat_gamma: -1.0
+cloth_loss_mode: precond_3x3_h050
+cloth_krylov_cotrain: false
+cloth_bptt_unroll: false
+clean_cloth_init: true
+contact_ramp_steps: 10000
+
+# Procedural Bilateral Contact-Friction & Cloth Manipulation Curriculum (full H^{-1/2} tangent boost)
+contact_manip_loss_mode: precond_3x3_h050
+contact_manip_unproj_weight: 0.25
+contact_manip_waste_weight: 0.08
+contact_manip_dat_gamma: 0.85
+contact_manip_krylov_cotrain: false
+contact_manip_bptt_unroll: true
+
+# Tet & Coupled
+tet_max_hetero_ratio: 10000000.0
+tet_loss_mode: precond_h025
+tet_bptt_unroll: true
+sync_k_steps: true
+coupled_loss_mode: precond_h025
+bptt_unroll: true
+coupled_stiff_max: 100000000.0
+coupled_k_max: 100000000.0
+coupled_mag_weight: true
+
+# Architecture (exact match to verified champion checkpoint)
+width: 128
+depth: 1
+coarse_depth: 6
+coarse_levels: 2
+latent_dim: 16
+hessian_features: diag3x3
+coarsen_mode: stiffness_twin_amg
+target_coarsen_ratio: 10.0
+amg_ratio_threshold: 10.0
+offset_min: -9.0
+offset_max: 2.0
+coarse_skip: true
+interface_features: true
+spectral_film: true
+secant_momentum: true
+hessian_frame: true
+stiff_msg: true
+rodrigues_coarse: true
+conserve_momentum: true
+geom_features: true
+zero_dir_bias: true
+krylov_dim: 28
+krylov_pre_residual: true
+krylov_res_encoder: true
+sa_amg_nn_residual: 0.55
+sa_amg_cotrain: true
+compile: true
+
+# Optimization (600-step 4-GPU DDP run, warm-start from balanced champion t000)
+init_weights: /data/shared/runs/unified/ar_newton_parity_wave1_t000/weights_ema_latest.pt
+steps: 600
+unroll_steps: 8
+iter_budgets: "8,12,15,20,30"
+grad_norm_mode: l2
+grad_asinh_scale: 1.0
+eq_family_grad: true
+lr_max: 3.0e-5
+lr_min: 1.0e-6
+warmup: 40
+grad_clip: 1.0
+ema_decay: 0.990
+horizon_step_offset: 8000
+log_every: 50
+conflict_every: 1000
+save_every: 300
+seed: 202615
