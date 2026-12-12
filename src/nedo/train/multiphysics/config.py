@@ -18,7 +18,7 @@ from pydantic import TypeAdapter
 
 from nedo.config import NetworkConfig
 
-ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled")
+ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled", "contact_manip")
 
 DEFAULT_BATCH_SPEC: dict[str, int] = {
     "cloth": 4,
@@ -27,6 +27,7 @@ DEFAULT_BATCH_SPEC: dict[str, int] = {
     "rod": 2,
     "abd": 2,
     "coupled": 2,
+    "contact_manip": 8,
 }
 DEFAULT_POOL_SPEC: dict[str, int] = {
     "cloth": 16,
@@ -35,6 +36,7 @@ DEFAULT_POOL_SPEC: dict[str, int] = {
     "rod": 16,
     "abd": 16,
     "coupled": 10,
+    "contact_manip": 32,
 }
 DEFAULT_WEIGHT_SPEC: dict[str, float] = {
     "cloth": 1.0,
@@ -43,6 +45,7 @@ DEFAULT_WEIGHT_SPEC: dict[str, float] = {
     "rod": 1.0,
     "abd": 1.0,
     "coupled": 1.0,
+    "contact_manip": 1.0,
 }
 
 
@@ -146,10 +149,38 @@ class GeneralistConfig:
     cloth_dat: Literal["auto", "true", "false"] = "auto"
     cloth_dat_ste: Literal["auto", "tangent", "detach", "ste"] = "auto"
     cloth_dat_unproj_weight: float = -1.0
+    cloth_dat_waste_weight: float = 0.0
+    """Normalized DAT clipping waste penalty weight in ClothFamilyAdapter (0 = disabled)."""
+    cloth_dat_gamma: float = -1.0
+    """Optional DAT gamma override for ClothFamilyAdapter (<=0 keeps default 0.5)."""
     cloth_contact_stiffness: float = -1.0
+    cloth_loss_mode: Literal[
+        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
+    ] = "global"
+    """Optional isotropic or anisotropic 3x3 Hessian-diagonal loss preconditioning in ClothFamilyAdapter."""
+    cloth_krylov_cotrain: bool = False
+    """Enable in-loop differentiable Galerkin Neural Krylov + contact trust-cap co-training in ClothFamilyAdapter."""
+    cloth_bptt_unroll: bool = False
+    """Enable balanced local + terminal telescoping BPTT through DAT STE in ClothFamilyAdapter."""
     clean_cloth_init: bool = False
     """Relax & audit garment initial positions so iter-0 enters with zero body/self penetration."""
     contact_ramp_steps: int = 10000
+
+    # Procedural bilateral contact-friction & cloth manipulation curriculum
+    contact_manip_loss_mode: Literal[
+        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
+    ] = "precond_3x3_h025"
+    """Hessian loss preconditioning mode for ContactManipFamilyAdapter."""
+    contact_manip_unproj_weight: float = 0.20
+    """Unprojected pre-DAT energy loss weight in ContactManipFamilyAdapter."""
+    contact_manip_waste_weight: float = 0.15
+    """Normalized DAT clipping waste penalty weight in ContactManipFamilyAdapter."""
+    contact_manip_dat_gamma: float = 0.85
+    """DAT clearance truncation factor in ContactManipFamilyAdapter."""
+    contact_manip_krylov_cotrain: bool = True
+    """Enable in-loop differentiable Galerkin Neural Krylov co-training in ContactManipFamilyAdapter."""
+    contact_manip_bptt_unroll: bool = True
+    """Enable balanced local + terminal telescoping BPTT in ContactManipFamilyAdapter."""
 
     # Tet & DDP sync
     tet_max_hetero_ratio: float = 10000.0

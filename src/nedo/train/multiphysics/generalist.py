@@ -48,6 +48,7 @@ from .config import (
     dump_generalist_yaml,
     parse_generalist_config,
 )
+from .contact_manip import ContactManipFamilyAdapter
 from .health import GRAD_EPS, FamilySignal, UpdateGuard, gradient_norm, rank_consensus, reduce_signals
 from .optim import (
     ModelEMA,
@@ -258,6 +259,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             cloth_dat_opt = None if args.cloth_dat == "auto" else (args.cloth_dat == "true")
             cloth_ste_opt = None if args.cloth_dat_ste == "auto" else args.cloth_dat_ste
             cloth_unproj_opt = None if args.cloth_dat_unproj_weight < 0.0 else float(args.cloth_dat_unproj_weight)
+            cloth_gamma_opt = None if args.cloth_dat_gamma <= 0.0 else float(args.cloth_dat_gamma)
             cloth_stiff_opt = None if args.cloth_contact_stiffness < 0.0 else float(args.cloth_contact_stiffness)
             adapters[f] = ClothFamilyAdapter(
                 network, device,
@@ -270,7 +272,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 cloth_dat=cloth_dat_opt,
                 dat_ste_mode=cloth_ste_opt,
                 dat_unproj_weight=cloth_unproj_opt,
+                dat_waste_weight=args.cloth_dat_waste_weight,
+                dat_gamma=cloth_gamma_opt,
                 cloth_contact_stiffness=cloth_stiff_opt,
+                loss_mode=args.cloth_loss_mode,
+                krylov_cotrain=args.cloth_krylov_cotrain,
+                bptt_unroll=args.cloth_bptt_unroll,
                 contact_ramp_steps=args.contact_ramp_steps,
                 clean_cloth_init=args.clean_cloth_init,
                 iteration_budgets=iteration_budgets,
@@ -337,6 +344,22 @@ def main(argv: Sequence[str] | None = None) -> None:
                 stiffness_max=args.coupled_stiff_max,
                 coupling_max=args.coupled_k_max,
                 mag_weight=args.coupled_mag_weight,
+                sync_k_steps=args.sync_k_steps,
+            )
+        elif f == "contact_manip":
+            adapters[f] = ContactManipFamilyAdapter(
+                network, device,
+                pool_size=pool_spec["contact_manip"], batch_size=batch_spec["contact_manip"],
+                unroll_steps=args.unroll_steps, grad_norm_mode=f_gn,
+                grad_asinh_scale=args.grad_asinh_scale, seed=f_seed,
+                loss_mode=args.contact_manip_loss_mode,
+                dat_unproj_weight=args.contact_manip_unproj_weight,
+                dat_waste_weight=args.contact_manip_waste_weight,
+                dat_gamma=args.contact_manip_dat_gamma,
+                krylov_cotrain=args.contact_manip_krylov_cotrain,
+                bptt_unroll=args.contact_manip_bptt_unroll,
+                iteration_budgets=iteration_budgets,
+                max_verts=args.max_verts_per_family,
                 sync_k_steps=args.sync_k_steps,
             )
 
