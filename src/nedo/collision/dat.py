@@ -489,12 +489,18 @@ def _project_halfspaces_pgs(
     *,
     max_sweeps: int = 300,
 ) -> torch.Tensor:
-    """Project 6-DOF rigid twist ``xi_0 = (dt, domega)`` onto ``{xi : a_j^T xi >= 0}`` in pivot metric.
+    """Exact Euclidean projection of 6-DOF rigid twist ``xi_0 = (dt, domega)`` onto ``{xi : a_j^T xi >= 0}``.
 
-    Uses whitened coordinates ``tilde_xi = (dt, rho * domega)`` solved via exact dual Projected
-    Gauss-Seidel with constraint deduplication so opposing narrow-slot constraints converge to
-    machine precision even when nearly antiparallel.
+    In whitened pivot coordinates ``tilde_xi = (dt, rho * domega)``, the strictly convex primal QP
+    ``min 0.5 ||x - xi_w||_2^2  s.t.  A x >= 0`` has the exact NNLS dual
+    ``min_{lam >= 0} 0.5 ||A^T lam + xi_w||_2^2`` with ``x* = xi_w + A^T lam*``.
+    Solving via Lawson-Hanson NNLS guarantees exact active-set convergence (including dropping
+    inactive constraints and handling antiparallel/rank-deficient narrow-slot walls) with zero
+    1-ULP sensitivity across CPU/GPU architectures.
     """
+    import numpy as np
+    from scipy.optimize import nnls
+
     m = int(normals_a.shape[0])
     if m == 0:
         return xi_0
@@ -512,65 +518,21 @@ def _project_halfspaces_pgs(
         return xi_0
     a_norm = a_w[valid] / norms[valid]  # (K0, 6)
 
-    # Deduplicate nearly identical constraint rows (e.g. multiple triangles sharing a corner)
-    uniq_rows: list[torch.Tensor] = []
-    for row in a_norm:
-        if all(float(torch.dot(row, prev).item()) < 1.0 - 1e-6 for prev in uniq_rows):
-            uniq_rows.append(row)
-    a_hat = torch.stack(uniq_rows, dim=0)  # (K, 6)
-    k = int(a_hat.shape[0])
+    # Fast path: already feasible.
+    if bool((a_norm @ xi_w >= -1e-15).all()):
+        return xi_0
 
-    if k == 1:
-        dot = float(torch.dot(a_hat[0], xi_w).item())
+    if int(a_norm.shape[0]) == 1:
+        dot = float(torch.dot(a_norm[0], xi_w).item())
         if dot < 0.0:
-            xi_w = xi_w - dot * a_hat[0]
+            xi_w = xi_w - dot * a_norm[0]
         return xi_w * inv_scale
 
-    # Exact finite active-set polish after PGS warm-start (exact to ~1e-16 in R^6 even for antiparallel walls!)
-    lam = torch.zeros(k, dtype=dt, device=dev)
-    xi_cur = xi_w.clone()
-    for _ in range(max_sweeps):
-        max_delta = 0.0
-        for j in range(k):
-            aj = a_hat[j]
-            val = float(torch.dot(aj, xi_cur).item())
-            new_lam = max(0.0, float(lam[j].item()) - val)
-            dlam = new_lam - float(lam[j].item())
-            if abs(dlam) > 1e-15:
-                lam[j] = new_lam
-                xi_cur = xi_cur + dlam * aj
-                if abs(dlam) > max_delta:
-                    max_delta = abs(dlam)
-        if max_delta < 1e-14:
-            break
-
-    # Exact orthogonal projection onto active equality faces (eliminates any PGS residual < 1e-15)
-    active_mask = (lam > 1e-14) | ((a_hat @ xi_cur) < -1e-14)
-    for _ in range(k + 2):
-        if not bool(active_mask.any()):
-            break
-        a_act = a_hat[active_mask]  # (m_a, 6)
-        # Project xi_w onto null(a_act): xi_proj = xi_w - a_act^T @ lstsq(a_act^T, xi_w)
-        # Note: a_act @ (xi_w - a_act^T c) = 0  <=>  a_act a_act^T c = a_act xi_w
-        # Using SVD of a_act gives exact minimum-norm projection even if a_act is rank-deficient
-        u_s, s_s, vh_s = torch.linalg.svd(a_act, full_matrices=False)
-        tol_s = max(1e-12 * float(s_s[0].item()), 1e-15)
-        rank_mask = s_s > tol_s
-        if bool(rank_mask.any()):
-            v_r = vh_s[rank_mask]  # (r, 6), orthonormal rows spanning row(a_act)
-            xi_exact = xi_w - v_r.T @ (v_r @ xi_w)
-        else:
-            xi_exact = xi_w.clone()
-        # Check if any inactive constraint is violated by xi_exact
-        residuals = a_hat @ xi_exact
-        min_res, min_idx = torch.min(residuals, dim=0)
-        if float(min_res.item()) < -1e-13 and not bool(active_mask[min_idx].item()):
-            active_mask[min_idx] = True
-            continue
-        xi_cur = xi_exact
-        break
-
-    return xi_cur * inv_scale
+    a_np = a_norm.detach().cpu().numpy().astype(np.float64, copy=False)
+    xi_np = xi_w.detach().cpu().numpy().astype(np.float64, copy=False)
+    lam_np, _ = nnls(a_np.T, -xi_np, maxiter=max(10 * a_np.shape[0], int(max_sweeps)))
+    xi_proj = torch.as_tensor(xi_np + a_np.T @ lam_np, dtype=dt, device=dev)
+    return xi_proj * inv_scale
 
 
 def _certify_sep_pt(
