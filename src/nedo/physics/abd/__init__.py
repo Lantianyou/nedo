@@ -11,7 +11,14 @@ from .energies import (
     ortho_energy_grad_hess,
     ortho_hvp,
 )
-from .joints import BallJoint, DistanceJoint, RevoluteJoint
+from .joints import (
+    BallJoint,
+    DistanceJoint,
+    FixedJoint,
+    PrismaticJoint,
+    RevoluteJoint,
+    spd_project_dense,
+)
 from .math import (
     ABDTerms,
     affine_matrices,
@@ -28,6 +35,12 @@ from .math import (
     sym3x3_matvec,
     unpack_sym3x3,
 )
+from .servo import (
+    JointLimit,
+    JointPDServo,
+    c2_unilateral_limit_potential,
+    implicit_pd_servo_potential,
+)
 from .system import ABDSystem, abd_graph_edges, abd_metrics, solve_abd_newton
 
 __all__ = [
@@ -35,6 +48,10 @@ __all__ = [
     "ABDTerms",
     "BallJoint",
     "DistanceJoint",
+    "FixedJoint",
+    "JointLimit",
+    "JointPDServo",
+    "PrismaticJoint",
     "RevoluteJoint",
     "abd_graph_edges",
     "abd_mass_matrix",
@@ -42,10 +59,12 @@ __all__ = [
     "affine_matrices",
     "body_nodes",
     "box_corner_samples",
+    "c2_unilateral_limit_potential",
     "embed_positions",
     "gravity_energy_grad",
     "ground_contact_energy_grad_hess",
     "ground_contact_hvp",
+    "implicit_pd_servo_potential",
     "inertia_energy_grad_hess",
     "inertia_hvp",
     "node_weights",
@@ -57,6 +76,7 @@ __all__ = [
     "scatter_vertex_hessians",
     "solve_abd_newton",
     "solve_sym3x3_blocks",
+    "spd_project_dense",
     "spd_project_sym3x3",
     "sym3x3_matvec",
     "unpack_sym3x3",
