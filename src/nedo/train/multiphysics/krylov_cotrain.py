@@ -14,6 +14,51 @@ from nedo.nn.network import segment_reduce
 from nedo.physics.abd.math import solve_sym3x3_blocks
 
 
+def _eigh3x3_jacobi_batched(mat: torch.Tensor, sweeps: int = 5) -> tuple[torch.Tensor, torch.Tensor]:
+    """cuSOLVER-free batched symmetric 3x3 eigendecomposition via cyclic Jacobi.
+
+    Handles arbitrarily large vertex batches (N > 65535 where cuSOLVER batched syev can fail)
+    and never raises CUDA linear-algebra exceptions on degenerate blocks.
+    """
+    a = 0.5 * (mat + mat.transpose(-1, -2)).clone()
+    n = a.shape[0]
+    v = torch.eye(3, dtype=a.dtype, device=a.device).unsqueeze(0).expand(n, 3, 3).clone()
+    for _ in range(sweeps):
+        for p, q in ((0, 1), (0, 2), (1, 2)):
+            apq = a[:, p, q]
+            app = a[:, p, p]
+            aqq = a[:, q, q]
+            rot = apq.abs() > 1e-30 * (app.abs() + aqq.abs() + 1e-30)
+            tau = (aqq - app) / (2.0 * torch.where(rot, apq, torch.ones_like(apq)))
+            sign_t = torch.where(tau >= 0.0, 1.0, -1.0)
+            t = torch.where(rot, sign_t / (tau.abs() + torch.sqrt(1.0 + tau * tau)), torch.zeros_like(tau))
+            c = torch.rsqrt(1.0 + t * t)
+            s = t * c
+
+            r = 3 - p - q
+            arp = a[:, r, p].clone()
+            arq = a[:, r, q].clone()
+            new_app = c * c * app - 2.0 * s * c * apq + s * s * aqq
+            new_aqq = s * s * app + 2.0 * s * c * apq + c * c * aqq
+            new_arp = c * arp - s * arq
+            new_arq = s * arp + c * arq
+            a[:, p, p] = new_app
+            a[:, q, q] = new_aqq
+            a[:, p, q] = 0.0
+            a[:, q, p] = 0.0
+            a[:, r, p] = new_arp
+            a[:, p, r] = new_arp
+            a[:, r, q] = new_arq
+            a[:, q, r] = new_arq
+
+            vp = v[:, :, p].clone()
+            vq = v[:, :, q].clone()
+            v[:, :, p] = c[:, None] * vp - s[:, None] * vq
+            v[:, :, q] = s[:, None] * vp + c[:, None] * vq
+    evals = torch.diagonal(a, dim1=-2, dim2=-1)
+    return evals, v
+
+
 @torch.no_grad()
 def precond_grad_sym3x3(
     grad: torch.Tensor,
@@ -37,24 +82,25 @@ def precond_grad_sym3x3(
     if pinned is not None:
         g_d = g_d.masked_fill(pinned[:, None], 0.0)
     h6 = hess6.detach().double()
+    h6_ok = torch.isfinite(h6).all(dim=-1)
     n = h6.shape[0]
-    h_mat = torch.empty((n, 3, 3), dtype=torch.float64, device=h6.device)
-    h_mat[:, 0, 0] = h6[:, 0]
-    h_mat[:, 1, 1] = h6[:, 1]
-    h_mat[:, 2, 2] = h6[:, 2]
-    h_mat[:, 0, 1] = h6[:, 3]
-    h_mat[:, 1, 0] = h6[:, 3]
-    h_mat[:, 0, 2] = h6[:, 4]
-    h_mat[:, 2, 0] = h6[:, 4]
-    h_mat[:, 1, 2] = h6[:, 5]
-    h_mat[:, 2, 1] = h6[:, 5]
+    h_mat = torch.zeros((n, 3, 3), dtype=torch.float64, device=h6.device)
+    h_mat[:, 0, 0] = torch.where(h6_ok, h6[:, 0], torch.ones_like(h6[:, 0]))
+    h_mat[:, 1, 1] = torch.where(h6_ok, h6[:, 1], torch.ones_like(h6[:, 1]))
+    h_mat[:, 2, 2] = torch.where(h6_ok, h6[:, 2], torch.ones_like(h6[:, 2]))
+    h_mat[:, 0, 1] = torch.where(h6_ok, h6[:, 3], torch.zeros_like(h6[:, 3]))
+    h_mat[:, 1, 0] = h_mat[:, 0, 1]
+    h_mat[:, 0, 2] = torch.where(h6_ok, h6[:, 4], torch.zeros_like(h6[:, 4]))
+    h_mat[:, 2, 0] = h_mat[:, 0, 2]
+    h_mat[:, 1, 2] = torch.where(h6_ok, h6[:, 5], torch.zeros_like(h6[:, 5]))
+    h_mat[:, 2, 1] = h_mat[:, 1, 2]
 
-    evals, evecs = torch.linalg.eigh(h_mat)
+    evals, evecs = _eigh3x3_jacobi_batched(h_mat, sweeps=5)
     ev_safe = evals.clamp_min(float(eig_floor))
     scale = ev_safe.pow(-float(alpha))
     g_eig = torch.bmm(evecs.transpose(1, 2), g_d.unsqueeze(-1)).squeeze(-1)
     out = torch.bmm(evecs, (g_eig * scale).unsqueeze(-1)).squeeze(-1)
-    out = torch.where(torch.isfinite(out), out, g_d)
+    out = torch.where(torch.isfinite(out) & h6_ok[:, None], out, g_d)
     if pinned is not None:
         out = out.masked_fill(pinned[:, None], 0.0)
     return out.to(grad.dtype)
@@ -229,6 +275,7 @@ class KrylovRingBatch:
             g_sy_asym = (G_sy - G_sy.transpose(1, 2)).flatten(1).norm(dim=1) / G_sy.flatten(1).norm(dim=1).clamp_min(1e-18)
 
         H_sub = 0.5 * (G_sy + G_sy.transpose(1, 2))
+        H_sub = torch.where(torch.isfinite(H_sub), H_sub, torch.zeros_like(H_sub))
         evals, evecs = torch.linalg.eigh(H_sub)
         ev_max = evals.amax(dim=1).clamp_min(1e-12)
         ev_neg = (-evals.amin(dim=1)).clamp_min(0.0)

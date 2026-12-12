@@ -61,6 +61,15 @@ def test_precond_grad_sym3x3_o3_equivariant_and_strictly_descent():
     assert bool((dots > 0.0).all())
 
 
+def test_precond_grad_sym3x3_handles_nan_rows_safely():
+    """Corrupted Hessian blocks fall back cleanly without raising cuSOLVER errors."""
+    h6 = torch.tensor([[10.0, 20.0, 30.0, 0.0, 0.0, 0.0], [float("nan"), 1.0, 1.0, 0.0, 0.0, 0.0]])
+    g = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    out = precond_grad_sym3x3(g, h6, alpha=0.25)
+    assert bool(torch.isfinite(out).all())
+    assert torch.allclose(out[1], g[1])
+
+
 def test_krylov_ring_batch_differentiable_and_contact_capped():
     """KrylovRingBatch builds valid secant subspace, flows gradient through z_orth, and enforces trust cap."""
     torch.manual_seed(11)
