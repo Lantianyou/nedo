@@ -1,17 +1,37 @@
-"""Family adapter interface and typed per-step training statistics."""
+"""Family adapter interface, typed per-step statistics, and the physics-family registry.
+
+Every physics family the generalist trains on is described by one :class:`FamilySpec` in the
+registry: its name, its default batch/pool/weight, and a factory that builds the
+:class:`FamilyAdapter` from a :class:`FamilyBuildContext`. The registration order is the
+canonical family order: it defines ``ALL_FAMILIES`` and therefore each family's RNG seed
+offset (``seed + 97 * index``), so new families must be appended, never inserted.
+
+Factories import their adapter classes lazily so that importing the config layer (``config.py``,
+cluster scripts, sweeps) never pulls in Warp/Triton.
+"""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import torch
 
+    from .config import GeneralistConfig
+
 __all__ = [
     "FamilyAdapter",
+    "FamilyBuildContext",
+    "FamilySpec",
     "FamilyStats",
     "as_family_stats",
+    "build_family_adapter",
+    "family_spec",
+    "family_specs",
+    "register_family",
+    "registered_families",
 ]
 
 StatValue = float | int | bool | str
@@ -113,3 +133,157 @@ class FamilyAdapter(Protocol):
     def forward_loss(self, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
         """Advance one batch of episodes; return ``(loss or None if no episode is valid, stats)``."""
         ...
+
+
+@dataclass(frozen=True)
+class FamilyBuildContext:
+    """Everything a family factory needs; per-family resolved values are computed by the trainer."""
+
+    network: Any
+    device: torch.device
+    cfg: GeneralistConfig
+    pool_size: int
+    batch_size: int
+    grad_norm_mode: str
+    seed: int
+    data_root: Path
+    iteration_budgets: tuple[int, ...]
+
+    def common_kwargs(self) -> dict[str, Any]:
+        """Constructor kwargs shared by every family adapter."""
+        cfg = self.cfg
+        return {
+            "pool_size": self.pool_size,
+            "batch_size": self.batch_size,
+            "unroll_steps": cfg.unroll_steps,
+            "grad_norm_mode": self.grad_norm_mode,
+            "grad_asinh_scale": cfg.grad_asinh_scale,
+            "seed": self.seed,
+            "iteration_budgets": self.iteration_budgets,
+            "max_verts": cfg.max_verts_per_family,
+            "sync_k_steps": cfg.sync_k_steps,
+        }
+
+
+AdapterFactory = Callable[[FamilyBuildContext], FamilyAdapter]
+
+
+@dataclass(frozen=True)
+class FamilySpec:
+    name: str
+    factory: AdapterFactory
+    default_batch: int
+    default_pool: int
+    default_weight: float = 1.0
+
+
+_REGISTRY: dict[str, FamilySpec] = {}
+
+
+def register_family(
+    name: str,
+    adapter_factory: AdapterFactory,
+    *,
+    default_batch: int,
+    default_pool: int,
+    default_weight: float = 1.0,
+    replace: bool = False,
+) -> FamilySpec:
+    """Register (or with ``replace=True`` override) a physics family. Appends to the canonical order."""
+    if name in _REGISTRY and not replace:
+        raise ValueError(f"family {name!r} is already registered")
+    spec = FamilySpec(name, adapter_factory, int(default_batch), int(default_pool), float(default_weight))
+    _REGISTRY[name] = spec
+    return spec
+
+
+def family_spec(name: str) -> FamilySpec:
+    try:
+        return _REGISTRY[name]
+    except KeyError:
+        raise ValueError(f"Unknown family {name!r}, expected one of {registered_families()}") from None
+
+
+def family_specs() -> tuple[FamilySpec, ...]:
+    return tuple(_REGISTRY.values())
+
+
+def registered_families() -> tuple[str, ...]:
+    return tuple(_REGISTRY)
+
+
+def build_family_adapter(name: str, ctx: FamilyBuildContext) -> FamilyAdapter:
+    return family_spec(name).factory(ctx)
+
+
+# ---------------------------------------------------------------------------
+# Built-in families (registration order == historical ALL_FAMILIES order)
+# ---------------------------------------------------------------------------
+
+
+def _build_cloth(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .adapters import ClothFamilyAdapter
+
+    return ClothFamilyAdapter(
+        ctx.network, ctx.device, **ctx.common_kwargs(), data_root=ctx.data_root, **ctx.cfg.cloth.adapter_kwargs(),
+    )
+
+
+def _build_proc_cloth(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .adapters import ProcClothFamilyAdapter
+
+    cfg = ctx.cfg
+    return ProcClothFamilyAdapter(
+        ctx.network, ctx.device, **ctx.common_kwargs(), **cfg.proc_cloth.adapter_kwargs(),
+        sa_amg_cotrain=cfg.sa_amg_cotrain, sa_amg_nn_residual=cfg.sa_amg_nn_residual,
+    )
+
+
+def _build_tet(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .adapters import TetFamilyAdapter
+
+    return TetFamilyAdapter(ctx.network, ctx.device, **ctx.common_kwargs(), **ctx.cfg.tet.adapter_kwargs())
+
+
+def _build_rod(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .adapters import RodFamilyAdapter
+
+    return RodFamilyAdapter(ctx.network, ctx.device, **ctx.common_kwargs())
+
+
+def _build_abd(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .adapters import ABDFamilyAdapter
+
+    return ABDFamilyAdapter(ctx.network, ctx.device, **ctx.common_kwargs())
+
+
+def _build_coupled(ctx: FamilyBuildContext) -> FamilyAdapter:
+    # NOTE: the generalist has never forwarded sa_amg_cotrain/sa_amg_nn_residual to the coupled
+    # adapter (they stay at the adapter defaults); kept as-is to preserve behaviour.
+    from .coupled import CoupledFamilyAdapter
+
+    return CoupledFamilyAdapter(ctx.network, ctx.device, **ctx.common_kwargs(), **ctx.cfg.coupled.adapter_kwargs())
+
+
+def _build_contact_manip(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .contact_manip import ContactManipFamilyAdapter
+
+    return ContactManipFamilyAdapter(
+        ctx.network, ctx.device, **ctx.common_kwargs(), **ctx.cfg.contact_manip.adapter_kwargs(),
+    )
+
+
+def _build_hoi_manip(ctx: FamilyBuildContext) -> FamilyAdapter:
+    from .hoi_manip import HOIManipFamilyAdapter
+
+    return HOIManipFamilyAdapter(ctx.network, ctx.device, **ctx.common_kwargs(), **ctx.cfg.hoi_manip.adapter_kwargs())
+
+
+register_family("cloth", _build_cloth, default_batch=4, default_pool=16)
+register_family("proc_cloth", _build_proc_cloth, default_batch=4, default_pool=16)
+register_family("tet", _build_tet, default_batch=4, default_pool=24)
+register_family("rod", _build_rod, default_batch=2, default_pool=16)
+register_family("abd", _build_abd, default_batch=2, default_pool=16)
+register_family("coupled", _build_coupled, default_batch=2, default_pool=10)
+register_family("contact_manip", _build_contact_manip, default_batch=8, default_pool=32)
+register_family("hoi_manip", _build_hoi_manip, default_batch=4, default_pool=16)

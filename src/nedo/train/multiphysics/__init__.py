@@ -16,7 +16,16 @@ from .config import (
     load_generalist_yaml,
     parse_generalist_config,
 )
-from .family import FamilyAdapter, FamilyStats, as_family_stats
+from .family import (
+    FamilyAdapter,
+    FamilyBuildContext,
+    FamilySpec,
+    FamilyStats,
+    as_family_stats,
+    build_family_adapter,
+    register_family,
+    registered_families,
+)
 from .optim import (
     ModelEMA,
     build_optimizers,
@@ -32,6 +41,8 @@ __all__ = [
     "ClothFamilyAdapter",
     "CoupledFamilyAdapter",
     "FamilyAdapter",
+    "FamilyBuildContext",
+    "FamilySpec",
     "FamilyStats",
     "GeneralistConfig",
     "ModelEMA",
@@ -39,6 +50,7 @@ __all__ = [
     "RodFamilyAdapter",
     "TetFamilyAdapter",
     "as_family_stats",
+    "build_family_adapter",
     "build_optimizers",
     "cosine_lr",
     "dump_generalist_yaml",
@@ -46,5 +58,7 @@ __all__ = [
     "net_step_packed",
     "parameter_groups",
     "parse_generalist_config",
+    "register_family",
+    "registered_families",
     "select_episode_indices",
 ]

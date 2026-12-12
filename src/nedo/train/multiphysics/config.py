@@ -8,48 +8,28 @@ snapshots for effortless run-to-run diffing.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal, TypeVar
 
 import yaml
 from pydantic import TypeAdapter
 
 from nedo.config import NetworkConfig
 
-ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled", "contact_manip", "hoi_manip")
+from .family import family_specs, registered_families
 
-DEFAULT_BATCH_SPEC: dict[str, int] = {
-    "cloth": 4,
-    "proc_cloth": 4,
-    "tet": 4,
-    "rod": 2,
-    "abd": 2,
-    "coupled": 2,
-    "contact_manip": 8,
-    "hoi_manip": 4,
-}
-DEFAULT_POOL_SPEC: dict[str, int] = {
-    "cloth": 16,
-    "proc_cloth": 16,
-    "tet": 24,
-    "rod": 16,
-    "abd": 16,
-    "coupled": 10,
-    "contact_manip": 32,
-    "hoi_manip": 16,
-}
-DEFAULT_WEIGHT_SPEC: dict[str, float] = {
-    "cloth": 1.0,
-    "proc_cloth": 1.0,
-    "tet": 1.0,
-    "rod": 1.0,
-    "abd": 1.0,
-    "coupled": 1.0,
-    "contact_manip": 1.0,
-    "hoi_manip": 1.0,
-}
+ALL_FAMILIES: tuple[str, ...] = registered_families()
+"""Built-in families in canonical (registration) order; the index sets each family's seed offset."""
+
+DEFAULT_BATCH_SPEC: dict[str, int] = {spec.name: spec.default_batch for spec in family_specs()}
+DEFAULT_POOL_SPEC: dict[str, int] = {spec.name: spec.default_pool for spec in family_specs()}
+DEFAULT_WEIGHT_SPEC: dict[str, float] = {spec.name: spec.default_weight for spec in family_specs()}
+
+_SPEC_FIELDS: tuple[str, ...] = ("batch_spec", "pool_spec", "weight_spec", "family_grad_norm_spec")
+
+LossMode = Literal["global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"]
 
 
 def _parse_profile_steps(spec: str) -> tuple[int, int, int]:
@@ -115,6 +95,206 @@ def _parse_kv_float(spec: str, defaults: dict[str, float]) -> dict[str, float]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Per-family option groups
+# ---------------------------------------------------------------------------
+# The flat ``GeneralistConfig`` fields stay the single serialized source of truth (CLI flags, YAML
+# presets, ``config.yaml`` snapshots, manifests and config hashes are unchanged). Each family's
+# knobs are additionally exposed as one typed, frozen group (``cfg.cloth``, ``cfg.tet``, ...) that
+# also owns the translation into adapter constructor kwargs, and YAML presets may write a group as
+# a nested mapping (``cloth: {dat_gamma: 0.5}``) which is flattened on load.
+
+
+@dataclass(frozen=True)
+class ClothOptions:
+    """Garment-on-body cloth (``ClothFamilyAdapter``)."""
+
+    FAMILY: ClassVar[str] = "cloth"
+    _FLAT_KEYS: ClassVar[dict[str, str]] = {
+        "dat_ipc": "dat_ipc",
+        "clean_init": "clean_cloth_init",
+        "contact_ramp_steps": "contact_ramp_steps",
+        "wide_material": "wide_cloth_material",
+        "multi_dt": "multi_dt_cloth",
+    }
+    dat_ipc: bool
+    contact_model: Literal["", "cubic", "ipc_cloth", "ipc"]
+    dat: Literal["auto", "true", "false"]
+    dat_ste: Literal["auto", "tangent", "detach", "ste"]
+    dat_unproj_weight: float
+    dat_waste_weight: float
+    dat_gamma: float
+    contact_stiffness: float
+    loss_mode: LossMode
+    krylov_cotrain: bool
+    bptt_unroll: bool
+    clean_init: bool
+    contact_ramp_steps: int
+    wide_material: bool
+    multi_dt: bool
+
+    def adapter_kwargs(self) -> dict[str, Any]:
+        """Resolve CLI sentinels (``auto`` / negative = adapter default) into adapter kwargs."""
+        return {
+            "wide_material": self.wide_material,
+            "multi_dt": self.multi_dt,
+            "dat_ipc": self.dat_ipc,
+            "contact_model": self.contact_model or None,
+            "cloth_dat": None if self.dat == "auto" else (self.dat == "true"),
+            "dat_ste_mode": None if self.dat_ste == "auto" else self.dat_ste,
+            "dat_unproj_weight": None if self.dat_unproj_weight < 0.0 else float(self.dat_unproj_weight),
+            "dat_waste_weight": self.dat_waste_weight,
+            "dat_gamma": None if self.dat_gamma <= 0.0 else float(self.dat_gamma),
+            "cloth_contact_stiffness": None if self.contact_stiffness < 0.0 else float(self.contact_stiffness),
+            "loss_mode": self.loss_mode,
+            "krylov_cotrain": self.krylov_cotrain,
+            "bptt_unroll": self.bptt_unroll,
+            "contact_ramp_steps": self.contact_ramp_steps,
+            "clean_cloth_init": self.clean_init,
+        }
+
+
+@dataclass(frozen=True)
+class ProcClothOptions:
+    """Procedural multi-layer / stitched / buckling cloth (``ProcClothFamilyAdapter``)."""
+
+    FAMILY: ClassVar[str] = "proc_cloth"
+    min_verts: int
+    max_verts: int
+    buckling_prob: float
+    prebuckled_prob: float
+    loss_mode: LossMode
+    bptt_unroll: bool
+    cold_reset_prob: float
+
+    def adapter_kwargs(self) -> dict[str, Any]:
+        return {
+            "vert_range": (self.min_verts, self.max_verts),
+            "max_verts_mesh": self.max_verts,
+            "buckling_prob": self.buckling_prob,
+            "prebuckled_prob": self.prebuckled_prob,
+            "loss_mode": self.loss_mode,
+            "bptt_unroll": self.bptt_unroll,
+            "cold_reset_prob": self.cold_reset_prob,
+        }
+
+
+@dataclass(frozen=True)
+class TetOptions:
+    """Heterogeneous volumetric FEM (``TetFamilyAdapter``)."""
+
+    FAMILY: ClassVar[str] = "tet"
+    max_hetero_ratio: float
+    loss_mode: Literal["global", "precond_h025", "precond_h050"]
+    bptt_unroll: bool
+
+    def adapter_kwargs(self) -> dict[str, Any]:
+        return {"max_hetero_ratio": self.max_hetero_ratio, "loss_mode": self.loss_mode, "bptt_unroll": self.bptt_unroll}
+
+
+@dataclass(frozen=True)
+class CoupledOptions:
+    """Coupled multi-physics (``CoupledFamilyAdapter``). Its BPTT flag is the legacy global ``bptt_unroll``."""
+
+    FAMILY: ClassVar[str] = "coupled"
+    _FLAT_KEYS: ClassVar[dict[str, str]] = {"bptt_unroll": "bptt_unroll"}
+    loss_mode: Literal["global", "subdomain", "precond_h025", "precond_h050"]
+    bptt_unroll: bool
+    stiff_max: float
+    k_max: float
+    mag_weight: bool
+
+    def adapter_kwargs(self) -> dict[str, Any]:
+        return {
+            "loss_mode": self.loss_mode,
+            "bptt_unroll": self.bptt_unroll,
+            "stiffness_max": self.stiff_max,
+            "coupling_max": self.k_max,
+            "mag_weight": self.mag_weight,
+        }
+
+
+@dataclass(frozen=True)
+class ContactManipOptions:
+    """Bilateral contact-friction cloth manipulation (``ContactManipFamilyAdapter``)."""
+
+    FAMILY: ClassVar[str] = "contact_manip"
+    loss_mode: LossMode
+    unproj_weight: float
+    waste_weight: float
+    dat_gamma: float
+    krylov_cotrain: bool
+    bptt_unroll: bool
+    mag_weight: bool
+    overshoot_weight: float
+    cold_reset_prob: float
+    regime_probs: str
+
+    def adapter_kwargs(self) -> dict[str, Any]:
+        cm_probs: tuple[float, float, float, float] | None = None
+        if self.regime_probs.strip():
+            parts = [float(tok.strip()) for tok in self.regime_probs.split(",") if tok.strip()]
+            if len(parts) != 4:
+                raise ValueError(
+                    f"contact_manip_regime_probs must have 4 values, got {self.regime_probs!r}"
+                )
+            cm_probs = (parts[0], parts[1], parts[2], parts[3])
+        return {
+            "loss_mode": self.loss_mode,
+            "dat_unproj_weight": self.unproj_weight,
+            "dat_waste_weight": self.waste_weight,
+            "dat_gamma": self.dat_gamma,
+            "krylov_cotrain": self.krylov_cotrain,
+            "bptt_unroll": self.bptt_unroll,
+            "mag_weight": self.mag_weight,
+            "overshoot_weight": self.overshoot_weight,
+            "cold_reset_prob": self.cold_reset_prob,
+            "regime_probs": cm_probs,
+        }
+
+
+@dataclass(frozen=True)
+class HOIManipOptions:
+    """Rigid-deformable HOI manipulation (``HOIManipFamilyAdapter``)."""
+
+    FAMILY: ClassVar[str] = "hoi_manip"
+    loss_mode: LossMode
+    unproj_weight: float
+    waste_weight: float
+    dat_gamma: float
+    rigid_dat: bool
+    krylov_cotrain: bool
+    dynamic_contact_amg: bool
+    bptt_unroll: bool
+
+    def adapter_kwargs(self) -> dict[str, Any]:
+        return {
+            "loss_mode": self.loss_mode,
+            "dat_unproj_weight": self.unproj_weight,
+            "dat_waste_weight": self.waste_weight,
+            "dat_gamma": self.dat_gamma,
+            "use_rigid_dat": self.rigid_dat,
+            "krylov_cotrain": self.krylov_cotrain,
+            "use_dynamic_contact_amg": self.dynamic_contact_amg,
+            "bptt_unroll": self.bptt_unroll,
+        }
+
+
+_G = TypeVar("_G", ClothOptions, ProcClothOptions, TetOptions, CoupledOptions, ContactManipOptions, HOIManipOptions)
+FamilyOptions = ClothOptions | ProcClothOptions | TetOptions | CoupledOptions | ContactManipOptions | HOIManipOptions
+FAMILY_OPTION_GROUPS: dict[str, type[FamilyOptions]] = {
+    cls.FAMILY: cls
+    for cls in (ClothOptions, ProcClothOptions, TetOptions, CoupledOptions, ContactManipOptions, HOIManipOptions)
+}
+"""Families with dedicated knobs (rod and abd only use the shared ones)."""
+
+
+def family_option_keys(group: type[FamilyOptions]) -> dict[str, str]:
+    """Map each group field to its flat ``GeneralistConfig`` key."""
+    overrides: Mapping[str, str] = getattr(group, "_FLAT_KEYS", {})
+    return {f.name: overrides.get(f.name, f"{group.FAMILY}_{f.name}") for f in fields(group)}
+
+
 @dataclass
 class GeneralistConfig:
     """Typed CLI & YAML configuration for the Rung 3 / Rung 4 Unified Multi-Physics Foundation Trainer."""
@@ -129,11 +309,11 @@ class GeneralistConfig:
     families: str = "cloth,tet,rod,abd"
     """Comma-separated physics families to train on (subset of cloth,proc_cloth,tet,rod,abd,coupled)."""
     batch_spec: str = "cloth=4,tet=4,rod=2,abd=2"
-    """Per-family batch size specification (key=int comma list)."""
+    """Per-family batch size specification (key=int comma list); YAML may also give a family -> value mapping."""
     pool_spec: str = "cloth=16,tet=24,rod=16,abd=16"
-    """Per-family episode pool size specification (key=int comma list)."""
+    """Per-family episode pool size specification (key=int comma list); YAML may also give a family -> value mapping."""
     weight_spec: str = "cloth=1.0,tet=1.0,rod=1.0,abd=1.0"
-    """Per-family loss/gradient weight specification (key=float comma list)."""
+    """Per-family loss/gradient weight specification (key=float comma list); YAML may also give a family -> value mapping."""
     family_grad_norm_spec: str = ""
     """Optional per-family grad_norm_mode override (e.g. cloth=asinh,tet=l2,rod=l2,abd=l2).
     When --dat-ipc is set and this is empty, cloth uses asinh while smooth families stay on --grad-norm-mode."""
@@ -145,9 +325,7 @@ class GeneralistConfig:
     """Probability of drawing an SO(3)-equivariant progressive in-plane buckling episode in ProcClothFamilyAdapter."""
     proc_cloth_prebuckled_prob: float = 0.45
     """Fraction of procedural buckling episodes initialized directly on the curved post-buckling manifold."""
-    proc_cloth_loss_mode: Literal[
-        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
-    ] = "global"
+    proc_cloth_loss_mode: LossMode = "global"
     """Optional isotropic or anisotropic 3x3 Hessian-diagonal loss preconditioning in ProcClothFamilyAdapter."""
     proc_cloth_bptt_unroll: bool = False
     """Enable balanced local + terminal telescoping BPTT unroll in ProcClothFamilyAdapter."""
@@ -169,9 +347,7 @@ class GeneralistConfig:
     cloth_dat_gamma: float = -1.0
     """Optional DAT gamma override for ClothFamilyAdapter (<=0 keeps default 0.5)."""
     cloth_contact_stiffness: float = -1.0
-    cloth_loss_mode: Literal[
-        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
-    ] = "global"
+    cloth_loss_mode: LossMode = "global"
     """Optional isotropic or anisotropic 3x3 Hessian-diagonal loss preconditioning in ClothFamilyAdapter."""
     cloth_krylov_cotrain: bool = False
     """Enable in-loop differentiable Galerkin Neural Krylov + contact trust-cap co-training in ClothFamilyAdapter."""
@@ -182,9 +358,7 @@ class GeneralistConfig:
     contact_ramp_steps: int = 10000
 
     # Procedural bilateral contact-friction & cloth manipulation curriculum
-    contact_manip_loss_mode: Literal[
-        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
-    ] = "precond_3x3_h025"
+    contact_manip_loss_mode: LossMode = "precond_3x3_h025"
     """Hessian loss preconditioning mode for ContactManipFamilyAdapter."""
     contact_manip_unproj_weight: float = 0.20
     """Unprojected pre-DAT energy loss weight in ContactManipFamilyAdapter."""
@@ -206,9 +380,7 @@ class GeneralistConfig:
     """Optional comma-separated 4-tuple of regime sampling probabilities (stick_slip,pinch_lift,slot_insert,shear_slide)."""
 
     # Procedural HOI dynamic rigid-deformable contact + joint-limit/PD servo curriculum
-    hoi_manip_loss_mode: Literal[
-        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
-    ] = "precond_3x3_h025"
+    hoi_manip_loss_mode: LossMode = "precond_3x3_h025"
     """Anisotropic 3x3 Hessian loss preconditioning mode for HOIManipFamilyAdapter."""
     hoi_manip_unproj_weight: float = 0.15
     """Unprojected pre-DAT energy loss weight in HOIManipFamilyAdapter."""
@@ -371,13 +543,21 @@ class GeneralistConfig:
             sa_amg_nn_residual=self.sa_amg_nn_residual,
         )
 
+    def __post_init__(self) -> None:
+        # Per-family spec mappings (e.g. from Python or YAML) are canonicalized to the legacy string.
+        for key in _SPEC_FIELDS:
+            val = getattr(self, key)
+            if isinstance(val, Mapping):
+                setattr(self, key, _spec_to_str(key, val))
+
     def parsed_families(self) -> list[str]:
         fams = [f.strip() for f in self.families.split(",") if f.strip()]
         if not fams:
             raise ValueError("families must contain at least one physics family")
+        known = registered_families()
         for f in fams:
-            if f not in ALL_FAMILIES:
-                raise ValueError(f"Unknown family {f!r}, expected subset of {ALL_FAMILIES}")
+            if f not in known:
+                raise ValueError(f"Unknown family {f!r}, expected subset of {known}")
         return fams
 
     def parsed_iter_budgets(self) -> tuple[int, ...]:
@@ -387,16 +567,16 @@ class GeneralistConfig:
         return _parse_profile_steps(self.profile_steps)
 
     def parsed_batch_spec(self) -> dict[str, int]:
-        return _parse_kv_int(self.batch_spec, DEFAULT_BATCH_SPEC)
+        return _parse_kv_int(self.batch_spec, {s.name: s.default_batch for s in family_specs()})
 
     def parsed_pool_spec(self) -> dict[str, int]:
-        return _parse_kv_int(self.pool_spec, DEFAULT_POOL_SPEC)
+        return _parse_kv_int(self.pool_spec, {s.name: s.default_pool for s in family_specs()})
 
     def parsed_weight_spec(self) -> dict[str, float]:
-        return _parse_kv_float(self.weight_spec, DEFAULT_WEIGHT_SPEC)
+        return _parse_kv_float(self.weight_spec, {s.name: s.default_weight for s in family_specs()})
 
     def parsed_grad_norm_spec(self) -> dict[str, str]:
-        default_gn: dict[str, str] = {f: self.grad_norm_mode for f in ALL_FAMILIES}
+        default_gn: dict[str, str] = {f: self.grad_norm_mode for f in registered_families()}
         if self.dat_ipc and not self.family_grad_norm_spec:
             # Stage 4B rule: tight-contact cloth uses asinh, while smooth elasticity families remain on l2
             # to prevent Rod/Tet regression during contact polish.
@@ -406,6 +586,41 @@ class GeneralistConfig:
             if mode not in ("l2", "asinh"):
                 raise ValueError(f"Unknown grad_norm_mode {mode!r} for family {f!r}")
         return spec
+
+    # -- Per-family option groups (typed views over the flat fields) ---------------------------
+    def family_options(self, family: str) -> FamilyOptions | None:
+        """The typed option group of ``family`` (``None`` for families with only shared knobs)."""
+        group = FAMILY_OPTION_GROUPS.get(family)
+        if group is None:
+            return None
+        return group(**{name: getattr(self, flat) for name, flat in family_option_keys(group).items()})
+
+    def _group(self, group: type[_G]) -> _G:
+        return group(**{name: getattr(self, flat) for name, flat in family_option_keys(group).items()})
+
+    @property
+    def cloth(self) -> ClothOptions:
+        return self._group(ClothOptions)
+
+    @property
+    def proc_cloth(self) -> ProcClothOptions:
+        return self._group(ProcClothOptions)
+
+    @property
+    def tet(self) -> TetOptions:
+        return self._group(TetOptions)
+
+    @property
+    def coupled(self) -> CoupledOptions:
+        return self._group(CoupledOptions)
+
+    @property
+    def contact_manip(self) -> ContactManipOptions:
+        return self._group(ContactManipOptions)
+
+    @property
+    def hoi_manip(self) -> HOIManipOptions:
+        return self._group(HOIManipOptions)
 
     def to_args_dict(self) -> dict[str, Any]:
         """Serialize to a canonical, JSON/YAML-safe dictionary."""
@@ -444,6 +659,53 @@ _VALID_FIELD_NAMES: frozenset[str] = frozenset(f.name for f in fields(Generalist
 _GENERALIST_ADAPTER: TypeAdapter[GeneralistConfig] = TypeAdapter(GeneralistConfig)
 
 
+def _spec_to_str(key: str, spec: Mapping[Any, Any]) -> str:
+    """Canonicalize a per-family spec mapping (``{cloth: 4}``) to the legacy ``cloth=4`` string."""
+    parts = []
+    for fam, val in spec.items():
+        if not isinstance(fam, str) or isinstance(val, (Mapping, list, tuple)) or val is None:
+            raise ValueError(f"{key} mapping must be family -> scalar, got {fam!r}: {val!r}")
+        parts.append(f"{fam}={val}")
+    return ",".join(parts)
+
+
+def normalize_generalist_mapping(raw: Mapping[str, Any], *, source: object = "<mapping>") -> dict[str, Any]:
+    """Flatten nested per-family groups and mapping-valued specs into flat ``GeneralistConfig`` keys.
+
+    Accepted on top of the canonical flat layout (which is what snapshots are written in):
+      * ``batch_spec`` / ``pool_spec`` / ``weight_spec`` / ``family_grad_norm_spec`` as mappings;
+      * ``iter_budgets`` / ``profile_steps`` / ``contact_manip_regime_probs`` as lists;
+      * a per-family group as a nested mapping, e.g. ``contact_manip: {loss_mode: precond_3x3_h050}``.
+    A nested group key that conflicts with an explicit flat key is rejected.
+    """
+    normalized = dict(raw)
+    for family, group in FAMILY_OPTION_GROUPS.items():
+        nested = normalized.get(family)
+        if nested is None or family in _VALID_FIELD_NAMES:
+            continue
+        if not isinstance(nested, Mapping):
+            raise ValueError(f"{family!r} in {source} must be a mapping of {family} options")
+        normalized.pop(family)
+        keys = family_option_keys(group)
+        unknown = sorted(set(nested) - set(keys))
+        if unknown:
+            raise ValueError(f"Unknown {family} option(s) in {source}: {unknown}; expected {sorted(keys)}")
+        for name, val in nested.items():
+            flat = keys[name]
+            if flat in raw and raw[flat] != val:
+                raise ValueError(f"{source}: {family}.{name}={val!r} conflicts with {flat}={raw[flat]!r}")
+            normalized[flat] = val
+    for key in _SPEC_FIELDS:
+        val = normalized.get(key)
+        if isinstance(val, Mapping):
+            normalized[key] = _spec_to_str(key, val)
+    for key in ("iter_budgets", "profile_steps", "contact_manip_regime_probs"):
+        val = normalized.get(key)
+        if isinstance(val, (list, tuple)):
+            normalized[key] = ",".join(str(x) for x in val)
+    return normalized
+
+
 def load_generalist_yaml(path: str | Path) -> GeneralistConfig:
     """Load a ``GeneralistConfig`` preset from YAML, rejecting unknown keys and invalid types."""
     p = Path(path)
@@ -452,15 +714,10 @@ def load_generalist_yaml(path: str | Path) -> GeneralistConfig:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError(f"YAML preset at {p} must be a mapping, got {type(raw).__name__}")
-    unknown = sorted(set(raw.keys()) - _VALID_FIELD_NAMES)
+    normalized = normalize_generalist_mapping(raw, source=p)
+    unknown = sorted(set(normalized.keys()) - _VALID_FIELD_NAMES)
     if unknown:
         raise ValueError(f"Unknown key(s) in generalist YAML preset {p}: {unknown}")
-    # Normalize list-formatted iter_budgets/profile_steps in YAML to comma strings if provided.
-    normalized = dict(raw)
-    for key in ("iter_budgets", "profile_steps"):
-        val = normalized.get(key)
-        if isinstance(val, (list, tuple)):
-            normalized[key] = ",".join(str(x) for x in val)
     cfg = _GENERALIST_ADAPTER.validate_python(normalized)
     cfg.config = str(p)
     cfg.validate(require_out=False)
