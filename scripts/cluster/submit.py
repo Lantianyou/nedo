@@ -92,12 +92,15 @@ def _busy_gpu_indices(host: str) -> set[int]:
     proc = _ssh(
         host,
         "nvidia-smi --query-gpu=index,uuid,memory.used --format=csv,noheader && echo '---' && "
-        "nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader",
+        "nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader && echo '---' && "
+        "for f in /tmp/nedo-autobench-*.lock; do [ -f \"$f\" ] || continue; "
+        "flock -n \"$f\" true || echo \"$f\"; done",
         check=True,
     )
     gpu_part, _, app_part = proc.stdout.partition("---")
+    app_part, _, leases = app_part.partition("---")
     busy_uuids = {ln.strip() for ln in app_part.splitlines() if ln.strip()}
-    busy: set[int] = set()
+    busy = {int(Path(ln).stem.split("-")[-1]) for ln in leases.splitlines() if ln.strip()}
     for ln in gpu_part.splitlines():
         if not ln.strip():
             continue
@@ -266,8 +269,10 @@ def _render_run_sh(
     lock_dir = _lane_lock_dir(lane)
     n_gpus = len(devs.split(","))
     extra = list(train_args)
-    if extra and extra[0] == "--":
+    while extra and extra[0] == "--":
         extra = extra[1:]
+    if auto_bench and "--auto-bench" not in extra:
+        extra.extend(["--auto-bench", auto_bench])
     extra_str = " ".join(shlex.quote(a) for a in extra)
 
     if n_gpus > 1:
@@ -307,31 +312,17 @@ def _render_run_sh(
     if [ -n "$NEXT_JSON" ]; then
       echo "[queue] lane={lane} zero-gap chaining next job from $NEXT_JSON"
       if {REMOTE_PYTHON} - "$NEXT_JSON" {shlex.quote(lane)} {shlex.quote(host)} {shlex.quote(devs)} {port} {shlex.quote(lock_dir)} <<'QPY'
-import json, os, shlex, subprocess, sys, time
+import json, os, runpy, subprocess, sys, time
 next_json, lane, host, devs, port_s, lock_dir = sys.argv[1:7]
 job = json.loads(open(next_json, encoding="utf-8").read())
 name = str(job["name"])
 checkout = str(job["checkout"])
 extra = list(job.get("train_args", []))
 out_dir = f"/data/shared/runs/unified/{{name}}"
-n_gpus = len(devs.split(","))
-extra_str = " ".join(shlex.quote(a) for a in extra)
-if n_gpus > 1:
-    launch = f"{REMOTE_PYTHON} -u -m torch.distributed.run --standalone --nproc_per_node={{n_gpus}} --master_port={{int(port_s)}} -m nedo.train.multiphysics.generalist --out {{shlex.quote(out_dir)}} {{extra_str}}"
-else:
-    launch = f"{REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist --out {{shlex.quote(out_dir)}} {{extra_str}}"
 os.makedirs(out_dir, exist_ok=True)
-run_sh = f'''#!/usr/bin/env bash
-set -euo pipefail
-trap 'rm -rf {{shlex.quote(lock_dir)}}' EXIT
-cd {{shlex.quote(checkout)}}
-export PYTHONPATH={{shlex.quote(checkout + '/src')}}
-export OMP_NUM_THREADS=4
-export TORCHINDUCTOR_FX_GRAPH_CACHE=1
-export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
-export CUDA_VISIBLE_DEVICES={{devs}}
-{{launch}}
-'''
+render = runpy.run_path(os.path.join(checkout, "scripts/cluster/submit.py"))["_render_run_sh"]
+run_sh = render(lane=lane, host=host, devs=devs, port=int(port_s), checkout=checkout,
+                out_dir=out_dir, train_args=extra, auto_bench=job.get("auto_bench"))
 run_path = os.path.join(out_dir, "run.sh")
 with open(run_path, "w", encoding="utf-8") as f:
     f.write(run_sh)
@@ -355,11 +346,11 @@ QPY
   fi
 """
 
-    auto_bench_note = f"# auto_bench={auto_bench}\n" if auto_bench else ""
+    finish = f"  touch {shlex.quote(out_dir + '/auto_bench/done')} || true\n" if auto_bench else ""
     return f"""#!/usr/bin/env bash
 set -euo pipefail
-{auto_bench_note}cleanup() {{
-{drain_block}  rm -rf {shlex.quote(lock_dir)}
+cleanup() {{
+{finish}{drain_block}  rm -rf {shlex.quote(lock_dir)}
 }}
 trap cleanup EXIT
 cd {shlex.quote(checkout)}
@@ -370,6 +361,62 @@ export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
 export CUDA_VISIBLE_DEVICES={devs}
 {launch_line}
 """
+
+
+def _evaluation_lane(exclude: str = "") -> str:
+    # Submitter can reach both hosts. Training hosts need no SSH credentials.
+    options = []
+    for lane in ("scout0", "scout1"):
+        if lane == exclude:
+            continue
+        host, devs, _ = FLEX_LANES[lane]
+        try:
+            free = set(map(int, devs.split(","))) - _busy_gpu_indices(host)
+        except subprocess.SubprocessError:
+            continue
+        options.append((0 if _read_lane_lock(lane) is not None else len(free), lane))
+    if not options:
+        raise RuntimeError("No reachable evaluation host")
+    return max(options)[1]
+
+
+def cmd_screen(args: argparse.Namespace) -> int:
+    checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
+    lane = _evaluation_lane()
+    host, devs, _ = FLEX_LANES[lane]
+    out = f"/data/shared/runs/unified/screens/{args.name}"
+    cmd = shlex.join([REMOTE_PYTHON, "-u", "scripts/cluster/autobench.py", "--mode", "screen", "--out", out,
+                      "--devices", devs, "--lane-lock", _lane_lock_dir(lane), "--ckpt", args.ckpt,
+                      "--scene", args.scene, "--k", str(args.k)])
+    print(f"[screen] {host}:{devs} -> {out}/screen.json", flush=True)
+    proc = _ssh(host, f"cd {shlex.quote(checkout)} && {cmd}", check=False)
+    print(proc.stdout, end="")
+    if proc.stderr:
+        print(proc.stderr, file=sys.stderr, end="")
+    return proc.returncode
+
+
+def _attach_auto_bench(out_dir: str, checkout: str, mode: str, *, exclude: str = "", retry: bool = False):
+    lane = _evaluation_lane(exclude)
+    host, devs, _ = FLEX_LANES[lane]
+    events = out_dir + "/auto_bench"
+    request = json.dumps({"checkout": checkout, "mode": mode})
+    setup = "" if retry else (
+        f"mkdir -p {shlex.quote(str(Path(out_dir).parent))}; mkdir {shlex.quote(out_dir)}; "
+        f"mkdir {shlex.quote(events)}; echo {shlex.quote(request)} > {shlex.quote(events + '/request.json')}; "
+    )
+    cmd = shlex.join([REMOTE_PYTHON, "-u", "scripts/cluster/autobench.py", "--mode", mode, "--out", out_dir,
+                      "--devices", devs, "--lane-lock", _lane_lock_dir(lane)])
+    _ssh(host, f"set -e; cd {shlex.quote(checkout)}; test -f scripts/cluster/autobench.py; "
+               f"{setup}setsid {cmd} >> {shlex.quote(out_dir + '/auto_bench.log')} 2>&1 < /dev/null &")
+    print(f"[auto-bench] {mode} on {host}:{devs} -> {out_dir}/auto_bench.log")
+
+
+def cmd_retry_bench(args: argparse.Namespace) -> int:
+    out_dir = f"/data/shared/runs/unified/{args.name}"
+    req = json.loads(_ssh(LOCK_HOST, f"cat {shlex.quote(out_dir + '/auto_bench/request.json')}").stdout)
+    _attach_auto_bench(out_dir, req["checkout"], req["mode"], retry=True)
+    return 0
 
 
 def _launch_on_claimed_lane(
@@ -401,6 +448,8 @@ def _launch_on_claimed_lane(
         f"PID=$!; echo $PID > {shlex.quote(out_dir + '/train.pid')}; echo $PID"
     )
     try:
+        if auto_bench:
+            _attach_auto_bench(out_dir, checkout, auto_bench, exclude=lane)
         pid = int(_ssh(host, setup_cmd, check=True).stdout.strip())
         _update_lane_lease_pid(lane, run_name, host, devs, pid, checkout, out_dir)
     except Exception:
@@ -412,30 +461,6 @@ def _launch_on_claimed_lane(
         f"| pgid={pid} | sha_dir={checkout} | out={out_dir}"
     )
 
-    if auto_bench:
-        watch_sh = f"""#!/usr/bin/env bash
-set -euo pipefail
-for STEP in 001000 002000 003000; do
-  CKPT="{out_dir}/weights_ema_${{STEP}}.pt"
-  /data/shared/bin/wait_ckpt_and_run.sh "$CKPT" 30 -- echo "[watch] found $CKPT"
-  GPU=$(/data/shared/bin/pick_free_gpu.sh 1,2,3 || true)
-  if [ -n "$GPU" ]; then
-    mkdir -p "{out_dir}/bench_${{STEP}}/shards"
-    PYTHONPATH="{checkout}/src" CUDA_VISIBLE_DEVICES="$GPU" {REMOTE_PYTHON} -u -m nedo.bench_v2.unified \\
-      --profile {auto_bench} --ckpt "$CKPT" --name "{run_name}_${{STEP}}" \\
-      --out "{out_dir}/bench_${{STEP}}" >> "{out_dir}/auto_bench.log" 2>&1 || true
-  fi
-done
-"""
-        _ssh(
-            "gpu-133",
-            f"set -e; "
-            f"cat > {shlex.quote(out_dir + '/watch.sh')} <<'WEOF'\n{watch_sh}WEOF\n"
-            f"chmod +x {shlex.quote(out_dir + '/watch.sh')}; "
-            f"setsid bash {shlex.quote(out_dir + '/watch.sh')} > {shlex.quote(out_dir + '/watch.log')} 2>&1 < /dev/null &",
-            check=True,
-        )
-        print(f"[train] attached zero-poll auto-bench ({auto_bench}) watcher on gpu-133 -> {out_dir}/auto_bench.log")
     return 0
 
 
@@ -577,7 +602,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
     if args.queue_cmd == "add":
         checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
         extra = list(args.train_args)
-        if extra and extra[0] == "--":
+        while extra and extra[0] == "--":
             extra = extra[1:]
 
         # Optional immediate dispatch if a matching lane is already free
@@ -603,6 +628,10 @@ def cmd_queue(args: argparse.Namespace) -> int:
         ts_ms = int(time.time() * 1000)
         bkt_dir = f"{QUEUE_BASE}/{args.target}"
         entry_path = f"{bkt_dir}/{ts_ms}_{args.name}.json"
+        if args.auto_bench:
+            _attach_auto_bench(f"/data/shared/runs/unified/{args.name}", checkout, args.auto_bench, exclude=args.target)
+            # Older jobs already draining a lane forward only train_args.
+            extra.extend(["--auto-bench", args.auto_bench])
         payload = json.dumps(
             {
                 "name": args.name,
@@ -616,7 +645,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
         )
         _ssh(
             LOCK_HOST,
-            f"mkdir -p {shlex.quote(bkt_dir)} && cat > {shlex.quote(entry_path)} <<'QEOF'\n{payload}\nQEOF",
+            f"set -e; mkdir -p {shlex.quote(bkt_dir)}; cat > {shlex.quote(entry_path + '.tmp')} <<'QEOF'\n{payload}\nQEOF\n"
+            f"mv {shlex.quote(entry_path + '.tmp')} {shlex.quote(entry_path)}",
             check=True,
         )
         print(f"[queue] enqueued {args.name} -> {entry_path} (sha_dir={checkout})")
@@ -747,11 +777,23 @@ def main(argv: list[str] | None = None) -> int:
     p_sy.add_argument("--ref", default="HEAD")
     p_sy.set_defaults(func=cmd_sync)
 
+    p_screen = sub.add_parser("screen", help="Single-scene diagnostic on one evaluation GPU, no ledger")
+    p_screen.add_argument("--name", required=True)
+    p_screen.add_argument("--ckpt", required=True)
+    p_screen.add_argument("--scene", default="extreme_stiff_1e8_coupled")
+    p_screen.add_argument("--k", type=int, default=30)
+    p_screen.add_argument("--ref", default="HEAD")
+    p_screen.set_defaults(func=cmd_screen)
+
+    p_retry = sub.add_parser("retry-bench", help="Resume a stopped auto-bench worker on its original SHA")
+    p_retry.add_argument("--name", required=True)
+    p_retry.set_defaults(func=cmd_retry_bench)
+
     p_tr = sub.add_parser("train", help="Launch training on a free 4-GPU DDP or flex/scout lane")
     p_tr.add_argument("--name", required=True)
     p_tr.add_argument("--lane", choices=("auto", "auto-flex", "auto-all", *ALL_LANES.keys()), default="auto")
     p_tr.add_argument("--ref", default="HEAD")
-    p_tr.add_argument("--auto-bench", choices=("fast", "standard"), default=None)
+    p_tr.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), default=None)
     p_tr.add_argument("train_args", nargs=argparse.REMAINDER)
     p_tr.set_defaults(func=cmd_train)
 
@@ -761,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
     p_qa.add_argument("--name", required=True)
     p_qa.add_argument("--target", choices=QUEUE_BUCKETS, default="any-4gpu")
     p_qa.add_argument("--ref", default="HEAD")
-    p_qa.add_argument("--auto-bench", choices=("fast", "standard"), default=None)
+    p_qa.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), default=None)
     p_qa.add_argument("--enqueue-only", action="store_true", help="Always enqueue instead of dispatching immediately")
     p_qa.add_argument("train_args", nargs=argparse.REMAINDER)
     q_sub.add_parser("list", help="List pending queued jobs")

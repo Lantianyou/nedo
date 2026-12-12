@@ -1,6 +1,7 @@
 # NeDO Unified Command Center (T3 Code + Gemini 4 Neon)
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+export PYTHONPATH := justfile_directory() + "/src"
 py := ".venv/bin/python"
 ruff := ".venv/bin/ruff"
 ty := ".venv/bin/ty"
@@ -18,10 +19,10 @@ install-hooks:
 
 # Fast local pre-flight check (lint + typecheck + eval-v2 exam lock + CPU tests)
 check-fast:
-    {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py
+    {{ruff}} check src tests examples scripts/cluster/*.py scripts/research/log_exp.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
-    {{pytest}} -q tests/test_cluster_submit.py
+    {{pytest}} -q tests/test_cluster_submit.py tests/test_autobench.py tests/test_training_health.py tests/test_sa_amg_krylov.py
 
 # Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam lock, FD & canary suites)
 check:
@@ -57,6 +58,25 @@ train name lane="auto" *args="":
 # Enqueue a zero-gap chained training run (dispatches immediately if a matching lane is free)
 queue-add name target="any-4gpu" *args="":
     {{py}} scripts/cluster/submit.py queue add --name {{name}} --target {{target}} -- {{args}}
+
+# Screen each numbered checkpoint and promote survivors on an evaluation GPU
+train-screen name lane="auto" *args="":
+    {{py}} scripts/cluster/submit.py train --name {{name}} --lane {{lane}} --auto-bench funnel -- {{args}}
+
+queue-screen name target="any-4gpu" *args="":
+    {{py}} scripts/cluster/submit.py queue add --name {{name}} --target {{target}} --auto-bench funnel -- {{args}}
+
+# Replay unfinished auto-bench events using the original checkout
+retry-bench name:
+    {{py}} scripts/cluster/submit.py retry-bench --name {{name}}
+
+# Run a single diagnostic against an existing immutable NFS checkpoint
+screen-cluster name ckpt scene="extreme_stiff_1e8_coupled" k="30":
+    {{py}} scripts/cluster/submit.py screen --name {{quote(name)}} --ckpt {{quote(ckpt)}} --scene {{quote(scene)}} --k {{k}}
+
+# Local development diagnostic on a cached certified reference, no ledger entry
+screen ckpt out *args="":
+    {{py}} scripts/cluster/screen.py --ckpt {{quote(ckpt)}} --out {{quote(out)}} {{args}}
 
 # List pending zero-gap queued training runs
 queue-list:
@@ -100,7 +120,7 @@ leaderboard:
 
 # Query cluster unified benchmark ledger directly over SSH via DuckDB
 cluster-ledger:
-    ssh -o ConnectTimeout=10 gpu-130 'cat /data/shared/runs/unified/ledger.jsonl 2>/dev/null || true' | duckdb -c "SELECT ts, name, git_sha, profile, stage1_pass, tier0_pass, ipc_zero_pen_pass, non_freeze_pass, n_violations, wall_s FROM read_json_auto('/dev/stdin') ORDER BY ts DESC LIMIT 20;"
+    ssh -o ConnectTimeout=10 gpu-130 'cat /data/shared/runs/unified/experiments.jsonl 2>/dev/null || true' | duckdb -c "SELECT ts, name, git_sha, profile, stage1_pass, tier0_pass, ipc_zero_pen_pass, non_freeze_pass, n_violations, wall_s FROM read_json('/dev/stdin', format='newline_delimited', columns={ts:'VARCHAR',name:'VARCHAR',git_sha:'VARCHAR',profile:'VARCHAR',stage1_pass:'BOOLEAN',tier0_pass:'BOOLEAN',ipc_zero_pen_pass:'BOOLEAN',non_freeze_pass:'BOOLEAN',n_violations:'INTEGER',wall_s:'DOUBLE'}) ORDER BY ts DESC LIMIT 20;"
 
 # Append a structured experiment row via script (supports local or /data/... summary JSON)
 log-exp *args:

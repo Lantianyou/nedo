@@ -24,6 +24,7 @@ from .adapters import (
     RodFamilyAdapter,
     TetFamilyAdapter,
 )
+from .health import GRAD_EPS, FamilySignal, UpdateGuard, gradient_norm, rank_consensus, reduce_signals
 from .optim import (
     ModelEMA,
 )
@@ -269,7 +270,7 @@ def main():
     p.add_argument(
         "--sa-amg-cotrain",
         action="store_true",
-        help="Run differentiable SA-AMG L-BFGS in the training loop (coupled & proc_cloth) to co-train soft-mode neural residuals.",
+        help="Co-train the differentiable SA-AMG residual on proc_cloth. Coupled keeps its regular training path.",
     )
     p.add_argument("--equivariant-vec", action="store_true", help="Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling")
     p.add_argument("--equiv-rigid-scale", action="store_true", help="Learned O(3)-invariant coarse 6-DOF (s_rot, s_trans) log-scale boost in [-8, +8]")
@@ -301,14 +302,33 @@ def main():
     p.add_argument("--init-weights", type=str, default="")
     p.add_argument("--log-every", type=int, default=200)
     p.add_argument("--conflict-every", type=int, default=1000)
-    p.add_argument("--save-every", type=int, default=10000)
+    p.add_argument("--save-every", type=int, help="Checkpoint interval (250 with funnel, otherwise 10000)")
     p.add_argument(
         "--compile",
         action="store_true",
         help="Enable torch.compile(dynamic=True) on packed feature extraction and MultigridOptimizer.forward_packed.",
     )
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--max-inactive-steps", type=int, default=32, help="Stop after this many consecutive global no-update steps (0 disables)")
+    p.add_argument("--max-skip-fraction", type=float, default=0.9, help="Stop at this skipped fraction in the last 100 steps (0 disables)")
+    p.add_argument("--screen-scene", default="extreme_stiff_1e8_coupled")
+    p.add_argument("--screen-k", type=int, default=30)
+    p.add_argument("--screen-patience", type=int, default=0, help="Stop after N consecutive failed checkpoint screens (0 keeps training)")
+    p.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.save_every is None:
+        args.save_every = 250 if args.auto_bench == "funnel" else 10000
+    if min(args.steps, args.log_every, args.save_every, args.screen_k) < 1 or min(args.max_inactive_steps, args.screen_patience) < 0:
+        p.error("Intervals and budgets must be positive and patience nonnegative")
+    if not 0 <= args.max_skip_fraction <= 1:
+        p.error("--max-skip-fraction must be in [0,1]")
+    if args.screen_patience and args.auto_bench != "funnel":
+        p.error("--screen-patience requires the cluster funnel")
+    if args.auto_bench == "funnel":
+        from nedo.bench_v2.unified import PROFILES
+        if args.screen_scene not in PROFILES["all"]["scenes"]:
+            p.error(f"Unknown screen scene {args.screen_scene}")
+    events = Path(args.out) / "auto_bench"
     iteration_budgets: tuple[int, ...] = args.iter_budgets
 
     # DDP setup
@@ -326,6 +346,10 @@ def main():
     out_dir = Path(args.out)
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
+        if args.auto_bench:
+            events.mkdir(exist_ok=True)
+            if (events / "done").exists() or (events / "stop.json").exists() or any(events.glob("*.ready")):
+                raise FileExistsError(f"Use a fresh auto-bench run directory: {out_dir}")
 
     families = [f.strip() for f in args.families.split(",") if f.strip()]
     for f in families:
@@ -543,6 +567,9 @@ def main():
             "world_size": world_size,
             "families": families,
             "fam_weights": fam_weights,
+            "auto_bench": args.auto_bench,
+            "residual_families": [f for f in families if getattr(adapters[f], "sa_amg_cotrain", False)
+                                  and args.sa_amg_nn_residual > 0 and args.krylov_dim > 0],
         }
         (out_dir / "config.json").write_text(json.dumps(cfg_meta, indent=2) + "\n")
         print(
@@ -575,6 +602,14 @@ def main():
             save_checkpoint(out_dir / "weights_ema_latest.pt", ema_payload)
         save_checkpoint(out_dir / f"weights_{step_idx:06d}.pt", payload)
         save_checkpoint(out_dir / "weights_latest.pt", payload)
+        if args.auto_bench:
+            # Numbered files are immutable. Only publish after the atomic checkpoint renames.
+            prefix = "weights_ema" if ema is not None else "weights"
+            event = {"step": step_idx, "ckpt": f"{prefix}_{step_idx:06d}.pt", "scene": args.screen_scene,
+                     "k": args.screen_k, "patience": args.screen_patience, "created": time.time()}
+            ready = events / f"{step_idx:09d}.ready"
+            ready.with_suffix(".tmp").write_text(json.dumps(event))
+            ready.with_suffix(".tmp").replace(ready)
 
     t0 = time.perf_counter()
     log_path = out_dir / "train.jsonl"
@@ -587,6 +622,8 @@ def main():
         for f in families
     }
     skipped_steps = 0
+    guard = UpdateGuard(args.max_inactive_steps, max_skipped=args.max_skip_fraction)
+    signals = {f: FamilySignal() for f in families}
 
     for step in range(1, args.steps + 1):
         lr = _lr_at(step - 1, args.steps, args.lr_max, args.lr_min, warmup=args.warmup)
@@ -602,11 +639,14 @@ def main():
 
         fam_grads: dict[str, list[torch.Tensor]] = {}
         fam_norms: dict[str, float] = {}
+        batch_stats = {}
+        valid_norms: dict[str, float] = {}
         any_valid = False
         all_grads_finite = True
 
         for f in families:
             loss_f, st = adapters[f].forward_loss(step + args.horizon_step_offset)
+            batch_stats[f] = st
             running[f]["rho_K"].append(st["rho_K"])
             running[f]["monotone_rate"].append(st["monotone_rate"])
             running[f]["loss"].append(st["loss"])
@@ -627,31 +667,25 @@ def main():
             if need_separate_grads:
                 for pt in params:
                     pt.grad = None
-                loss_f.backward()
-                non_none = [pt.grad for pt in params if pt.grad is not None]
-                if not non_none:
-                    fam_ok = True
-                    fam_norm_val = 0.0
-                else:
-                    inf_norms = torch.stack(torch._foreach_norm(non_none, float("inf")))
-                    l2_norms = torch.stack(torch._foreach_norm(non_none, 2.0))
-                    chk = torch.stack((inf_norms.isfinite().all().float(), l2_norms.float().square().sum().sqrt())).cpu().tolist()
-                    fam_ok = chk[0] > 0.5
-                    fam_norm_val = float(chk[1])
-                if not fam_ok:
-                    all_grads_finite = False
-                    fam_grads[f] = [torch.zeros_like(pt) for pt in params]
-                    fam_norms[f] = 0.0
-                else:
-                    fam_grads[f] = [
-                        (pt.grad.detach().clone() if pt.grad is not None else torch.zeros_like(pt))
-                        for pt in params
-                    ]
-                    fam_norms[f] = fam_norm_val
-                    any_valid = True
+            if st.get("zero_residual_jacobian", False):
+                # Count as a valid zero rank, retaining the original reduction denominator.
+                del loss_f
+                st["backward_bypassed"] = 1
+                norm = 0.0
             else:
                 loss_f.backward()
+                norm = gradient_norm(params)
+            if math.isfinite(norm):
+                valid_norms[f] = norm
                 any_valid = True
+            else:
+                all_grads_finite = False
+            if need_separate_grads:
+                fam_norms[f] = valid_norms.get(f, 0.0)
+                fam_grads[f] = [
+                    (pt.grad.detach().clone() if f in valid_norms and pt.grad is not None else torch.zeros_like(pt))
+                    for pt in params
+                ]
 
         if need_separate_grads and any_valid and all_grads_finite:
             if measure_conflict and rank == 0:
@@ -661,10 +695,10 @@ def main():
 
             # Recombine per-family gradients into p.grad using multi-tensor foreach ops (zero extra syncs)
             if args.eq_family_grad:
-                active_norms = [v for v in fam_norms.values() if v > 1e-12]
+                active_norms = [v for v in fam_norms.values() if v > GRAD_EPS]
                 mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
                 scales = {
-                    f: (fam_weights[f] * (mean_norm / fam_norms[f]) if fam_norms[f] > 1e-12 else 0.0)
+                    f: (fam_weights[f] * (mean_norm / fam_norms[f]) if fam_norms[f] > GRAD_EPS else 0.0)
                     for f in families
                 }
             else:
@@ -680,24 +714,19 @@ def main():
 
         # Fault-tolerant DDP finiteness sync: bad ranks contribute 0 gradient instead of
         # aborting the entire cluster step (critical at 16-24 GPUs).
-        final_grads = [pt.grad for pt in params if pt.grad is not None]
-        grads_finite = True if not final_grads else bool(
-            torch.stack(torch._foreach_norm(final_grads, float("inf"))).isfinite().all()
-        )
-        local_ok = any_valid and all_grads_finite and grads_finite
-        if world_size > 1:
-            ok_t = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
-            dist.all_reduce(ok_t, op=dist.ReduceOp.SUM)
-            valid_ranks = int(ok_t.item())
-            global_ok = valid_ranks > 0
-        else:
-            valid_ranks = 1 if local_ok else 0
-            global_ok = local_ok
-
+        local_norm = gradient_norm(params) if need_separate_grads else valid_norms.get(families[0], 0.0)
+        local_ok = any_valid and all_grads_finite and math.isfinite(local_norm)
+        requested = rank == 0 and args.screen_patience > 0 and step % 5 == 0 and (events / "stop.json").exists()
+        valid_ranks, global_ok, pruned = rank_consensus(local_ok, local_norm > GRAD_EPS, requested, device)
         if global_ok:
             _allreduce_grads(params, world_size, local_ok=local_ok, valid_ranks=valid_ranks)
             if args.grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
+                clip_norm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip)
+                norm = float(clip_norm) if world_size > 1 else local_norm
+            else:
+                norm = gradient_norm(params) if world_size > 1 else local_norm
+            global_ok = math.isfinite(norm) and norm > GRAD_EPS
+        if global_ok:
             for opt in optimizers:
                 opt.step()
             if ema is not None:
@@ -707,7 +736,13 @@ def main():
             for opt in optimizers:
                 opt.zero_grad(set_to_none=True)
 
-        if step % args.log_every == 0 or step == 1:
+        for f in families:
+            contributes = local_ok and global_ok and (not need_separate_grads or fam_weights[f] > 0)
+            signals[f].record(valid_norms.get(f), contributes, batch_stats[f])
+        stop_reason = guard.observe(global_ok) or ("screen_patience" if pruned else None)
+        if step % args.log_every == 0 or step == 1 or step == args.steps or stop_reason:
+            reports = reduce_signals(signals, device)
+            signals = {f: FamilySignal() for f in families}
             elapsed = time.perf_counter() - t0
             if rank == 0:
                 rec = {
@@ -716,6 +751,8 @@ def main():
                     "seconds": elapsed,
                     "world_size": world_size,
                     "skipped": skipped_steps,
+                    "updates": step - skipped_steps,
+                    "stop_reason": stop_reason,
                     "families": {},
                 }
                 parts = []
@@ -725,6 +762,7 @@ def main():
                     mono_m = float(np.mean(r["monotone_rate"])) if r["monotone_rate"] else 0.0
                     loss_m = float(np.mean(r["loss"])) if r["loss"] else 0.0
                     rec["families"][f] = {
+                        **reports[f],
                         "loss": loss_m,
                         "rho_K": rho_m,
                         "monotone_rate": mono_m,
@@ -759,9 +797,18 @@ def main():
                     flush=True,
                 )
 
+        if stop_reason:
+            if rank == 0:
+                (out_dir / "early_stop.json").write_text(json.dumps({
+                    "step": step, "reason": stop_reason, "skipped": skipped_steps, "families": reports,
+                }, indent=2))
+                print(f"[early-stop] step={step} reason={stop_reason}", flush=True)
+            break
         if step % args.save_every == 0 or step == args.steps:
             _save_ckpt(step)
 
+    if rank == 0 and args.auto_bench:
+        (events / "done").touch()
     if world_size > 1:
         dist.destroy_process_group()
 

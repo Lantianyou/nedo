@@ -7,6 +7,7 @@ import torch
 from nedo.nn import MultigridOptimizer, build_graph
 from nedo.nn.sa_amg import (
     ExactCliqueTopology,
+    ResidualActivity,
     SAAMGSolver,
     _align_axes_so3,
     _eigh3x3_jacobi,
@@ -436,8 +437,9 @@ def test_sa_amg_soft_filter_adjoint_and_sheared_abd_jacobi():
     g_sh = torch.randn(n_sh, 3, device=dev)
     g_sh[pin_sh] = 0.0
     u_nn = torch.randn(n_sh, 3, device=dev, requires_grad=True)
+    activity = ResidualActivity()
     p_tot, p_amg, _ = sa_amg_cotrain_step(
-        raw_gradient=g_sh, hessian6=h6_sh, inertia_diag=m_sh, pinned=pin_sh,
+        activity=activity, raw_gradient=g_sh, hessian6=h6_sh, inertia_diag=m_sh, pinned=pin_sh,
         graph=graph_sh, x_rest=x_sh,
         S_m=torch.zeros(4, n_sh, 3, dtype=torch.float64, device=dev),
         Y_m=torch.zeros(4, n_sh, 3, dtype=torch.float64, device=dev),
@@ -449,5 +451,31 @@ def test_sa_amg_soft_filter_adjoint_and_sheared_abd_jacobi():
     assert float(p_tot[pin_sh].detach().abs().max()) == 0.0
     p_tot.square().sum().backward()
     assert u_nn.grad is not None and float(u_nn.grad.abs().max()) > 0.0
+    stats = activity.report([float(x) for x in activity.totals()])
+    assert stats == {"residual_calls": 1, "residual_eligible": 1, "residual_active": 1, "residual_bypassed": 0}
 
 
+def test_sa_amg_nonplanar_bypass(monkeypatch):
+    from nedo.nn import sa_amg
+
+    graph, x, h, m, pins = _make_coupled_toy(torch.device("cpu"))
+    n = len(x)
+    u = torch.randn_like(x, requires_grad=True)
+    activity = ResidualActivity()
+    args = dict(raw_gradient=torch.randn_like(x), hessian6=h, inertia_diag=m, pinned=pins, graph=graph, x_rest=x,
+                S_m=torch.zeros(4, n, 3, dtype=torch.float64), Y_m=torch.zeros(4, n, 3, dtype=torch.float64),
+                valid=torch.zeros(4, dtype=torch.bool), ptr=torch.zeros(1, dtype=torch.long), step_in_frame=0,
+                u_nn=u, nn_residual_scale=0.5)
+    cache = sa_amg.SAAMGStateCache()
+    state = cache.get_or_build(graph, x, h, m, is_cold_start=True)
+    assert not state.topo.any_planar
+    # Force the old PCG path on the same inactive mask for a numerical control.
+    state.topo.any_planar = True
+    control, base, contact = sa_amg.sa_amg_cotrain_step(**args, cache=cache, is_cold_start=False)
+    control_grad, = torch.autograd.grad(control.square().sum(), u)
+    monkeypatch.setattr(sa_amg, "sa_amg_filter_diff", lambda *a, **kw: pytest.fail("inactive filter executed"))
+    fast, step, active = sa_amg.sa_amg_cotrain_step(**args, cache=sa_amg.SAAMGStateCache(), activity=activity)
+    fast_grad, = torch.autograd.grad(fast.square().sum(), u)
+    assert torch.equal(fast, control) and torch.equal(step, base) and torch.equal(contact, active)
+    assert torch.equal(fast_grad, control_grad) and fast_grad.count_nonzero() == 0
+    assert activity.report([]) == {"residual_calls": 1, "residual_eligible": 0, "residual_active": 0, "residual_bypassed": 1}
