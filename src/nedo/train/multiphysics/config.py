@@ -184,6 +184,10 @@ class GeneralistConfig:
     """Enable in-loop differentiable Galerkin Neural Krylov co-training in ContactManipFamilyAdapter."""
     contact_manip_bptt_unroll: bool = True
     """Enable balanced local + terminal telescoping BPTT in ContactManipFamilyAdapter."""
+    contact_manip_mag_weight: bool = False
+    """Weight contact_manip episodes by log1p(||H^{-alpha} g_k|| / ||H^{-alpha} g_0||) to focus on stalled frames."""
+    contact_manip_regime_probs: str = ""
+    """Optional comma-separated 4-tuple of regime sampling probabilities (stick_slip,pinch_lift,slot_insert,shear_slide)."""
 
     # Procedural HOI dynamic rigid-deformable contact + joint-limit/PD servo curriculum
     hoi_manip_loss_mode: Literal[

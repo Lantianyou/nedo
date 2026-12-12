@@ -84,14 +84,22 @@ def test_contact_manip_all_regimes_penetration_free_and_trainable(tmp_path):
     adapter = ContactManipFamilyAdapter(
         net, dev, pool_size=8, batch_size=4, unroll_steps=3,
         grad_norm_mode="asinh", grad_asinh_scale=1.0, seed=123,
-        loss_mode="precond_3x3_h025", krylov_cotrain=True, bptt_unroll=True,
+        loss_mode="precond_3x3_h050", krylov_cotrain=False, bptt_unroll=True,
+        mag_weight=True, regime_probs=(0.20, 0.40, 0.30, 0.10),
     )
-    # Confirm every regime builds with positive clearance against all OBBs
+    # Confirm 8 random draws of every regime build with strictly positive clearance against all OBBs
+    # and that pre-pinched / pre-inserted regimes engage active IPC contact (< d_hat) at frame 0.
     for reg in adapter._regimes:
-        (model, _, he, box_pose_at, _, _, _, _, _) = adapter._build_regime_spec(reg)
-        c0, r0 = box_pose_at(0.0)
-        _, sd0 = obb_contact_planes(model.rest, c0, r0, c0, r0, he)
-        assert bool((sd0 > 1e-4).all()), f"Regime {reg} had initial penetration min_sd={sd0.min().item()}"
+        any_active = False
+        for _ in range(8):
+            (model, _, he, box_pose_at, _, _, _, _, _) = adapter._build_regime_spec(reg)
+            c0, r0 = box_pose_at(0.0)
+            _, sd0 = obb_contact_planes(model.rest, c0, r0, c0, r0, he)
+            assert bool((sd0 > 1e-4).all()), f"Regime {reg} had initial penetration min_sd={sd0.min().item()}"
+            if float(sd0.min().item()) < float(model.config.body_contact_radius):
+                any_active = True
+        if reg in ("multilayer_pinch_lift", "narrow_slot_insert"):
+            assert any_active, f"Regime {reg} never engaged active IPC contact (< d_hat) across 8 samples"
 
     loss, stats = adapter.forward_loss(step=1)
     assert loss is not None and bool(torch.isfinite(loss))
