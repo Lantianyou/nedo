@@ -800,6 +800,19 @@ class SAAMGStateCache:
         self._cache: OrderedDict[tuple[int, int, int, int, int], SAAMGSceneState] = OrderedDict()
         self._by_graph: OrderedDict[tuple[int, int, int, int], SAAMGSceneState] = OrderedDict()
 
+    def peek_contact_cooldown(
+        self,
+        graph: MeshGraph,
+        num_vertices: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Zero-sync lookup of the on-device contact hysteresis latch for ``graph`` (CUDA-graph safe)."""
+        g_key = (id(graph), int(graph.row_ptr.data_ptr()), int(graph.neighbors.data_ptr()), num_vertices)
+        state = self._by_graph.get(g_key)
+        if state is not None and state.contact_cooldown.device == device:
+            return state.contact_cooldown
+        return None
+
     def get_or_build(
         self,
         graph: MeshGraph,

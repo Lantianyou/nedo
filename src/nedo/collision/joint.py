@@ -72,6 +72,11 @@ class BodyDAT:
         self.pressure_launcher = KernelLauncher()
         self._current_buf = torch.empty_like(rest)
         self._proposal_buf = torch.empty_like(rest)
+        self._mid_proposal_buf = torch.empty_like(rest)
+        pinned = getattr(cloth, "pinned", None)
+        self._cloth_pinned = pinned.to(device=body.device, dtype=torch.bool) if pinned is not None else None
+        self._push_sum = torch.zeros((self.nv, 3), dtype=rest.dtype, device=body.device)
+        self._push_cnt = torch.zeros((self.nv,), dtype=rest.dtype, device=body.device)
         self.snapshot = None
         self.cloth_snapshot = None
         self.updates = 0
@@ -190,6 +195,35 @@ class BodyDAT:
         track_from = -1 if self.has_unused_vertices else self.nv
         result = self.dat.project(self.snapshot, proposal, current, track_moved_from=track_from)
         positions = result.positions
+
+        # Kinematic-yield two-pass DAT: when a moving rigid surface primitive is truncated by an
+        # un-repelled deformable face/edge interior (e.g. a sharp kinematic finger lifting a hanging
+        # cloth edge where energy only has cloth-vertex/body-face barriers), clear the blocking
+        # deformable vertices along the exact O(3)-equivariant separating normal in Stage 2a, refresh
+        # separators, and advance the rigid body safely into the cleared space in Stage 2b.
+        # Under symmetric bilateral jams opposing pushes cancel identically to zero.
+        b_disp2 = self.dat._displacement[self.nv:].square().sum(dim=-1)
+        b_fracs = self.dat._fractions[self.nv:]
+        if bool(((b_disp2 > 1e-16) & (b_fracs < 1.0 - 1e-5) & self.body_surface).any().item()):
+            self.dat.kinematic_cloth_push(
+                self.snapshot, current, self.nv, self.nf, self.ne, self._push_sum, self._push_cnt,
+            )
+            has_push = self._push_cnt > 0.0
+            if self._cloth_pinned is not None:
+                has_push = has_push & (~self._cloth_pinned)
+            if bool(has_push.any().item()):
+                push = torch.where(
+                    has_push[:, None],
+                    self._push_sum / self._push_cnt.clamp_min(1.0)[:, None],
+                    0.0,
+                )
+                prop_2a = torch.cat((cloth_proposal + push, body), out=self._mid_proposal_buf)
+                mid_pos = self.dat.project(self.snapshot, prop_2a, current, track_moved_from=-1).positions
+                self.detect(mid_pos)
+                prop_2b = torch.cat((mid_pos[:self.nv], body_proposal), out=self._proposal_buf)
+                result = self.dat.project(self.snapshot, prop_2b, mid_pos, track_moved_from=track_from)
+                positions = result.positions
+
         self.updates += 1
         if self.has_unused_vertices:
             positions[self.nv:] = torch.where(self.body_surface[:, None], positions[self.nv:], body_proposal)
