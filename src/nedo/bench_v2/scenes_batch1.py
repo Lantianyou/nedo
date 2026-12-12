@@ -1068,13 +1068,20 @@ def build_scene(
     allow_holdout: bool = False,
 ) -> BenchProblem:
     manifest = get_manifest(scene_id, allow_holdout=allow_holdout)
-    if scene_id not in _BUILDERS:
-        raise NotImplementedError(
-            f"Scene {scene_id!r} is registered in the taxonomy (tier={manifest.tier}) "
-            f"but its procedural builder is not yet implemented ({list(UNIFIED_CORE_SCENE_IDS)})."
-        )
     dev = torch.device(device)
-    return _BUILDERS[scene_id](manifest, dev)
+    if scene_id in _BUILDERS:
+        return _BUILDERS[scene_id](manifest, dev)
+    from .scenes_tier1_extra import TIER1_EXTRA_BUILDERS, build_tier1_extra_scene
+    from .scenes_tier2_manip import TIER2_MANIP_BUILDERS, build_tier2_manip_scene
+
+    if scene_id in TIER1_EXTRA_BUILDERS:
+        return build_tier1_extra_scene(manifest, dev)
+    if scene_id in TIER2_MANIP_BUILDERS:
+        return build_tier2_manip_scene(manifest, dev)
+    raise NotImplementedError(
+        f"Scene {scene_id!r} is registered in the taxonomy (tier={manifest.tier}) "
+        f"but its procedural builder is not yet implemented ({list(UNIFIED_CORE_SCENE_IDS)})."
+    )
 
 
 def build_batch1_scenes(device: torch.device | str = "cuda") -> dict[str, BenchProblem]:

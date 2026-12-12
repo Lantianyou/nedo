@@ -1,13 +1,16 @@
 {
-  "src/nedo/bench_v2/__init__.py": "311c24b4012a34132ff28484743b3b456753bf77da642f3a7e1612a88e03e8c1",
+  "src/nedo/bench_v2/__init__.py": "d2238e872b955b3bd2e49b6f17a4181ea361af5503108c8fde7ae7c1a666e6cc",
   "src/nedo/bench_v2/gates.py": "8cfd8c42e9a4d83e846a7e5b6d15cabc2dad6e15bb7170becdd186b63886c765",
-  "src/nedo/bench_v2/manifest.py": "d4d88e6ac9f8b3e67e11130f80248274f9650c992a89dffaaf73caf38986299b",
+  "src/nedo/bench_v2/manifest.py": "dd7f556007a916ed30e903023fb6653d433cb96386128b1ac98acbc12c311556",
   "src/nedo/bench_v2/penetration.py": "d8d8ded78745d39ca0b5be337a715df76fdffdf2248ae1ed2c56b875cfb2e83a",
-  "src/nedo/bench_v2/problem.py": "155dcdc90afebb8d48775b78c39d21245e82b4b03d411510bbe9b55bea4a55b0",
+  "src/nedo/bench_v2/problem.py": "d888052e537428a690f33f51c0150500416b23063637e07c430db20bdc5a9b45",
   "src/nedo/bench_v2/protocols.py": "2e8ff6cada086c1f5afb32df78595a52585a33f5328cffe4bf29e8ebbbc56e5b",
-  "src/nedo/bench_v2/reference.py": "beef90a3746e3a46353d40e542d576fa6318e4b57fb534773a8f9cec3a6a4959",
+  "src/nedo/bench_v2/reference.py": "0db7412304b360fec6aa0309d803f3dc14f006afe1626fb558d80ba76708b92b",
   "src/nedo/bench_v2/runner.py": "f872e08fc36cb297fa24abdc68d882d78591778a4c8330c2d621ac17afe60a39",
-  "src/nedo/bench_v2/scenes_batch1.py": "31fb17aaa2b846b4e09161ab8a68bb883d10a371b5a77f705af616fedb91040b",
+  "src/nedo/bench_v2/scenes_batch1.py": "32cd95b92a1712d21a5363720a1d141f71c13a2d0fd6e8652c262c384a1f10a7",
+  "src/nedo/bench_v2/scenes_tier1_extra.py": "3290c1e67eba7897f47b2fdceacb96312a09a0e53b92060e7929c5006dce56b6",
+  "src/nedo/bench_v2/scenes_tier2_manip.py": "88fc8c14b8e61ad31f5c4e549f811ffa4a894b94f695383eedae4e81a55b3809",
+  "src/nedo/bench_v2/scorecard.py": "d5303c52dbc6ee87a5f7cc80b0363def7dc56feecfdbb9d84318a6b5189d7ced",
   "src/nedo/bench_v2/solvers.py": "586fd3a019c43a36981b204c5b7c04cfbf8d8eb2c78b88456329757dc2b5ce22",
-  "src/nedo/bench_v2/unified.py": "785fbcb78cf9cedf508de8638f44af7d09401c35c2883ab30e74fcef05e51c24"
+  "src/nedo/bench_v2/unified.py": "973d4670a068cb0b49034335c9d145320203ea9ed801dc3cf1a590c23c2e2bbb"
 }

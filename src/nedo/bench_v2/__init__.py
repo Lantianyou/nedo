@@ -27,19 +27,51 @@ from .manifest import (
     list_manifests,
     load_manifest,
 )
+from .scenes_tier1_extra import (
+    EXTENDED_STRESS_MANIFESTS,
+    EXTENDED_STRESS_SCENE_IDS,
+    TIER1_EXTRA_SCENE_IDS,
+)
+from .scenes_tier2_manip import TIER2_MANIP_WAVE1_SCENE_IDS
+from .scorecard import (
+    EXTENDED_GROUPS,
+    EXTENDED_WAVE1_SCENE_IDS,
+    ORIGINAL_NEDO_DEFAULT_CKPT,
+    ORIGINAL_NEDO_NAME,
+    PROMOTION_THRESHOLDS,
+    PromotionVerdict,
+    RatchetScorecard,
+    SceneScoreRow,
+    build_ratchet_scorecard,
+    render_scorecard_markdown,
+)
 
 __all__ = [
     "ALL_SCENE_MANIFESTS",
     "BATCH1_SCENE_IDS",
     "BENCH_VERSION",
     "ENERGY_CONTRACTS",
+    "EXTENDED_GROUPS",
+    "EXTENDED_STRESS_MANIFESTS",
+    "EXTENDED_STRESS_SCENE_IDS",
+    "EXTENDED_WAVE1_SCENE_IDS",
     "HOLDOUT_SCENE_MANIFESTS",
+    "ORIGINAL_NEDO_DEFAULT_CKPT",
+    "ORIGINAL_NEDO_NAME",
+    "PROMOTION_THRESHOLDS",
     "STRESS_AXES",
+    "TIER1_EXTRA_SCENE_IDS",
     "TIER1_GROUPS",
+    "TIER2_MANIP_WAVE1_SCENE_IDS",
     "UNIFIED_CORE_SCENE_IDS",
+    "PromotionVerdict",
+    "RatchetScorecard",
     "SceneManifest",
+    "SceneScoreRow",
+    "build_ratchet_scorecard",
     "export_manifests",
     "get_manifest",
     "list_manifests",
     "load_manifest",
+    "render_scorecard_markdown",
 ]
