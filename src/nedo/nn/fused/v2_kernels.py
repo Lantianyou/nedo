@@ -649,15 +649,12 @@ def v2_krylov_decide_kernel(
     tl.store(PTR, ptr_new)
     v_sum_after = tl.sum(v_new.to(tl.int32), 0)
 
-    # Zero SG_RAW unconditionally and zero affected G_RAW entries for incremental atomic Gram update.
+    # Zero SG_RAW unconditionally and zero G_RAW on frame reset.
     z1 = tl.zeros((M_PAD,), tl.float64)
     tl.store(SG_RAW + slots, z1, sm)
     if is_nf:
         m2 = sm[:, None] & sm[None, :]
         tl.store(G_RAW + slots[:, None] * M + slots[None, :], tl.zeros((M_PAD, M_PAD), tl.float64), m2)
-    elif push_ok:
-        tl.store(G_RAW + ptr_after_reset * M + slots, z1, sm)
-        tl.store(G_RAW + slots * M + ptr_after_reset, z1, sm)
 
     tl.store(KSCALAR + 0, is_fb.to(tl.float64))
     tl.store(KSCALAR + 1, is_nf.to(tl.float64))
@@ -677,10 +674,10 @@ def v2_krylov_decide_kernel(
 
 @triton.jit
 def v2_krylov_ring_gram_sg_kernel(
-    S64, Y64, G64, S_M, Y_M, VALID, KSCALAR, G_RAW, SG_RAW,
-    N3, M: tl.constexpr, ROWS: tl.constexpr,
+    S64, Y64, G64, S_M, Y_M, VALID, KSCALAR, G_ROW_PARTS, G_COL_PARTS, SG_PARTS,
+    N3, G_PARTS, M: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Fused single-slot ring push + incremental Gram row/col update + ``SG_RAW = S_M @ g`` (zero cuBLAS!).
+    """Fused single-slot ring push + deterministic per-block partial sums for Gram row/col and ``SG`` (zero atomics!).
 
     Never zeroes 100+ MB of ``S_M``/``Y_M`` on frame reset (all readers mask by ``VALID``), and skips
     every invalid slot so early iterations read only the active secant vectors.
@@ -705,36 +702,42 @@ def v2_krylov_ring_gram_sg_kernel(
         for j in range(M):
             if tl.load(VALID + j) != 0:
                 if j == slot:
-                    tl.atomic_add(G_RAW + slot * M + slot, tl.sum(sv * yv, 0))
-                    tl.atomic_add(SG_RAW + slot, tl.sum(sv * gv, 0))
+                    dot_sy = tl.sum(sv * yv, 0)
+                    tl.store(G_ROW_PARTS + j * G_PARTS + pid, dot_sy)
+                    tl.store(G_COL_PARTS + j * G_PARTS + pid, dot_sy)
+                    tl.store(SG_PARTS + j * G_PARTS + pid, tl.sum(sv * gv, 0))
                 else:
                     sj = tl.load(S_M + j * N3 + idx, valid, 0.0)
                     yj = tl.load(Y_M + j * N3 + idx, valid, 0.0)
-                    tl.atomic_add(G_RAW + slot * M + j, tl.sum(sv * yj, 0))
-                    tl.atomic_add(G_RAW + j * M + slot, tl.sum(sj * yv, 0))
-                    tl.atomic_add(SG_RAW + j, tl.sum(sj * gv, 0))
+                    tl.store(G_ROW_PARTS + j * G_PARTS + pid, tl.sum(sv * yj, 0))
+                    tl.store(G_COL_PARTS + j * G_PARTS + pid, tl.sum(sj * yv, 0))
+                    tl.store(SG_PARTS + j * G_PARTS + pid, tl.sum(sj * gv, 0))
     else:
         for j in range(M):
             if tl.load(VALID + j) != 0:
                 sj = tl.load(S_M + j * N3 + idx, valid, 0.0)
-                tl.atomic_add(SG_RAW + j, tl.sum(sj * gv, 0))
+                tl.store(SG_PARTS + j * G_PARTS + pid, tl.sum(sj * gv, 0))
 
 
 @triton.jit
 def v2_krylov_gram_full_kernel(
-    S_M, Y_M, VALID, G_RAW, N3, M: tl.constexpr, ROWS: tl.constexpr,
+    S_M, Y_M, VALID, G_RAW, N3, M: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """Graph-safe full Gram rebuild ``G_RAW[i, j] = S_M[i] . Y_M[j]`` for externally supplied Krylov state."""
-    pid = tl.program_id(0)
-    idx = pid * ROWS + tl.arange(0, ROWS)
-    valid = idx < N3
-    for i in range(M):
-        if tl.load(VALID + i) != 0:
-            si = tl.load(S_M + i * N3 + idx, valid, 0.0)
-            for j in range(M):
-                if tl.load(VALID + j) != 0:
-                    yj = tl.load(Y_M + j * N3 + idx, valid, 0.0)
-                    tl.atomic_add(G_RAW + i * M + j, tl.sum(si * yj, 0))
+    """Deterministic graph-safe full Gram rebuild ``G_RAW[i, j] = S_M[i] . Y_M[j]``. Grid: ``(M, M)``."""
+    i = tl.program_id(0).to(tl.int64)
+    j = tl.program_id(1).to(tl.int64)
+    if (tl.load(VALID + i) == 0) or (tl.load(VALID + j) == 0):
+        tl.store(G_RAW + i * M + j, 0.0)
+        return
+    s_base = S_M + i * N3
+    y_base = Y_M + j * N3
+    acc = tl.zeros((BLOCK_K,), tl.float64)
+    offs = tl.arange(0, BLOCK_K)
+    for k0 in range(0, N3, BLOCK_K):
+        k = k0 + offs
+        m = k < N3
+        acc += tl.load(s_base + k, m, 0.0) * tl.load(y_base + k, m, 0.0)
+    tl.store(G_RAW + i * M + j, tl.sum(acc, 0))
 
 
 @triton.jit
@@ -806,10 +809,10 @@ def v2_krylov_mtv_kernel(
 
 @triton.jit
 def v2_krylov_trim_hsub_kernel(
-    G_RAW, VALID, PTR, H_SUB, KMETA,
-    M: tl.constexpr, M_PAD: tl.constexpr, WIN_W: tl.constexpr,
+    G_RAW, SG_RAW, G_ROW_PARTS, G_COL_PARTS, SG_PARTS, KSCALAR, VALID, PTR, H_SUB, KMETA,
+    G_PARTS, M: tl.constexpr, M_PAD: tl.constexpr, WIN_W: tl.constexpr,
 ):
-    """Apply valid mask, stale-secant window trim directly on G_RAW (zero second DGEMM!), and symmetrize H_SUB.
+    """Deterministic Stage-2 Gram/SG reduction + valid mask + stale-secant trim + symmetrized ``H_SUB``.
 
     ``KMETA`` float64[4]: ``[g_sy_asym, has_valid, sub_clean, sub_bad]`` (first two set here; last two after eigh).
     """
@@ -821,8 +824,34 @@ def v2_krylov_trim_hsub_kernel(
 
     v_b = (tl.load(VALID + offs_i, mi, 0) != 0) & mi
     v_f = v_b.to(tl.float64)
+    push_ok = tl.load(KSCALAR + 2) > 0.5
+    has_valid_in = tl.load(KSCALAR + 7) > 0.5
+    slot = tl.load(KSCALAR + 4).to(tl.int64)
+
+    sg_vec = tl.zeros((M_PAD,), tl.float64)
+    g_row = tl.zeros((M_PAD,), tl.float64)
+    g_col = tl.zeros((M_PAD,), tl.float64)
+    if push_ok or has_valid_in:
+        for p0 in range(0, G_PARTS, 64):
+            p = p0 + tl.arange(0, 64)
+            pm = p < G_PARTS
+            m_mp = mi[:, None] & pm[None, :]
+            sg_vec += tl.sum(tl.load(SG_PARTS + offs_i[:, None] * G_PARTS + p[None, :], m_mp, 0.0), 1)
+            if push_ok:
+                g_row += tl.sum(tl.load(G_ROW_PARTS + offs_i[:, None] * G_PARTS + p[None, :], m_mp, 0.0), 1)
+                g_col += tl.sum(tl.load(G_COL_PARTS + offs_i[:, None] * G_PARTS + p[None, :], m_mp, 0.0), 1)
+    tl.store(SG_RAW + offs_i, sg_vec * v_f, mi)
+
     g_raw = tl.load(G_RAW + offs_i[:, None] * M + offs_j[None, :], m2, 0.0)
-    g_raw_t = tl.load(G_RAW + offs_j[None, :] * M + offs_i[:, None], m2, 0.0)
+    if push_ok:
+        is_row = offs_i[:, None] == slot
+        is_col = offs_j[None, :] == slot
+        g_row_m = g_row * v_f
+        g_col_m = g_col * v_f
+        g_raw = tl.where(is_row, g_row_m[None, :], g_raw)
+        g_raw = tl.where(is_col, g_col_m[:, None], g_raw)
+        tl.store(G_RAW + offs_i[:, None] * M + offs_j[None, :], g_raw, m2 & (is_row | is_col))
+    g_raw_t = tl.trans(g_raw)
 
     mask2 = v_f[:, None] * v_f[None, :]
     g_sy = g_raw * mask2
@@ -856,10 +885,10 @@ def v2_krylov_trim_hsub_kernel(
 
 @triton.jit
 def v2_krylov_hinv_cnewt_kernel(
-    EVALS, EVECS, SG_RAW, VALID, KMETA, H_INV, C_NEWT, YZ_RAW,
+    EVALS, EVECS, SG_RAW, VALID, KMETA, H_INV, C_NEWT,
     M: tl.constexpr, M_PAD: tl.constexpr,
 ):
-    """Single-block Weyl-guarded spectral inversion ``H_inv``, ``c_newt = H_inv @ (S_v @ g)``, and zero ``YZ_RAW``."""
+    """Single-block Weyl-guarded spectral inversion ``H_inv`` and ``c_newt = H_inv @ (S_v @ g)``."""
     offs = tl.arange(0, M_PAD)
     mi = offs < M
     m2 = mi[:, None] & mi[None, :]
@@ -881,7 +910,6 @@ def v2_krylov_hinv_cnewt_kernel(
     sg = tl.load(SG_RAW + offs, mi, 0.0) * v_f
     c_newt = tl.sum(h_inv * sg[None, :], 1) * v_f
     tl.store(C_NEWT + offs, c_newt, mi)
-    tl.store(YZ_RAW + offs, tl.zeros((M_PAD,), tl.float64), mi)
 
     g_sy_asym = tl.load(KMETA + 0)
     v_cnt = tl.sum(v_f, 0)
@@ -1023,10 +1051,10 @@ def v2_krylov_step_scale_kernel(
 
 @triton.jit
 def v2_krylov_prep_z_yz_kernel(
-    U_NET, PIN, Y_M, VALID, KMETA, Z64, YZ_RAW, N, N3,
+    U_NET, PIN, Y_M, VALID, KMETA, Z64, YZ_PARTS, N, N3, NPARTS,
     M: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Mask neural proposal ``u_net`` by ``pinned``, cast to float64, and accumulate ``YZ_RAW = Y_M @ z64``."""
+    """Mask neural proposal ``u_net`` by ``pinned``, cast to float64, and write per-block ``YZ_PARTS = Y_M @ z64``."""
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
@@ -1047,17 +1075,25 @@ def v2_krylov_prep_z_yz_kernel(
                     + zy * tl.load(Y_M + base + 1, free, 0.0)
                     + zz * tl.load(Y_M + base + 2, free, 0.0)
                 )
-                tl.atomic_add(YZ_RAW + j, tl.sum(dot, 0))
+                tl.store(YZ_PARTS + j * NPARTS + pid, tl.sum(dot, 0))
 
 
 @triton.jit
-def v2_krylov_cz_kernel(H_INV, YZ_RAW, VALID, C_Z, M: tl.constexpr, M_PAD: tl.constexpr):
-    """Single-block ``c_z = (H_inv @ (yz_raw * v_mask)) * v_mask``."""
+def v2_krylov_cz_kernel(H_INV, YZ_PARTS, VALID, C_Z, NPARTS, M: tl.constexpr, M_PAD: tl.constexpr):
+    """Single-block deterministic Stage-2 ``yz`` reduction + ``c_z = (H_inv @ (yz * v_mask)) * v_mask``."""
     offs = tl.arange(0, M_PAD)
     mi = offs < M
     m2 = mi[:, None] & mi[None, :]
     v_f = (tl.load(VALID + offs, mi, 0) != 0).to(tl.float64)
-    yz = tl.load(YZ_RAW + offs, mi, 0.0) * v_f
+    yz_raw = tl.zeros((M_PAD,), tl.float64)
+    for p0 in range(0, NPARTS, 64):
+        p = p0 + tl.arange(0, 64)
+        pm = p < NPARTS
+        yz_raw += tl.sum(
+            tl.load(YZ_PARTS + offs[:, None] * NPARTS + p[None, :], mi[:, None] & pm[None, :], 0.0),
+            1,
+        )
+    yz = yz_raw * v_f
     h_inv = tl.load(H_INV + offs[:, None] * M + offs[None, :], m2, 0.0)
     cz = tl.sum(h_inv * yz[None, :], 1) * v_f
     tl.store(C_Z + offs, cz, mi)

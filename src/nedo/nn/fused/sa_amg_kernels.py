@@ -1424,19 +1424,13 @@ def sa_coarse_solve_only_kernel(
 
 @triton.jit
 def sa_prolong_add_kernel(
-    X0, EC, R_LIVE, PIN, F2C, X1, RZ_NEXT_SCALAR, PAP_SCALAR,
+    X0, EC, R_LIVE, PIN, F2C, X1,
     N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
 ):
-    """Prolongate ``X1 = X0 + B_i @ EC[f2c]`` and zero ``RZ_NEXT_SCALAR`` + ``PAP_SCALAR`` for next stage."""
+    """Prolongate ``X1 = X0 + B_i @ EC[f2c]``."""
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     zero = tl.full((), 0.0, PTYPE)
     pid = tl.program_id(0)
-    if pid == 0:
-        k_offs = tl.arange(0, 4)
-        km = k_offs < K
-        z64 = tl.zeros((4,), tl.float64)
-        tl.store(RZ_NEXT_SCALAR + k_offs, z64, km)
-        tl.store(PAP_SCALAR + k_offs, z64, km)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
@@ -1575,7 +1569,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
     tl.store(Z_OUT + 0 * STRIDE_K + rows * 3 + 0, z0, valid)
     tl.store(Z_OUT + 0 * STRIDE_K + rows * 3 + 1, z1, valid)
     tl.store(Z_OUT + 0 * STRIDE_K + rows * 3 + 2, z2, valid)
-    tl.atomic_add(RZ_PARTS + 0, tl.sum(r0_0.to(tl.float64) * z0.to(tl.float64) + r0_1.to(tl.float64) * z1.to(tl.float64) + r0_2.to(tl.float64) * z2.to(tl.float64), 0))
+    tl.store(RZ_PARTS + 0 * PARTS + pid, tl.sum(r0_0.to(tl.float64) * z0.to(tl.float64) + r0_1.to(tl.float64) * z1.to(tl.float64) + r0_2.to(tl.float64) * z2.to(tl.float64), 0))
 
     if K > 1:
         r1_0 = tl.load(R + 1 * STRIDE_K + rows * 3 + 0, free, 0.0)
@@ -1588,7 +1582,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
         tl.store(Z_OUT + 1 * STRIDE_K + rows * 3 + 0, z0, valid)
         tl.store(Z_OUT + 1 * STRIDE_K + rows * 3 + 1, z1, valid)
         tl.store(Z_OUT + 1 * STRIDE_K + rows * 3 + 2, z2, valid)
-        tl.atomic_add(RZ_PARTS + 1, tl.sum(r1_0.to(tl.float64) * z0.to(tl.float64) + r1_1.to(tl.float64) * z1.to(tl.float64) + r1_2.to(tl.float64) * z2.to(tl.float64), 0))
+        tl.store(RZ_PARTS + 1 * PARTS + pid, tl.sum(r1_0.to(tl.float64) * z0.to(tl.float64) + r1_1.to(tl.float64) * z1.to(tl.float64) + r1_2.to(tl.float64) * z2.to(tl.float64), 0))
 
     if K > 2:
         r2_0 = tl.load(R + 2 * STRIDE_K + rows * 3 + 0, free, 0.0)
@@ -1601,7 +1595,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
         tl.store(Z_OUT + 2 * STRIDE_K + rows * 3 + 0, z0, valid)
         tl.store(Z_OUT + 2 * STRIDE_K + rows * 3 + 1, z1, valid)
         tl.store(Z_OUT + 2 * STRIDE_K + rows * 3 + 2, z2, valid)
-        tl.atomic_add(RZ_PARTS + 2, tl.sum(r2_0.to(tl.float64) * z0.to(tl.float64) + r2_1.to(tl.float64) * z1.to(tl.float64) + r2_2.to(tl.float64) * z2.to(tl.float64), 0))
+        tl.store(RZ_PARTS + 2 * PARTS + pid, tl.sum(r2_0.to(tl.float64) * z0.to(tl.float64) + r2_1.to(tl.float64) * z1.to(tl.float64) + r2_2.to(tl.float64) * z2.to(tl.float64), 0))
 
     if K > 3:
         r3_0 = tl.load(R + 3 * STRIDE_K + rows * 3 + 0, free, 0.0)
@@ -1614,7 +1608,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
         tl.store(Z_OUT + 3 * STRIDE_K + rows * 3 + 0, z0, valid)
         tl.store(Z_OUT + 3 * STRIDE_K + rows * 3 + 1, z1, valid)
         tl.store(Z_OUT + 3 * STRIDE_K + rows * 3 + 2, z2, valid)
-        tl.atomic_add(RZ_PARTS + 3, tl.sum(r3_0.to(tl.float64) * z0.to(tl.float64) + r3_1.to(tl.float64) * z1.to(tl.float64) + r3_2.to(tl.float64) * z2.to(tl.float64), 0))
+        tl.store(RZ_PARTS + 3 * PARTS + pid, tl.sum(r3_0.to(tl.float64) * z0.to(tl.float64) + r3_1.to(tl.float64) * z1.to(tl.float64) + r3_2.to(tl.float64) * z2.to(tl.float64), 0))
 
 
 @triton.jit
@@ -1650,8 +1644,8 @@ def sa_postsmooth_from_ax_kernel(
 
 
 @triton.jit
-def sa_dot_parts_kernel(A, B, OUT_SCALAR, N, STRIDE_K, PARTS, K: tl.constexpr, ROWS: tl.constexpr):
-    """Atomic float64 dot product ``sum(A * B)`` across ``K`` columns into zeroed ``OUT_SCALAR``."""
+def sa_dot_parts_kernel(A, B, OUT_PARTS, N, STRIDE_K, PARTS, K: tl.constexpr, ROWS: tl.constexpr):
+    """Deterministic per-block float64 dot product ``sum(A * B)`` across ``K`` columns into ``OUT_PARTS[k, pid]``."""
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
@@ -1662,16 +1656,13 @@ def sa_dot_parts_kernel(A, B, OUT_SCALAR, N, STRIDE_K, PARTS, K: tl.constexpr, R
             + tl.load(A + off + 1, valid, 0.0).to(tl.float64) * tl.load(B + off + 1, valid, 0.0).to(tl.float64)
             + tl.load(A + off + 2, valid, 0.0).to(tl.float64) * tl.load(B + off + 2, valid, 0.0).to(tl.float64)
         )
-        tl.atomic_add(OUT_SCALAR + k, tl.sum(d, 0))
+        tl.store(OUT_PARTS + k * PARTS + pid, tl.sum(d, 0))
 
 
 @triton.jit
-def sa_cg_init_p_kernel(Z, P, PAP_SCALAR, N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr):
-    """Copy ``P = Z`` and zero ``PAP_SCALAR`` (RZ_CUR is already populated atomically by initial V-cycle)."""
+def sa_cg_init_p_kernel(Z, P, N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr):
+    """Copy ``P = Z`` (initial ``RZ_PARTS`` is already populated deterministically by the first V-cycle)."""
     pid = tl.program_id(0)
-    if pid == 0:
-        k_offs = tl.arange(0, 4)
-        tl.store(PAP_SCALAR + k_offs, tl.zeros((4,), tl.float64), k_offs < K)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     for k in tl.static_range(0, K):
@@ -1781,7 +1772,7 @@ def sa_cg_spmv_pap_fused_kernel(
     tl.store(AP_OUT + 0 * STRIDE_K + rows * 3 + 0, y0_0, valid)
     tl.store(AP_OUT + 0 * STRIDE_K + rows * 3 + 1, y0_1, valid)
     tl.store(AP_OUT + 0 * STRIDE_K + rows * 3 + 2, y0_2, valid)
-    tl.atomic_add(PAP_PARTS + 0, tl.sum(x0_0.to(tl.float64) * y0_0.to(tl.float64) + x0_1.to(tl.float64) * y0_1.to(tl.float64) + x0_2.to(tl.float64) * y0_2.to(tl.float64), 0))
+    tl.store(PAP_PARTS + 0 * PARTS + pid, tl.sum(x0_0.to(tl.float64) * y0_0.to(tl.float64) + x0_1.to(tl.float64) * y0_1.to(tl.float64) + x0_2.to(tl.float64) * y0_2.to(tl.float64), 0))
 
     if K > 1:
         y1_0 = tl.where(free, y1_0, zero)
@@ -1790,7 +1781,7 @@ def sa_cg_spmv_pap_fused_kernel(
         tl.store(AP_OUT + 1 * STRIDE_K + rows * 3 + 0, y1_0, valid)
         tl.store(AP_OUT + 1 * STRIDE_K + rows * 3 + 1, y1_1, valid)
         tl.store(AP_OUT + 1 * STRIDE_K + rows * 3 + 2, y1_2, valid)
-        tl.atomic_add(PAP_PARTS + 1, tl.sum(x1_0.to(tl.float64) * y1_0.to(tl.float64) + x1_1.to(tl.float64) * y1_1.to(tl.float64) + x1_2.to(tl.float64) * y1_2.to(tl.float64), 0))
+        tl.store(PAP_PARTS + 1 * PARTS + pid, tl.sum(x1_0.to(tl.float64) * y1_0.to(tl.float64) + x1_1.to(tl.float64) * y1_1.to(tl.float64) + x1_2.to(tl.float64) * y1_2.to(tl.float64), 0))
     if K > 2:
         y2_0 = tl.where(free, y2_0, zero)
         y2_1 = tl.where(free, y2_1, zero)
@@ -1798,7 +1789,7 @@ def sa_cg_spmv_pap_fused_kernel(
         tl.store(AP_OUT + 2 * STRIDE_K + rows * 3 + 0, y2_0, valid)
         tl.store(AP_OUT + 2 * STRIDE_K + rows * 3 + 1, y2_1, valid)
         tl.store(AP_OUT + 2 * STRIDE_K + rows * 3 + 2, y2_2, valid)
-        tl.atomic_add(PAP_PARTS + 2, tl.sum(x2_0.to(tl.float64) * y2_0.to(tl.float64) + x2_1.to(tl.float64) * y2_1.to(tl.float64) + x2_2.to(tl.float64) * y2_2.to(tl.float64), 0))
+        tl.store(PAP_PARTS + 2 * PARTS + pid, tl.sum(x2_0.to(tl.float64) * y2_0.to(tl.float64) + x2_1.to(tl.float64) * y2_1.to(tl.float64) + x2_2.to(tl.float64) * y2_2.to(tl.float64), 0))
     if K > 3:
         y3_0 = tl.where(free, y3_0, zero)
         y3_1 = tl.where(free, y3_1, zero)
@@ -1806,13 +1797,13 @@ def sa_cg_spmv_pap_fused_kernel(
         tl.store(AP_OUT + 3 * STRIDE_K + rows * 3 + 0, y3_0, valid)
         tl.store(AP_OUT + 3 * STRIDE_K + rows * 3 + 1, y3_1, valid)
         tl.store(AP_OUT + 3 * STRIDE_K + rows * 3 + 2, y3_2, valid)
-        tl.atomic_add(PAP_PARTS + 3, tl.sum(x3_0.to(tl.float64) * y3_0.to(tl.float64) + x3_1.to(tl.float64) * y3_1.to(tl.float64) + x3_2.to(tl.float64) * y3_2.to(tl.float64), 0))
+        tl.store(PAP_PARTS + 3 * PARTS + pid, tl.sum(x3_0.to(tl.float64) * y3_0.to(tl.float64) + x3_1.to(tl.float64) * y3_1.to(tl.float64) + x3_2.to(tl.float64) * y3_2.to(tl.float64), 0))
 
 
 @triton.jit
 def sa_cg_update_xr_presmooth_kernel(
-    X, R, P, AP, D_V_INV6, PIN, X0, RZ_SCALAR, PAP_SCALAR, ACTIVE_OUT, RC_BUF,
-    N, STRIDE_K, OMEGA,
+    X, R, P, AP, D_V_INV6, PIN, X0, RZ_PARTS, PAP_PARTS, ACTIVE_OUT, RC_BUF,
+    N, STRIDE_K, OMEGA, SA_PARTS,
     M_C: tl.constexpr, M_C_PAD: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr, DO_PRESMOOTH: tl.constexpr,
     PCG_F32: tl.constexpr = False, RC_STRIPES: tl.constexpr = 1,
 ):
@@ -1845,8 +1836,13 @@ def sa_cg_update_xr_presmooth_kernel(
         d00, d11, d22, d01, d02, d12 = z0, z0, z0, z0, z0, z0
 
     for k in tl.static_range(0, K):
-        rz = tl.load(RZ_SCALAR + k)
-        pap = tl.load(PAP_SCALAR + k)
+        rz = tl.zeros((), tl.float64)
+        pap = tl.zeros((), tl.float64)
+        for p0 in range(0, SA_PARTS, 64):
+            p = p0 + tl.arange(0, 64)
+            pm = p < SA_PARTS
+            rz += tl.sum(tl.load(RZ_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
+            pap += tl.sum(tl.load(PAP_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
         active = (rz > 1e-28) & (pap > 1e-28)
         alpha = tl.where(active, rz / tl.maximum(pap, 1e-30), 0.0).to(PTYPE)
         if pid == 0:
@@ -1880,19 +1876,24 @@ def sa_cg_update_xr_presmooth_kernel(
 
 @triton.jit
 def sa_cg_update_p_kernel(
-    Z, P, RZ_CUR_SCALAR, RZ_NEXT_SCALAR, ACTIVE_IN,
-    N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr,
+    Z, P, RZ_CUR_PARTS, RZ_NEXT_PARTS, ACTIVE_IN,
+    N, STRIDE_K, SA_PARTS, K: tl.constexpr, ROWS: tl.constexpr,
     PCG_F32: tl.constexpr = False,
 ):
-    """Race-free CG ``beta = rz_next / rz_cur``, ``p = z + beta * p`` (caller ping-pongs rz_cur/rz_next)."""
+    """Race-free deterministic CG ``beta = rz_next / rz_cur``, ``p = z + beta * p`` (ping-pong rz_cur/rz_next)."""
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
 
     for k in tl.static_range(0, K):
-        rz_old = tl.load(RZ_CUR_SCALAR + k)
-        rz_new = tl.load(RZ_NEXT_SCALAR + k)
+        rz_old = tl.zeros((), tl.float64)
+        rz_new = tl.zeros((), tl.float64)
+        for p0 in range(0, SA_PARTS, 64):
+            p = p0 + tl.arange(0, 64)
+            pm = p < SA_PARTS
+            rz_old += tl.sum(tl.load(RZ_CUR_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
+            rz_new += tl.sum(tl.load(RZ_NEXT_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
         active = (tl.load(ACTIVE_IN + k) != 0) & (rz_new > 1e-28)
         beta = tl.where(active, rz_new / tl.maximum(rz_old, 1e-30), 0.0).to(PTYPE)
         off = k * STRIDE_K + rows * 3
@@ -2085,11 +2086,11 @@ def sa_lbfgs_fwd_dots_kernel(
 @triton.jit
 def sa_lbfgs_fwd_scalars_kernel(
     G_RAW, IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W, YR_PARTS, YHY_PARTS, BLEND_META,
-    CFWD_W, GAMMA_OUT, GAL_YZ_RAW, NPARTS, GAMMA_MIN, GAMMA_MAX, GAMMA_MAX_GAL, INIT_STEP,
+    CFWD_W, GAMMA_OUT, NPARTS, GAMMA_MIN, GAMMA_MAX, GAMMA_MAX_GAL, INIT_STEP,
     M: tl.constexpr, M_PAD: tl.constexpr, W: tl.constexpr, PARTS: tl.constexpr,
     ALLOW_GALERKIN: tl.constexpr = True,
 ):
-    """Single-block exact Nocedal-Wright forward recurrence producing ``gamma``, ``c_fwd``, and zeroing ``GAL_YZ_RAW``."""
+    """Single-block exact Nocedal-Wright forward recurrence producing ``gamma`` and ``c_fwd``."""
     p = tl.arange(0, PARTS)
     pm = p < NPARTS
     yhy = tl.sum(tl.load(YHY_PARTS + p, pm, 0.0), 0)
@@ -2108,10 +2109,6 @@ def sa_lbfgs_fwd_scalars_kernel(
     )
     tl.store(GAMMA_OUT, gamma)
 
-    if ALLOW_GALERKIN:
-        offs_m = tl.arange(0, M_PAD)
-        tl.store(GAL_YZ_RAW + offs_m, tl.zeros((M_PAD,), tl.float64), offs_m < M)
-
     for i in range(W):
         idx_i = tl.load(IDX_W + i)
         rho_i = tl.load(RHO_W + i)
@@ -2129,10 +2126,10 @@ def sa_lbfgs_fwd_scalars_kernel(
 
 @triton.jit
 def sa_gal_prep_yz_kernel(
-    SOL, PIN, GAMMA_IN, Y_M, VALID, BLEND_META, Z64, GAL_YZ_RAW, N, N3, STRIDE_K,
+    SOL, PIN, GAMMA_IN, Y_M, VALID, BLEND_META, Z64, GAL_YZ_PARTS, N, N3, STRIDE_K, NPARTS,
     M: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Fused ``z_gal = -gamma * sol[:, :, 0]`` and incremental active-slot ``GAL_YZ_RAW = Y_M @ z_gal``."""
+    """Fused ``z_gal = -gamma * sol[:, :, 0]`` and deterministic per-block ``GAL_YZ_PARTS = Y_M @ z_gal``."""
     if tl.load(BLEND_META + 6) <= 0.5:
         return
     pid = tl.program_id(0)
@@ -2155,7 +2152,7 @@ def sa_gal_prep_yz_kernel(
                 + zy * tl.load(Y_M + base + 1, free, 0.0)
                 + zz * tl.load(Y_M + base + 2, free, 0.0)
             )
-            tl.atomic_add(GAL_YZ_RAW + j, tl.sum(dot, 0))
+            tl.store(GAL_YZ_PARTS + j * NPARTS + pid, tl.sum(dot, 0))
 
 
 @triton.jit
@@ -2377,7 +2374,7 @@ def sa_final_blend_reduce_kernel(
     )
     bt_coeff_amg = alpha_bt - 1.0
 
-    amg_cap = tl.where(contact_active, 0.02, 0.08)
+    amg_cap = tl.where(contact_active | sec_lim_bt, 0.02, 0.08)
     # Note: when K > 2 and u_mult > 0, exact p_max is read from BLEND_META[4]; when K == 2, p_max_raw is exact!
     p_max_eff = tl.load(BLEND_META + 4) if K > 2 else p_max_raw
     p_scale = tl.where((p_max_eff > amg_cap) & (p_max_eff > 1e-18), amg_cap / tl.maximum(p_max_eff, 1e-18), 1.0)
