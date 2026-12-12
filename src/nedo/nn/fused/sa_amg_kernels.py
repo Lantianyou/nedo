@@ -173,7 +173,7 @@ def _add_block66_atomic(
 @triton.jit
 def sa_surr_vert_kernel(
     HESS6, INERT, K_REST_TR, IN_CLIQUE, HAS_NORMAL, K33_ADJ6,
-    K_CONTACT6, K_EL_C, K_INV6, CA_PARTS,
+    K_CONTACT6, K_EL6, K_EL_C, K_INV6, K_TR_MAX_PARTS, IS_CONTACT_U8, CA_PARTS,
     N, CONTACT_MULT,
     ROWS: tl.constexpr, HAS_JOINTS: tl.constexpr, ANY_PLANAR: tl.constexpr, HAS_CLIQUES: tl.constexpr,
 ):
@@ -248,15 +248,84 @@ def sa_surr_vert_kernel(
         c12 = c12 + k12 * clq_fac
         ca_flag = ca_flag | clq_contact
 
-    reg = tl.maximum(1e-5 * k_el_c, 1e-12)
-    i00, i11, i22, i01, i02, i12 = _inv_sym3x3(e00 + reg, e11 + reg, e22 + reg, e01, e02, e12)
-
     tl.store(K_CONTACT6 + rows * 6 + 0, c00, valid)
     tl.store(K_CONTACT6 + rows * 6 + 1, c11, valid)
     tl.store(K_CONTACT6 + rows * 6 + 2, c22, valid)
     tl.store(K_CONTACT6 + rows * 6 + 3, c01, valid)
     tl.store(K_CONTACT6 + rows * 6 + 4, c02, valid)
     tl.store(K_CONTACT6 + rows * 6 + 5, c12, valid)
+
+    if ANY_PLANAR:
+        tl.store(K_EL6 + rows * 6 + 0, e00, valid)
+        tl.store(K_EL6 + rows * 6 + 1, e11, valid)
+        tl.store(K_EL6 + rows * 6 + 2, e22, valid)
+        tl.store(K_EL6 + rows * 6 + 3, e01, valid)
+        tl.store(K_EL6 + rows * 6 + 4, e02, valid)
+        tl.store(K_EL6 + rows * 6 + 5, e12, valid)
+        tl.store(IS_CONTACT_U8 + rows, is_contact.to(tl.uint8), valid)
+        tl.store(K_TR_MAX_PARTS + pid, tl.max(tl.where(valid, k_tr, 0.0), 0))
+    else:
+        reg = tl.maximum(1e-5 * k_el_c, 1e-12)
+        i00, i11, i22, i01, i02, i12 = _inv_sym3x3(e00 + reg, e11 + reg, e22 + reg, e01, e02, e12)
+        tl.store(K_EL_C + rows, k_el_c, valid)
+        tl.store(K_INV6 + rows * 6 + 0, i00, valid)
+        tl.store(K_INV6 + rows * 6 + 1, i11, valid)
+        tl.store(K_INV6 + rows * 6 + 2, i22, valid)
+        tl.store(K_INV6 + rows * 6 + 3, i01, valid)
+        tl.store(K_INV6 + rows * 6 + 4, i02, valid)
+        tl.store(K_INV6 + rows * 6 + 5, i12, valid)
+
+    ca_any = (tl.sum(ca_flag.to(tl.int32), 0) > 0).to(tl.uint8)
+    tl.store(CA_PARTS + pid, ca_any)
+
+
+@triton.jit
+def sa_surr_planar_delock_kernel(
+    K_EL6, INERT, HAS_NORMAL, IS_JOINT_U8, IS_CONTACT_U8, K_TR_MAX_PARTS,
+    K_EL_C, K_INV6, N, NPARTS, SHELL_ALPHA, SHELL_BETA, SHELL_MIN_RATIO,
+    PARTS: tl.constexpr, ROWS: tl.constexpr,
+):
+    """Thin-shell Gauss-Newton normal de-locking + ``k_inv6`` (exact O(3)-equivariant parity with sa_amg.py)."""
+    p = tl.arange(0, PARTS)
+    pm = p < NPARTS
+    k_scene_max = tl.max(tl.load(K_TR_MAX_PARTS + p, pm, 0.0), 0)
+
+    pid = tl.program_id(0)
+    rows = pid * ROWS + tl.arange(0, ROWS)
+    valid = rows < N
+
+    e00 = tl.load(K_EL6 + rows * 6 + 0, valid, 0.0)
+    e11 = tl.load(K_EL6 + rows * 6 + 1, valid, 0.0)
+    e22 = tl.load(K_EL6 + rows * 6 + 2, valid, 0.0)
+    e01 = tl.load(K_EL6 + rows * 6 + 3, valid, 0.0)
+    e02 = tl.load(K_EL6 + rows * 6 + 4, valid, 0.0)
+    e12 = tl.load(K_EL6 + rows * 6 + 5, valid, 0.0)
+    m_d = tl.maximum(tl.load(INERT + rows, valid, 1.0).to(tl.float64), 1e-12)
+
+    l0_raw, l1_raw, _l2, v0x, v0y, v0z, _v1x, _v1y, _v1z, _v2x, _v2y, _v2z = _eigh3x3_f64(
+        e00, e11, e22, e01, e02, e12,
+    )
+    l0 = tl.maximum(l0_raw, 0.0)
+    l1 = tl.maximum(l1_raw, 0.0)
+    has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
+    is_jv = valid & (tl.load(IS_JOINT_U8 + rows, valid, 0) != 0)
+    is_ct = valid & (tl.load(IS_CONTACT_U8 + rows, valid, 0) != 0)
+    sm = has_n & (~is_jv) & (~is_ct) & (l1 > 1.05 * l0) & (l0 > SHELL_MIN_RATIO * m_d)
+    l0_floor = tl.minimum(l0, SHELL_BETA * k_scene_max)
+    l0_new = tl.where(sm, tl.maximum(SHELL_ALPHA * l0, l0_floor), l0)
+    dl = l0 - l0_new
+
+    f00 = e00 - dl * v0x * v0x
+    f11 = e11 - dl * v0y * v0y
+    f22 = e22 - dl * v0z * v0z
+    f01 = e01 - dl * v0x * v0y
+    f02 = e02 - dl * v0x * v0z
+    f12 = e12 - dl * v0y * v0z
+
+    k_el_c = tl.maximum((f00 + f11 + f22) / 3.0, 0.0)
+    reg = tl.where(sm, tl.maximum(1e-5 * l0_new, 1e-12), tl.maximum(1e-5 * k_el_c, 1e-12))
+    i00, i11, i22, i01, i02, i12 = _inv_sym3x3(f00 + reg, f11 + reg, f22 + reg, f01, f02, f12)
+
     tl.store(K_EL_C + rows, k_el_c, valid)
     tl.store(K_INV6 + rows * 6 + 0, i00, valid)
     tl.store(K_INV6 + rows * 6 + 1, i11, valid)
@@ -264,9 +333,6 @@ def sa_surr_vert_kernel(
     tl.store(K_INV6 + rows * 6 + 3, i01, valid)
     tl.store(K_INV6 + rows * 6 + 4, i02, valid)
     tl.store(K_INV6 + rows * 6 + 5, i12, valid)
-
-    ca_any = (tl.sum(ca_flag.to(tl.int32), 0) > 0).to(tl.uint8)
-    tl.store(CA_PARTS + pid, ca_any)
 
 
 @triton.jit
@@ -449,9 +515,9 @@ def sa_surr_edge_scale_ac_kernel(
 
 @triton.jit
 def sa_surr_dv_inv_ac_diag_kernel(
-    SA_EID, SA_BDEG, W_E6, INERT, K_CONTACT6, DV_EXTRA6, R_LIVE, PIN, F2C, BLOCK_CMASK,
-    D_V_INV6, A_BLK, N, E_SENT, F_PAD, C_CNT,
-    BM: tl.constexpr, HAS_EXTRA_DV: tl.constexpr,
+    SA_EID, SA_BDEG, W_E6, INERT, K_CONTACT6, DV_EXTRA6, IN_CLIQUE, R_LIVE, PIN, F2C, BLOCK_CMASK,
+    D_V_INV6, D_SOFT, A_BLK, N, E_SENT, F_PAD, C_CNT,
+    BM: tl.constexpr, HAS_EXTRA_DV: tl.constexpr, HAS_DSOFT: tl.constexpr,
 ):
     """Assemble exact 3x3 vertex diagonal inverse ``D_v_inv6`` + block-reduced mass/contact ``A_c`` diag."""
     pid = tl.program_id(0)
@@ -497,6 +563,14 @@ def sa_surr_dv_inv_ac_diag_kernel(
     tl.store(D_V_INV6 + rows * 6 + 3, i01, valid)
     tl.store(D_V_INV6 + rows * 6 + 4, i02, valid)
     tl.store(D_V_INV6 + rows * 6 + 5, i12, valid)
+
+    if HAS_DSOFT:
+        e0_d, _e1_d, _e2_d, _v0x, _v0y, _v0z, _v1x, _v1y, _v1z, _v2x, _v2y, _v2z = _eigh3x3_f64(
+            d00, d11, d22, d01, d02, d12,
+        )
+        in_clq_d = valid & (tl.load(IN_CLIQUE + rows, valid, 0) != 0)
+        d_soft = tl.where(in_clq_d, m_d, tl.maximum(e0_d, m_d))
+        tl.store(D_SOFT + rows, d_soft, valid)
 
     # Diagonal mass + contact contribution to A_c: B_i^T (M_i I + K_contact_i) B_i (block-reduced via BLOCK_CMASK)
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
@@ -1612,10 +1686,10 @@ def sa_lbfgs_build_rhs_kernel(
     tl.store(RHS_OUT + 1 * STRIDE_K + rows * 3 + 2, ylz, valid)
 
     if K > 2:
-        m_d = tl.maximum(tl.load(INERT + rows, valid, 1.0).to(tl.float64), 1e-12)
-        ux = tl.load(U_NN + rows * 3 + 0, free, 0.0).to(tl.float64) * m_d
-        uy = tl.load(U_NN + rows * 3 + 1, free, 0.0).to(tl.float64) * m_d
-        uz = tl.load(U_NN + rows * 3 + 2, free, 0.0).to(tl.float64) * m_d
+        d_s = tl.load(INERT + rows, valid, 1.0).to(tl.float64)
+        ux = tl.load(U_NN + rows * 3 + 0, free, 0.0).to(tl.float64) * d_s
+        uy = tl.load(U_NN + rows * 3 + 1, free, 0.0).to(tl.float64) * d_s
+        uz = tl.load(U_NN + rows * 3 + 2, free, 0.0).to(tl.float64) * d_s
         tl.store(RHS_OUT + 2 * STRIDE_K + rows * 3 + 0, tl.where(free, ux, 0.0), valid)
         tl.store(RHS_OUT + 2 * STRIDE_K + rows * 3 + 1, tl.where(free, uy, 0.0), valid)
         tl.store(RHS_OUT + 2 * STRIDE_K + rows * 3 + 2, tl.where(free, uz, 0.0), valid)
@@ -1805,7 +1879,7 @@ def sa_final_blend_reduce_kernel(
         g_n2 = tl.sum(tl.load(AMG_STAT + 3 * PARTS + p, pm, 0.0), 0)
         gu_f = tl.sum(tl.load(AMG_STAT + 4 * PARTS + p, pm, 0.0), 0)
         u_max = tl.max(tl.load(AMG_STAT + 5 * PARTS + p, pm, 0.0), 0)
-        u_cap = tl.minimum(NN_RES_SCALE * p_max_raw, 0.01)
+        u_cap = tl.minimum(NN_RES_SCALE * p_max_raw, 0.04)
         u_sc = tl.where((u_max > u_cap) & (u_max > 1e-18), u_cap / tl.maximum(u_max, 1e-18), 1.0)
         u_mult = tl.where((gu_f < 0.0) & (g_n2 > 1e-24), u_sc, 0.0)
     else:
@@ -1938,7 +2012,7 @@ def sa_bt_parts_kernel(
         g_n2 = tl.sum(tl.load(AMG_STAT + 3 * PARTS + p, pm, 0.0), 0)
         gu_f = tl.sum(tl.load(AMG_STAT + 4 * PARTS + p, pm, 0.0), 0)
         u_max = tl.max(tl.load(AMG_STAT + 5 * PARTS + p, pm, 0.0), 0)
-        u_cap = tl.minimum(NN_RES_SCALE * p_max_raw, 0.01)
+        u_cap = tl.minimum(NN_RES_SCALE * p_max_raw, 0.04)
         u_sc = tl.where((u_max > u_cap) & (u_max > 1e-18), u_cap / tl.maximum(u_max, 1e-18), 1.0)
         u_mult = tl.where((gu_f < 0.0) & (g_n2 > 1e-24), u_sc, 0.0)
         if uphill:

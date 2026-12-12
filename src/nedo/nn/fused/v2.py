@@ -13,8 +13,7 @@ from ..features import HESS_FRAME_DIM, INTERFACE_DIM, REGIME_DIM, SECANT_DIM
 from ..multigrid import FILM_HIDDEN, SpectralFiLM, _round_robin_pairs
 from ..sa_amg import (
     ExactCliqueTopology,
-    _align_axes_so3,
-    _polar_orthonormalize_3x3,
+    _build_sheared_abd_h12,
     _skew,
     _spd_safeguard3x3,
 )
@@ -53,6 +52,7 @@ from .sa_amg_kernels import (
     sa_surr_dv_inv_ac_diag_kernel,
     sa_surr_edge_raw_kernel,
     sa_surr_edge_scale_ac_kernel,
+    sa_surr_planar_delock_kernel,
     sa_surr_vert_deg_kernel,
     sa_surr_vert_kernel,
 )
@@ -928,6 +928,7 @@ class FusedMultigridV2Engine:
             edge_same_cmask=edge_same_cmask_t,
             in_clique_u8=topo.in_clique.to(torch.uint8).contiguous(),
             has_normal_u8=topo.has_normal_space.to(torch.uint8).contiguous(),
+            is_joint_u8=topo.is_joint_v.to(torch.uint8).contiguous(),
             clique_nodes_i32=topo.clique_nodes.to(torch.int32).contiguous(),
             joint_nodes5_i32=topo.joint_nodes5.to(torch.int32).contiguous(),
             joint_w5=topo.joint_w5.contiguous(),
@@ -945,8 +946,11 @@ class FusedMultigridV2Engine:
             # Surrogate & operator buffers (row e_cnt of w_e6 stays 0.0 sentinel)
             k33_adj6=torch.zeros(n, 6, dtype=torch.float64, device=device),
             k_contact6=torch.zeros(n, 6, dtype=torch.float64, device=device),
+            k_el6=torch.zeros(n, 6, dtype=torch.float64, device=device),
             k_el_c=torch.zeros(n, dtype=torch.float64, device=device),
             k_inv6=torch.zeros(n, 6, dtype=torch.float64, device=device),
+            k_tr_max_parts=torch.zeros(self.parts_p2, dtype=torch.float64, device=device),
+            is_contact_u8=torch.zeros(n, dtype=torch.uint8, device=device),
             ca_parts=torch.zeros(self.parts_p2, dtype=torch.uint8, device=device),
             w_raw6=torch.zeros(max(e_cnt, 1), 6, dtype=torch.float64, device=device),
             w_tr=torch.zeros(max(e_cnt, 1), dtype=torch.float64, device=device),
@@ -954,6 +958,7 @@ class FusedMultigridV2Engine:
             w_e6=torch.zeros(e_cnt + 1, 6, dtype=torch.float64, device=device),
             dv_extra6=torch.zeros(n, 6, dtype=torch.float64, device=device),
             d_v_inv6=torch.zeros(n, 6, dtype=torch.float64, device=device),
+            d_soft=torch.zeros(n, dtype=torch.float64, device=device),
             joint_k=torch.zeros(max(j_cnt, 1), dtype=torch.float64, device=device),
             abd_h12=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
             abd_d12_inv=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
@@ -1798,28 +1803,13 @@ class FusedMultigridV2Engine:
                     x_l = io.positions[0].double()
                     dv3 = x_l[topo.clique_nodes[:, 1:4]] - x_l[topo.clique_nodes[:, 0:1]]
                     ref_axes = dv3 / dv3.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-                axes_nodes = topo.clique_nodes[:, 1:4]
-                ev_ax, vec_ax = _triton_eigh3x3(k33_clq[axes_nodes])
-                v_ax = vec_ax[:, :, :, 2]
-                c_ortho = (0.5 * (ev_ax[:, :, 0].clamp_min(0.0) + ev_ax[:, :, 1].clamp_min(0.0))).mean(dim=-1).clamp_min(0.0)
-                a_signed = _align_axes_so3(v_ax, ref_axes)
-                a_orth = _polar_orthonormalize_3x3(a_signed)
+                abd_h12, a_orth, a_signed = _build_sheared_abd_h12(
+                    k33_clq, topo.clique_nodes, ref_axes, m_d, eigh3_fn=_triton_eigh3x3,
+                )
                 if not has_pos:
                     update_ax = b.step_in_frame >= 1
                     b.prev_axes.copy_(torch.where(update_ax, a_signed, b.prev_axes))
-                # Vectorized 6-constraint ABD orthogonality Hessian (replaces 6 Python loops / ~25 tiny kernels)
-                a0, a1, a2 = a_orth[:, 0], a_orth[:, 1], a_orth[:, 2]
-                z3 = torch.zeros_like(a0)
-                g_all = torch.stack((
-                    torch.cat((-a0, a0, z3, z3), dim=-1),
-                    torch.cat((-a1, z3, a1, z3), dim=-1),
-                    torch.cat((-a2, z3, z3, a2), dim=-1),
-                    torch.cat((-(a0 + a1), a1, a0, z3), dim=-1),
-                    torch.cat((-(a0 + a2), a2, z3, a0), dim=-1),
-                    torch.cat((-(a1 + a2), z3, a2, a1), dim=-1),
-                ), dim=1)  # (B, 6, 12)
-                w_all = c_ortho[:, None] * b.abd_w6[None, :]  # (B, 6)
-                b.abd_h12.copy_(torch.bmm(g_all.transpose(-1, -2), w_all[:, :, None] * g_all))
+                b.abd_h12.copy_(abd_h12)
 
         # Update live lever arms r_live using fused Triton cluster centroid kernels (zero PyTorch allocs)
         if has_pos:
@@ -1842,11 +1832,17 @@ class FusedMultigridV2Engine:
         # 3. Fused Triton Surrogate Vertex + Edge + Diagonal + Coarse Galerkin Setup
         sa_surr_vert_kernel[(parts,)](
             io.hessian6, io.inertia_diag, b.k_rest_tr, b.in_clique_u8, b.has_normal_u8, b.k33_adj6,
-            b.k_contact6, b.k_el_c, b.k_inv6, b.ca_parts,
+            b.k_contact6, b.k_el6, b.k_el_c, b.k_inv6, b.k_tr_max_parts, b.is_contact_u8, b.ca_parts,
             n, 50.0,
             ROWS=rows, HAS_JOINTS=b.has_joints, ANY_PLANAR=b.any_planar, HAS_CLIQUES=b.has_cliques,
             num_warps=4,
         )
+        if b.any_planar and b.n_e > 0:
+            sa_surr_planar_delock_kernel[(parts,)](
+                b.k_el6, io.inertia_diag, b.has_normal_u8, b.is_joint_u8, b.is_contact_u8, b.k_tr_max_parts,
+                b.k_el_c, b.k_inv6, n, parts, 0.07, 1e-3, 1000.0,
+                PARTS=partsp, ROWS=rows, num_warps=4,
+            )
 
         # Extra diagonal blocks + ABD 12x12 inverse + joint Galerkin blocks (only when B > 0 or J > 0)
         if b.has_joints or b.has_cliques:
@@ -1916,10 +1912,10 @@ class FusedMultigridV2Engine:
             )
 
         sa_surr_dv_inv_ac_diag_kernel[sa_grid](
-            b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.dv_extra6,
-            b.r_live, io.pinned, b.f2c, b.block_cmask, b.d_v_inv6, b.a_blk,
+            b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.dv_extra6, b.in_clique_u8,
+            b.r_live, io.pinned, b.f2c, b.block_cmask, b.d_v_inv6, b.d_soft, b.a_blk,
             n, b.n_e, b.sa_f_pad, b.c_cnt,
-            BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques), num_warps=4,
+            BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques), HAS_DSOFT=(b.k_cols > 2), num_warps=4,
         )
         sa_ac_sym_reg_kernel[(triton.cdiv(b.m_c, 16),)](
             b.a_blk, b.ac, b.c_cnt, M=b.m_c, M_PAD=b.m_c_pad, num_warps=4,
@@ -1927,9 +1923,9 @@ class FusedMultigridV2Engine:
         ac_inv, info_ac = torch.linalg.inv_ex(b.ac)
         b.ac_inv.copy_(torch.where(info_ac != 0, b.eye_c, ac_inv))
 
-        # 4. Build batched RHS = [q, y_last, g, (f_nn)] and zero X_PCG
+        # 4. Build batched RHS = [q, y_last, (d_soft * u_nn)] and zero X_PCG
         sa_lbfgs_build_rhs_kernel[sa_grid](
-            self.g64, io.krylov_y.view(m, n * 3), io.inertia_diag, self.update, io.pinned, b.idx_w, b.alphas_w,
+            self.g64, io.krylov_y.view(m, n * 3), b.d_soft, self.update, io.pinned, b.idx_w, b.alphas_w,
             b.r_pcg, b.x_pcg, n, n * 3, b.stride_k,
             W=b.lbfgs_w, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
         )
