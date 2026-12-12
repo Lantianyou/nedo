@@ -79,6 +79,8 @@ def test_multi_objective_pareto_and_bench_objective_extraction(tmp_path: Path) -
                 "study_name": "pareto_smoke",
                 "objective_mode": "multi",
                 "checkpoints": [500, 1000],
+                # sa_amg_nn_residual is only live when the Krylov/SA-AMG solver wrapper is on.
+                "base_config": {"arch": "frontier_v3"},
                 "search_space": {
                     "sa_amg_nn_residual": {"type": "float", "low": 0.1, "high": 0.5},
                     "lr_max": {"type": "float", "low": 5e-5, "high": 2e-4, "log": True},

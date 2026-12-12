@@ -130,6 +130,14 @@ def _pack_v2_block(block_mod, device: torch.device, dtype: torch.dtype, has_stif
 
 def supports_v2(network, graph=None) -> bool:
     """Check whether a ``MultigridOptimizer`` is supported by the fused Triton + CUDA-Graph engine."""
+    return not unsupported_reasons_v2(network, graph)
+
+
+def unsupported_reasons_v2(network, graph=None) -> list[str]:
+    """Return why the fused engine cannot run ``network`` on ``graph`` (empty list = supported).
+
+    Each entry names the failing condition, so a fallback to the eager path is never silent.
+    """
     width = getattr(network, "width", 0)
     coarse_block = getattr(network, "coarse_block", None)
     post_block = getattr(network, "post_block", None)
@@ -145,22 +153,12 @@ def supports_v2(network, graph=None) -> bool:
     krylov_dim = int(getattr(network, "krylov_dim", 0))
     krylov_res_encoder = bool(getattr(network, "krylov_res_encoder", False))
     if krylov_dim < 0 or krylov_dim == 1 or krylov_dim > 64:
-        return False
+        return [f"krylov_dim={krylov_dim} outside {{0}} U [2, 64]"]
     cond_dim = REGIME_DIM + (INTERFACE_DIM if interface_features else 0)
     hessian_features = getattr(network, "hessian_features", "none")
     film = getattr(network, "film", None)
     latent_head = getattr(network, "latent_head", None)
     coarse_head = getattr(network, "coarse_update_head", None)
-    film_ok = film is None or (
-        isinstance(film, SpectralFiLM)
-        and film.cond_dim == cond_dim
-        and film.width == width
-        and film.hidden == FILM_HIDDEN
-        and film.first.in_features == cond_dim
-        and film.first.out_features == FILM_HIDDEN
-        and film.last.in_features == FILM_HIDDEN
-        and film.last.out_features == 2 * width
-    )
     expected_in = (
         21
         + (9 if hessian_features != "none" else 0)
@@ -169,7 +167,15 @@ def supports_v2(network, graph=None) -> bool:
         + (HESS_FRAME_DIM if hessian_frame else 0)
         + LATENT_DIM
     )
+
+    def _linear(mod, fin: int, fout: int) -> bool:
+        return mod is not None and mod.in_features == fin and mod.out_features == fout
+
     try:
+        if not getattr(network, "multigrid", False):
+            return ["not a multigrid network"]
+        if blocks is None or coarse_block is None:
+            return ["missing fine/coarse graph blocks"]
         block0 = blocks[0]
         all_blocks = [block0, coarse_block] + ([post_block] if post_block is not None else [])
         norms = [
@@ -178,122 +184,133 @@ def supports_v2(network, graph=None) -> bool:
         ]
         if post_block is not None:
             norms += [post_block.norm1, post_block.norm2]
-        silu_ok = all(
-            isinstance(m, torch.nn.SiLU)
-            for m in (network.input_encoder[1], network.direction_head[1], network.scale_head[1])
-        )
-        gelu_ok = all(
-            isinstance(m.mlp[1], torch.nn.GELU) and getattr(m.mlp[1], "approximate", "none") == "none"
-            for m in all_blocks
-        )
-        stiff_ok = all(
-            (m.stiff_proj is not None and m.stiff_proj.in_features == width and m.stiff_proj.out_features == width)
-            if stiff_msg
-            else m.stiff_proj is None
-            for m in all_blocks
-        )
         mom_head = getattr(network, "momentum_head", None)
-        mom_ok = (mom_head is not None and mom_head.in_features == width and mom_head.out_features == 1) if secant_momentum else mom_head is None
         rot_head = getattr(network, "coarse_rot_head", None)
         tq_proj = getattr(network, "restrict_torque_proj", None)
-        rot_ok = (
-            (
-                rot_head is not None and rot_head.in_features == width and rot_head.out_features == 7
-                and tq_proj is not None and tq_proj.in_features == 6 and tq_proj.out_features == width
-            )
-            if (rodrigues_coarse or geom_features)
-            else (rot_head is None and tq_proj is None)
-        )
         g_enc = getattr(network, "geom_enc_proj", None)
         g_post = getattr(network, "geom_post_proj", None)
-        geom_ok = (
-            (
-                g_enc is not None and g_enc.in_features == 4 and g_enc.out_features == width
-                and g_post is not None and g_post.in_features == 4 and g_post.out_features == width
-            )
-            if geom_features
-            else (g_enc is None and g_post is None)
-        )
         kr_enc = getattr(network, "krylov_res_enc_proj", None)
         kr_tq = getattr(network, "krylov_res_torque_proj", None)
-        kr_ok = (
+        checks: list[tuple[bool, str]] = [
+            (width in WIDTHS, f"width={width} not in {WIDTHS}"),
+            (getattr(network, "depth", 0) == 1 and len(blocks) == 1, "depth != 1"),
             (
-                kr_enc is not None and kr_enc.in_features == 6 and kr_enc.out_features == width
-                and kr_tq is not None and kr_tq.in_features == 6 and kr_tq.out_features == width
-            )
-            if krylov_res_encoder
-            else (kr_enc is None and kr_tq is None)
-        )
-        ok = (
-            width in WIDTHS
-            and getattr(network, "depth", 0) == 1
-            and blocks is not None
-            and len(blocks) == 1
-            and block0.projection.in_features == width
-            and block0.projection.out_features == width
-            and block0.mlp[0].in_features == width
-            and block0.mlp[0].out_features == 4 * width
-            and block0.mlp[2].in_features == 4 * width
-            and block0.mlp[2].out_features == width
-            and getattr(network, "multigrid", False)
-            and coarse_block is not None
-            and int(getattr(network, "coarse_depth", 0)) >= 1
-            and coarse_block.projection.in_features == width
-            and coarse_block.mlp[0].out_features == 2 * width
-            and coarse_block.mlp[2].in_features == 2 * width
-            and (
-                not post_smooth
-                or (
+                _linear(block0.projection, width, width)
+                and _linear(block0.mlp[0], width, 4 * width)
+                and _linear(block0.mlp[2], 4 * width, width),
+                "fine block shape",
+            ),
+            (int(getattr(network, "coarse_depth", 0)) >= 1, "coarse_depth < 1"),
+            (
+                coarse_block.projection.in_features == width
+                and coarse_block.mlp[0].out_features == 2 * width
+                and coarse_block.mlp[2].in_features == 2 * width,
+                "coarse block shape",
+            ),
+            (
+                (
                     post_block is not None
                     and post_block.projection.in_features == width
                     and post_block.mlp[0].out_features == 2 * width
                     and post_block.mlp[2].in_features == 2 * width
                 )
-            )
-            and (post_smooth or post_block is None)
-            and getattr(network, "per_vertex_scale", False)
-            and getattr(network, "local_features", False)
-            and int(getattr(network, "latent_dim", 0)) == LATENT_DIM
-            and latent_head is not None
-            and latent_head.in_features == width
-            and latent_head.out_features == 2 * LATENT_DIM
-            and hessian_features in HESSIAN_MODES
-            and (not interface_features or hessian_features != "none")
-            and (not hessian_frame or hessian_features != "none")
-            and (not stiff_msg or hessian_features != "none")
-            and film_ok
-            and stiff_ok
-            and mom_ok
-            and rot_ok
-            and geom_ok
-            and kr_ok
-            and network.input_encoder[0].in_features == expected_in
-            and network.input_encoder[0].out_features == width
-            and network.input_encoder[2].in_features == width
-            and network.input_encoder[2].out_features == width
-            and network.direction_head[0].in_features == width
-            and network.direction_head[-1].out_features == 6
-            and network.scale_head[-1].out_features == 3
-            and (
-                (coarse_head is not None and coarse_head.in_features == width and coarse_head.out_features == 3)
-                if coarse_skip
-                else coarse_head is None
-            )
-            and network.restrict_proj.in_features == width
-            and network.restrict_proj.out_features == width
-            and network.prolong_proj.in_features == width
-            and network.prolong_proj.out_features == width
-            and len({float(norm.eps) for norm in norms}) == 1
-            and math.isfinite(float(getattr(network, "offset_min", -5.0)))
-            and math.isfinite(float(getattr(network, "offset_max", 1.0)))
-            and float(getattr(network, "offset_max", 1.0)) > float(getattr(network, "offset_min", -5.0))
-            and silu_ok
-            and gelu_ok
-        )
-    except (AttributeError, TypeError, IndexError):
-        return False
-    if not ok:
-        return False
+                if post_smooth
+                else post_block is None,
+                "post-smoothing block shape",
+            ),
+            (bool(getattr(network, "per_vertex_scale", False)), "per_vertex_scale=False"),
+            (bool(getattr(network, "local_features", False)), "local_features=False"),
+            (
+                int(getattr(network, "latent_dim", 0)) == LATENT_DIM and _linear(latent_head, width, 2 * LATENT_DIM),
+                f"latent_dim != {LATENT_DIM}",
+            ),
+            (hessian_features in HESSIAN_MODES, f"hessian_features={hessian_features!r}"),
+            (
+                hessian_features != "none" or not (interface_features or hessian_frame or stiff_msg),
+                "interface/hessian_frame/stiff_msg without Hessian features",
+            ),
+            (
+                film is None
+                or (
+                    isinstance(film, SpectralFiLM)
+                    and film.cond_dim == cond_dim
+                    and film.width == width
+                    and film.hidden == FILM_HIDDEN
+                    and _linear(film.first, cond_dim, FILM_HIDDEN)
+                    and _linear(film.last, FILM_HIDDEN, 2 * width)
+                ),
+                "spectral FiLM shape",
+            ),
+            (
+                all(
+                    _linear(m.stiff_proj, width, width) if stiff_msg else m.stiff_proj is None
+                    for m in all_blocks
+                ),
+                "stiff_msg projections",
+            ),
+            (_linear(mom_head, width, 1) if secant_momentum else mom_head is None, "secant momentum head"),
+            (
+                (_linear(rot_head, width, 7) and _linear(tq_proj, 6, width))
+                if (rodrigues_coarse or geom_features)
+                else (rot_head is None and tq_proj is None),
+                "rodrigues/geom coarse rotation heads",
+            ),
+            (
+                (_linear(g_enc, 4, width) and _linear(g_post, 4, width))
+                if geom_features
+                else (g_enc is None and g_post is None),
+                "geom feature projections",
+            ),
+            (
+                (_linear(kr_enc, 6, width) and _linear(kr_tq, 6, width))
+                if krylov_res_encoder
+                else (kr_enc is None and kr_tq is None),
+                "krylov residual encoder",
+            ),
+            (
+                network.input_encoder[0].in_features == expected_in
+                and network.input_encoder[0].out_features == width
+                and _linear(network.input_encoder[2], width, width),
+                f"input encoder shape (expected {expected_in} input channels)",
+            ),
+            (
+                network.direction_head[0].in_features == width
+                and network.direction_head[-1].out_features == 6
+                and network.scale_head[-1].out_features == 3,
+                "output heads",
+            ),
+            (_linear(coarse_head, width, 3) if coarse_skip else coarse_head is None, "coarse skip head"),
+            (
+                _linear(network.restrict_proj, width, width) and _linear(network.prolong_proj, width, width),
+                "restrict/prolong projections",
+            ),
+            (len({float(norm.eps) for norm in norms}) == 1, "LayerNorm eps differ"),
+            (
+                math.isfinite(float(getattr(network, "offset_min", -5.0)))
+                and math.isfinite(float(getattr(network, "offset_max", 1.0)))
+                and float(getattr(network, "offset_max", 1.0)) > float(getattr(network, "offset_min", -5.0)),
+                "offset range",
+            ),
+            (
+                all(
+                    isinstance(m, torch.nn.SiLU)
+                    for m in (network.input_encoder[1], network.direction_head[1], network.scale_head[1])
+                ),
+                "non-SiLU activations",
+            ),
+            (
+                all(
+                    isinstance(m.mlp[1], torch.nn.GELU) and getattr(m.mlp[1], "approximate", "none") == "none"
+                    for m in all_blocks
+                ),
+                "non-exact GELU in graph blocks",
+            ),
+        ]
+    except (AttributeError, TypeError, IndexError) as exc:
+        return [f"unexpected module structure ({type(exc).__name__}: {exc})"]
+    reasons = [reason for ok, reason in checks if not ok]
+    if reasons:
+        return reasons
     if graph is not None:
         if (
             getattr(graph, "coarse", None) is None
@@ -301,14 +318,14 @@ def supports_v2(network, graph=None) -> bool:
             or getattr(graph, "restrict_members", None) is None
             or getattr(graph, "restrict_row_ptr", None) is None
         ):
-            return False
+            return ["graph is not a multigrid graph"]
         if graph.row_ptr.device.type != "cuda":
-            return False
+            return ["graph is not on a CUDA device"]
         if len(graph.row_ptr) - 1 < 1 or len(graph.coarse.row_ptr) - 1 < 1:
-            return False
+            return ["empty fine or coarse graph"]
         if len(graph.fine_to_coarse) != len(graph.row_ptr) - 1:
-            return False
-    return True
+            return ["fine_to_coarse length mismatch"]
+    return []
 
 
 class FusedMultigridV2Engine:
@@ -346,8 +363,9 @@ class FusedMultigridV2Engine:
             device = torch.device(device_or_vertices)
         if device.type != "cuda":
             raise ValueError("FusedMultigridOptimizer requires a CUDA device")
-        if not supports_v2(network, graph):
-            raise ValueError("FusedMultigridOptimizer does not support this network configuration")
+        reasons = unsupported_reasons_v2(network, graph)
+        if reasons:
+            raise ValueError(f"FusedMultigridOptimizer does not support this network configuration: {'; '.join(reasons)}")
         if vertices_hint is not None and vertices_hint != len(graph.row_ptr) - 1:
             raise ValueError(f"Expected graph with {vertices_hint} vertices, got {len(graph.row_ptr) - 1}")
         self.network = network

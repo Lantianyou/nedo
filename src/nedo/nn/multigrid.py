@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import math
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from .. import profile as _prof
+from ..config import NetworkConfig
 from ..physics.abd.math import solve_sym3x3_blocks
 from ..state import History
 from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs, rodrigues_displacement
@@ -29,9 +31,29 @@ from .network import (
 )
 from .sa_amg import SAAMGStateCache, sa_amg_lbfgs_step
 
-COARSE_DEPTH = 2
-MAX_LOG_SCALE = 0.0
 FILM_HIDDEN = 32
+
+
+class KrylovState(NamedTuple):
+    """Galerkin Krylov state produced by ``MultigridOptimizer._krylov_prepare_single_with_flag``.
+
+    A ``NamedTuple`` so existing positional unpacking keeps working while call sites use names (the tuple grew from
+    10 to 13 entries over time and positional consumers silently broke).
+    """
+
+    S_m: torch.Tensor
+    Y_m: torch.Tensor
+    valid: torch.Tensor
+    ptr: torch.Tensor
+    S_v: torch.Tensor
+    Y_v: torch.Tensor
+    H_inv: torch.Tensor
+    u_sub: torch.Tensor
+    g_rem: torch.Tensor
+    d_inv_sqrt: torch.Tensor
+    is_frame_boundary: torch.Tensor
+    g_exact_rem: torch.Tensor
+    use_galerkin: torch.Tensor
 
 
 def _solve_sym3x3_f64(h6: torch.Tensor, rhs: torch.Tensor, eps: float = 1e-9, reg_rel: float = 1e-4) -> torch.Tensor:
@@ -218,90 +240,54 @@ class MultigridOptimizer(nn.Module):
 
     multigrid: bool = True
 
-    def __init__(
-        self,
-        width: int = 96,
-        depth: int = 1,
-        initial_scale: float = 1e-4,
-        *,
-        coarse_depth: int = COARSE_DEPTH,
-        coarse_levels: int = COARSEN_PASSES,
-        post_smooth: bool = True,
-        per_vertex_scale: bool = True,
-        local_features: bool = True,
-        latent_dim: int = LATENT_DIM,
-        max_log_scale: float | None = MAX_LOG_SCALE,
-        hessian_features: str = "none",
-        coarsen_mode: str = "fixed",
-        target_coarsen_ratio: float = 10.0,
-        amg_ratio_threshold: float = 10.0,
-        offset_min: float = -5.0,
-        offset_max: float = 1.0,
-        coarse_skip: bool = False,
-        interface_features: bool = False,
-        spectral_film: bool = False,
-        secant_momentum: bool = False,
-        hessian_frame: bool = False,
-        stiff_msg: bool = False,
-        rodrigues_coarse: bool = False,
-        conserve_momentum: bool = False,
-        geom_features: bool = False,
-        zero_dir_bias: bool = False,
-        krylov_dim: int = 0,
-        krylov_pre_residual: bool = False,
-        krylov_res_encoder: bool = False,
-        sa_amg_precond: bool | None = None,
-        sa_amg_nn_residual: float = 0.0,
-    ):
+    def __init__(self, config: NetworkConfig | None = None, /, **overrides: Any):
+        """Build from a validated :class:`NetworkConfig` (the single source of every default).
+
+        ``MultigridOptimizer(width=128, krylov_dim=8)`` is accepted as shorthand for
+        ``MultigridOptimizer(NetworkConfig(multigrid=True, width=128, krylov_dim=8))``.
+        """
         super().__init__()
+        if config is None:
+            config = NetworkConfig(**{"multigrid": True, **overrides})
+        elif overrides:
+            raise TypeError("pass either a NetworkConfig or keyword overrides, not both")
+        if not config.multigrid:
+            raise ValueError("MultigridOptimizer requires NetworkConfig.multigrid=True")
+        self.config = config
+        width = config.width
+        depth = config.depth
         self.width = width
         self.depth = depth
-        self.initial_scale = initial_scale
-        self.coarse_depth = int(coarse_depth)
-        self.coarse_levels = int(coarse_levels)
-        self.post_smooth = bool(post_smooth)
-        self.per_vertex_scale = bool(per_vertex_scale)
-        self.local_features = bool(local_features)
-        self.latent_dim = int(latent_dim)
-        self.max_log_scale = max_log_scale
-        self.hessian_features = hessian_features
-        self.coarsen_mode = coarsen_mode
-        self.target_coarsen_ratio = float(target_coarsen_ratio)
-        self.amg_ratio_threshold = float(amg_ratio_threshold)
-        self.offset_min = float(offset_min)
-        self.offset_max = float(offset_max)
-        if not (
-            math.isfinite(self.offset_min)
-            and math.isfinite(self.offset_max)
-            and self.offset_max > self.offset_min
-        ):
-            raise ValueError(
-                f"offset_max ({self.offset_max}) must be finite and greater than offset_min ({self.offset_min})",
-            )
-        self.coarse_skip = bool(coarse_skip)
-        self.interface_features = bool(interface_features)
-        self.spectral_film = bool(spectral_film)
-        self.secant_momentum = bool(secant_momentum)
-        self.hessian_frame = bool(hessian_frame)
-        self.stiff_msg = bool(stiff_msg)
-        self.rodrigues_coarse = bool(rodrigues_coarse)
-        self.conserve_momentum = bool(conserve_momentum)
-        self.geom_features = bool(geom_features)
-        self.zero_dir_bias = bool(zero_dir_bias)
-        self.krylov_dim = int(krylov_dim)
-        self.krylov_pre_residual = bool(krylov_pre_residual)
-        self.krylov_res_encoder = bool(krylov_res_encoder)
-        self.sa_amg_precond = (self.krylov_dim > 0) if sa_amg_precond is None else bool(sa_amg_precond)
-        self.sa_amg_nn_residual = float(sa_amg_nn_residual)
+        self.initial_scale = config.initial_scale
+        self.coarse_depth = config.coarse_depth
+        self.coarse_levels = config.coarse_levels
+        self.post_smooth = config.post_smooth
+        self.per_vertex_scale = config.per_vertex_scale
+        self.local_features = config.local_features
+        self.latent_dim = config.latent_dim
+        self.max_log_scale = config.max_log_scale
+        self.hessian_features = config.hessian_features
+        self.coarsen_mode = config.coarsen_mode
+        self.target_coarsen_ratio = config.target_coarsen_ratio
+        self.amg_ratio_threshold = config.amg_ratio_threshold
+        self.offset_min = config.offset_min
+        self.offset_max = config.offset_max
+        self.coarse_skip = config.coarse_skip
+        self.interface_features = config.interface_features
+        self.spectral_film = config.spectral_film
+        self.secant_momentum = config.secant_momentum
+        self.hessian_frame = config.hessian_frame
+        self.stiff_msg = config.stiff_msg
+        self.rodrigues_coarse = config.rodrigues_coarse
+        self.conserve_momentum = config.conserve_momentum
+        self.geom_features = config.geom_features
+        self.zero_dir_bias = config.zero_dir_bias
+        self.krylov_dim = config.krylov_dim
+        self.krylov_pre_residual = config.krylov_pre_residual
+        self.krylov_res_encoder = config.krylov_res_encoder
+        self.sa_amg_precond = bool(config.effective("sa_amg_precond"))
+        self.sa_amg_nn_residual = config.sa_amg_nn_residual
         self._sa_amg_cache = SAAMGStateCache(max_entries=16)
-        if self.krylov_dim < 0 or self.krylov_dim == 1:
-            raise ValueError(f"krylov_dim must be 0 or >= 2, got {self.krylov_dim}")
-        if self.interface_features and self.hessian_features == "none":
-            raise ValueError("interface_features=True requires hessian_features in ('scalar', 'diag3x3')")
-        if self.hessian_frame and self.hessian_features == "none":
-            raise ValueError("hessian_frame=True requires hessian_features in ('scalar', 'diag3x3')")
-        if self.stiff_msg and self.hessian_features == "none":
-            raise ValueError("stiff_msg=True requires hessian_features in ('scalar', 'diag3x3')")
         interface_dim = INTERFACE_DIM if self.interface_features else 0
         secant_dim = SECANT_DIM if self.secant_momentum else 0
         hframe_dim = HESS_FRAME_DIM if self.hessian_frame else 0
@@ -853,12 +839,7 @@ class MultigridOptimizer(nn.Module):
         history: History,
         positions: torch.Tensor | None = None,
         hessian6: torch.Tensor | None = None,
-    ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> KrylovState:
         """Prepare H-energy-norm O(m^2 N) Galerkin Krylov state plus frame-boundary indicator.
 
         Zero host syncs, 100% CUDA-graph safe, zero K/family info:
@@ -1038,7 +1019,10 @@ class MultigridOptimizer(nn.Module):
             g_rem = (g - scale_grem * y_step).masked_fill(pin_m, 0.0)
             g_exact_rem = (g - scale_u * y_step).masked_fill(pin_m, 0.0)
             use_galerkin = (valid.sum() >= 1) & (g_sy_asym < 0.25) & (ev_neg <= 0.05 * ev_max)
-            return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary, g_exact_rem, use_galerkin
+            return KrylovState(
+                S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary, g_exact_rem,
+                use_galerkin,
+            )
         finally:
             if _p:
                 _prof.pop()
@@ -1169,26 +1153,21 @@ class MultigridOptimizer(nn.Module):
         try:
             batch, vertices, _ = gradient.shape
             true_raw_gradient = gradient.masked_fill(pinned[None, :, None], 0.0) if pinned is not None else gradient
-            krylov_state: tuple[
-                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                torch.Tensor,
-            ] | None = None
+            krylov_state: KrylovState | None = None
             net_gradient = gradient
             krylov_res6: torch.Tensor | None = None
             if self.krylov_dim > 0:
                 krylov_state = self._krylov_prepare_single_with_flag(
                     true_raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
                 )
-                has_v = krylov_state[2].any()
+                has_v = krylov_state.valid.any()
                 if self.krylov_pre_residual:
                     # Pre-Krylov residual feedback: feed unsolved residual g_rem = g + H u_sub into
                     # MultigridOptimizer whenever Krylov has >=1 basis vector, while History preserves true g.
-                    g_rem_in = krylov_state[8].to(gradient.dtype)[None]
+                    g_rem_in = krylov_state.g_rem.to(gradient.dtype)[None]
                     net_gradient = torch.where(has_v, g_rem_in, gradient)
                 if self.krylov_res_encoder:
-                    g_rem_zeroed = torch.where(has_v, krylov_state[8], torch.zeros_like(krylov_state[8]))
+                    g_rem_zeroed = torch.where(has_v, krylov_state.g_rem, torch.zeros_like(krylov_state.g_rem))
                     krylov_res6 = self._compute_krylov_res6_single(g_rem_zeroed, hessian6, pinned)
             features, _, p_newton, p_scale = multigrid_node_features(
                 gradient=net_gradient,
@@ -1430,7 +1409,7 @@ class MultigridOptimizer(nn.Module):
                     log_scale = ls_krylov
             next_ext_force_seen = history.ext_force_seen
             if self.conserve_momentum:
-                fb_flag = None if krylov_state is None else krylov_state[10]
+                fb_flag = None if krylov_state is None else krylov_state.is_frame_boundary
                 update, next_ext_force_seen = self._apply_momentum_conservation_single(
                     update, raw_gradient, inertia_diag, pinned, history, is_frame_boundary=fb_flag,
                 )
@@ -1585,11 +1564,10 @@ class MultigridOptimizer(nn.Module):
 
 __all__ = [
     "COARSEN_PASSES",
-    "COARSE_DEPTH",
     "FILM_HIDDEN",
+    "KrylovState",
     "INTERFACE_DIM",
     "LATENT_DIM",
-    "MAX_LOG_SCALE",
     "REGIME_DIM",
     "MultigridMeshGraph",
     "MultigridOptimizer",

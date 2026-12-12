@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +15,9 @@ from .manifest import CheckpointLineage
 if TYPE_CHECKING:
     from .nn import OptimizerNetwork
 
-CHECKPOINT_SCHEMA_VERSION = 3
+CHECKPOINT_SCHEMA_VERSION = 4
+"""4: ``config['network']`` is the complete canonical NetworkConfig (``NetworkConfig.canonical()``); unknown keys are
+rejected.  <= 3: partial dicts read with :data:`nedo.arch.LEGACY_V3_DEFAULTS` (see :func:`migrate_network_config`)."""
 
 _FLAT_NETWORK_CONFIG_KEYS = frozenset({"width", "depth", "initial_scale", "multigrid"})
 _MULTIGRID_CONFIG_KEYS: tuple[str, ...] = tuple(
@@ -40,32 +41,40 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 
 
 def inference_weights(checkpoint: dict[str, Any]) -> dict[str, Any]:
-    """Extract a minimal, inference-only checkpoint dict compatible with all NeDO versions."""
+    """Extract a minimal, inference-only checkpoint dict (schema 4: complete canonical network config).
+
+    Older releases dropped default-valued keys here, which made a checkpoint's meaning depend on whatever the
+    defaults were at load time.  The canonical form is explicit, so changing a default can never change a
+    released checkpoint.
+    """
     raw_state = checkpoint.get("network", checkpoint.get("model"))
     if raw_state is None:
         raise KeyError("Checkpoint is missing 'network' / 'model' state dict")
     network = {key: value.detach().cpu() for key, value in raw_state.items()}
-    net_config = dict(checkpoint["config"]["network"])
-    if not net_config.get("multigrid", False):
-        net_config.pop("multigrid", None)
-        for key in _MULTIGRID_CONFIG_KEYS:
-            net_config.pop(key, None)
-    else:
-        defaults = NetworkConfig()
-        for key in _MULTIGRID_CONFIG_KEYS:
-            if key in net_config and net_config[key] == getattr(defaults, key):
-                net_config.pop(key)
+    cfg = network_config_of(checkpoint)
     out: dict[str, Any] = {
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "network": network,
-        "config": {"network": net_config},
+        "config": {"network": cfg.canonical()},
     }
-    if "schema_version" in checkpoint:
-        out["schema_version"] = checkpoint["schema_version"]
     raw_lineage = checkpoint.get("lineage")
     if isinstance(raw_lineage, Mapping):
         lineage = CheckpointLineage.model_validate(raw_lineage).model_copy(update={"variant": "inference"})
         out["lineage"] = lineage.model_dump(mode="json")
     return out
+
+
+def network_config_of(checkpoint: Mapping[str, Any]) -> NetworkConfig:
+    """Validated, migrated ``NetworkConfig`` of a loaded checkpoint dict (any schema version)."""
+    from .arch import migrate_network_config
+
+    version = checkpoint.get("schema_version")
+    if version is not None and int(version) > CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError(
+            f"Checkpoint schema_version={version} is newer than this code supports ({CHECKPOINT_SCHEMA_VERSION}); "
+            "upgrade nedo to load it"
+        )
+    return migrate_network_config(dict(checkpoint["config"]["network"]), version)
 
 
 def extract_lineage(checkpoint: Mapping[str, Any]) -> CheckpointLineage | None:
@@ -81,16 +90,20 @@ def load_optimizer(
     device: torch.device | str = "cuda",
     *,
     eval_mode: bool = True,
+    solver_overrides: Mapping[str, Any] | None = None,
 ) -> OptimizerNetwork:
-    """Load any NeDO checkpoint (flat, multigrid, or preconditioned) into an initialized optimizer."""
-    from .nn import build_optimizer
+    """Load any NeDO checkpoint (flat, multigrid, or preconditioned) into an initialized optimizer.
 
+    ``solver_overrides`` changes inference-time solver knobs (``krylov_dim``, ``sa_amg_precond``, ...) of the trained
+    network; architecture and trained-with knobs cannot be overridden.
+    """
     ckpt = load_checkpoint(path)
-    raw_cfg = dict(ckpt["config"]["network"])
-    valid_fields = set(NetworkConfig.__dataclass_fields__)
-    filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
-    cfg = _NETWORK_CONFIG_ADAPTER.validate_python(filtered)
-    net = build_optimizer(**asdict(cfg)).to(device)
+    cfg = network_config_of(ckpt)
+    if solver_overrides:
+        from .arch import with_solver_overrides
+
+        cfg = with_solver_overrides(cfg, **solver_overrides)
+    net = build_optimizer_from_config(cfg, device, train=not eval_mode)
     state_dict = ckpt.get("network", ckpt.get("model"))
     if state_dict is None:
         raise KeyError(f"Checkpoint {path} is missing 'network' / 'model' weights")
@@ -163,7 +176,7 @@ def build_optimizer_from_config(
     """Instantiate an optimizer directly from a NetworkConfig dataclass."""
     from .nn import build_optimizer
 
-    net = build_optimizer(**asdict(cfg)).to(device)
+    net = build_optimizer(cfg).to(device)
     return net.train() if train else net.eval()
 
 
@@ -175,5 +188,6 @@ __all__ = [
     "inference_weights",
     "load_checkpoint",
     "load_optimizer",
+    "network_config_of",
     "save_checkpoint",
 ]

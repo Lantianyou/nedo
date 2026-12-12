@@ -20,6 +20,29 @@ from nedo.config import NetworkConfig
 
 ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled", "contact_manip", "hoi_manip")
 
+#: Network the trainer builds when no ``arch`` preset is given (historical ``GeneralistConfig`` defaults).
+GENERALIST_BASE_NETWORK: dict[str, Any] = {
+    "multigrid": True,
+    "width": 128,
+    "depth": 1,
+    "coarse_depth": 4,
+    "coarse_levels": 2,
+    "latent_dim": 16,
+    "hessian_features": "diag3x3",
+    "coarsen_mode": "stiffness_amg",
+    "offset_min": -9.0,
+    "offset_max": 2.0,
+    "coarse_skip": True,
+}
+
+#: GeneralistConfig fields that map 1:1 onto ``NetworkConfig`` fields.
+ARCH_FIELDS: tuple[str, ...] = (
+    "width", "depth", "coarse_depth", "coarse_levels", "latent_dim", "hessian_features", "coarsen_mode",
+    "target_coarsen_ratio", "amg_ratio_threshold", "offset_min", "offset_max", "coarse_skip", "interface_features",
+    "spectral_film", "secant_momentum", "hessian_frame", "stiff_msg", "rodrigues_coarse", "conserve_momentum",
+    "geom_features", "zero_dir_bias", "krylov_dim", "krylov_pre_residual", "krylov_res_encoder", "sa_amg_nn_residual",
+)
+
 DEFAULT_BATCH_SPEC: dict[str, int] = {
     "cloth": 4,
     "proc_cloth": 4,
@@ -227,51 +250,43 @@ class GeneralistConfig:
     coupled_mag_weight: bool = False
     """Weight coupled episode losses by log(1 + ||g_k||/||g_0||) to penalize k=0 blowups and terminal gradient spikes."""
 
-    # Architecture knobs (Foundation V2 defaults)
-    width: int = 128
-    depth: int = 1
-    coarse_depth: int = 4
-    coarse_levels: int = 2
-    latent_dim: int = 16
-    hessian_features: Literal["none", "scalar", "diag3x3"] = "diag3x3"
+    # Architecture: a named preset (``nedo.arch.ARCH_PRESETS``) plus explicit overrides.  ``None`` = inherit from the
+    # preset (or, without a preset, from ``GENERALIST_BASE_NETWORK``: the historical Foundation V2 trainer defaults).
+    # All defaults and cross-field rules live in ``nedo.config.NetworkConfig``.
+    arch: str | None = None
+    """Named architecture preset, e.g. foundation_v2 or frontier_v3; explicit architecture flags override it."""
+    width: int | None = None
+    depth: int | None = None
+    coarse_depth: int | None = None
+    coarse_levels: int | None = None
+    latent_dim: int | None = None
+    hessian_features: Literal["none", "scalar", "diag3x3"] | None = None
     coarsen_mode: Literal[
         "fixed",
         "adaptive_ratio",
         "stiffness_amg",
         "stiffness_clique_amg",
         "stiffness_twin_amg",
-    ] = "stiffness_amg"
-    target_coarsen_ratio: float = 10.0
-    amg_ratio_threshold: float = 10.0
-    offset_min: float = -9.0
-    offset_max: float = 2.0
-    coarse_skip: bool = True
-    interface_features: bool = False
-    """Enable 3 scale-invariant cross-interface stiffness-jump features."""
-    spectral_film: bool = False
-    """Enable zero-scatter per-vertex Spectral FiLM epilogue modulation."""
-    secant_momentum: bool = False
-    """Enable 6 world-frame secant curvature features + learned momentum/backtrack skip."""
-    hessian_frame: bool = False
-    """Enable 6 unit-norm deviatoric 3x3 Hessian orientation features."""
-    stiff_msg: bool = False
-    """Enable stiffness-weighted dual neighbor aggregation."""
-    rodrigues_coarse: bool = False
-    """Enable live-pose exact SO(3) Rodrigues 6-DOF coarse rigid-body update + torque restriction."""
-    conserve_momentum: bool = False
-    """Enable exact Newton's 3rd Law free-axis linear momentum conservation projection."""
-    geom_features: bool = False
-    """Enable co-rotational lever-arm geometric features in fine & post-prolongation blocks."""
-    zero_dir_bias: bool = False
-    """Zero vector-direction readout biases for reflection symmetry on unforced axes."""
-    krylov_dim: int = 0
-    """O(m^2 N) Galerkin Neural Krylov subspace dimension (0=disabled, >=2 enabled)."""
-    krylov_pre_residual: bool = False
-    """Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer."""
-    krylov_res_encoder: bool = False
-    """Clean zero-init, zero-bias g_rem residual + coarse-torque encoder."""
-    sa_amg_nn_residual: float = 0.0
-    """Weight of the neural soft-mode correction in SA-AMG."""
+    ] | None = None
+    target_coarsen_ratio: float | None = None
+    amg_ratio_threshold: float | None = None
+    offset_min: float | None = None
+    offset_max: float | None = None
+    coarse_skip: bool | None = None
+    interface_features: bool | None = None
+    spectral_film: bool | None = None
+    secant_momentum: bool | None = None
+    hessian_frame: bool | None = None
+    stiff_msg: bool | None = None
+    rodrigues_coarse: bool | None = None
+    conserve_momentum: bool | None = None
+    geom_features: bool | None = None
+    zero_dir_bias: bool | None = None
+    krylov_dim: int | None = None
+    krylov_pre_residual: bool | None = None
+    krylov_res_encoder: bool | None = None
+    sa_amg_nn_residual: float | None = None
+    """Weight of the neural soft-mode correction in SA-AMG (solver knob; see ``nedo.config.NetworkConfig``)."""
     sa_amg_cotrain: bool = False
     """Enable differentiable SA-AMG co-training on proc_cloth."""
     compile: bool = False
@@ -315,39 +330,29 @@ class GeneralistConfig:
     profile_steps: str = "2,2,4"
     """Comma-separated wait,warmup,active steps for --profile-trace."""
 
+    def network_overrides(self) -> dict[str, Any]:
+        """Architecture fields set explicitly (YAML / CLI) on top of the preset."""
+        return {name: getattr(self, name) for name in ARCH_FIELDS if getattr(self, name) is not None}
+
     def to_network_config(self) -> NetworkConfig:
-        """Build and Pydantic-validate the corresponding ``NetworkConfig``."""
-        return NetworkConfig(
-            width=self.width,
-            depth=self.depth,
-            multigrid=True,
-            coarse_depth=self.coarse_depth,
-            coarse_levels=self.coarse_levels,
-            post_smooth=True,
-            per_vertex_scale=True,
-            local_features=True,
-            latent_dim=self.latent_dim,
-            hessian_features=self.hessian_features,
-            coarsen_mode=self.coarsen_mode,
-            target_coarsen_ratio=self.target_coarsen_ratio,
-            amg_ratio_threshold=self.amg_ratio_threshold,
-            offset_min=self.offset_min,
-            offset_max=self.offset_max,
-            coarse_skip=self.coarse_skip,
-            interface_features=self.interface_features,
-            spectral_film=self.spectral_film,
-            secant_momentum=self.secant_momentum,
-            hessian_frame=self.hessian_frame,
-            stiff_msg=self.stiff_msg,
-            rodrigues_coarse=self.rodrigues_coarse,
-            conserve_momentum=self.conserve_momentum,
-            geom_features=self.geom_features,
-            zero_dir_bias=self.zero_dir_bias,
-            krylov_dim=self.krylov_dim,
-            krylov_pre_residual=self.krylov_pre_residual,
-            krylov_res_encoder=self.krylov_res_encoder,
-            sa_amg_nn_residual=self.sa_amg_nn_residual,
-        )
+        """Resolve preset + explicit overrides into a validated ``NetworkConfig``."""
+        if self.arch:
+            from nedo.arch import network_from_preset
+
+            return network_from_preset(self.arch, **self.network_overrides())
+        return NetworkConfig(**{**GENERALIST_BASE_NETWORK, **self.network_overrides()})
+
+    def resolve_arch(self) -> GeneralistConfig:
+        """Fill every unset architecture field with its resolved value (in place) and return ``self``.
+
+        Called after parsing so that downstream code and ``config.yaml`` snapshots see concrete values; reloading a
+        snapshot (explicit fields override the preset) reproduces the identical network.
+        """
+        net = self.to_network_config()
+        for name in ARCH_FIELDS:
+            if getattr(self, name) is None:
+                setattr(self, name, getattr(net, name))
+        return self
 
     def parsed_families(self) -> list[str]:
         fams = [f.strip() for f in self.families.split(",") if f.strip()]
@@ -415,15 +420,24 @@ class GeneralistConfig:
         self.parsed_pool_spec()
         self.parsed_weight_spec()
         self.parsed_grad_norm_spec()
-        return self.to_network_config()
+        net = self.to_network_config()
+        self.resolve_arch()
+        return net
 
 
 _VALID_FIELD_NAMES: frozenset[str] = frozenset(f.name for f in fields(GeneralistConfig))
+_ARCH_FIELD_IS_BOOL: dict[str, bool] = {
+    name: NetworkConfig.__pydantic_fields__[name].annotation is bool for name in ARCH_FIELDS
+}
 _GENERALIST_ADAPTER: TypeAdapter[GeneralistConfig] = TypeAdapter(GeneralistConfig)
 
 
-def load_generalist_yaml(path: str | Path) -> GeneralistConfig:
-    """Load a ``GeneralistConfig`` preset from YAML, rejecting unknown keys and invalid types."""
+def load_generalist_yaml(path: str | Path, *, resolve: bool = True) -> GeneralistConfig:
+    """Load a ``GeneralistConfig`` preset from YAML, rejecting unknown keys and invalid types.
+
+    ``resolve=False`` keeps unset architecture fields as ``None`` so that a later ``--arch`` CLI override still
+    applies to them.
+    """
     p = Path(path)
     raw = yaml.safe_load(p.read_text(encoding="utf-8"))
     if raw is None:
@@ -441,7 +455,10 @@ def load_generalist_yaml(path: str | Path) -> GeneralistConfig:
             normalized[key] = ",".join(str(x) for x in val)
     cfg = _GENERALIST_ADAPTER.validate_python(normalized)
     cfg.config = str(p)
-    cfg.validate(require_out=False)
+    if resolve:
+        cfg.validate(require_out=False)
+    else:
+        cfg.to_network_config()  # still fail fast on invalid architecture combinations
     return cfg
 
 
@@ -450,6 +467,26 @@ def dump_generalist_yaml(cfg: GeneralistConfig, path: str | Path) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(yaml.safe_dump(cfg.to_args_dict(), sort_keys=False), encoding="utf-8")
+
+
+def _expand_arch_bool_flags(argv: list[str]) -> list[str]:
+    """Keep the legacy ``--interface-features`` / ``--no-interface-features`` flag syntax for tri-state arch fields.
+
+    Architecture booleans are ``bool | None`` (``None`` = inherit from the preset), which tyro exposes as
+    ``--interface-features {True,False}``.
+    """
+    bool_fields = {name for name in ARCH_FIELDS if _ARCH_FIELD_IS_BOOL.get(name)}
+    out: list[str] = []
+    for i, tok in enumerate(argv):
+        name = tok[2:].replace("-", "_") if tok.startswith("--") and "=" not in tok else ""
+        nxt = argv[i + 1] if i + 1 < len(argv) else ""
+        if name in bool_fields and nxt not in ("True", "False", "true", "false"):
+            out += [tok, "True"]
+        elif name.startswith("no_") and name[3:] in bool_fields:
+            out += ["--" + name[3:].replace("_", "-"), "False"]
+        else:
+            out.append(tok)
+    return out
 
 
 def _extract_config_path(argv: Sequence[str]) -> str | None:
@@ -467,9 +504,9 @@ def parse_generalist_config(argv: Sequence[str] | None = None) -> GeneralistConf
 
     import tyro
 
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    raw_argv = _expand_arch_bool_flags(list(sys.argv[1:] if argv is None else argv))
     preset_path = _extract_config_path(raw_argv)
-    default_cfg = load_generalist_yaml(preset_path) if preset_path else GeneralistConfig()
+    default_cfg = load_generalist_yaml(preset_path, resolve=False) if preset_path else GeneralistConfig()
     cfg = tyro.cli(
         GeneralistConfig,
         args=raw_argv,
