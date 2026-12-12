@@ -363,6 +363,9 @@ def cmd_kill(args: argparse.Namespace) -> int:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
+    out_dir = args.out or f"/data/shared/runs/unified/bench/{args.name}_{args.profile}"
+    # Pre-create the shared NFS shards directory to prevent parallel shard mkdir races.
+    _ssh(LOCK_HOST, f"mkdir -p {shlex.quote(f'{out_dir}/shards')}", check=True)
     bench_args = [
         sys.executable,
         str(REPO_ROOT / "scripts" / "bench.py"),

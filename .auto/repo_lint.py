@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Executable repository invariant linter for NeDO.
+
+Replaces unstructured prose rules with deterministic, fast checks:
+1. SHA256 lock over ``src/nedo/bench_v2/*.py`` (complements ``.auto/eval_lock.py``).
+2. Schema & provenance validation for ``research/EXPERIMENTS.jsonl`` (no hand-transcribed rows).
+3. Cluster script hygiene (forbids ``rsync`` and GPU-polling sleep loops in ``scripts/cluster/``).
+4. Optional ``--check-docs`` check: verifies relative Markdown links exist and forbids deleted root
+   CLI invocations (``python infer.py``, ``python render.py``, ``python train.py``, ``python prepare_data.py``).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BENCH_V2_LOCK = REPO_ROOT / ".auto" / "bench_v2_lock.sha256"
+BENCH_V2_DIR = REPO_ROOT / "src" / "nedo" / "bench_v2"
+LEDGER_PATH = REPO_ROOT / "research" / "EXPERIMENTS.jsonl"
+CLUSTER_DIR = REPO_ROOT / "scripts" / "cluster"
+
+ALLOWED_DECISIONS = frozenset({"KEEP", "DISCARD", "BASELINE", "SCOUT"})
+REQUIRED_LEDGER_KEYS = ("ts", "exp_id", "decision", "sha", "hypothesis", "metrics_json")
+FLOAT_LEDGER_KEYS = ("dev_gm", "holdout_gm", "p50_ms", "wall_s")
+INT_LEDGER_KEYS = ("explosions", "inv_tet_frames", "n_violations")
+STALE_ROOT_CLI_RE = re.compile(r"\bpython(?:3)?\s+(?:infer|render|train|prepare_data)\.py\b")
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+
+def compute_bench_v2_manifest(repo_root: Path = REPO_ROOT) -> dict[str, str]:
+    bench_dir = repo_root / "src" / "nedo" / "bench_v2"
+    manifest: dict[str, str] = {}
+    for p in sorted(bench_dir.glob("*.py")):
+        rel = p.relative_to(repo_root).as_posix()
+        manifest[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return manifest
+
+
+def check_bench_v2_lock(repo_root: Path = REPO_ROOT) -> list[str]:
+    lock_file = repo_root / ".auto" / "bench_v2_lock.sha256"
+    if not lock_file.exists():
+        return [f"bench_v2 lock file missing: {lock_file}"]
+    expected = json.loads(lock_file.read_text(encoding="utf-8"))
+    current = compute_bench_v2_manifest(repo_root)
+    errors: list[str] = []
+    for rel, sha in expected.items():
+        cur = current.get(rel)
+        if cur != sha:
+            errors.append(f"locked bench_v2 file modified: {rel} (expected {sha[:12]}, got {str(cur)[:12]})")
+    for rel in current:
+        if rel not in expected:
+            errors.append(f"unlocked new bench_v2 file: {rel}")
+    return errors
+
+
+def check_experiments_ledger(ledger_path: Path = LEDGER_PATH) -> list[str]:
+    if not ledger_path.exists():
+        return [f"experiment ledger missing: {ledger_path}"]
+    errors: list[str] = []
+    for lineno, raw in enumerate(ledger_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{ledger_path.name}:{lineno}: invalid JSON ({exc})")
+            continue
+        if not isinstance(row, dict):
+            errors.append(f"{ledger_path.name}:{lineno}: row must be a JSON object")
+            continue
+        for key in REQUIRED_LEDGER_KEYS:
+            if key not in row:
+                errors.append(f"{ledger_path.name}:{lineno}: missing required key '{key}'")
+        decision = row.get("decision")
+        if decision not in ALLOWED_DECISIONS:
+            errors.append(f"{ledger_path.name}:{lineno}: invalid decision {decision!r}")
+        metrics_json = row.get("metrics_json")
+        if not isinstance(metrics_json, str) or not metrics_json.strip():
+            errors.append(f"{ledger_path.name}:{lineno}: empty metrics_json provenance (manual transcription disallowed)")
+        for key in FLOAT_LEDGER_KEYS:
+            val = row.get(key)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val)):
+                errors.append(f"{ledger_path.name}:{lineno}: invalid float field '{key}'={val!r}")
+        for key in INT_LEDGER_KEYS:
+            val = row.get(key)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+                errors.append(f"{ledger_path.name}:{lineno}: invalid non-negative int field '{key}'={val!r}")
+    return errors
+
+
+def check_cluster_scripts(cluster_dir: Path = CLUSTER_DIR) -> list[str]:
+    if not cluster_dir.exists():
+        return []
+    errors: list[str] = []
+    for path in sorted(cluster_dir.iterdir()):
+        if not path.is_file() or path.suffix not in (".py", ".sh"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if re.search(r"\brsync\b", stripped):
+                errors.append(f"{path.name}:{lineno}: forbidden 'rsync' in cluster script (use immutable SHA sync)")
+            if re.search(r"\bwhile\b.*\bsleep\b", stripped):
+                errors.append(f"{path.name}:{lineno}: forbidden polling sleep loop in cluster script")
+    return errors
+
+
+def check_markdown_docs(repo_root: Path = REPO_ROOT, *, paths: list[Path] | None = None) -> list[str]:
+    errors: list[str] = []
+    md_files = (
+        paths
+        if paths is not None
+        else sorted(
+            p
+            for p in repo_root.rglob("*.md")
+            if ".git" not in p.parts and ".jj" not in p.parts and ".venv" not in p.parts
+        )
+    )
+    for md in md_files:
+        text = md.read_text(encoding="utf-8")
+        in_fence = False
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+            if STALE_ROOT_CLI_RE.search(line):
+                errors.append(f"{md.relative_to(repo_root)}:{lineno}: stale root CLI command ({line.strip()})")
+            if in_fence:
+                continue
+            for match in MD_LINK_RE.finditer(line):
+                raw_target = match.group(1).strip().split()[0].strip("<>")
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "#", "file://")):
+                    continue
+                target_path = raw_target.split("#", 1)[0]
+                if not target_path:
+                    continue
+                resolved = (md.parent / target_path).resolve()
+                if not resolved.exists():
+                    errors.append(f"{md.relative_to(repo_root)}:{lineno}: broken relative link '{raw_target}'")
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="NeDO executable repository invariant linter")
+    ap.add_argument("--update-bench-lock", action="store_true", help="Regenerate .auto/bench_v2_lock.sha256")
+    ap.add_argument("--check-docs", action="store_true", help="Also verify relative links and CLI commands in all .md files")
+    args = ap.parse_args(argv)
+
+    if args.update_bench_lock:
+        manifest = compute_bench_v2_manifest()
+        BENCH_V2_LOCK.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"[repo_lint] updated {BENCH_V2_LOCK} ({len(manifest)} bench_v2 files locked)")
+        return 0
+
+    errors: list[str] = []
+    errors.extend(check_bench_v2_lock())
+    errors.extend(check_experiments_ledger())
+    errors.extend(check_cluster_scripts())
+    if args.check_docs:
+        errors.extend(check_markdown_docs())
+
+    if errors:
+        print("[repo_lint] FAIL:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster hygiene" + (" + docs" if args.check_docs else "")
+    print(f"[repo_lint] PASS ({scope})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

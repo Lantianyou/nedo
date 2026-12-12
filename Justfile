@@ -16,30 +16,37 @@ install-hooks:
     git config core.hooksPath scripts/hooks
     @echo "[hooks] installed core.hooksPath=scripts/hooks (note: jj skips git pre-commit hooks; run 'just verify-diff' before bookmarking/syncing)"
 
-# Fast local pre-flight check (lint + typecheck + eval-v2 exam lock + CPU tests)
+# Fast local pre-flight check (lint + typecheck + exam locks + repo invariants + CPU tests)
 check-fast:
-    {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py
+    {{ruff}} check src tests examples scripts/cluster/submit.py scripts/research/log_exp.py .auto/eval_lock.py .auto/repo_lint.py
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
-    {{pytest}} -q tests/test_cluster_submit.py
+    {{py}} .auto/repo_lint.py
+    {{pytest}} -q tests/test_cluster_submit.py tests/test_repo_invariants.py
 
 # Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam lock, FD & canary suites)
 check:
     bash .auto/checks.sh
 
-# Pre-merge audit: confirm zero diff in locked exam paths vs base (jj or git) + run check-fast
+# Pre-merge audit: confirm zero diff in locked exam paths vs base (jj or git), no wip/* branches + check-fast
 verify-diff base="main":
     @if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then \
         TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --name-only src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256 || true)"; \
     else \
-        TOUCHED="$( { git diff --name-only {{base}}...HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --name-only HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; } | sort -u || true )"; \
+        TOUCHED="$( { git diff --name-only {{base}}...HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --name-only HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --diff-filter=MD --name-only {{base}}...HEAD -- .auto/bench_v2_lock.sha256; git diff --diff-filter=MD --name-only HEAD -- .auto/bench_v2_lock.sha256; } | sort -u || true )"; \
     fi; \
     if [ -n "$TOUCHED" ]; then \
         echo "[verify-diff] FAIL: locked evaluation files modified vs {{base}}:" >&2; \
         echo "$TOUCHED" >&2; \
         exit 1; \
     fi; \
-    echo "[verify-diff] PASS: zero edits to locked exam paths vs {{base}}"
+    WIP_BRANCHES="$(git branch --list 'wip/*' 2>/dev/null || true)"; \
+    if [ -n "$WIP_BRANCHES" ]; then \
+        echo "[verify-diff] FAIL: stale wip/* branches present (delete or settle first):" >&2; \
+        echo "$WIP_BRANCHES" >&2; \
+        exit 1; \
+    fi; \
+    echo "[verify-diff] PASS: zero edits to locked exam paths vs {{base}} and zero wip/* branches"
     just check-fast
 
 # Live 3-node GPU status + active NFS lane leases

@@ -232,3 +232,14 @@ def test_krylov_h_orthogonal_step_does_not_false_reset() -> None:
     assert int(next_valid.sum().item()) == 4
 
 
+def test_clean_cloth_init_relaxes_against_body_next_not_body0() -> None:
+    """Guardrail: _sample_clean_sequence must target seq.body_at(1) (body_next) to prevent step-1 penetrations."""
+    import inspect
+
+    from nedo.train.pool import EpisodePool
+
+    src = inspect.getsource(EpisodePool._sample_clean_sequence)
+    assert "seq.body_at(1)" in src
+    assert "bq.query(x, b_tgt, b0)" in src
+
+

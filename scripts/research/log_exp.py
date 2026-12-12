@@ -147,8 +147,40 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--explosions", type=int, default=None)
     ap.add_argument("--inv-tet-frames", type=int, default=None)
     ap.add_argument("--metrics-json", default=None, help="Local or remote (/data/...) summary JSON path")
+    ap.add_argument(
+        "--allow-manual-baseline",
+        action="store_true",
+        help="Allow manual metrics ONLY when --decision BASELINE records a historical anchor without JSON.",
+    )
     ap.add_argument("--note", default="")
     args = ap.parse_args(argv)
+
+    manual_metric_flags = [
+        flag
+        for flag, val in (
+            ("--dev-gm", args.dev_gm),
+            ("--holdout-gm", args.holdout_gm),
+            ("--p50-ms", args.p50_ms),
+            ("--explosions", args.explosions),
+            ("--inv-tet-frames", args.inv_tet_frames),
+        )
+        if val is not None
+    ]
+    if not args.metrics_json:
+        if not (args.decision == "BASELINE" and args.allow_manual_baseline):
+            print(
+                "ERROR: --metrics-json is required (never hand-transcribe experiment metrics; "
+                "pass --allow-manual-baseline only for historical BASELINE anchors).",
+                file=sys.stderr,
+            )
+            return 2
+    elif manual_metric_flags:
+        print(
+            f"ERROR: manual numeric override(s) {', '.join(manual_metric_flags)} cannot be combined "
+            "with --metrics-json (metrics must come verbatim from script-generated JSON).",
+            file=sys.stderr,
+        )
+        return 2
 
     sha = args.sha
     dev_gm = args.dev_gm
