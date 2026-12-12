@@ -1228,6 +1228,7 @@ class AutoresearchEngine:
         self.rng = random.Random(spec.seed)
         self._propose_lock = threading.Lock()
         self._optuna_lock = threading.Lock()
+        self._submit_lock = threading.Lock()
         self._optuna_study = _make_optuna_study(spec, self.store.journal_path)
         self._optuna_trial_map: dict[str, int] = {}
         self._wave_commit_sha: str = ""
@@ -1400,26 +1401,29 @@ class AutoresearchEngine:
         train_cli = config_to_cli_args(cfg)
         ref = mutation.commit_sha if mutation is not None else (record.commit_sha or self._wave_commit_sha or "HEAD")
         env = {**os.environ, "NEDO_REPLICATE": record.trial_id, "PYTHONPATH": str(SRC_DIR)}
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(SUBMIT_SCRIPT),
-                "train",
-                "--name",
-                record.trial_id,
-                "--lane",
-                record.lane,
-                "--ref",
-                ref,
-                "--",
-                *train_cli,
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # Serialize submit.py train launches so concurrent lane workers never race in sync_sha.sh
+        # when materializing a new commit SHA (prevents t014-style lane1 drop-out).
+        with self._submit_lock:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SUBMIT_SCRIPT),
+                    "train",
+                    "--name",
+                    record.trial_id,
+                    "--lane",
+                    record.lane,
+                    "--ref",
+                    ref,
+                    "--",
+                    *train_cli,
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         if proc.returncode != 0:
             raise RuntimeError(f"submit.py train failed on {record.lane}: {(proc.stderr or proc.stdout).strip()}")
 
