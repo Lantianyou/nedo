@@ -1,0 +1,277 @@
+"""Unit & multi-step parity tests for NeDO V2 Fused Triton + CUDA-Graph inference.
+
+Run on a CUDA GPU with ``.venv/bin/pytest -q tests/test_fused_v2.py``.
+"""
+from __future__ import annotations
+
+import unittest
+
+import torch
+
+from examples.scenes import _cuboid_tets
+from nedo.config import PhysicsConfig, SolverConfig, TetMaterial
+from nedo.model import TetModelBuilder
+from nedo.nn import build_graph, build_optimizer, fused_backend
+from nedo.nn.fused import FusedMultigridOptimizer
+from nedo.nn.network import MeshGraph
+from nedo.solver.solver import Solver
+from nedo.state import Control, State
+
+
+def _grid_mesh(n_side: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    ys, xs = torch.meshgrid(
+        torch.linspace(0.0, 1.0, n_side, device=device),
+        torch.linspace(0.0, 1.0, n_side, device=device),
+        indexing="ij",
+    )
+    rest = torch.stack((xs, ys, torch.zeros_like(xs)), dim=-1).reshape(-1, 3)
+    idx = torch.arange(n_side * n_side, device=device).reshape(n_side, n_side)
+    v00, v11 = idx[:-1, :-1].reshape(-1), idx[1:, 1:].reshape(-1)
+    undir = torch.cat(
+        (
+            torch.stack((idx[:-1, :].reshape(-1), idx[1:, :].reshape(-1)), dim=1),
+            torch.stack((idx[:, :-1].reshape(-1), idx[:, 1:].reshape(-1)), dim=1),
+            torch.stack((v00, v11), dim=1),
+        ),
+        dim=0,
+    )
+    loops = torch.arange(len(rest), device=device).expand(2, -1)
+    return rest, torch.cat((undir.T, undir.T.flip(0), loops), dim=1)
+
+
+def _v2_network(device: torch.device, **overrides):
+    """Build a full NeDO V2 MultigridOptimizer with non-zero heads so every branch is exercised."""
+    cfg = dict(
+        width=128,
+        depth=1,
+        initial_scale=1e-4,
+        multigrid=True,
+        coarse_depth=6,
+        coarse_levels=2,
+        post_smooth=True,
+        per_vertex_scale=True,
+        local_features=True,
+        latent_dim=16,
+        max_log_scale=0.0,
+        hessian_features="diag3x3",
+        coarsen_mode="stiffness_twin_amg",
+        offset_min=-9.0,
+        offset_max=2.0,
+        coarse_skip=True,
+        interface_features=True,
+        spectral_film=True,
+        secant_momentum=True,
+        hessian_frame=True,
+        stiff_msg=True,
+        rodrigues_coarse=True,
+        conserve_momentum=True,
+        geom_features=True,
+        zero_dir_bias=True,
+        krylov_dim=28,
+        krylov_res_encoder=True,
+    )
+    cfg.update(overrides)
+    torch.manual_seed(7)
+    net = build_optimizer(**cfg).to(device).eval()
+    with torch.no_grad():
+        for mod in (
+            net.direction_head[-1],
+            net.scale_head[-1],
+            getattr(net, "coarse_update_head", None),
+            getattr(net, "coarse_rot_head", None),
+            getattr(net, "restrict_torque_proj", None),
+            getattr(net, "geom_enc_proj", None),
+            getattr(net, "geom_post_proj", None),
+            getattr(net, "momentum_head", None),
+            getattr(net, "jacobi_head", None),
+            getattr(net, "krylov_res_enc_proj", None),
+            getattr(net, "krylov_res_torque_proj", None),
+            getattr(net, "latent_head", None),
+        ):
+            if mod is not None:
+                mod.weight.normal_(std=0.04)
+                if mod.bias is not None:
+                    mod.bias.normal_(std=0.1)
+        for blk in [net.blocks[0], net.coarse_block] + ([net.post_block] if net.post_block is not None else []):
+            if getattr(blk, "stiff_proj", None) is not None:
+                blk.stiff_proj.weight.normal_(std=0.04)
+                blk.stiff_proj.bias.normal_(std=0.05)
+        if getattr(net, "film", None) is not None:
+            net.film.last.weight.normal_(std=0.04)
+            net.film.last.bias.normal_(std=0.05)
+    return net
+
+
+def _make_physics(n: int, device: torch.device, seed: int = 3) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device=device).manual_seed(seed)
+    q = torch.linalg.qr(torch.randn(n, 3, 3, device=device, dtype=torch.float64, generator=gen)).Q
+    eig = torch.exp(torch.empty(n, 3, device=device, dtype=torch.float64).uniform_(1.0, 8.0, generator=gen))
+    a = (q * eig[:, None, :]) @ q.transpose(1, 2)
+    h6 = torch.stack((a[:, 0, 0], a[:, 1, 1], a[:, 2, 2], a[:, 0, 1], a[:, 0, 2], a[:, 1, 2]), dim=1)
+    inert = torch.exp(torch.empty(n, device=device, dtype=torch.float64).uniform_(0.0, 4.0, generator=gen))
+    return h6.float().contiguous(), inert.float().contiguous()
+
+
+class TestFusedV2SupportsCPU(unittest.TestCase):
+    """CPU-safe structural checks for NeDO V2 support detection."""
+
+    def test_supports_v2_matrix(self):
+        dev = torch.device("cpu")
+        net_v2 = _v2_network(dev)
+        self.assertTrue(FusedMultigridOptimizer.supports(net_v2))
+        self.assertIs(fused_backend(net_v2), FusedMultigridOptimizer)
+
+        for extra in (
+            dict(monotone_guard=True, krylov_dim=0, krylov_res_encoder=False),
+            dict(coarse_local_scale=True),
+            dict(jacobi_smoother=True),
+            dict(krylov_pre_residual=True),
+            dict(post_smooth=False),
+            dict(spectral_film=False),
+        ):
+            self.assertTrue(FusedMultigridOptimizer.supports(_v2_network(dev, **extra)), extra)
+
+        for unsupported in (
+            dict(equivariant_vec=True),
+            dict(krylov_dim=80),
+            dict(width=48),
+        ):
+            self.assertFalse(FusedMultigridOptimizer.supports(_v2_network(dev, **unsupported)), unsupported)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required for fused Triton V2 tests")
+class TestFusedV2CUDA(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.device = torch.device("cuda:0")
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+    def _scene(self, n_side: int = 12, *, pinned_top: bool = True):
+        rest, edges = _grid_mesh(n_side, self.device)
+        n = len(rest)
+        h6, inert = _make_physics(n, self.device)
+        v_stiff = ((h6[:, 0] + h6[:, 1] + h6[:, 2]) / 3.0).clamp_min(1e-6)
+        graph = build_graph(
+            edges, n, multigrid=True, coarse_levels=2, coarsen_mode="stiffness_twin_amg", vertex_stiffness=v_stiff,
+        )
+        pinned = torch.zeros(n, dtype=torch.bool, device=self.device)
+        if pinned_top:
+            pinned[:n_side] = True
+        return rest, graph, pinned, h6, inert
+
+    def test_supports_with_graph(self):
+        _, graph, _, _, _ = self._scene(10)
+        net = _v2_network(self.device)
+        self.assertTrue(FusedMultigridOptimizer.supports(net, graph))
+        self.assertIs(fused_backend(net, graph), FusedMultigridOptimizer)
+        self.assertFalse(FusedMultigridOptimizer.supports(net, MeshGraph(graph.neighbors, graph.row_ptr)))
+
+    def test_single_and_multistep_parity_corot_and_live(self):
+        """Teacher-forced 15-step parity (fp16 & fp32) + closed-loop 15-step parity on full NeDO V2."""
+        rest, graph, pinned, h6, inert = self._scene(12)
+        n = len(rest)
+        net = _v2_network(self.device)
+        gen = torch.Generator(device=self.device).manual_seed(99)
+        x_star = rest + 0.02 * torch.randn(n, 3, device=self.device, generator=gen)
+
+        def eval_grad(x: torch.Tensor) -> torch.Tensor:
+            dx = x - x_star
+            gx = h6[:, 0] * dx[:, 0] + h6[:, 3] * dx[:, 1] + h6[:, 4] * dx[:, 2]
+            gy = h6[:, 3] * dx[:, 0] + h6[:, 1] * dx[:, 1] + h6[:, 5] * dx[:, 2]
+            gz = h6[:, 4] * dx[:, 0] + h6[:, 5] * dx[:, 1] + h6[:, 2] * dx[:, 2]
+            return (torch.stack((gx, gy, gz), dim=-1) + 10.0 * (dx - graph.neighbor_mean(dx)))[None]
+
+        for dtype, tol_abs, tol_cos in ((torch.float16, 1e-4, 0.99999), (torch.float32, 1e-5, 0.999999)):
+            fused = FusedMultigridOptimizer(net, graph, n, dtype=dtype)
+            for pass_pos in (False, True):
+                h_ref = net.initial_history(rest[None])
+                x_ref = rest.clone()
+                with torch.no_grad():
+                    for step in range(15):
+                        g = eval_grad(x_ref)
+                        kw = dict(gradient=g, history=h_ref.clone(), pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert)
+                        if pass_pos:
+                            kw["positions"] = x_ref
+                        u_fus, h_fus = fused(**kw)
+                        kw["history"] = h_ref
+                        u_ref, h_ref = net(**kw)
+                        max_abs = float((u_ref - u_fus).abs().max().item())
+                        cos = float(
+                            torch.nn.functional.cosine_similarity(
+                                u_ref.flatten().double(), u_fus.flatten().double(), dim=0,
+                            ).item()
+                        )
+                        self.assertTrue(torch.isfinite(u_fus).all())
+                        self.assertLess(max_abs, tol_abs, f"dtype={dtype} pos={pass_pos} step={step}: {max_abs}")
+                        self.assertGreater(cos, tol_cos, f"dtype={dtype} pos={pass_pos} step={step}: {cos}")
+                        self.assertEqual(float((h_ref.last_gradient - h_fus.last_gradient).abs().max().item()), 0.0)
+                        x_ref = x_ref + u_ref[0].masked_fill(pinned[:, None], 0.0)
+
+    def test_unpinned_momentum_conservation_and_variants(self):
+        """Exercise conserve_momentum on unpinned mesh + monotone_guard + jacobi_smoother + coarse_local_scale."""
+        rest, graph, pinned, h6, inert = self._scene(10, pinned_top=False)
+        n = len(rest)
+        gen = torch.Generator(device=self.device).manual_seed(17)
+        g0 = torch.randn(1, n, 3, device=self.device, generator=gen)
+        g0 = g0 - g0.mean(dim=1, keepdim=True)  # zero net force so momentum conservation triggers!
+        g1 = g0 * 0.85
+
+        for overrides in (
+            dict(conserve_momentum=True),
+            dict(monotone_guard=True, krylov_dim=0, krylov_res_encoder=False, jacobi_smoother=True, coarse_local_scale=True),
+            dict(krylov_pre_residual=True, post_smooth=False, spectral_film=False),
+        ):
+            net = _v2_network(self.device, **overrides)
+            fused = FusedMultigridOptimizer(net, graph, n, dtype=torch.float32)
+            h_ref = net.initial_history(rest[None])
+            h_fus = net.initial_history(rest[None])
+            with torch.no_grad():
+                for g in (g0, g1):
+                    u_r, h_ref = net(gradient=g, history=h_ref, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert)
+                    u_f, h_fus = fused(gradient=g, history=h_fus, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=inert)
+                    self.assertLess(float((u_r - u_f).abs().max().item()), 1e-5, overrides)
+
+    def test_static_capture_feedback_and_solver_cuda_graph(self):
+        """Verify load/capture/replay static API and full Solver(cuda_graph=True) outer graph capture."""
+        rest_np, tets_np = _cuboid_tets(4, 2, 2, 0.05)
+        rest = torch.as_tensor(rest_np, dtype=torch.float32, device=self.device)
+        tets = torch.as_tensor(tets_np, dtype=torch.int64, device=self.device)
+        pinned = rest[:, 0] < 1e-6
+        tet_model = TetModelBuilder(rest, tets, pinned=pinned).build(
+            TetMaterial(young_modulus=5e4, poisson_ratio=0.45),
+            PhysicsConfig(dt=1.0 / 60.0),
+        )
+        net = _v2_network(self.device, coarse_depth=2)
+        empty_faces = torch.empty((0, 3), dtype=torch.int64, device=self.device)
+        empty_body = torch.empty((0, 3), dtype=torch.float32, device=self.device)
+        ctrl = Control(empty_body, empty_body, tet_model.rest[tet_model.pinned].clone())
+
+        s_cg = Solver(tet_model, net, empty_faces, config=SolverConfig(iterations=5, cuda_graph=True))
+        self.assertIsInstance(s_cg.inference_network(), FusedMultigridOptimizer)
+        st_cg = State(tet_model.rest.clone(), torch.zeros_like(tet_model.rest))
+
+        s_eag = Solver(tet_model, net, empty_faces, config=SolverConfig(iterations=5, cuda_graph=False))
+        ver = (id(net), id(s_eag.graph), net.max_log_scale, tuple(p._version for p in net.parameters()))
+        s_eag._fused_cache = (ver, net)
+        st_eag = State(tet_model.rest.clone(), torch.zeros_like(tet_model.rest))
+
+        for _ in range(2):
+            s_cg.step(st_cg, ctrl, compute_energy=False)
+            s_eag.step(st_eag, ctrl, compute_energy=False)
+        self.assertTrue(torch.isfinite(st_cg.positions).all())
+        self.assertLess(float((st_cg.positions - st_eag.positions).abs().max().item()), 1e-4)
+
+        # Static load() / capture(feedback=True) / replay()
+        fused = s_cg.inference_network()
+        n = len(rest)
+        h6, inert = _make_physics(n, self.device, seed=11)
+        g = torch.randn(1, n, 3, device=self.device)
+        hist = net.initial_history(rest[None])
+        fused.load(g, hist, pinned, hessian6=h6, inertia_diag=inert)
+        fused.capture(feedback=True)
+        fused.replay()
+        self.assertTrue(torch.isfinite(fused.update).all())
+
+
+if __name__ == "__main__":
+    unittest.main()

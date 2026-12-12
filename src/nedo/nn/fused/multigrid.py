@@ -20,6 +20,7 @@ from .kernels import (
     mg_reduce_a,
     mg_reduce_b,
 )
+from .v2 import FusedMultigridV2Engine, has_v2_features, supports_v2
 
 WIDTHS = (64, 96, 128, 192)
 LATENT_DIM = 16
@@ -71,23 +72,10 @@ class FusedMultigridOptimizer:
         blocks = getattr(network, "blocks", None)
         post_smooth = bool(getattr(network, "post_smooth", True))
         coarse_skip = bool(getattr(network, "coarse_skip", False))
-        if (
-            bool(getattr(network, "secant_momentum", False))
-            or bool(getattr(network, "hessian_frame", False))
-            or bool(getattr(network, "stiff_msg", False))
-            or bool(getattr(network, "rodrigues_coarse", False))
-            or bool(getattr(network, "monotone_guard", False))
-            or bool(getattr(network, "coarse_local_scale", False))
-            or bool(getattr(network, "conserve_momentum", False))
-            or bool(getattr(network, "geom_features", False))
-            or bool(getattr(network, "jacobi_smoother", False))
-            or bool(getattr(network, "zero_dir_bias", False))
-            or bool(getattr(network, "equivariant_vec", False))
-            or int(getattr(network, "krylov_dim", 0)) > 0
-            or bool(getattr(network, "krylov_pre_residual", False))
-            or bool(getattr(network, "krylov_res_encoder", False))
-        ):
+        if bool(getattr(network, "equivariant_vec", False)):
             return False
+        if has_v2_features(network):
+            return supports_v2(network, graph)
         interface_features = bool(getattr(network, "interface_features", False))
         cond_dim = REGIME_DIM + (INTERFACE_DIM if interface_features else 0)
         hessian_features = getattr(network, "hessian_features", "none")
@@ -254,6 +242,30 @@ class FusedMultigridOptimizer:
         self.coarse_depth = int(network.coarse_depth)
         self.coarse_skip = bool(network.coarse_skip)
         self.post_smooth = bool(network.post_smooth)
+        self.hessian_features = str(getattr(network, "hessian_features", "none"))
+        self.rodrigues_coarse = bool(getattr(network, "rodrigues_coarse", False))
+        self.geom_features = bool(getattr(network, "geom_features", False))
+        self.krylov_dim = int(getattr(network, "krylov_dim", 0))
+        self._v2: FusedMultigridV2Engine | None = None
+        if has_v2_features(network):
+            self._v2 = FusedMultigridV2Engine(
+                network,
+                graph,
+                resolved_device,
+                dtype=dtype,
+                block=block,
+                coarse_block=coarse_block,
+                encode_block=encode_block,
+                stages=stages,
+                gather_unroll=gather_unroll,
+            )
+            self.update = self._v2.update
+            self.last_gradient = self._v2.last_gradient
+            self.log_scale = self._v2.log_scale
+            self.latent = self._v2.latent
+            self.inv_g_rms = self._v2.inv_g_rms
+            self.io = self._v2.io
+            return
         self.hmode = HESSIAN_MODES[network.hessian_features]
         self.has_iface = bool(network.interface_features)
         self.film = network.film
@@ -451,8 +463,20 @@ class FusedMultigridOptimizer:
         graph=None,
         hessian6: torch.Tensor | None = None,
         inertia_diag: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
         inv_g_rms: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, History]:
+        if self._v2 is not None:
+            return self._v2(
+                gradient=gradient,
+                history=history,
+                pinned=pinned,
+                graph=graph,
+                hessian6=hessian6,
+                inertia_diag=inertia_diag,
+                positions=positions,
+                inv_g_rms=inv_g_rms,
+            )
         if tuple(gradient.shape) != (1, self.vertices, 3):
             raise ValueError(
                 f"fused inference requires gradient of shape (1, {self.vertices}, 3), got {tuple(gradient.shape)}",
@@ -477,16 +501,19 @@ class FusedMultigridOptimizer:
         *,
         hessian6: torch.Tensor | None = None,
         inertia_diag: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
         inv_g_rms: torch.Tensor | None = None,
         graph=None,
     ) -> tuple[torch.Tensor, History]:
         return self(
             gradient=gradient, history=history, pinned=pinned, graph=graph,
-            hessian6=hessian6, inertia_diag=inertia_diag, inv_g_rms=inv_g_rms,
+            hessian6=hessian6, inertia_diag=inertia_diag, positions=positions, inv_g_rms=inv_g_rms,
         )
 
     @property
     def history(self) -> History:
+        if self._v2 is not None:
+            return self._v2.history
         return History(self.last_gradient, self.update, self.log_scale, self.latent)
 
     def _physics_inputs(
@@ -517,6 +544,9 @@ class FusedMultigridOptimizer:
         history: History | None = None,
         pinned: torch.Tensor | None = None,
     ) -> SimpleNamespace:
+        if self._v2 is not None:
+            self.io = self._v2.init_static(initial_scale=initial_scale, history=history, pinned=pinned)
+            return self.io
         n, device = self.vertices, self.device
         if self.io is None:
             if initial_scale is None:
@@ -551,7 +581,14 @@ class FusedMultigridOptimizer:
         *,
         hessian6: torch.Tensor | None = None,
         inertia_diag: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> FusedMultigridOptimizer:
+        if self._v2 is not None:
+            self._v2.load(
+                gradient=gradient, history=history, pinned=pinned,
+                hessian6=hessian6, inertia_diag=inertia_diag, positions=positions,
+            )
+            return self
         io = self.init_static(pinned=pinned)
         if gradient is not None:
             io.gradient.copy_(gradient)
@@ -570,7 +607,14 @@ class FusedMultigridOptimizer:
         warmup: int = 2,
         feedback: bool = False,
         has_inertia: bool | None = None,
+        has_positions: bool | None = None,
     ) -> FusedMultigridOptimizer:
+        if self._v2 is not None:
+            self._v2.capture(
+                warmup=warmup, feedback=feedback, has_inertia=has_inertia, has_positions=has_positions,
+            )
+            self.cuda_graph = self._v2.cuda_graph
+            return self
         io = self.init_static()
         self._feedback = bool(feedback)
         if has_inertia is not None:
@@ -594,6 +638,8 @@ class FusedMultigridOptimizer:
         return self
 
     def replay(self) -> History:
+        if self._v2 is not None:
+            return self._v2.replay()
         if self.cuda_graph is None:
             raise RuntimeError("call capture() before replay()")
         self.cuda_graph.replay()
