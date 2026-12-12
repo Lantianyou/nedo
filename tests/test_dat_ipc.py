@@ -4,6 +4,7 @@ import unittest
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import pytest
 import torch
 import warp as wp
 
@@ -1310,6 +1311,7 @@ class TestDATStabilization(unittest.TestCase):
         self.assertTrue(torch.isfinite(state.positions).all())
         self.assertTrue(all(math.isfinite(v) for v in terms.values()))
 
+    @pytest.mark.slow
     def test_multigrid_short_unroll_composes_with_dat_ipc(self):
         rest, faces, pinned = _two_sheet_mesh(5, gap=0.0018, device=self.device)
         body_verts, body_faces = _plane_collider(z=-0.004, device=self.device)

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .. import profile as _prof
 from ..physics.abd.math import solve_sym3x3_blocks
 from ..state import History
 from .coarsening import COARSEN_PASSES, MultigridMeshGraph, join_multigrid_graphs, rodrigues_displacement
@@ -471,117 +472,124 @@ class MultigridOptimizer(nn.Module):
         base_log_scale_per_vertex: torch.Tensor | None = None,
         krylov_res6: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        enc0 = self.input_encoder[0]
-        assert isinstance(enc0, nn.Linear)
-        hidden = self.input_encoder(features.to(enc0.weight.dtype))
-        if self.krylov_res_enc_proj is not None and krylov_res6 is not None:
-            hidden = hidden + self.krylov_res_enc_proj(krylov_res6.to(hidden.dtype))
-        r_phys: torch.Tensor | None = None
-        r_hat: torch.Tensor | None = None
-        sigma_c: torch.Tensor | None = None
-        geom_4: torch.Tensor | None = None
-        if (
-            (self.rodrigues_coarse or self.geom_features)
-            and isinstance(graph, MultigridMeshGraph)
-            and graph.coarse is not None
-            and (lever_triple is not None or live_positions is not None)
-        ):
-            if lever_triple is not None:
-                r_phys, r_hat, sigma_c = lever_triple
-            else:
-                assert live_positions is not None
-                r_phys, r_hat, sigma_c = graph.compute_live_lever_arms(live_positions)
-            if self.geom_features:
-                log_sig_v = graph.prolongate(sigma_c.float().clamp_min(1e-3).log())
-                geom_4 = torch.cat((r_hat.float(), log_sig_v), dim=-1).to(hidden.dtype)
-                if self.geom_enc_proj is not None:
-                    hidden = hidden + self.geom_enc_proj(geom_4)
-        w_fine = (
-            torch.exp(0.5 * features[:, self.cond_start : self.cond_start + 1].float().clamp(-10.0, 10.0))
-            if self.stiff_msg
-            else None
-        )
-        for block in self.blocks:
-            hidden = block(hidden, graph, w_fine)
-        coarse_dir = None
-        rigid_dx = None
-        if isinstance(graph, MultigridMeshGraph) and graph.coarse is not None:
-            w_coarse = (
-                torch.exp(0.5 * graph.restrict(features[:, self.cond_start : self.cond_start + 1].float()).clamp(-10.0, 10.0))
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("mg.encode_hidden")
+        try:
+            enc0 = self.input_encoder[0]
+            assert isinstance(enc0, nn.Linear)
+            hidden = self.input_encoder(features.to(enc0.weight.dtype))
+            if self.krylov_res_enc_proj is not None and krylov_res6 is not None:
+                hidden = hidden + self.krylov_res_enc_proj(krylov_res6.to(hidden.dtype))
+            r_phys: torch.Tensor | None = None
+            r_hat: torch.Tensor | None = None
+            sigma_c: torch.Tensor | None = None
+            geom_4: torch.Tensor | None = None
+            if (
+                (self.rodrigues_coarse or self.geom_features)
+                and isinstance(graph, MultigridMeshGraph)
+                and graph.coarse is not None
+                and (lever_triple is not None or live_positions is not None)
+            ):
+                if lever_triple is not None:
+                    r_phys, r_hat, sigma_c = lever_triple
+                else:
+                    assert live_positions is not None
+                    r_phys, r_hat, sigma_c = graph.compute_live_lever_arms(live_positions)
+                if self.geom_features:
+                    log_sig_v = graph.prolongate(sigma_c.float().clamp_min(1e-3).log())
+                    geom_4 = torch.cat((r_hat.float(), log_sig_v), dim=-1).to(hidden.dtype)
+                    if self.geom_enc_proj is not None:
+                        hidden = hidden + self.geom_enc_proj(geom_4)
+            w_fine = (
+                torch.exp(0.5 * features[:, self.cond_start : self.cond_start + 1].float().clamp(-10.0, 10.0))
                 if self.stiff_msg
                 else None
             )
-            coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
-            if (
-                self.rodrigues_coarse
-                and self.restrict_torque_proj is not None
-                and r_hat is not None
-            ):
-                f_g = features[:, 0:3]
-                tau_g = graph.restrict_torque(f_g, r_hat)
-                if self.hessian_features != "none":
-                    p_off = 21 if self.local_features else 9
-                    f_pn = features[:, p_off : p_off + 3]
-                    tau_pn = graph.restrict_torque(f_pn, r_hat)
-                else:
-                    tau_pn = torch.zeros_like(tau_g)
-                tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
-                coarse = coarse + self.restrict_torque_proj(tau_6)
-            if (
-                self.krylov_res_torque_proj is not None
-                and krylov_res6 is not None
-                and r_hat is not None
-            ):
-                tau_rg = graph.restrict_torque(krylov_res6[:, :3], r_hat)
-                tau_rp = graph.restrict_torque(krylov_res6[:, 3:6], r_hat)
-                coarse = coarse + self.krylov_res_torque_proj(torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype))
-            for _ in range(self.coarse_depth):
-                coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
-            coarse_normed = self.coarse_out_norm(coarse)
-            if self.coarse_update_head is not None:
-                c_raw = F.linear(
-                    coarse_normed,
-                    self.coarse_update_head.weight,
-                    None if self.zero_dir_bias else self.coarse_update_head.bias,
+            for block in self.blocks:
+                hidden = block(hidden, graph, w_fine)
+            coarse_dir = None
+            rigid_dx = None
+            if isinstance(graph, MultigridMeshGraph) and graph.coarse is not None:
+                w_coarse = (
+                    torch.exp(0.5 * graph.restrict(features[:, self.cond_start : self.cond_start + 1].float()).clamp(-10.0, 10.0))
+                    if self.stiff_msg
+                    else None
                 )
-                coarse_dir = graph.prolongate(torch.tanh(c_raw))
-            if (
-                self.rodrigues_coarse
-                and self.coarse_rot_head is not None
-                and r_phys is not None
-                and sigma_c is not None
-            ):
-                raw_twist = self.coarse_rot_head(coarse_normed)
-                if self.zero_dir_bias:
-                    omega_raw = raw_twist[:, :3] - self.coarse_rot_head.bias[:3]
-                    t_raw = raw_twist[:, 3:6] - self.coarse_rot_head.bias[3:6]
-                else:
-                    omega_raw = raw_twist[:, :3]
-                    t_raw = raw_twist[:, 3:6]
-                omega_dir = torch.tanh(omega_raw)
-                t_dir = torch.tanh(t_raw)
-                # Log-scale-coupled bounded coarse rigid step: s_rigid in [-4, +8] (init=+2.0).
-                # Safe on cloth/rod (zero-init omega_dir=t_dir=0) while allowing hinged ABD cliques
-                # to step up to exp(+8) above choked fine log_scale with zero H_ortho leak.
-                s_rigid = 2.0 + 6.0 * torch.tanh(raw_twist[:, 6:7].float() / 6.0)
-                if base_log_scale_per_vertex is not None:
-                    base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
-                else:
-                    base_ls_c = s_rigid.new_full((s_rigid.shape[0], 1), -9.0)
-                step_rigid = (base_ls_c + s_rigid).clamp(MIN_LOG_SCALE, math.log(0.25)).exp()
-                omega_scale = (step_rigid / sigma_c.float().clamp_min(0.05)).clamp_max(0.25)
-                omega_c = omega_scale.to(raw_twist.dtype) * omega_dir
-                t_rigid_c = step_rigid.to(raw_twist.dtype) * t_dir
-                rigid_dx = graph.prolongate(t_rigid_c) + rodrigues_displacement(
-                    graph.prolongate(omega_c), r_phys,
-                )
-            prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
-            hidden = hidden + self.prolong_proj(prolongated)
-            if self.geom_post_proj is not None and geom_4 is not None:
-                hidden = hidden + self.geom_post_proj(geom_4)
-            if self.post_block is not None:
-                hidden = self.post_block(hidden, graph, w_fine)
-        return self._modulate(self.output_norm(hidden), features), coarse_dir, rigid_dx
+                coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
+                if (
+                    self.rodrigues_coarse
+                    and self.restrict_torque_proj is not None
+                    and r_hat is not None
+                ):
+                    f_g = features[:, 0:3]
+                    tau_g = graph.restrict_torque(f_g, r_hat)
+                    if self.hessian_features != "none":
+                        p_off = 21 if self.local_features else 9
+                        f_pn = features[:, p_off : p_off + 3]
+                        tau_pn = graph.restrict_torque(f_pn, r_hat)
+                    else:
+                        tau_pn = torch.zeros_like(tau_g)
+                    tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
+                    coarse = coarse + self.restrict_torque_proj(tau_6)
+                if (
+                    self.krylov_res_torque_proj is not None
+                    and krylov_res6 is not None
+                    and r_hat is not None
+                ):
+                    tau_rg = graph.restrict_torque(krylov_res6[:, :3], r_hat)
+                    tau_rp = graph.restrict_torque(krylov_res6[:, 3:6], r_hat)
+                    coarse = coarse + self.krylov_res_torque_proj(torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype))
+                for _ in range(self.coarse_depth):
+                    coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
+                coarse_normed = self.coarse_out_norm(coarse)
+                if self.coarse_update_head is not None:
+                    c_raw = F.linear(
+                        coarse_normed,
+                        self.coarse_update_head.weight,
+                        None if self.zero_dir_bias else self.coarse_update_head.bias,
+                    )
+                    coarse_dir = graph.prolongate(torch.tanh(c_raw))
+                if (
+                    self.rodrigues_coarse
+                    and self.coarse_rot_head is not None
+                    and r_phys is not None
+                    and sigma_c is not None
+                ):
+                    raw_twist = self.coarse_rot_head(coarse_normed)
+                    if self.zero_dir_bias:
+                        omega_raw = raw_twist[:, :3] - self.coarse_rot_head.bias[:3]
+                        t_raw = raw_twist[:, 3:6] - self.coarse_rot_head.bias[3:6]
+                    else:
+                        omega_raw = raw_twist[:, :3]
+                        t_raw = raw_twist[:, 3:6]
+                    omega_dir = torch.tanh(omega_raw)
+                    t_dir = torch.tanh(t_raw)
+                    # Log-scale-coupled bounded coarse rigid step: s_rigid in [-4, +8] (init=+2.0).
+                    # Safe on cloth/rod (zero-init omega_dir=t_dir=0) while allowing hinged ABD cliques
+                    # to step up to exp(+8) above choked fine log_scale with zero H_ortho leak.
+                    s_rigid = 2.0 + 6.0 * torch.tanh(raw_twist[:, 6:7].float() / 6.0)
+                    if base_log_scale_per_vertex is not None:
+                        base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
+                    else:
+                        base_ls_c = s_rigid.new_full((s_rigid.shape[0], 1), -9.0)
+                    step_rigid = (base_ls_c + s_rigid).clamp(MIN_LOG_SCALE, math.log(0.25)).exp()
+                    omega_scale = (step_rigid / sigma_c.float().clamp_min(0.05)).clamp_max(0.25)
+                    omega_c = omega_scale.to(raw_twist.dtype) * omega_dir
+                    t_rigid_c = step_rigid.to(raw_twist.dtype) * t_dir
+                    rigid_dx = graph.prolongate(t_rigid_c) + rodrigues_displacement(
+                        graph.prolongate(omega_c), r_phys,
+                    )
+                prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
+                hidden = hidden + self.prolong_proj(prolongated)
+                if self.geom_post_proj is not None and geom_4 is not None:
+                    hidden = hidden + self.geom_post_proj(geom_4)
+                if self.post_block is not None:
+                    hidden = self.post_block(hidden, graph, w_fine)
+            return self._modulate(self.output_norm(hidden), features), coarse_dir, rigid_dx
+        finally:
+            if _p:
+                _prof.pop()
 
     def _modulate(self, normalized: torch.Tensor, features: torch.Tensor) -> torch.Tensor:
         """Spectral FiLM epilogue ``(1 + gamma) * normalized + beta``; a no-op without ``spectral_film``."""
@@ -938,135 +946,142 @@ class MultigridOptimizer(nn.Module):
           H-scale-normalized recent-3-slot symmetry ``s3_err > 0.80`` (immune to 0/0 noise when
           ``s_prev`` is H-orthogonal to ``S_3``) when ``positions is None``.
         """
-        m = self.krylov_dim
-        pin_m = pinned[:, None]
-        g = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
-        g_prev = history.last_gradient[0].detach().double().masked_fill(pin_m, 0.0)
-        s_prev = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
-        nv = int(g.shape[0])
-        if hessian6 is not None:
-            h6_f = hessian6.detach().double()
-            d_i = ((h6_f[:, 0].abs() + h6_f[:, 1].abs() + h6_f[:, 2].abs()) / 3.0).clamp_min(1e-6)
-        else:
-            d_i = torch.ones((nv,), dtype=torch.float64, device=g.device)
-        d_sqrt = d_i.sqrt()[:, None]
-        d_inv_sqrt = 1.0 / d_sqrt
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("mg.krylov_prepare")
+        try:
+            m = self.krylov_dim
+            pin_m = pinned[:, None]
+            g = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+            g_prev = history.last_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+            s_prev = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
+            nv = int(g.shape[0])
+            if hessian6 is not None:
+                h6_f = hessian6.detach().double()
+                d_i = ((h6_f[:, 0].abs() + h6_f[:, 1].abs() + h6_f[:, 2].abs()) / 3.0).clamp_min(1e-6)
+            else:
+                d_i = torch.ones((nv,), dtype=torch.float64, device=g.device)
+            d_sqrt = d_i.sqrt()[:, None]
+            d_inv_sqrt = 1.0 / d_sqrt
 
-        if (
-            history.krylov_s is not None
-            and history.krylov_y is not None
-            and history.krylov_valid is not None
-            and history.krylov_ptr is not None
-            and int(history.krylov_s.shape[0]) == m
-        ):
-            S_m = history.krylov_s.detach()
-            Y_m = history.krylov_y.detach()
-            valid = history.krylov_valid.detach()
-            ptr = history.krylov_ptr.detach()
-        else:
-            S_m = torch.zeros((m, nv, 3), dtype=torch.float64, device=g.device)
-            Y_m = torch.zeros((m, nv, 3), dtype=torch.float64, device=g.device)
-            valid = torch.zeros((m,), dtype=torch.bool, device=g.device)
-            ptr = torch.zeros((1,), dtype=torch.long, device=g.device)
+            if (
+                history.krylov_s is not None
+                and history.krylov_y is not None
+                and history.krylov_valid is not None
+                and history.krylov_ptr is not None
+                and int(history.krylov_s.shape[0]) == m
+            ):
+                S_m = history.krylov_s.detach()
+                Y_m = history.krylov_y.detach()
+                valid = history.krylov_valid.detach()
+                ptr = history.krylov_ptr.detach()
+            else:
+                S_m = torch.zeros((m, nv, 3), dtype=torch.float64, device=g.device)
+                Y_m = torch.zeros((m, nv, 3), dtype=torch.float64, device=g.device)
+                valid = torch.zeros((m,), dtype=torch.bool, device=g.device)
+                ptr = torch.zeros((1,), dtype=torch.long, device=g.device)
 
-        u_prev_max = s_prev.norm(dim=-1).amax() if self.equivariant_vec else s_prev.abs().amax()
-        y_k = g - g_prev
-        sn_d = (d_sqrt * s_prev).square().sum().sqrt()
-        yn_d = (d_inv_sqrt * y_k).square().sum().sqrt()
-        sy = (s_prev * y_k).sum()
-        has_prev = valid.any()
+            u_prev_max = s_prev.norm(dim=-1).amax() if self.equivariant_vec else s_prev.abs().amax()
+            y_k = g - g_prev
+            sn_d = (d_sqrt * s_prev).square().sum().sqrt()
+            yn_d = (d_inv_sqrt * y_k).square().sum().sqrt()
+            sy = (s_prev * y_k).sum()
+            has_prev = valid.any()
 
-        if positions is not None and history.positions is not None:
-            x_cur = (positions[0] if positions.ndim == 3 else positions).detach().double()
-            x_prev = history.positions[0].detach().double()
-            diff_pos = x_cur - (x_prev + s_prev)
-            pos_mismatch = (diff_pos.norm(dim=-1).amax() if self.equivariant_vec else diff_pos.abs().amax()) > 1e-4
-            is_new_frame = pos_mismatch | (u_prev_max < 1e-14)
-            is_frame_boundary = is_new_frame
-        else:
-            rec_off = self._krylov_rec_offsets
-            assert isinstance(rec_off, torch.Tensor)
-            rec_idx = (ptr - rec_off) % m
-            rec_v = valid[rec_idx].to(torch.float64)
-            S3 = S_m[rec_idx].reshape(3, -1) * rec_v[:, None]
-            Y3 = Y_m[rec_idx].reshape(3, -1) * rec_v[:, None]
-            a3 = S3 @ y_k.reshape(-1)
-            b3 = Y3 @ s_prev.reshape(-1)
-            # Include 0.5 * sqrt(||s||_D * ||y||_{D^{-1}}) in the denominator so H-orthogonal
-            # steps (where both a3 = S3 y_k and b3 = Y3 s_prev are ~0) never trigger 0/0 false resets.
-            scale_h = (sn_d * yn_d).sqrt()
-            s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm() + 0.5 * scale_h).clamp_min(1e-18)
-            ratio = yn_d / sn_d.clamp_min(1e-18)
-            cos = sy / (sn_d * yn_d).clamp_min(1e-18)
-            g_jump = (sn_d > 1e-12) & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
-            ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
-            orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
-            sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
-            is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
-            is_new_frame = is_frame_boundary | g_jump
+            if positions is not None and history.positions is not None:
+                x_cur = (positions[0] if positions.ndim == 3 else positions).detach().double()
+                x_prev = history.positions[0].detach().double()
+                diff_pos = x_cur - (x_prev + s_prev)
+                pos_mismatch = (diff_pos.norm(dim=-1).amax() if self.equivariant_vec else diff_pos.abs().amax()) > 1e-4
+                is_new_frame = pos_mismatch | (u_prev_max < 1e-14)
+                is_frame_boundary = is_new_frame
+            else:
+                rec_off = self._krylov_rec_offsets
+                assert isinstance(rec_off, torch.Tensor)
+                rec_idx = (ptr - rec_off) % m
+                rec_v = valid[rec_idx].to(torch.float64)
+                S3 = S_m[rec_idx].reshape(3, -1) * rec_v[:, None]
+                Y3 = Y_m[rec_idx].reshape(3, -1) * rec_v[:, None]
+                a3 = S3 @ y_k.reshape(-1)
+                b3 = Y3 @ s_prev.reshape(-1)
+                # Include 0.5 * sqrt(||s||_D * ||y||_{D^{-1}}) in the denominator so H-orthogonal
+                # steps (where both a3 = S3 y_k and b3 = Y3 s_prev are ~0) never trigger 0/0 false resets.
+                scale_h = (sn_d * yn_d).sqrt()
+                s3_err = (a3 - b3).norm() / (a3.norm() + b3.norm() + 0.5 * scale_h).clamp_min(1e-18)
+                ratio = yn_d / sn_d.clamp_min(1e-18)
+                cos = sy / (sn_d * yn_d).clamp_min(1e-18)
+                g_jump = (sn_d > 1e-12) & (g.square().sum() > 16.0 * g_prev.square().sum().clamp_min(1e-24))
+                ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
+                orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
+                sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
+                is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
+                is_new_frame = is_frame_boundary | g_jump
 
-        # Reset ring buffer cleanly on frame boundary (zero host syncs).
-        valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
-        ptr = torch.where(is_new_frame, torch.zeros_like(ptr), ptr)
-        S_m = torch.where(is_new_frame, torch.zeros_like(S_m), S_m)
-        Y_m = torch.where(is_new_frame, torch.zeros_like(Y_m), Y_m)
+            # Reset ring buffer cleanly on frame boundary (zero host syncs).
+            valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
+            ptr = torch.where(is_new_frame, torch.zeros_like(ptr), ptr)
+            S_m = torch.where(is_new_frame, torch.zeros_like(S_m), S_m)
+            Y_m = torch.where(is_new_frame, torch.zeros_like(Y_m), Y_m)
 
-        # Push H-energy-norm normalized secant pair (s / sqrt(s^T y), y / sqrt(s^T y)) -> diag(H_sub) = 1.0.
-        push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
-        slot_mask = self._krylov_slots == ptr
-        write_mask = push_ok & slot_mask
-        inv_h = torch.where(push_ok, 1.0 / sy.clamp_min(1e-24).sqrt(), torch.zeros_like(sy))
-        S_m = torch.where(write_mask[:, None, None], (s_prev * inv_h)[None], S_m)
-        Y_m = torch.where(write_mask[:, None, None], (y_k * inv_h)[None], Y_m)
-        valid = valid | write_mask
-        ptr = torch.where(push_ok, (ptr + 1) % m, ptr)
+            # Push H-energy-norm normalized secant pair (s / sqrt(s^T y), y / sqrt(s^T y)) -> diag(H_sub) = 1.0.
+            push_ok = (~is_new_frame) & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
+            slot_mask = self._krylov_slots == ptr
+            write_mask = push_ok & slot_mask
+            inv_h = torch.where(push_ok, 1.0 / sy.clamp_min(1e-24).sqrt(), torch.zeros_like(sy))
+            S_m = torch.where(write_mask[:, None, None], (s_prev * inv_h)[None], S_m)
+            Y_m = torch.where(write_mask[:, None, None], (y_k * inv_h)[None], Y_m)
+            valid = valid | write_mask
+            ptr = torch.where(push_ok, (ptr + 1) % m, ptr)
 
-        # Build symmetric Galerkin projected Hessian H_sub = 0.5 * (S^T Y + Y^T S) in O(m^2 N).
-        v_mask = valid.to(torch.float64)
-        S_v = S_m.reshape(m, -1) * v_mask[:, None]
-        Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
-        G_sy = S_v @ Y_v.T
-        H_sub = 0.5 * (G_sy + G_sy.T)
-        g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
-        if g.is_cuda and torch.cuda.is_current_stream_capturing():
-            p_r = self._krylov_p_rounds
-            q_r = self._krylov_q_rounds
-            assert isinstance(p_r, torch.Tensor) and isinstance(q_r, torch.Tensor)
-            evals, evecs = _jacobi_eigh_small(H_sub, sweeps=8, p_rounds=p_r, q_rounds=q_r)
-        else:
-            evals, evecs = torch.linalg.eigh(H_sub)
-        ev_max = evals.amax().clamp_min(1e-12)
-        ev_neg = (-evals.amin()).clamp_min(0.0)
-        # Weyl indefiniteness guard: when ring-buffer wraparound or nonlinear curvature shifts make
-        # H_sub indefinite (ev_min < 0), small positive eigenvalues below |ev_min| are noise.
-        ev_floor = torch.maximum((1e-3 * ev_max).clamp_min(1e-12), ev_neg)
-        inv_evals = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
-        H_inv = (evecs * inv_evals[None, :]) @ evecs.T
+            # Build symmetric Galerkin projected Hessian H_sub = 0.5 * (S^T Y + Y^T S) in O(m^2 N).
+            v_mask = valid.to(torch.float64)
+            S_v = S_m.reshape(m, -1) * v_mask[:, None]
+            Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
+            G_sy = S_v @ Y_v.T
+            H_sub = 0.5 * (G_sy + G_sy.T)
+            g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
+            if g.is_cuda and torch.cuda.is_current_stream_capturing():
+                p_r = self._krylov_p_rounds
+                q_r = self._krylov_q_rounds
+                assert isinstance(p_r, torch.Tensor) and isinstance(q_r, torch.Tensor)
+                evals, evecs = _jacobi_eigh_small(H_sub, sweeps=8, p_rounds=p_r, q_rounds=q_r)
+            else:
+                evals, evecs = torch.linalg.eigh(H_sub)
+            ev_max = evals.amax().clamp_min(1e-12)
+            ev_neg = (-evals.amin()).clamp_min(0.0)
+            # Weyl indefiniteness guard: when ring-buffer wraparound or nonlinear curvature shifts make
+            # H_sub indefinite (ev_min < 0), small positive eigenvalues below |ev_min| are noise.
+            ev_floor = torch.maximum((1e-3 * ev_max).clamp_min(1e-12), ev_neg)
+            inv_evals = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
+            H_inv = (evecs * inv_evals[None, :]) @ evecs.T
 
-        g_flat = g.reshape(-1)
-        c_newt = H_inv @ (S_v @ g_flat)
-        u_sub = -(c_newt @ S_v).reshape_as(g)
-        y_step = (c_newt @ Y_v).reshape_as(g).masked_fill(pin_m, 0.0)
-        # Exact D^{-1}-metric minimum-residual step length alpha_mr in [0, 1] along u_sub:
-        # guarantees ||g_rem||_{D^{-1}} <= ||g||_{D^{-1}} under nonlinear/wraparound secant mismatch.
-        r0_d = d_inv_sqrt * g
-        w_d = d_inv_sqrt * y_step
-        gw_d = (r0_d * w_d).sum()
-        ww_d = w_d.square().sum()
-        alpha_mr = torch.where(ww_d > 1e-24, (gw_d / ww_d.clamp_min(1e-24)).clamp(0.0, 1.0), torch.ones_like(ww_d))
-        u_sub_max = u_sub.norm(dim=-1).amax() if self.equivariant_vec else u_sub.abs().amax()
-        scale_cap = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
-        # Exact Galerkin step minimizes quadratic energy (guaranteed descent -g^T u_sub >= 0) even
-        # when cross-stiffness coupling makes g^T D^{-1} y_step < 0. Use scale_cap when H_sub is
-        # clean & SPD; fall back to D^{-1} min-res damping alpha_mr under nonlinear/wraparound skew.
-        sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
-        sub_bad = g_sy_asym > 0.65
-        scale_mr = torch.minimum(scale_cap, alpha_mr)
-        scale_u = torch.where(sub_bad, torch.zeros_like(scale_cap), torch.where(sub_clean, scale_cap, scale_mr))
-        scale_grem = torch.where(sub_bad, torch.zeros_like(scale_mr), scale_mr)
-        u_sub = u_sub * scale_u
-        g_rem = (g - scale_grem * y_step).masked_fill(pin_m, 0.0)
-        return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary
+            g_flat = g.reshape(-1)
+            c_newt = H_inv @ (S_v @ g_flat)
+            u_sub = -(c_newt @ S_v).reshape_as(g)
+            y_step = (c_newt @ Y_v).reshape_as(g).masked_fill(pin_m, 0.0)
+            # Exact D^{-1}-metric minimum-residual step length alpha_mr in [0, 1] along u_sub:
+            # guarantees ||g_rem||_{D^{-1}} <= ||g||_{D^{-1}} under nonlinear/wraparound secant mismatch.
+            r0_d = d_inv_sqrt * g
+            w_d = d_inv_sqrt * y_step
+            gw_d = (r0_d * w_d).sum()
+            ww_d = w_d.square().sum()
+            alpha_mr = torch.where(ww_d > 1e-24, (gw_d / ww_d.clamp_min(1e-24)).clamp(0.0, 1.0), torch.ones_like(ww_d))
+            u_sub_max = u_sub.norm(dim=-1).amax() if self.equivariant_vec else u_sub.abs().amax()
+            scale_cap = torch.where(u_sub_max > 0.04, 0.04 / u_sub_max.clamp_min(1e-18), torch.ones_like(u_sub_max))
+            # Exact Galerkin step minimizes quadratic energy (guaranteed descent -g^T u_sub >= 0) even
+            # when cross-stiffness coupling makes g^T D^{-1} y_step < 0. Use scale_cap when H_sub is
+            # clean & SPD; fall back to D^{-1} min-res damping alpha_mr under nonlinear/wraparound skew.
+            sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
+            sub_bad = g_sy_asym > 0.65
+            scale_mr = torch.minimum(scale_cap, alpha_mr)
+            scale_u = torch.where(sub_bad, torch.zeros_like(scale_cap), torch.where(sub_clean, scale_cap, scale_mr))
+            scale_grem = torch.where(sub_bad, torch.zeros_like(scale_mr), scale_mr)
+            u_sub = u_sub * scale_u
+            g_rem = (g - scale_grem * y_step).masked_fill(pin_m, 0.0)
+            return S_m, Y_m, valid, ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary
+        finally:
+            if _p:
+                _prof.pop()
 
     def _krylov_combine_single(
         self,
@@ -1082,32 +1097,39 @@ class MultigridOptimizer(nn.Module):
         valid: torch.Tensor,
     ) -> torch.Tensor:
         """Combine subspace Newton step ``u_sub`` with guarded H-orthogonal neural proposal ``z_orth``."""
-        pin_m = pinned[:, None]
-        g = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
-        z = u_total[0].detach().double().masked_fill(pin_m, 0.0)
-        c_z = H_inv @ (Y_v @ z.reshape(-1))
-        z_orth = z - (c_z @ S_v).reshape_as(z)
-        # Amplification guard: prevent H_inv projection error from blowing up z_orth beyond 1.5x ||z||_D.
-        d_sqrt = 1.0 / d_inv_sqrt
-        zn_d = (d_sqrt * z).square().sum().sqrt().clamp_min(1e-18)
-        zon_d = (d_sqrt * z_orth).square().sum().sqrt()
-        amp_cap = torch.where(zon_d > 1.5 * zn_d, (1.5 * zn_d) / zon_d.clamp_min(1e-18), torch.ones_like(zon_d))
-        z_orth = z_orth * amp_cap
-        zg = (z_orth * g_rem).sum()
-        z_orth = torch.where(zg > 0.0, -z_orth, z_orth)
-        zo_max = z_orth.norm(dim=-1).amax() if self.equivariant_vec else z_orth.abs().amax()
-        scale_z = torch.where(zo_max > 0.04, 0.04 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max))
-        z_orth = z_orth * scale_z
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("mg.krylov_combine")
+        try:
+            pin_m = pinned[:, None]
+            g = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+            z = u_total[0].detach().double().masked_fill(pin_m, 0.0)
+            c_z = H_inv @ (Y_v @ z.reshape(-1))
+            z_orth = z - (c_z @ S_v).reshape_as(z)
+            # Amplification guard: prevent H_inv projection error from blowing up z_orth beyond 1.5x ||z||_D.
+            d_sqrt = 1.0 / d_inv_sqrt
+            zn_d = (d_sqrt * z).square().sum().sqrt().clamp_min(1e-18)
+            zon_d = (d_sqrt * z_orth).square().sum().sqrt()
+            amp_cap = torch.where(zon_d > 1.5 * zn_d, (1.5 * zn_d) / zon_d.clamp_min(1e-18), torch.ones_like(zon_d))
+            z_orth = z_orth * amp_cap
+            zg = (z_orth * g_rem).sum()
+            z_orth = torch.where(zg > 0.0, -z_orth, z_orth)
+            zo_max = z_orth.norm(dim=-1).amax() if self.equivariant_vec else z_orth.abs().amax()
+            scale_z = torch.where(zo_max > 0.04, 0.04 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max))
+            z_orth = z_orth * scale_z
 
-        has_valid = valid.any()
-        g_sq_d = (d_inv_sqrt * g).square().sum()
-        g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
-        pure_polish = has_valid & (g_rem_sq_d < 0.25 * g_sq_d)
-        p = torch.where(has_valid, torch.where(pure_polish, u_sub, u_sub + z_orth), z)
-        p_max = p.norm(dim=-1).amax() if self.equivariant_vec else p.abs().amax()
-        scale_p = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
-        p = (p * scale_p).masked_fill(pin_m, 0.0)
-        return p[None].to(u_total.dtype)
+            has_valid = valid.any()
+            g_sq_d = (d_inv_sqrt * g).square().sum()
+            g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
+            pure_polish = has_valid & (g_rem_sq_d < 0.25 * g_sq_d)
+            p = torch.where(has_valid, torch.where(pure_polish, u_sub, u_sub + z_orth), z)
+            p_max = p.norm(dim=-1).amax() if self.equivariant_vec else p.abs().amax()
+            scale_p = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
+            p = (p * scale_p).masked_fill(pin_m, 0.0)
+            return p[None].to(u_total.dtype)
+        finally:
+            if _p:
+                _prof.pop()
 
     def forward(
         self,
@@ -1120,182 +1142,189 @@ class MultigridOptimizer(nn.Module):
         inertia_diag: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, History]:
-        batch, vertices, _ = gradient.shape
-        true_raw_gradient = gradient.masked_fill(pinned[None, :, None], 0.0) if pinned is not None else gradient
-        krylov_state: tuple[
-            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-            torch.Tensor, torch.Tensor, torch.Tensor,
-        ] | None = None
-        net_gradient = gradient
-        krylov_res6: torch.Tensor | None = None
-        if self.krylov_dim > 0:
-            krylov_state = self._krylov_prepare_single_with_flag(
-                true_raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
-            )
-            has_v = krylov_state[2].any()
-            if self.krylov_pre_residual:
-                # Pre-Krylov residual feedback: feed unsolved residual g_rem = g + H u_sub into
-                # MultigridOptimizer whenever Krylov has >=1 basis vector, while History preserves true g.
-                g_rem_in = krylov_state[8].to(gradient.dtype)[None]
-                net_gradient = torch.where(has_v, g_rem_in, gradient)
-            if self.krylov_res_encoder:
-                g_rem_zeroed = torch.where(has_v, krylov_state[8], torch.zeros_like(krylov_state[8]))
-                krylov_res6 = self._compute_krylov_res6_single(g_rem_zeroed, hessian6, pinned)
-        features, _, p_newton, p_scale = multigrid_node_features(
-            gradient=net_gradient,
-            history=history,
-            pinned=pinned,
-            graph=graph,
-            local_features=self.local_features,
-            latent_dim=self.latent_dim,
-            hessian6=hessian6,
-            inertia_diag=inertia_diag,
-            hessian_features=self.hessian_features,
-            interface_features=self.interface_features,
-            secant_momentum=self.secant_momentum,
-            hessian_frame=self.hessian_frame,
-            return_newton=True,
-        )
-        raw_gradient = true_raw_gradient
-        live_pos: torch.Tensor | None = None
-        lever_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        next_evec_init = history.evec_init
-        next_evec_prev = history.evec_prev
-        next_evec_valid = history.evec_valid
-        if self.rodrigues_coarse or self.geom_features:
-            if positions is not None:
-                pos = positions.detach()
-                live_pos = pos[None] if pos.ndim == 2 else pos
-            elif (
-                history.positions is not None
-                and hessian6 is not None
-                and isinstance(graph, MultigridMeshGraph)
-                and graph.coarse is not None
-            ):
-                r_phys, r_hat, sigma_c, next_evec_init, next_evec_prev, next_evec_valid = (
-                    graph.compute_corotational_lever_arms(
-                        history.positions.flatten(0, 1),
-                        hessian6,
-                        history.evec_init,
-                        history.evec_prev,
-                        history.evec_valid,
-                    )
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("mg.forward")
+        try:
+            batch, vertices, _ = gradient.shape
+            true_raw_gradient = gradient.masked_fill(pinned[None, :, None], 0.0) if pinned is not None else gradient
+            krylov_state: tuple[
+                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+                torch.Tensor, torch.Tensor, torch.Tensor,
+            ] | None = None
+            net_gradient = gradient
+            krylov_res6: torch.Tensor | None = None
+            if self.krylov_dim > 0:
+                krylov_state = self._krylov_prepare_single_with_flag(
+                    true_raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
                 )
-                lever_triple = (r_phys, r_hat, sigma_c)
-            elif history.positions is not None:
-                live_pos = history.positions
-        base_ls_v = history.log_scale.mean(dim=-1, keepdim=True).expand(batch, vertices, 1).flatten(0, 1)
-        normalized, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
-            features.flatten(0, 1),
-            graph,
-            live_positions=None if live_pos is None else live_pos.flatten(0, 1),
-            lever_triple=lever_triple,
-            base_log_scale_per_vertex=base_ls_v,
-            krylov_res6=krylov_res6,
-        )
-        direction, local_offset, jacobi_w = self._head_outputs(normalized)
-        hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
-        direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
-        delta_global = NormalizeBackward.apply(self.scale_controller(hidden.mean(dim=1, keepdim=True)))
-        assert isinstance(direction, torch.Tensor) and isinstance(delta_global, torch.Tensor)
-        log_scale = self._clamp_scale(history.log_scale + delta_global.to(history.log_scale.dtype))
-        if local_offset is not None:
-            local_offset_n = NormalizeBackward.apply(local_offset.reshape(batch, vertices, 3))
-            assert isinstance(local_offset_n, torch.Tensor)
-            effective_log_scale = self._clamp_scale(log_scale + local_offset_n.to(log_scale.dtype))
-            step_scale = effective_log_scale.exp()
-            multigrid_step = step_scale * direction
-        else:
-            step_scale = log_scale.exp()
-            multigrid_step = step_scale * direction
-        if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
-            multigrid_step = multigrid_step * p_scale[None]
-        if coarse_dir is not None:
-            c_dir = NormalizeBackward.apply(coarse_dir.reshape(batch, vertices, 3))
-            assert isinstance(c_dir, torch.Tensor)
-            c_scale = step_scale if self.coarse_local_scale else log_scale.exp()
-            multigrid_step = multigrid_step + c_scale * c_dir
-        if self.step_anchor == "newton_hybrid" and jacobi_w is not None and p_newton is not None:
-            jw = NormalizeBackward.apply(jacobi_w.reshape(batch, vertices, 1))
-            assert isinstance(jw, torch.Tensor)
-            update = -jw * p_newton[None] + multigrid_step
-        else:
-            update = multigrid_step
-        g_norm = raw_gradient.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
-        g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)
-        if rigid_dx is not None:
-            r_dx = NormalizeBackward.apply(rigid_dx.reshape(batch, vertices, 3))
-            assert isinstance(r_dx, torch.Tensor)
-            if pinned is not None:
-                r_dx = r_dx.masked_fill(pinned[None, :, None], 0.0)
-            update = update + g_gate * r_dx.to(update.dtype)
-        if self.jacobi_head is not None and hessian6 is not None:
-            raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(normalized))
-            jw_s = NormalizeBackward.apply(raw_jw.reshape(batch, vertices, 1))
-            assert isinstance(jw_s, torch.Tensor)
-            p_jac = solve_sym3x3_blocks(hessian6.float(), raw_gradient[0].float(), eps=1e-9, reg_rel=1e-4)
-            if pinned is not None:
-                p_jac = p_jac.masked_fill(pinned[:, None], 0.0)
-            update = update - jw_s.to(update.dtype) * p_jac[None].to(update.dtype)
-        if self.momentum_head is not None:
-            raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
-            beta = NormalizeBackward.apply(raw_beta.reshape(batch, vertices, 1))
-            assert isinstance(beta, torch.Tensor)
-            s_prev = history.last_update.detach().to(update.dtype)
-            if pinned is not None:
-                s_prev = s_prev.masked_fill(pinned[None, :, None], 0.0)
-            update = update + (beta * g_gate) * s_prev
-        if self.monotone_guard and self.krylov_dim == 0:
-            update, did_bt = self._apply_secant_backtrack_single(update, raw_gradient, history, pinned)
-            damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
-            log_scale = torch.where(did_bt, damped_ls, log_scale)
-        next_krylov_s = history.krylov_s
-        next_krylov_y = history.krylov_y
-        next_krylov_valid = history.krylov_valid
-        next_krylov_ptr = history.krylov_ptr
-        if krylov_state is not None:
-            next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
-            update = self._krylov_combine_single(
-                update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
+                has_v = krylov_state[2].any()
+                if self.krylov_pre_residual:
+                    # Pre-Krylov residual feedback: feed unsolved residual g_rem = g + H u_sub into
+                    # MultigridOptimizer whenever Krylov has >=1 basis vector, while History preserves true g.
+                    g_rem_in = krylov_state[8].to(gradient.dtype)[None]
+                    net_gradient = torch.where(has_v, g_rem_in, gradient)
+                if self.krylov_res_encoder:
+                    g_rem_zeroed = torch.where(has_v, krylov_state[8], torch.zeros_like(krylov_state[8]))
+                    krylov_res6 = self._compute_krylov_res6_single(g_rem_zeroed, hessian6, pinned)
+            features, _, p_newton, p_scale = multigrid_node_features(
+                gradient=net_gradient,
+                history=history,
+                pinned=pinned,
+                graph=graph,
+                local_features=self.local_features,
+                latent_dim=self.latent_dim,
+                hessian6=hessian6,
+                inertia_diag=inertia_diag,
+                hessian_features=self.hessian_features,
+                interface_features=self.interface_features,
+                secant_momentum=self.secant_momentum,
+                hessian_frame=self.hessian_frame,
+                return_newton=True,
             )
-            p_trust = p_newton
-            if self.krylov_pre_residual and hessian6 is not None:
-                p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
-            update, log_scale = self._apply_krylov_trust_and_backtrack_single(
-                update,
-                log_scale,
-                raw_gradient,
-                history,
-                pinned,
-                p_trust,
-                next_krylov_valid.any(),
-                is_frame_boundary=is_frame_boundary,
+            raw_gradient = true_raw_gradient
+            live_pos: torch.Tensor | None = None
+            lever_triple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            next_evec_init = history.evec_init
+            next_evec_prev = history.evec_prev
+            next_evec_valid = history.evec_valid
+            if self.rodrigues_coarse or self.geom_features:
+                if positions is not None:
+                    pos = positions.detach()
+                    live_pos = pos[None] if pos.ndim == 2 else pos
+                elif (
+                    history.positions is not None
+                    and hessian6 is not None
+                    and isinstance(graph, MultigridMeshGraph)
+                    and graph.coarse is not None
+                ):
+                    r_phys, r_hat, sigma_c, next_evec_init, next_evec_prev, next_evec_valid = (
+                        graph.compute_corotational_lever_arms(
+                            history.positions.flatten(0, 1),
+                            hessian6,
+                            history.evec_init,
+                            history.evec_prev,
+                            history.evec_valid,
+                        )
+                    )
+                    lever_triple = (r_phys, r_hat, sigma_c)
+                elif history.positions is not None:
+                    live_pos = history.positions
+            base_ls_v = history.log_scale.mean(dim=-1, keepdim=True).expand(batch, vertices, 1).flatten(0, 1)
+            normalized, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
+                features.flatten(0, 1),
+                graph,
+                live_positions=None if live_pos is None else live_pos.flatten(0, 1),
+                lever_triple=lever_triple,
+                base_log_scale_per_vertex=base_ls_v,
+                krylov_res6=krylov_res6,
             )
-        next_ext_force_seen = history.ext_force_seen
-        if self.conserve_momentum:
-            fb_flag = None if krylov_state is None else krylov_state[10]
-            update, next_ext_force_seen = self._apply_momentum_conservation_single(
-                update, raw_gradient, inertia_diag, pinned, history, is_frame_boundary=fb_flag,
+            direction, local_offset, jacobi_w = self._head_outputs(normalized)
+            hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
+            direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
+            delta_global = NormalizeBackward.apply(self.scale_controller(hidden.mean(dim=1, keepdim=True)))
+            assert isinstance(direction, torch.Tensor) and isinstance(delta_global, torch.Tensor)
+            log_scale = self._clamp_scale(history.log_scale + delta_global.to(history.log_scale.dtype))
+            if local_offset is not None:
+                local_offset_n = NormalizeBackward.apply(local_offset.reshape(batch, vertices, 3))
+                assert isinstance(local_offset_n, torch.Tensor)
+                effective_log_scale = self._clamp_scale(log_scale + local_offset_n.to(log_scale.dtype))
+                step_scale = effective_log_scale.exp()
+                multigrid_step = step_scale * direction
+            else:
+                step_scale = log_scale.exp()
+                multigrid_step = step_scale * direction
+            if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
+                multigrid_step = multigrid_step * p_scale[None]
+            if coarse_dir is not None:
+                c_dir = NormalizeBackward.apply(coarse_dir.reshape(batch, vertices, 3))
+                assert isinstance(c_dir, torch.Tensor)
+                c_scale = step_scale if self.coarse_local_scale else log_scale.exp()
+                multigrid_step = multigrid_step + c_scale * c_dir
+            if self.step_anchor == "newton_hybrid" and jacobi_w is not None and p_newton is not None:
+                jw = NormalizeBackward.apply(jacobi_w.reshape(batch, vertices, 1))
+                assert isinstance(jw, torch.Tensor)
+                update = -jw * p_newton[None] + multigrid_step
+            else:
+                update = multigrid_step
+            g_norm = raw_gradient.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
+            g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)
+            if rigid_dx is not None:
+                r_dx = NormalizeBackward.apply(rigid_dx.reshape(batch, vertices, 3))
+                assert isinstance(r_dx, torch.Tensor)
+                if pinned is not None:
+                    r_dx = r_dx.masked_fill(pinned[None, :, None], 0.0)
+                update = update + g_gate * r_dx.to(update.dtype)
+            if self.jacobi_head is not None and hessian6 is not None:
+                raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(normalized))
+                jw_s = NormalizeBackward.apply(raw_jw.reshape(batch, vertices, 1))
+                assert isinstance(jw_s, torch.Tensor)
+                p_jac = solve_sym3x3_blocks(hessian6.float(), raw_gradient[0].float(), eps=1e-9, reg_rel=1e-4)
+                if pinned is not None:
+                    p_jac = p_jac.masked_fill(pinned[:, None], 0.0)
+                update = update - jw_s.to(update.dtype) * p_jac[None].to(update.dtype)
+            if self.momentum_head is not None:
+                raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
+                beta = NormalizeBackward.apply(raw_beta.reshape(batch, vertices, 1))
+                assert isinstance(beta, torch.Tensor)
+                s_prev = history.last_update.detach().to(update.dtype)
+                if pinned is not None:
+                    s_prev = s_prev.masked_fill(pinned[None, :, None], 0.0)
+                update = update + (beta * g_gate) * s_prev
+            if self.monotone_guard and self.krylov_dim == 0:
+                update, did_bt = self._apply_secant_backtrack_single(update, raw_gradient, history, pinned)
+                damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
+                log_scale = torch.where(did_bt, damped_ls, log_scale)
+            next_krylov_s = history.krylov_s
+            next_krylov_y = history.krylov_y
+            next_krylov_valid = history.krylov_valid
+            next_krylov_ptr = history.krylov_ptr
+            if krylov_state is not None:
+                next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
+                update = self._krylov_combine_single(
+                    update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
+                )
+                p_trust = p_newton
+                if self.krylov_pre_residual and hessian6 is not None:
+                    p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
+                update, log_scale = self._apply_krylov_trust_and_backtrack_single(
+                    update,
+                    log_scale,
+                    raw_gradient,
+                    history,
+                    pinned,
+                    p_trust,
+                    next_krylov_valid.any(),
+                    is_frame_boundary=is_frame_boundary,
+                )
+            next_ext_force_seen = history.ext_force_seen
+            if self.conserve_momentum:
+                fb_flag = None if krylov_state is None else krylov_state[10]
+                update, next_ext_force_seen = self._apply_momentum_conservation_single(
+                    update, raw_gradient, inertia_diag, pinned, history, is_frame_boundary=fb_flag,
+                )
+            next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
+            next_positions = (
+                (positions[None] if positions.ndim == 2 else positions).detach()
+                if positions is not None
+                else history.positions
             )
-        next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
-        next_positions = (
-            (positions[None] if positions.ndim == 2 else positions).detach()
-            if positions is not None
-            else history.positions
-        )
-        return update, History(
-            raw_gradient, update, log_scale, next_latent,
-            positions=next_positions,
-            evec_init=next_evec_init,
-            evec_prev=next_evec_prev,
-            evec_valid=next_evec_valid,
-            ext_force_seen=next_ext_force_seen,
-            krylov_s=next_krylov_s,
-            krylov_y=next_krylov_y,
-            krylov_valid=next_krylov_valid,
-            krylov_ptr=next_krylov_ptr,
-        )
+            return update, History(
+                raw_gradient, update, log_scale, next_latent,
+                positions=next_positions,
+                evec_init=next_evec_init,
+                evec_prev=next_evec_prev,
+                evec_valid=next_evec_valid,
+                ext_force_seen=next_ext_force_seen,
+                krylov_s=next_krylov_s,
+                krylov_y=next_krylov_y,
+                krylov_valid=next_krylov_valid,
+                krylov_ptr=next_krylov_ptr,
+            )
+        finally:
+            if _p:
+                _prof.pop()
 
     def forward_packed(
         self,
@@ -1318,108 +1347,115 @@ class MultigridOptimizer(nn.Module):
         previous_gradient: torch.Tensor | None = None,
         krylov_g_rem: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        base_ls_v = previous_log_scale.squeeze(1).mean(dim=-1, keepdim=True)[node_ids]
-        krylov_res6 = (
-            self._compute_krylov_res6_packed(krylov_g_rem, hessian6, pinned, lengths, node_ids)
-            if (self.krylov_res_encoder and krylov_g_rem is not None)
-            else None
-        )
-        hidden, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
-            features,
-            graph,
-            live_positions=positions,
-            base_log_scale_per_vertex=base_ls_v,
-            krylov_res6=krylov_res6,
-        )
-        direction, raw_local, raw_jw = self._head_outputs(hidden)
-        if grad_scale is not None:
-            direction = ScaleBackward.apply(direction, grad_scale)
-        direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
-        assert isinstance(direction, torch.Tensor)
-        pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
-        pooled = pooled / lengths.clamp_min(1)[:, None]
-        raw_global = self.scale_controller(pooled[:, None])
-        if grad_scale is not None:
-            raw_global = ScaleBackward.apply(raw_global, grad_scale)
-        delta_global = NormalizeBackward.apply(raw_global)
-        assert isinstance(delta_global, torch.Tensor)
-        log_scale = self._clamp_scale(previous_log_scale + delta_global.to(previous_log_scale.dtype))
-        if raw_local is not None:
+        _p = _prof.ENABLED
+        if _p:
+            _prof.push("mg.forward_packed")
+        try:
+            base_ls_v = previous_log_scale.squeeze(1).mean(dim=-1, keepdim=True)[node_ids]
+            krylov_res6 = (
+                self._compute_krylov_res6_packed(krylov_g_rem, hessian6, pinned, lengths, node_ids)
+                if (self.krylov_res_encoder and krylov_g_rem is not None)
+                else None
+            )
+            hidden, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
+                features,
+                graph,
+                live_positions=positions,
+                base_log_scale_per_vertex=base_ls_v,
+                krylov_res6=krylov_res6,
+            )
+            direction, raw_local, raw_jw = self._head_outputs(hidden)
             if grad_scale is not None:
-                raw_local = ScaleBackward.apply(raw_local, grad_scale)
-            local_offset = NormalizePackedBackward.apply(raw_local, lengths, node_ids)
-            assert isinstance(local_offset, torch.Tensor)
-            effective_log_scale = self._clamp_scale(log_scale.squeeze(1)[node_ids] + local_offset.to(log_scale.dtype))
-            step_scale = effective_log_scale.exp()
-            multigrid_step = step_scale * direction
-        else:
-            step_scale = log_scale.exp().squeeze(1)[node_ids]
-            multigrid_step = step_scale * direction
-        if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
-            multigrid_step = multigrid_step * p_scale
-        if coarse_dir is not None:
+                direction = ScaleBackward.apply(direction, grad_scale)
+            direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
+            assert isinstance(direction, torch.Tensor)
+            pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
+            pooled = pooled / lengths.clamp_min(1)[:, None]
+            raw_global = self.scale_controller(pooled[:, None])
             if grad_scale is not None:
-                coarse_dir = ScaleBackward.apply(coarse_dir, grad_scale)
-            c_dir = NormalizePackedBackward.apply(coarse_dir, lengths, node_ids)
-            assert isinstance(c_dir, torch.Tensor)
-            c_scale = step_scale if self.coarse_local_scale else log_scale.exp().squeeze(1)[node_ids]
-            multigrid_step = multigrid_step + c_scale * c_dir
-        if self.step_anchor == "newton_hybrid" and raw_jw is not None and p_newton is not None:
-            if grad_scale is not None:
-                raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
-            jw = NormalizePackedBackward.apply(raw_jw, lengths, node_ids)
-            assert isinstance(jw, torch.Tensor)
-            update = -jw * p_newton + multigrid_step
-        else:
-            update = multigrid_step
-        g_gate: torch.Tensor | None = None
-        if raw_gradient is not None and (rigid_dx is not None or self.momentum_head is not None):
-            from .network import segment_reduce
+                raw_global = ScaleBackward.apply(raw_global, grad_scale)
+            delta_global = NormalizeBackward.apply(raw_global)
+            assert isinstance(delta_global, torch.Tensor)
+            log_scale = self._clamp_scale(previous_log_scale + delta_global.to(previous_log_scale.dtype))
+            if raw_local is not None:
+                if grad_scale is not None:
+                    raw_local = ScaleBackward.apply(raw_local, grad_scale)
+                local_offset = NormalizePackedBackward.apply(raw_local, lengths, node_ids)
+                assert isinstance(local_offset, torch.Tensor)
+                effective_log_scale = self._clamp_scale(log_scale.squeeze(1)[node_ids] + local_offset.to(log_scale.dtype))
+                step_scale = effective_log_scale.exp()
+                multigrid_step = step_scale * direction
+            else:
+                step_scale = log_scale.exp().squeeze(1)[node_ids]
+                multigrid_step = step_scale * direction
+            if self.step_anchor in ("newton_scale", "newton_hybrid") and p_scale is not None:
+                multigrid_step = multigrid_step * p_scale
+            if coarse_dir is not None:
+                if grad_scale is not None:
+                    coarse_dir = ScaleBackward.apply(coarse_dir, grad_scale)
+                c_dir = NormalizePackedBackward.apply(coarse_dir, lengths, node_ids)
+                assert isinstance(c_dir, torch.Tensor)
+                c_scale = step_scale if self.coarse_local_scale else log_scale.exp().squeeze(1)[node_ids]
+                multigrid_step = multigrid_step + c_scale * c_dir
+            if self.step_anchor == "newton_hybrid" and raw_jw is not None and p_newton is not None:
+                if grad_scale is not None:
+                    raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
+                jw = NormalizePackedBackward.apply(raw_jw, lengths, node_ids)
+                assert isinstance(jw, torch.Tensor)
+                update = -jw * p_newton + multigrid_step
+            else:
+                update = multigrid_step
+            g_gate: torch.Tensor | None = None
+            if raw_gradient is not None and (rigid_dx is not None or self.momentum_head is not None):
+                from .network import segment_reduce
 
-            g_sq = segment_reduce(raw_gradient.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True)
-            g_norm = g_sq.clamp_min(0.0).sqrt()
-            g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)[node_ids, None]
-        if rigid_dx is not None:
-            if grad_scale is not None:
-                rigid_dx = ScaleBackward.apply(rigid_dx, grad_scale)
-            r_dx = NormalizePackedBackward.apply(rigid_dx, lengths, node_ids)
-            assert isinstance(r_dx, torch.Tensor)
-            if pinned is not None:
-                r_dx = r_dx.masked_fill(pinned[:, None], 0.0)
-            update = update + (r_dx.to(update.dtype) if g_gate is None else g_gate * r_dx.to(update.dtype))
-        if self.jacobi_head is not None and hessian6 is not None and raw_gradient is not None:
-            raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(hidden))
-            if grad_scale is not None:
-                raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
-            jw_s = NormalizePackedBackward.apply(raw_jw, lengths, node_ids)
-            assert isinstance(jw_s, torch.Tensor)
-            p_jac = solve_sym3x3_blocks(hessian6.float(), raw_gradient.float(), eps=1e-9, reg_rel=1e-4)
-            if pinned is not None:
-                p_jac = p_jac.masked_fill(pinned[:, None], 0.0)
-            update = update - jw_s.to(update.dtype) * p_jac.to(update.dtype)
-        if self.momentum_head is not None and previous_update is not None:
-            raw_beta = 0.95 * torch.tanh(self.momentum_head(hidden))
-            if grad_scale is not None:
-                raw_beta = ScaleBackward.apply(raw_beta, grad_scale)
-            beta = NormalizePackedBackward.apply(raw_beta, lengths, node_ids)
-            assert isinstance(beta, torch.Tensor)
-            s_prev = previous_update.detach().to(update.dtype)
-            if pinned is not None:
-                s_prev = s_prev.masked_fill(pinned[:, None], 0.0)
-            update = update + ((beta * g_gate) * s_prev if g_gate is not None else beta * s_prev)
-        if self.monotone_guard and self.krylov_dim == 0 and raw_gradient is not None:
-            update, did_bt = self._apply_secant_backtrack_packed(
-                update, raw_gradient, previous_update, previous_gradient, pinned, lengths, node_ids,
-            )
-            damped_ls = self._clamp_scale(previous_log_scale - math.log(2.0))
-            log_scale = torch.where(did_bt[:, None, None], damped_ls, log_scale)
-        if self.conserve_momentum and raw_gradient is not None:
-            update = self._apply_momentum_conservation_packed(
-                update, raw_gradient, inertia_diag, pinned, lengths, node_ids,
-                previous_gradient, previous_update,
-            )
-        next_latent = self._update_latent(hidden, previous_latent, pinned)
-        return update, log_scale, next_latent
+                g_sq = segment_reduce(raw_gradient.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True)
+                g_norm = g_sq.clamp_min(0.0).sqrt()
+                g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)[node_ids, None]
+            if rigid_dx is not None:
+                if grad_scale is not None:
+                    rigid_dx = ScaleBackward.apply(rigid_dx, grad_scale)
+                r_dx = NormalizePackedBackward.apply(rigid_dx, lengths, node_ids)
+                assert isinstance(r_dx, torch.Tensor)
+                if pinned is not None:
+                    r_dx = r_dx.masked_fill(pinned[:, None], 0.0)
+                update = update + (r_dx.to(update.dtype) if g_gate is None else g_gate * r_dx.to(update.dtype))
+            if self.jacobi_head is not None and hessian6 is not None and raw_gradient is not None:
+                raw_jw = 0.85 * torch.sigmoid(self.jacobi_head(hidden))
+                if grad_scale is not None:
+                    raw_jw = ScaleBackward.apply(raw_jw, grad_scale)
+                jw_s = NormalizePackedBackward.apply(raw_jw, lengths, node_ids)
+                assert isinstance(jw_s, torch.Tensor)
+                p_jac = solve_sym3x3_blocks(hessian6.float(), raw_gradient.float(), eps=1e-9, reg_rel=1e-4)
+                if pinned is not None:
+                    p_jac = p_jac.masked_fill(pinned[:, None], 0.0)
+                update = update - jw_s.to(update.dtype) * p_jac.to(update.dtype)
+            if self.momentum_head is not None and previous_update is not None:
+                raw_beta = 0.95 * torch.tanh(self.momentum_head(hidden))
+                if grad_scale is not None:
+                    raw_beta = ScaleBackward.apply(raw_beta, grad_scale)
+                beta = NormalizePackedBackward.apply(raw_beta, lengths, node_ids)
+                assert isinstance(beta, torch.Tensor)
+                s_prev = previous_update.detach().to(update.dtype)
+                if pinned is not None:
+                    s_prev = s_prev.masked_fill(pinned[:, None], 0.0)
+                update = update + ((beta * g_gate) * s_prev if g_gate is not None else beta * s_prev)
+            if self.monotone_guard and self.krylov_dim == 0 and raw_gradient is not None:
+                update, did_bt = self._apply_secant_backtrack_packed(
+                    update, raw_gradient, previous_update, previous_gradient, pinned, lengths, node_ids,
+                )
+                damped_ls = self._clamp_scale(previous_log_scale - math.log(2.0))
+                log_scale = torch.where(did_bt[:, None, None], damped_ls, log_scale)
+            if self.conserve_momentum and raw_gradient is not None:
+                update = self._apply_momentum_conservation_packed(
+                    update, raw_gradient, inertia_diag, pinned, lengths, node_ids,
+                    previous_gradient, previous_update,
+                )
+            next_latent = self._update_latent(hidden, previous_latent, pinned)
+            return update, log_scale, next_latent
+        finally:
+            if _p:
+                _prof.pop()
 
     def build_graph(
         self, edges: torch.Tensor, vertices: int, *, vertex_stiffness: torch.Tensor | None = None,

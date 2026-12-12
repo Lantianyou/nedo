@@ -22,7 +22,15 @@ check-fast:
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
     {{py}} .auto/repo_lint.py --check-docs
-    {{pytest}} -q tests/test_cluster_submit.py tests/test_repo_invariants.py
+    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py
+
+# Run CPU-only unit tests (no CUDA GPU required)
+test-cpu:
+    {{pytest}} -q -m cpu
+
+# Run fast test suite (excludes >15s end-to-end / reference-generation tests)
+test-fast:
+    {{pytest}} -q -m "not slow"
 
 # Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam lock, FD & canary suites)
 check:

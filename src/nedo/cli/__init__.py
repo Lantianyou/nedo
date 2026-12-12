@@ -26,11 +26,15 @@ def infer_cmd(
     config: Annotated[Path, typer.Option("--config", "-c", help="Path to scene YAML configuration.")],
     weights: Annotated[Path, typer.Option("--weights", "-w", help="Path to pretrained checkpoint (.pt).")],
     output: Annotated[Path, typer.Option("--output", "-o", help="Output directory for rollout.npz and metrics.")],
+    profile_trace: Annotated[
+        Path | None,
+        typer.Option("--profile-trace", help="Optional output directory for PyTorch profiler trace and summary."),
+    ] = None,
 ) -> None:
     """Run a physics simulation rollout from a scene config and checkpoint."""
     from ..inference import run_rollout
 
-    run_rollout(config, weights, output)
+    run_rollout(config, weights, output, profile_trace=profile_trace)
 
 
 @app.command("train")
@@ -93,20 +97,25 @@ def render_cmd(
 def inspect_cmd(
     weights: Annotated[Path, typer.Argument(help="Checkpoint (.pt) file to inspect.")],
 ) -> None:
-    """Inspect a NeDO checkpoint's architecture, parameter count, config, and fused backend."""
-    from ..checkpoint import load_checkpoint, load_optimizer
+    """Inspect a NeDO checkpoint's architecture, parameter count, config, lineage, and fused backend."""
+    from ..checkpoint import extract_lineage, load_checkpoint, load_optimizer
+    from ..manifest import sha256_file
     from ..nn import fused_backend
 
     ckpt = load_checkpoint(weights)
     net = load_optimizer(weights, device="cpu", eval_mode=True)
     n_params = sum(p.numel() for p in net.parameters())
     backend = fused_backend(net)
+    lineage = extract_lineage(ckpt)
     info = {
         "path": str(weights),
+        "checkpoint_sha256": sha256_file(weights),
+        "schema_version": ckpt.get("schema_version"),
         "architecture": type(net).__name__,
         "parameters": n_params,
         "fused_backend": None if backend is None else backend.__name__,
         "network_config": ckpt.get("config", {}).get("network", {}),
+        "lineage": None if lineage is None else lineage.model_dump(mode="json"),
     }
     typer.echo(json.dumps(info, indent=2))
 

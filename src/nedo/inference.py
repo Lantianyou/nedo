@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import yaml
 
+from . import profile as _prof
 from .checkpoint import load_optimizer
 from .collision.joint import JointBodyConfig
 from .collision.topology import morton_mesh_permutation
@@ -164,7 +165,13 @@ class RolloutRecorder:
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
-def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path) -> None:
+def run_rollout(
+    config_path: Path,
+    checkpoint_path: Path,
+    output_dir: Path,
+    *,
+    profile_trace: str | Path | None = None,
+) -> None:
     """Execute a full physics rollout from a scene YAML config and model checkpoint."""
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
@@ -251,36 +258,45 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path) -> N
     can_batch = joint_body is None and solver.config.cuda_graph
     strides = (save_stride, check_stride) if can_batch else (1,)
     try:
-        while state.frame < steps:
-            start = state.frame
-            step = min(min((start // stride + 1) * stride for stride in strides), steps)
-            controls = []
-            body = previous_body
-            for frame in range(start + 1, step + 1):
-                t = frame * dt
-                body = scene.body_at(t)
-                raw_pins = scene.pins_at(t) if solver.has_pins else None
-                pins = raw_pins.to(device) if raw_pins is not None else None
-                att = scene.targets(body) if has_attachments and joint_body is None else None
-                controls.append(Control(previous_body, body, pins, att))
-                previous_body = body
+        with _prof.trace_context(profile_trace) as prof_handle:
+            while state.frame < steps:
+                start = state.frame
+                step = min(min((start // stride + 1) * stride for stride in strides), steps)
+                controls = []
+                body = previous_body
+                for frame in range(start + 1, step + 1):
+                    t = frame * dt
+                    body = scene.body_at(t)
+                    raw_pins = scene.pins_at(t) if solver.has_pins else None
+                    pins = raw_pins.to(device) if raw_pins is not None else None
+                    att = scene.targets(body) if has_attachments and joint_body is None else None
+                    controls.append(Control(previous_body, body, pins, att))
+                    previous_body = body
 
-            measure_step = step % check_stride == 0 or step == steps
-            with torch.no_grad():
-                if joint_body is None:
-                    terms = solver.step_many(state, controls, compute_last_energy=measure_step)
-                else:
-                    terms = joint_body.step(state, controls[0], compute_energy=measure_step)
-                    body = joint_body.positions
+                measure_step = step % check_stride == 0 or step == steps
+                _rb_cm = _prof.nvtx_range("infer.rollout_batch") if _prof.ENABLED else None
+                if _rb_cm is not None:
+                    _rb_cm.__enter__()
+                try:
+                    with torch.no_grad():
+                        if joint_body is None:
+                            terms = solver.step_many(state, controls, compute_last_energy=measure_step)
+                        else:
+                            terms = joint_body.step(state, controls[0], compute_energy=measure_step)
+                            body = joint_body.positions
+                finally:
+                    if _rb_cm is not None:
+                        _rb_cm.__exit__(None, None, None)
 
-            if step % save_stride == 0 or step == steps:
-                recorder.record(state.frame, state.positions, body)
-            if measure_step:
-                row = compute_metrics(state, model, solver, joint_body, body, terms, dt, time.monotonic() - started)
-                line = json.dumps(row)
-                with (out / "metrics.jsonl").open("a") as handle:
-                    handle.write(line + "\n")
-                print(line, flush=True)
+                if step % save_stride == 0 or step == steps:
+                    recorder.record(state.frame, state.positions, body)
+                if measure_step:
+                    row = compute_metrics(state, model, solver, joint_body, body, terms, dt, time.monotonic() - started)
+                    line = json.dumps(row)
+                    with (out / "metrics.jsonl").open("a") as handle:
+                        handle.write(line + "\n")
+                    print(line, flush=True)
+                prof_handle.step()
     except (Exception, KeyboardInterrupt) as error:
         failure = f"{type(error).__name__}: {error}"
         status = "failed"

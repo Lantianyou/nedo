@@ -8,33 +8,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
+from pydantic import TypeAdapter
 
 from .config import NetworkConfig
+from .manifest import CheckpointLineage
 
 if TYPE_CHECKING:
     from .nn import OptimizerNetwork
 
-CHECKPOINT_SCHEMA_VERSION = 2
+CHECKPOINT_SCHEMA_VERSION = 3
 
-_MULTIGRID_CONFIG_KEYS = (
-    "coarse_depth",
-    "coarse_levels",
-    "post_smooth",
-    "per_vertex_scale",
-    "local_features",
-    "latent_dim",
-    "max_log_scale",
-    "hessian_features",
-    "step_anchor",
-    "coarsen_mode",
-    "target_coarsen_ratio",
-    "amg_ratio_threshold",
-    "offset_min",
-    "offset_max",
-    "coarse_skip",
-    "interface_features",
-    "spectral_film",
+_FLAT_NETWORK_CONFIG_KEYS = frozenset({"width", "depth", "initial_scale", "multigrid"})
+_MULTIGRID_CONFIG_KEYS: tuple[str, ...] = tuple(
+    name for name in NetworkConfig.__dataclass_fields__ if name not in _FLAT_NETWORK_CONFIG_KEYS
 )
+_NETWORK_CONFIG_ADAPTER: TypeAdapter[NetworkConfig] = TypeAdapter(NetworkConfig)
 
 def save_checkpoint(path: str | Path, payload: dict[str, Any]) -> None:
     """Atomically write a checkpoint dictionary to disk."""
@@ -67,10 +55,25 @@ def inference_weights(checkpoint: dict[str, Any]) -> dict[str, Any]:
         for key in _MULTIGRID_CONFIG_KEYS:
             if key in net_config and net_config[key] == getattr(defaults, key):
                 net_config.pop(key)
-    return {
+    out: dict[str, Any] = {
         "network": network,
         "config": {"network": net_config},
     }
+    if "schema_version" in checkpoint:
+        out["schema_version"] = checkpoint["schema_version"]
+    raw_lineage = checkpoint.get("lineage")
+    if isinstance(raw_lineage, Mapping):
+        lineage = CheckpointLineage.model_validate(raw_lineage).model_copy(update={"variant": "inference"})
+        out["lineage"] = lineage.model_dump(mode="json")
+    return out
+
+
+def extract_lineage(checkpoint: Mapping[str, Any]) -> CheckpointLineage | None:
+    """Validate and return checkpoint lineage metadata if present, else ``None``."""
+    raw = checkpoint.get("lineage")
+    if raw is None:
+        return None
+    return CheckpointLineage.model_validate(raw)
 
 
 def load_optimizer(
@@ -84,9 +87,10 @@ def load_optimizer(
 
     ckpt = load_checkpoint(path)
     raw_cfg = dict(ckpt["config"]["network"])
-    valid_fields = {f.name for f in NetworkConfig.__dataclass_fields__.values()}
+    valid_fields = set(NetworkConfig.__dataclass_fields__)
     filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
-    net = build_optimizer(**filtered).to(device)
+    cfg = _NETWORK_CONFIG_ADAPTER.validate_python(filtered)
+    net = build_optimizer(**asdict(cfg)).to(device)
     state_dict = ckpt.get("network", ckpt.get("model"))
     if state_dict is None:
         raise KeyError(f"Checkpoint {path} is missing 'network' / 'model' weights")
@@ -167,6 +171,7 @@ __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
     "adapt_optimizer_state_dict",
     "build_optimizer_from_config",
+    "extract_lineage",
     "inference_weights",
     "load_checkpoint",
     "load_optimizer",

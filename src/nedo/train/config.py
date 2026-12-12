@@ -1,10 +1,20 @@
-import math
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, field, replace
 from pathlib import Path
+from typing import Annotated, Any, Literal
 
 import yaml
+from pydantic import ConfigDict, Field, StrictInt
+from pydantic.dataclasses import dataclass
 
 from ..config import Material, NetworkConfig, PhysicsConfig, SolverConfig, load_config
+
+_STRICT_CONFIG = ConfigDict(extra="forbid")
+
+type _PositiveInt = Annotated[StrictInt, Field(ge=1)]
+type _NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
+type _PositiveFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+type _NonNegativeFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+type _UnitFloat = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
 
 DEFAULT_MATERIAL_RANGES = {
     "density": (0.1, 1.0),
@@ -15,7 +25,7 @@ DEFAULT_MATERIAL_RANGES = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class DataConfig:
     smpl_root: str = "../datasets/SMPL_python_v.1.1.0"
     hood_root: str = "../datasets/hood_data"
@@ -25,68 +35,52 @@ class DataConfig:
     hood_garments: list[str] = field(default_factory=lambda: [
         "tshirt", "dress", "longsleeve", "pants", "shorts", "tank", "tshirt_unzipped"])
     ccraft_garments: list[str] = field(default_factory=list)
-    body_shape_range: list[float] = field(default_factory=lambda: [-3.0, 3.0])
+    body_shape_range: list[Annotated[float, Field(allow_inf_nan=False)]] = field(default_factory=lambda: [-3.0, 3.0])
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class TrainConfig:
-    steps: int = 500000
-    pool_size: int = 12
-    batch_size: int = 8
-    dt_subdivisions: list[int] = field(default_factory=lambda: [10])
-    iteration_budgets: list[int] | None = field(default_factory=lambda: [10, 20, 30])
-    unroll_steps: int = 1
-    unroll_weight_mode: str = "linear"
+    steps: _PositiveInt = 500000
+    pool_size: _PositiveInt = 12
+    batch_size: _PositiveInt = 8
+    dt_subdivisions: list[_PositiveInt] = field(default_factory=lambda: [10])
+    iteration_budgets: list[_PositiveInt] | None = field(default_factory=lambda: [10, 20, 30])
+    unroll_steps: _PositiveInt = 1
+    unroll_weight_mode: Literal["linear", "uniform"] = "linear"
     init_weights: str | None = None
-    grad_norm_mode: str = "l2"
-    grad_asinh_scale: float = 1.0
-    dat_ste_mode: str = "ste"
-    dat_waste_weight: float = 0.0
-    dat_unproj_weight: float = 0.0
+    grad_norm_mode: Literal["l2", "asinh"] = "l2"
+    grad_asinh_scale: _PositiveFloat = 1.0
+    dat_ste_mode: Literal["ste", "tangent"] = "ste"
+    dat_waste_weight: _NonNegativeFloat = 0.0
+    dat_unproj_weight: _UnitFloat = 0.0
     optimizer: str = "muon"
-    weight_decay: float = 1e-6
-    lr_schedule: list = field(default_factory=lambda: [
+    weight_decay: _NonNegativeFloat = 1e-6
+    lr_schedule: list[dict[str, Any]] = field(default_factory=lambda: [
         {"step": 0, "rate": 1e-4, "interpolation": "linear"},
         {"step": 500000, "rate": 1e-7, "interpolation": "cosine"},
     ])
-    horizons: list[int] = field(default_factory=lambda: [1, 2, 4, 8, 16, 32, 64, 128])
+    horizons: list[_PositiveInt] = field(default_factory=lambda: [1, 2, 4, 8, 16, 32, 64, 128])
     horizon_caps: dict[int, int] = field(default_factory=lambda: {32: 2, 64: 2, 128: 2})
-    horizon_unlock_steps: int = 5000
-    horizon_max_active: int = 6
-    contact_scale_start: float = 1 / 300
-    contact_ramp_steps: int = 100000
-    cloth_contact_prob: float = 1.0
+    horizon_unlock_steps: _PositiveInt = 5000
+    horizon_max_active: _PositiveInt = 6
+    contact_scale_start: _NonNegativeFloat = 1 / 300
+    contact_ramp_steps: _NonNegativeInt = 100000
+    cloth_contact_prob: _UnitFloat = 1.0
     clean_cloth_init: bool = False
-    clean_cloth_min_clearance: float = 0.0025
-    clean_cloth_relax_iters: int = 12
-    clean_cloth_max_attempts: int = 6
+    clean_cloth_min_clearance: _NonNegativeFloat = 0.0025
+    clean_cloth_relax_iters: _NonNegativeInt = 12
+    clean_cloth_max_attempts: _PositiveInt = 6
     material_ranges: dict[str, list[float]] = field(default_factory=lambda: {
         name: list(bounds) for name, bounds in DEFAULT_MATERIAL_RANGES.items()})
-    max_edge_ratio: float = 4.0
-    max_bad_edge_fraction: float = 0.05
-    log_every: int = 100
-    save_every: int = 10000
-
-    def __post_init__(self):
-        if self.unroll_steps < 1:
-            raise ValueError(f"unroll_steps must be >= 1, got {self.unroll_steps}")
-        if self.unroll_weight_mode not in ("linear", "uniform"):
-            raise ValueError(f"Unknown unroll_weight_mode: {self.unroll_weight_mode!r}")
-        if self.grad_norm_mode not in ("l2", "asinh"):
-            raise ValueError(f"Unknown grad_norm_mode: {self.grad_norm_mode!r}")
-        if not (math.isfinite(self.grad_asinh_scale) and self.grad_asinh_scale > 0.0):
-            raise ValueError(f"grad_asinh_scale must be finite and > 0, got {self.grad_asinh_scale!r}")
-        if self.dat_ste_mode not in ("ste", "tangent"):
-            raise ValueError(f"Unknown dat_ste_mode: {self.dat_ste_mode!r}")
-        if not (math.isfinite(self.dat_waste_weight) and self.dat_waste_weight >= 0.0):
-            raise ValueError(f"dat_waste_weight must be finite and >= 0, got {self.dat_waste_weight!r}")
-        if not (math.isfinite(self.dat_unproj_weight) and 0.0 <= self.dat_unproj_weight <= 1.0):
-            raise ValueError(f"dat_unproj_weight must be finite and lie in [0, 1], got {self.dat_unproj_weight!r}")
+    max_edge_ratio: _PositiveFloat = 4.0
+    max_bad_edge_fraction: _UnitFloat = 0.05
+    log_every: _PositiveInt = 100
+    save_every: _PositiveInt = 10000
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=_STRICT_CONFIG)
 class TrainingConfig:
-    seed: int = 317
+    seed: StrictInt = 317
     data: DataConfig = field(default_factory=DataConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
     material: Material = field(default_factory=Material)
@@ -94,7 +88,7 @@ class TrainingConfig:
     solver: SolverConfig = field(default_factory=SolverConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 

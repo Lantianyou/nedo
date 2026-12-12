@@ -84,6 +84,7 @@ def apply_loading_regime(geometry: ClothGeometry, regime: str, rng=None, *, grou
     if regime == "gravity_drape":
         positions = _vertical(points, geometry)
         component = geometry.component
+        assert component is not None
         pattern = pin or _choice(rng, ("top_edge", "top_corners", "top_edge"))
         if pattern == "top_edge":
             pins = _edge_pins(positions, component, 1, "max", min_count=3)
@@ -103,6 +104,7 @@ def apply_loading_regime(geometry: ClothGeometry, regime: str, rng=None, *, grou
     if regime == "wind_flutter":
         positions = _horizontal(points, geometry)
         # Treat stitched panels as one unified garment so the seam is never pinned.
+        assert geometry.component is not None and geometry.stitch_edges is not None
         component = np.zeros_like(geometry.component) if geometry.stitch_edges.size > 0 else geometry.component
         pattern = pin or _choice(rng, ("upwind_edge", "downwind_edge"))
         if pattern in ("upwind_edge", "downwind_edge"):
@@ -158,6 +160,7 @@ def apply_loading_regime(geometry: ClothGeometry, regime: str, rng=None, *, grou
     # stretch_shear
     positions = _vertical(points, geometry)
     # Treat stitched panels as one unified garment so only outer garment edges are pinned/loaded, never the seam.
+    assert geometry.component is not None and geometry.stitch_edges is not None
     component = np.zeros_like(geometry.component) if geometry.stitch_edges.size > 0 else geometry.component
     axis = int(np.argmax(np.ptp(positions, axis=0)))
     transverse = int(np.argmax([np.ptp(positions[:, a]) if a != axis else -1.0 for a in range(3)]))

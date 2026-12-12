@@ -107,7 +107,7 @@ class MeshGeometry:
         return self.rest[self.tets].mean(1)
 
 
-def _choice(rng: np.random.Generator, options: Sequence) -> object:
+def _choice[T](rng: np.random.Generator, options: Sequence[T]) -> T:
     return options[int(rng.integers(len(options)))]
 
 
@@ -198,7 +198,7 @@ def _compact(rest: np.ndarray, tets: np.ndarray, *per_vertex: np.ndarray):
 
 def _voxel_mesh(keep: np.ndarray, spacing: np.ndarray, kind: str) -> MeshGeometry:
     """Kuhn-split the kept voxels of a structured lattice and compact unused lattice nodes."""
-    cells = tuple(int(n) for n in keep.shape)
+    cells: tuple[int, int, int] = (int(keep.shape[0]), int(keep.shape[1]), int(keep.shape[2]))
     axes = [np.arange(n + 1) * s for n, s in zip(cells, spacing)]
     ids, rest, grid_index = _structured_grid(axes)
     inside = _cell_grid(cells)[keep.ravel()]
@@ -348,27 +348,27 @@ def cuboid_beam(rng=None, *, max_verts: int = 2500, variant: str | None = None, 
             side = max(2, round(max_verts ** (1.0 / 3.0)) - 1)
             candidate = [side, side, side]
         cells = tuple(candidate)
-    cells = tuple(int(c) for c in cells)
+    cells_tuple: tuple[int, int, int] = (int(cells[0]), int(cells[1]), int(cells[2]))
     if long_axis is None:
-        long_axis = int(np.argmax(cells))
+        long_axis = int(np.argmax(cells_tuple))
     spacing = _random_spacing(rng, cell)
     taper = (rng.uniform(-0.4, 0.4) if random_cells else 0.0) if grading is None else float(grading)
 
-    axes = [_axis_coordinates(n, s, taper if i == long_axis else 0.0) for i, (n, s) in enumerate(zip(cells, spacing))]
+    axes = [_axis_coordinates(n, s, taper if i == long_axis else 0.0) for i, (n, s) in enumerate(zip(cells_tuple, spacing))]
     ids, rest, grid_index = _structured_grid(axes)
-    tets = orient_tets(rest, _kuhn_tets(ids, _cell_grid(cells)))
+    tets = orient_tets(rest, _kuhn_tets(ids, _cell_grid(cells_tuple)))
     rest, tets, grid_index = _compact(rest, tets, grid_index)
     lattice = grid_index.T
     if variant == "cantilever":
         pins, pin_axis, pin_side = lattice[0] == 0, 0, "min"
     elif variant == "hanging":
-        pins, pin_axis, pin_side = lattice[1] == cells[1], 1, "max"
+        pins, pin_axis, pin_side = lattice[1] == cells_tuple[1], 1, "max"
     elif variant == "two_end":
-        pins, pin_axis, pin_side = (lattice[0] == 0) | (lattice[0] == cells[0]), 0, "min"
+        pins, pin_axis, pin_side = (lattice[0] == 0) | (lattice[0] == cells_tuple[0]), 0, "min"
     else:
         pins, pin_axis, pin_side = np.zeros(len(rest), dtype=bool), 1, "max"
     return MeshGeometry(rest, tets, pins, "cuboid_beam", long_axis=int(long_axis), pin_axis=pin_axis,
-                        pin_side=pin_side, spacing=spacing, cells=cells, grid_index=grid_index)
+                        pin_side=pin_side, spacing=spacing, cells=cells_tuple, grid_index=grid_index)
 
 
 def l_bracket(rng=None, *, max_verts: int = 2500, mount: str | None = None, cells=None, thickness=None,
@@ -402,6 +402,7 @@ def l_bracket(rng=None, *, max_verts: int = 2500, mount: str | None = None, cell
     ix, iy, _iz = np.meshgrid(*[np.arange(n) for n in cells], indexing="ij")
     keep = (ix < thickness) | (iy < thickness)
     mesh = _voxel_mesh(keep, spacing, "l_bracket")
+    assert mesh.grid_index is not None
     lattice = mesh.grid_index.T
     if mount == "wall":
         pins, pin_axis, pin_side = lattice[0] == 0, 0, "min"
@@ -450,6 +451,7 @@ def hollow_shell_box(rng=None, *, max_verts: int = 2500, variant: str | None = N
     keep = np.minimum.reduce([np.asarray(slab) for slab in distances]) < wall
     spacing = _random_spacing(rng, cell)
     mesh = _voxel_mesh(keep, spacing, "hollow_shell_box")
+    assert mesh.grid_index is not None
     lattice = mesh.grid_index.T
     if variant == "tube":
         pins, pin_axis, pin_side, long_axis = lattice[axis] == 0, axis, "min", axis
@@ -511,6 +513,7 @@ def deformed_ellipsoid_or_sphere(rng=None, *, max_verts: int = 2500, resolution:
         if np.array_equal(np.sign(volumes), signs):
             rest = candidate
             break
+    assert rest is not None and volumes is not None
     rest = rest * radii
     tets = tets.copy()
     flip = volumes < 0
@@ -518,7 +521,7 @@ def deformed_ellipsoid_or_sphere(rng=None, *, max_verts: int = 2500, resolution:
     pins = np.zeros(len(rest), dtype=bool)
     return MeshGeometry(rest, tets, pins, "deformed_ellipsoid_or_sphere", long_axis=int(np.argmax(radii)),
                         pin_axis=1, pin_side="max", face_tol=0.12, spacing=radii * 2.0 / resolution,
-                        cells=(resolution,) * 3, grid_index=grid_index)
+                        cells=(resolution, resolution, resolution), grid_index=grid_index)
 
 
 def irregular_sliver_mesh(rng=None, *, max_verts: int = 2500, base: str | None = None, base_kwargs=None,

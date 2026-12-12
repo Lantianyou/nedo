@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from ... import profile as _prof
 from ...nn import MeshGraph, OptimizerNetwork, extract_packed_features, forward_packed_step
 from ...state import History
 
@@ -189,43 +190,81 @@ def net_step_packed(
     """Run one packed-batch forward step across any flat or multigrid optimizer."""
     hist = History(last_grad, last_upd, log_scale, latent)
     need_newton = getattr(net, "step_anchor", "none") in ("newton_scale", "newton_hybrid")
-    res = extract_packed_features(
-        net,
-        gradient=grad,
-        history=hist,
-        pinned=pinned,
-        lengths=lengths,
-        node_ids=node_ids,
-        graph=graph,
-        hessian6=hess6,
-        inertia_diag=inertia_diag,
-        return_newton=need_newton,
-    )
+    if _prof.ENABLED:
+        with _prof.nvtx_range("train.features_packed"):
+            res = extract_packed_features(
+                net,
+                gradient=grad,
+                history=hist,
+                pinned=pinned,
+                lengths=lengths,
+                node_ids=node_ids,
+                graph=graph,
+                hessian6=hess6,
+                inertia_diag=inertia_diag,
+                return_newton=need_newton,
+            )
+    else:
+        res = extract_packed_features(
+            net,
+            gradient=grad,
+            history=hist,
+            pinned=pinned,
+            lengths=lengths,
+            node_ids=node_ids,
+            graph=graph,
+            hessian6=hess6,
+            inertia_diag=inertia_diag,
+            return_newton=need_newton,
+        )
     if need_newton:
         features, raw_grad, p_newton, p_scale = res
     else:
         features, raw_grad = res
         p_newton, p_scale = None, None
-    updates, next_log_scale, next_latent = forward_packed_step(
-        net,
-        features,
-        graph,
-        log_scale,
-        lengths,
-        node_ids,
-        previous_latent=latent,
-        pinned=pinned,
-        grad_scale=grad_scale,
-        p_newton=p_newton,
-        p_scale=p_scale,
-        previous_update=last_upd,
-        raw_gradient=raw_grad,
-        positions=positions,
-        hessian6=hess6,
-        inertia_diag=inertia_diag,
-        previous_gradient=last_grad,
-        krylov_g_rem=krylov_g_rem,
-    )
+    if _prof.ENABLED:
+        with _prof.nvtx_range("train.net_forward_packed"):
+            updates, next_log_scale, next_latent = forward_packed_step(
+                net,
+                features,
+                graph,
+                log_scale,
+                lengths,
+                node_ids,
+                previous_latent=latent,
+                pinned=pinned,
+                grad_scale=grad_scale,
+                p_newton=p_newton,
+                p_scale=p_scale,
+                previous_update=last_upd,
+                raw_gradient=raw_grad,
+                positions=positions,
+                hessian6=hess6,
+                inertia_diag=inertia_diag,
+                previous_gradient=last_grad,
+                krylov_g_rem=krylov_g_rem,
+            )
+    else:
+        updates, next_log_scale, next_latent = forward_packed_step(
+            net,
+            features,
+            graph,
+            log_scale,
+            lengths,
+            node_ids,
+            previous_latent=latent,
+            pinned=pinned,
+            grad_scale=grad_scale,
+            p_newton=p_newton,
+            p_scale=p_scale,
+            previous_update=last_upd,
+            raw_gradient=raw_grad,
+            positions=positions,
+            hessian6=hess6,
+            inertia_diag=inertia_diag,
+            previous_gradient=last_grad,
+            krylov_g_rem=krylov_g_rem,
+        )
     return updates, next_log_scale, next_latent, raw_grad
 
 

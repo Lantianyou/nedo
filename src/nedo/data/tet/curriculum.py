@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
@@ -276,7 +277,7 @@ class TetCurriculumSampler:
         d = float(np.clip(difficulty, 0.0, 1.0))
         nu_low, nu_high = self.nu_range
         # Stiff materials deform little: raise the lower Young's modulus bound as difficulty drops.
-        young_low, young_high = self._opened(tuple(reversed(self.young_range)), d)[::-1]
+        young_low, young_high = self._opened((self.young_range[1], self.young_range[0]), d)[::-1]
         return {
             "nu": float(rng.uniform(nu_low, nu_low + (nu_high - nu_low) * d)),
             "young": self._log_uniform(rng, young_low, young_high),
@@ -342,7 +343,7 @@ def build_crucible_tet_benchmarks(device="cpu", *, dtype=torch.float32, steps: i
     10000:1 Young's modulus), ``hetero_mass_1000x`` (layered density bands), ``hollow_box_nu495``
     (thin-walled tube cantilever), and ``flat_recovery_nu45`` (block squashed flat onto the ground).
     """
-    specs = {}
+    specs: dict[str, dict[str, Any]] = {}
     for tag, nu in CRUCIBLE_CANTILEVER_NU:
         for rate in CRUCIBLE_CANTILEVER_RATES:
             specs[f"cantilever_{tag}_dt{rate}"] = dict(

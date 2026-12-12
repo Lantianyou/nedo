@@ -118,7 +118,7 @@ def material_field(mesh: MeshGeometry, pattern: str, *, young: float, nu: float,
         if mesh.cells is not None and bands is None:
             bands = mesh.cells[axis]
         bands = max(2, int(bands or 4))
-        if mesh.grid_index is not None:
+        if mesh.grid_index is not None and mesh.cells is not None:
             # Structured meshes band by lattice cell, so a band never splits the tets of one cell.
             n_cells = max(int(mesh.cells[axis]), 1)
             eff_bands = min(bands, n_cells)
@@ -134,9 +134,9 @@ def material_field(mesh: MeshGeometry, pattern: str, *, young: float, nu: float,
     elif pattern == "stiff_core_soft_skin":
         stiffness_field = density_field = _core_mask(mesh, skin_depth).astype(np.float64)
     else:
-        variant = variant or _choice(rng, ("smooth", "blocks", "blend"))
-        stiffness_field = _random_field(mesh.centroids, rng, variant)
-        density_field = _random_field(mesh.centroids, rng, variant) if mass_ratio > 1.0 else soft
+        resolved_variant = variant or _choice(rng, ("smooth", "blocks", "blend"))
+        stiffness_field = _random_field(mesh.centroids, rng, resolved_variant)
+        density_field = _random_field(mesh.centroids, rng, resolved_variant) if mass_ratio > 1.0 else soft
 
     tet_young = young * (1.0 + (stiffness_ratio - 1.0) * stiffness_field)
     tet_density = density * (1.0 + (mass_ratio - 1.0) * density_field)
