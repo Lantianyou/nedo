@@ -137,6 +137,8 @@ class ABDSystem:
         ref = torch.zeros((), dtype=dtype, device=device)
         self.lengths = _float_like(lengths, ref).reshape(-1)
         self.num_bodies = int(self.lengths.numel())
+        if self.num_bodies > 0 and bool((self.lengths <= 0).any()):
+            raise ValueError("lengths must be strictly positive")
         self.masses = _fparam(masses, self.num_bodies, ref)
         self.extents = _float_like(extents, ref).reshape(self.num_bodies, 3)
         self.volumes = (
@@ -194,30 +196,31 @@ class ABDSystem:
         spd_eps: float | None = None,
     ) -> ABDTerms:
         b = self.num_bodies
-        len_v = self.lengths.to(dtype=q.dtype, device=q.device)
+        len_v = _float_like(self.lengths, q)
         terms = ortho_energy_grad_hess(
-            q, len_v, self.kappa.to(q.dtype), self.volumes.to(q.dtype), need_hess=need_hess, spd_eps=None
+            q, len_v, _float_like(self.kappa, q), _float_like(self.volumes, q),
+            need_hess=need_hess, spd_eps=None, _validate=False,
         )
         energy, grad, hess6 = terms.energy, terms.grad, terms.hess6
 
         inert = inertia_energy_grad_hess(
-            q, inertial, self.mass_matrix.to(q.dtype), self.dt, need_hess=need_hess, spd_eps=None
+            q, inertial, _float_like(self.mass_matrix, q), self.dt, need_hess=need_hess, spd_eps=None,
         )
-        grav = gravity_energy_grad(q, self.masses.to(q.dtype), self.gravity)
+        grav = gravity_energy_grad(q, _float_like(self.masses, q), self.gravity)
         energy = energy + inert.energy + grav.energy
-        grad = grad + inert.grad + grav.grad
+        grad.add_(inert.grad)
+        grad.add_(grav.grad)
         if need_hess:
-            hess6 = hess6 + inert.hess6
+            assert hess6 is not None and inert.hess6 is not None
+            hess6.add_(inert.hess6)
 
         grad_vertices = None
         for joint in self.joints:
             jt = joint.energy_grad_hess(
-                q, len_v, b, x_vertices=x_vertices, need_hess=need_hess, spd_eps=None
+                q, len_v, b, x_vertices=x_vertices, need_hess=need_hess, spd_eps=None,
+                _validate=False, grad_out=grad, hess_out=hess6,
             )
             energy = energy + jt.energy
-            grad = grad + jt.grad
-            if need_hess:
-                hess6 = hess6 + jt.hess6
             if jt.grad_vertices is not None:
                 grad_vertices = jt.grad_vertices if grad_vertices is None else grad_vertices + jt.grad_vertices
 
@@ -225,7 +228,7 @@ class ABDSystem:
             ct = ground_contact_energy_grad_hess(
                 q,
                 self.contact_body_ids,
-                self.contact_local.to(q.dtype),
+                _float_like(self.contact_local, q),
                 len_v,
                 b,
                 ground_y=self.ground_y,
@@ -233,15 +236,94 @@ class ABDSystem:
                 ground_radius=self.ground_radius,
                 need_hess=need_hess,
                 spd_eps=None,
+                _validate=False,
             )
             energy = energy + ct.energy
-            grad = grad + ct.grad
+            grad.add_(ct.grad)
             if need_hess:
-                hess6 = hess6 + ct.hess6
+                assert hess6 is not None and ct.hess6 is not None
+                hess6.add_(ct.hess6)
 
         if need_hess and spd_eps is not None:
+            assert hess6 is not None
             hess6 = spd_project_sym3x3(hess6, spd_eps)
         return ABDTerms(energy, grad, hess6 if need_hess else None, grad_vertices)
+
+    def energy_grad_hess_per_episode(
+        self,
+        q: torch.Tensor,
+        inertial: torch.Tensor,
+        body_episode: torch.Tensor,
+        joint_rows: Sequence[torch.Tensor],
+        num_episodes: int,
+        *,
+        x_vertices: torch.Tensor | None = None,
+        need_energy: bool = True,
+        need_hess: bool = True,
+        spd_eps: float | None = None,
+    ) -> ABDTerms:
+        """Single-pass packed evaluation returning per-episode energy ``(E,)``, grad, and hess6."""
+        b = self.num_bodies
+        len_v = _float_like(self.lengths, q)
+        terms = ortho_energy_grad_hess(
+            q, len_v, _float_like(self.kappa, q), _float_like(self.volumes, q),
+            need_hess=need_hess, spd_eps=None, _validate=False, per_body_energy=need_energy,
+        )
+        grad, hess6 = terms.grad, terms.hess6
+        inert = inertia_energy_grad_hess(
+            q, inertial, _float_like(self.mass_matrix, q), self.dt,
+            need_hess=need_hess, spd_eps=None, per_body_energy=need_energy,
+        )
+        grav = gravity_energy_grad(q, _float_like(self.masses, q), self.gravity, per_body_energy=need_energy)
+        grad.add_(inert.grad)
+        grad.add_(grav.grad)
+        if need_hess:
+            assert hess6 is not None and inert.hess6 is not None
+            hess6.add_(inert.hess6)
+
+        body_e = (terms.energy + inert.energy + grav.energy) if need_energy else None
+        ep_e = q.new_zeros(num_episodes) if need_energy else q.new_zeros(())
+
+        grad_vertices = None
+        for joint, rows in zip(self.joints, joint_rows):
+            jt = joint.energy_grad_hess(
+                q, len_v, b, x_vertices=x_vertices, need_hess=need_hess, spd_eps=None,
+                _validate=False, grad_out=grad, hess_out=hess6, per_row_energy=need_energy,
+            )
+            if need_energy:
+                ep_e.index_add_(0, rows, jt.energy)
+            if jt.grad_vertices is not None:
+                grad_vertices = jt.grad_vertices if grad_vertices is None else grad_vertices + jt.grad_vertices
+
+        if self.ground_k > 0.0 and self.contact_body_ids.numel() > 0:
+            ct = ground_contact_energy_grad_hess(
+                q,
+                self.contact_body_ids,
+                _float_like(self.contact_local, q),
+                len_v,
+                b,
+                ground_y=self.ground_y,
+                ground_k=self.ground_k,
+                ground_radius=self.ground_radius,
+                need_hess=need_hess,
+                spd_eps=None,
+                _validate=False,
+                per_body_energy=need_energy,
+            )
+            if need_energy and body_e is not None:
+                body_e = body_e + ct.energy
+            grad.add_(ct.grad)
+            if need_hess:
+                assert hess6 is not None and ct.hess6 is not None
+                hess6.add_(ct.hess6)
+
+        if need_energy and body_e is not None:
+            ep_e.index_add_(0, body_episode, body_e)
+
+        if need_hess and spd_eps is not None:
+            assert hess6 is not None
+            hess6 = spd_project_sym3x3(hess6, spd_eps)
+        return ABDTerms(ep_e, grad, hess6 if need_hess else None, grad_vertices)
 
     def hvp(
         self,
@@ -372,13 +454,21 @@ def solve_abd_newton(
                 cand[pinned] = pin_t[pinned]
             cand_terms = eval_f64(cand)
             e_new = cand_terms.energy
-            if torch.isfinite(e_new) and float(e_new) <= float(cur.energy) + 1e-4 * step * slope:
-                q = cand
-                cur = cand_terms
-                g = cand_terms.grad.masked_fill(pinned.unsqueeze(1), 0.0)
-                h6 = cand_terms.hess6
-                accepted = True
-                break
+            e_cur_f = float(cur.energy)
+            if torch.isfinite(e_new):
+                e_new_f = float(e_new)
+                cand_g = cand_terms.grad.masked_fill(pinned.unsqueeze(1), 0.0)
+                armijo_ok = e_new_f <= e_cur_f + 1e-4 * step * slope
+                if not armijo_ok and e_new_f <= e_cur_f + 1e-13 * max(1.0, abs(e_cur_f)):
+                    cand_g_rms = float(cand_g[free].square().mean().sqrt()) if bool(free.any()) else 0.0
+                    armijo_ok = cand_g_rms < 0.5 * g_rms
+                if armijo_ok:
+                    q = cand
+                    cur = cand_terms
+                    g = cand_g
+                    h6 = cand_terms.hess6
+                    accepted = True
+                    break
             step *= 0.5
         if not accepted:
             damp = min(damp * 10.0, 10.0)

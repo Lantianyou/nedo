@@ -328,3 +328,112 @@ def test_log_exp_rejects_manual_transcription_and_metric_overrides(
     )
     assert rc_override == 2
     assert not ledger_file.exists()
+
+
+@pytest.mark.cpu
+def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
+    seen: set[str] = set()
+    for lname, (host, devs, _port) in submit.ALL_LANES.items():
+        for d in devs.split(","):
+            slot = f"{host}:{d}"
+            assert slot not in seen, f"Duplicate GPU slot {slot} in {lname}"
+            seen.add(slot)
+    assert len(seen) == 23
+    assert submit.TOTAL_CLUSTER_GPUS == 23
+
+    sh3 = submit._render_run_sh(
+        lane="scout0",
+        host="gpu-131",
+        devs="1,2,6",
+        port=29914,
+        checkout="/data/shared/checkouts/abc",
+        out_dir="/data/shared/runs/unified/s0",
+        train_args=["--steps", "500"],
+    )
+    assert "--nproc_per_node=3" in sh3
+    assert "any-flex" in sh3
+    assert "/data/shared/queue" in sh3
+
+    sh1 = submit._render_run_sh(
+        lane="solo0",
+        host="gpu-133",
+        devs="0",
+        port=29916,
+        checkout="/data/shared/checkouts/abc",
+        out_dir="/data/shared/runs/unified/s1",
+        train_args=["--steps", "100"],
+    )
+    launch_tail = sh1.rsplit("export CUDA_VISIBLE_DEVICES=0", 1)[1]
+    assert "torch.distributed.run" not in launch_tail
+    assert "-m nedo.train.multiphysics.generalist" in launch_tail
+
+
+@pytest.mark.cpu
+def test_cmd_bench_precreates_shards_and_avoids_locked_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    ssh_cmds: list[tuple[str, str]] = []
+    bench_invoked: list[list[str]] = []
+
+    def fake_ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        ssh_cmds.append((host, cmd))
+        if "scout0.lock" in cmd:
+            return _ok('{"lane": "scout0", "name": "busy_scout"}')
+        if "lease.json" in cmd:
+            return _ok("")
+        if "nvidia-smi" in cmd:
+            return _ok("0, u0, 10 MiB\n1, u1, 10 MiB\n2, u2, 10 MiB\n3, u3, 10 MiB\n---\n")
+        return _ok()
+
+    monkeypatch.setattr(submit, "_ssh", fake_ssh)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "/data/shared/checkouts/deadbeef00\n")
+    monkeypatch.setattr(subprocess, "call", lambda cmd, *a, **kw: (bench_invoked.append(list(cmd)), 0)[1])
+
+    rc = submit.cmd_bench(
+        SimpleNamespace(
+            name="demo_eval",
+            ckpt="/data/shared/runs/unified/x/weights_ema_001000.pt",
+            profile="fast",
+            build_baselines=False,
+            out=None,
+            ref="HEAD",
+            pool=None,
+            all_free=False,
+            include_latency_slot=False,
+        )
+    )
+    assert rc == 0
+    assert any("mkdir -p /data/shared/runs/unified/bench/demo_eval_fast/shards" in c for _, c in ssh_cmds)
+    assert len(bench_invoked) == 1
+    pool_idx = bench_invoked[0].index("--pool") + 1
+    chosen_slots = bench_invoked[0][pool_idx].split(",")
+    # scout0 (gpu-131:1,2,6) is locked, so none of its GPUs may be chosen, and gpu-133:0 is reserved
+    assert not (set(chosen_slots) & {"gpu-131:1", "gpu-131:2", "gpu-131:6", "gpu-133:0"})
+    assert len(chosen_slots) == 6
+
+
+@pytest.mark.cpu
+def test_cmd_queue_add_enqueue_only_and_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    written: list[str] = []
+
+    def fake_ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        written.append(cmd)
+        if "find /data/shared/queue" in cmd:
+            return _ok("/data/shared/queue/any-4gpu/123_exp_next.json\n")
+        return _ok()
+
+    monkeypatch.setattr(submit, "_ssh", fake_ssh)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "/data/shared/checkouts/abc1234567\n")
+
+    rc = submit.cmd_queue(
+        SimpleNamespace(
+            queue_cmd="add",
+            name="exp_next",
+            target="any-4gpu",
+            ref="HEAD",
+            auto_bench=None,
+            enqueue_only=True,
+            train_args=["--", "--steps", "2000"],
+        )
+    )
+    assert rc == 0
+    assert any("/data/shared/queue/any-4gpu/" in c and '"exp_next"' in c for c in written)
+    assert submit.cmd_queue(SimpleNamespace(queue_cmd="list")) == 0

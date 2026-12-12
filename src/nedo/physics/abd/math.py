@@ -141,6 +141,8 @@ class ABDTerms(NamedTuple):
 
 
 _EYE_CACHE: dict[tuple, torch.Tensor] = {}
+_FOUR_CACHE: dict[torch.device, torch.Tensor] = {}
+_DIAG6_CACHE: dict[tuple, torch.Tensor] = {}
 
 
 def _eye3(ref: torch.Tensor) -> torch.Tensor:
@@ -152,9 +154,28 @@ def _eye3(ref: torch.Tensor) -> torch.Tensor:
     return eye
 
 
+def _four(device: torch.device) -> torch.Tensor:
+    t = _FOUR_CACHE.get(device)
+    if t is None:
+        t = torch.arange(4, device=device, dtype=torch.long)
+        _FOUR_CACHE[device] = t
+    return t
+
+
+def _diag6_mask(ref: torch.Tensor) -> torch.Tensor:
+    key = (ref.dtype, ref.device)
+    t = _DIAG6_CACHE.get(key)
+    if t is None:
+        t = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=ref.dtype, device=ref.device)
+        _DIAG6_CACHE[key] = t
+    return t
+
+
 def _fparam(x, n: int, ref: torch.Tensor) -> torch.Tensor:
     """Broadcast a scalar / 1-element / per-body parameter to a ``(n,)`` tensor like ``ref``."""
     if isinstance(x, torch.Tensor):
+        if x.dtype == ref.dtype and x.device == ref.device and x.ndim == 1 and x.shape[0] == n:
+            return x
         t = x.to(dtype=ref.dtype, device=ref.device).reshape(-1)
     else:
         t = torch.as_tensor(x, dtype=ref.dtype, device=ref.device).reshape(-1)
@@ -165,7 +186,7 @@ def _fparam(x, n: int, ref: torch.Tensor) -> torch.Tensor:
     return t
 
 
-def _lengths(lengths, ref: torch.Tensor, num_bodies: int | None = None) -> torch.Tensor:
+def _lengths(lengths, ref: torch.Tensor, num_bodies: int | None = None, *, validate: bool = True) -> torch.Tensor:
     """Normalize ``lengths`` to a ``(B,)`` tensor like ``ref``.
 
     ``num_bodies`` must be given when ``ref`` is not a ``(B*4, 3)`` node tensor.
@@ -174,19 +195,23 @@ def _lengths(lengths, ref: torch.Tensor, num_bodies: int | None = None) -> torch
     n = ref.shape[0] // 4 if num_bodies is None else int(num_bodies)
     if out.numel() != n:
         raise ValueError(f"lengths must have one entry per body ({n}), got {out.numel()}")
-    if bool((out <= 0).any()):
+    if validate and bool((out <= 0).any()):
         raise ValueError("lengths must be strictly positive")
     return out
 
 
 def _long_ids(ids, ref: torch.Tensor) -> torch.Tensor:
     if isinstance(ids, torch.Tensor):
+        if ids.dtype == torch.long and ids.device == ref.device and ids.ndim == 1:
+            return ids
         return ids.to(device=ref.device, dtype=torch.long).reshape(-1)
     return torch.as_tensor(ids, dtype=torch.long, device=ref.device).reshape(-1)
 
 
 def _float_like(x, ref: torch.Tensor) -> torch.Tensor:
     if isinstance(x, torch.Tensor):
+        if x.dtype == ref.dtype and x.device == ref.device:
+            return x
         return x.to(dtype=ref.dtype, device=ref.device)
     return torch.as_tensor(x, dtype=ref.dtype, device=ref.device)
 
@@ -213,13 +238,20 @@ def _convert(obj, dtype: torch.dtype, device=None):
 
 def _node_index(body_ids: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     """``(J, 4)`` node indices ``4*b + k`` for a batch of bodies."""
-    four = torch.arange(4, device=ref.device)
-    return body_ids.reshape(-1, 1) * 4 + four.reshape(1, 4)
+    return body_ids.reshape(-1, 1) * 4 + _four(ref.device).reshape(1, 4)
 
 
-def _scatter_nodes(forces: torch.Tensor, node_idx: torch.Tensor, weights: torch.Tensor, num_nodes: int) -> torch.Tensor:
+def _scatter_nodes(
+    forces: torch.Tensor,
+    node_idx: torch.Tensor,
+    weights: torch.Tensor,
+    num_nodes: int,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Adjoint scatter of ``(J, 3)`` forces to ``(num_nodes, 3)`` with per-node weights ``(J, 4)``."""
-    out = forces.new_zeros((num_nodes, 3))
+    if out is None:
+        out = forces.new_zeros((num_nodes, 3))
     if forces.shape[0] == 0:
         return out
     contrib = (weights.unsqueeze(-1) * forces.unsqueeze(1)).reshape(-1, 3)
@@ -228,10 +260,16 @@ def _scatter_nodes(forces: torch.Tensor, node_idx: torch.Tensor, weights: torch.
 
 
 def _scatter_node_blocks(
-    h6: torch.Tensor, node_idx: torch.Tensor, weights: torch.Tensor, num_nodes: int
+    h6: torch.Tensor,
+    node_idx: torch.Tensor,
+    weights: torch.Tensor,
+    num_nodes: int,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scatter per-point packed 3x3 blocks to node blocks: ``H_ii += w_i^2 * H_point``."""
-    out = h6.new_zeros((num_nodes, 6))
+    if out is None:
+        out = h6.new_zeros((num_nodes, 6))
     if h6.shape[0] == 0:
         return out
     contrib = (weights.square().unsqueeze(-1) * h6.unsqueeze(1)).reshape(-1, 6)
@@ -253,10 +291,10 @@ def body_nodes(q: torch.Tensor) -> torch.Tensor:
     return q.reshape(-1, 4, 3)
 
 
-def affine_matrices(q: torch.Tensor, lengths) -> torch.Tensor:
+def affine_matrices(q: torch.Tensor, lengths, *, _validate: bool = True) -> torch.Tensor:
     """Affine matrices ``A`` with columns ``a_k = (q[b,k] - q[b,0]) / L_b``; returns ``(B, 3, 3)``."""
     nodes = body_nodes(q)
-    inv_l = _lengths(lengths, q).reshape(-1, 1, 1)
+    inv_l = _lengths(lengths, q, validate=_validate).reshape(-1, 1, 1)
     a_rows = (nodes[:, 1:] - nodes[:, :1]) / inv_l  # (B, 3, 3), row k-1 = a_k
     return a_rows.transpose(1, 2).contiguous()  # (B, 3, 3), column k-1 = a_k
 

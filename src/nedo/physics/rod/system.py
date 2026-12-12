@@ -20,8 +20,224 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
+try:
+    import warp as wp
+
+    _HAS_WARP = True
+except Exception:  # pragma: no cover
+    wp = None  # type: ignore[assignment]
+    _HAS_WARP = False
+
 if TYPE_CHECKING:
     from .curriculum import ProceduralRodSample
+
+
+if _HAS_WARP:
+
+    @wp.kernel(enable_backward=False)
+    def _rod_vertex_f32_kernel(
+        x: wp.array(dtype=wp.vec3f),
+        inertial: wp.array(dtype=wp.vec3f),
+        mass: wp.array(dtype=wp.float32),
+        inv_dt2: wp.float64,
+        gravity: wp.float64,
+        ground_k: wp.float64,
+        ground_y: wp.float64,
+        ground_radius: wp.float64,
+        spd_floor: wp.float64,
+        do_e: int,
+        do_g: int,
+        do_h: int,
+        out_e: wp.array(dtype=wp.float64),
+        out_g: wp.array(dtype=wp.vec3d),
+        out_h: wp.array2d(dtype=wp.float64),
+    ):
+        v = wp.tid()
+        xv = x[v]
+        iv = inertial[v]
+        x0 = wp.float64(xv[0])
+        x1 = wp.float64(xv[1])
+        x2 = wp.float64(xv[2])
+        d0 = x0 - wp.float64(iv[0])
+        d1 = x1 - wp.float64(iv[1])
+        d2 = x2 - wp.float64(iv[2])
+        m = wp.float64(mass[v])
+        iw = m * inv_dt2
+
+        pen = wp.float64(0.0)
+        if ground_k > wp.float64(0.0):
+            p = ground_radius - (x1 - ground_y)
+            if p > wp.float64(0.0):
+                pen = p
+
+        if do_e != 0:
+            e = wp.float64(0.5) * iw * (d0 * d0 + d1 * d1 + d2 * d2) + m * gravity * x1
+            if pen > wp.float64(0.0):
+                e = e + (ground_k / wp.float64(3.0)) * pen * pen * pen
+            wp.atomic_add(out_e, 0, e)
+
+        if do_g != 0:
+            gy = iw * d1 + m * gravity
+            if pen > wp.float64(0.0):
+                gy = gy - ground_k * pen * pen
+            out_g[v] = wp.vec3d(iw * d0, gy, iw * d2)
+
+        if do_h != 0:
+            h_diag = iw + spd_floor
+            h_yy = h_diag
+            if pen > wp.float64(0.0):
+                h_yy = h_yy + wp.float64(2.0) * ground_k * pen
+            out_h[v, 0] = h_diag
+            out_h[v, 1] = h_yy
+            out_h[v, 2] = h_diag
+            out_h[v, 3] = wp.float64(0.0)
+            out_h[v, 4] = wp.float64(0.0)
+            out_h[v, 5] = wp.float64(0.0)
+
+    @wp.kernel(enable_backward=False)
+    def _rod_stretch_f32_kernel(
+        x: wp.array(dtype=wp.vec3f),
+        edges: wp.array2d(dtype=wp.int64),
+        rest_lengths: wp.array(dtype=wp.float32),
+        stiffness: wp.array(dtype=wp.float32),
+        do_e: int,
+        do_g: int,
+        do_h: int,
+        out_e: wp.array(dtype=wp.float64),
+        out_g: wp.array(dtype=wp.vec3d),
+        out_h: wp.array2d(dtype=wp.float64),
+    ):
+        e = wp.tid()
+        i = int(edges[e, 0])
+        j = int(edges[e, 1])
+        l0 = wp.float64(rest_lengths[e])
+        w = wp.float64(stiffness[e]) / l0
+        xi = x[i]
+        xj = x[j]
+        delta = wp.vec3d(
+            wp.float64(xj[0]) - wp.float64(xi[0]),
+            wp.float64(xj[1]) - wp.float64(xi[1]),
+            wp.float64(xj[2]) - wp.float64(xi[2]),
+        )
+        length = wp.length(delta)
+        safe_len = wp.max(length, wp.float64(1.0e-12))
+        ext = length - l0
+
+        if do_e != 0:
+            wp.atomic_add(out_e, 0, wp.float64(0.5) * w * ext * ext)
+
+        if do_g != 0:
+            g = (w * ext / safe_len) * delta
+            wp.atomic_add(out_g, i, -g)
+            wp.atomic_add(out_g, j, g)
+
+        if do_h != 0:
+            d = delta / safe_len
+            trans = wp.max(w * (wp.float64(1.0) - l0 / safe_len), wp.float64(0.0))
+            dw = w - trans
+            h0 = trans + dw * d[0] * d[0]
+            h1 = trans + dw * d[1] * d[1]
+            h2 = trans + dw * d[2] * d[2]
+            h3 = dw * d[0] * d[1]
+            h4 = dw * d[0] * d[2]
+            h5 = dw * d[1] * d[2]
+            wp.atomic_add(out_h, i, 0, h0)
+            wp.atomic_add(out_h, i, 1, h1)
+            wp.atomic_add(out_h, i, 2, h2)
+            wp.atomic_add(out_h, i, 3, h3)
+            wp.atomic_add(out_h, i, 4, h4)
+            wp.atomic_add(out_h, i, 5, h5)
+            wp.atomic_add(out_h, j, 0, h0)
+            wp.atomic_add(out_h, j, 1, h1)
+            wp.atomic_add(out_h, j, 2, h2)
+            wp.atomic_add(out_h, j, 3, h3)
+            wp.atomic_add(out_h, j, 4, h4)
+            wp.atomic_add(out_h, j, 5, h5)
+
+    @wp.kernel(enable_backward=False)
+    def _rod_bend_f32_kernel(
+        x: wp.array(dtype=wp.vec3f),
+        hinges: wp.array2d(dtype=wp.int64),
+        hinge_rest_lengths: wp.array2d(dtype=wp.float32),
+        bend_stiffness: wp.array(dtype=wp.float32),
+        rest_curvature: wp.array(dtype=wp.float32),
+        do_e: int,
+        do_g: int,
+        do_h: int,
+        out_e: wp.array(dtype=wp.float64),
+        out_g: wp.array(dtype=wp.vec3d),
+        out_h: wp.array2d(dtype=wp.float64),
+    ):
+        h = wp.tid()
+        a = int(hinges[h, 0])
+        b = int(hinges[h, 1])
+        c = int(hinges[h, 2])
+        lab = wp.float64(hinge_rest_lengths[h, 0])
+        lbc = wp.float64(hinge_rest_lengths[h, 1])
+        inv_ab = wp.float64(1.0) / lab
+        inv_bc = wp.float64(1.0) / lbc
+        xa = x[a]
+        xb = x[b]
+        xc = x[c]
+        q = (
+            wp.vec3d(wp.float64(xb[0]) - wp.float64(xa[0]), wp.float64(xb[1]) - wp.float64(xa[1]), wp.float64(xb[2]) - wp.float64(xa[2])) * inv_ab
+            - wp.vec3d(wp.float64(xc[0]) - wp.float64(xb[0]), wp.float64(xc[1]) - wp.float64(xb[1]), wp.float64(xc[2]) - wp.float64(xb[2])) * inv_bc
+        )
+        w = wp.float64(bend_stiffness[h]) / (wp.float64(0.5) * (lab + lbc))
+        curv = wp.float64(rest_curvature[h])
+        qlen = wp.length(q)
+        safe_q = wp.max(qlen, wp.float64(1.0e-12))
+        ext = qlen - curv
+
+        if do_e != 0:
+            wp.atomic_add(out_e, 0, wp.float64(0.5) * w * ext * ext)
+
+        if do_g != 0:
+            qg = (w * ext / safe_q) * q
+            aa = -inv_ab
+            ab = inv_ab + inv_bc
+            ac = -inv_bc
+            wp.atomic_add(out_g, a, aa * qg)
+            wp.atomic_add(out_g, b, ab * qg)
+            wp.atomic_add(out_g, c, ac * qg)
+
+        if do_h != 0:
+            d = q / safe_q
+            trans = wp.max(w * (wp.float64(1.0) - curv / safe_q), wp.float64(0.0))
+            dw = w - trans
+            h0 = trans + dw * d[0] * d[0]
+            h1 = trans + dw * d[1] * d[1]
+            h2 = trans + dw * d[2] * d[2]
+            h3 = dw * d[0] * d[1]
+            h4 = dw * d[0] * d[2]
+            h5 = dw * d[1] * d[2]
+            aa = -inv_ab
+            ab = inv_ab + inv_bc
+            ac = -inv_bc
+            s_a = aa * aa
+            s_b = ab * ab
+            s_c = ac * ac
+            wp.atomic_add(out_h, a, 0, s_a * h0)
+            wp.atomic_add(out_h, a, 1, s_a * h1)
+            wp.atomic_add(out_h, a, 2, s_a * h2)
+            wp.atomic_add(out_h, a, 3, s_a * h3)
+            wp.atomic_add(out_h, a, 4, s_a * h4)
+            wp.atomic_add(out_h, a, 5, s_a * h5)
+            wp.atomic_add(out_h, b, 0, s_b * h0)
+            wp.atomic_add(out_h, b, 1, s_b * h1)
+            wp.atomic_add(out_h, b, 2, s_b * h2)
+            wp.atomic_add(out_h, b, 3, s_b * h3)
+            wp.atomic_add(out_h, b, 4, s_b * h4)
+            wp.atomic_add(out_h, b, 5, s_b * h5)
+            wp.atomic_add(out_h, c, 0, s_c * h0)
+            wp.atomic_add(out_h, c, 1, s_c * h1)
+            wp.atomic_add(out_h, c, 2, s_c * h2)
+            wp.atomic_add(out_h, c, 3, s_c * h3)
+            wp.atomic_add(out_h, c, 4, s_c * h4)
+            wp.atomic_add(out_h, c, 5, s_c * h5)
+
+
+_WP_ROD_DUMMY: dict[int, tuple[object, object, object]] = {}
 
 
 SYMMETRIC_3X3_ORDER = ("xx", "yy", "zz", "xy", "xz", "yz")
@@ -394,6 +610,20 @@ class RodSystem:
     ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
         """Evaluate stretch + bending + inertia + gravity + ground contact."""
         del current
+        if (
+            _HAS_WARP
+            and x.is_cuda
+            and not x.requires_grad
+            and x.dtype == torch.float32
+            and inertial.dtype == torch.float32
+            and self.spd_eps <= 1.0e-8
+            and self.vertex_mass.dtype == torch.float32
+            and self.stretch_stiffness.dtype == torch.float32
+            and self.bend_stiffness.dtype == torch.float32
+        ):
+            return self._eval_all_cuda_warp(
+                x, inertial, need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
+            )
         e_stretch, g_stretch, h_stretch = stretch_energy_grad_hessian(
             x, self.edges, self.rest_lengths, self.stretch_stiffness, spd_eps=self.spd_eps
         )
@@ -419,6 +649,130 @@ class RodSystem:
         gradient = g_stretch + g_bend + g_vertex if need_grad else None
         hess6 = h_stretch + h_bend + h_vertex if need_hess else None
         return energy, gradient, hess6
+
+    def _eval_all_cuda_warp(
+        self,
+        x: Tensor,
+        inertial: Tensor,
+        *,
+        need_energy: bool,
+        need_grad: bool,
+        need_hess: bool,
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+        """Fused 3-kernel CUDA Warp fast path computing only the requested outputs."""
+        from ...warp_utils import warp_stream
+
+        nv = int(x.shape[0])
+        ne = int(self.edges.shape[0])
+        nh = int(self.hinges.shape[0])
+        dev = x.device
+        dev_idx = int(dev.index or 0)
+        dummies = _WP_ROD_DUMMY.get(dev_idx)
+        if dummies is None:
+            wp.init()
+            d_e = wp.from_torch(torch.zeros(1, dtype=torch.float64, device=dev))
+            d_g = wp.from_torch(torch.zeros((1, 3), dtype=torch.float64, device=dev), dtype=wp.vec3d)
+            d_h = wp.from_torch(torch.zeros((1, 6), dtype=torch.float64, device=dev))
+            dummies = (d_e, d_g, d_h)
+            _WP_ROD_DUMMY[dev_idx] = dummies
+
+        if need_energy:
+            out_e_t = torch.zeros(1, dtype=torch.float64, device=dev)
+            out_e_wp = wp.from_torch(out_e_t)
+        else:
+            out_e_t = None
+            out_e_wp = dummies[0]
+
+        if need_grad:
+            out_g_t = torch.empty((nv, 3), dtype=torch.float64, device=dev)
+            out_g_wp = wp.from_torch(out_g_t, dtype=wp.vec3d)
+        else:
+            out_g_t = None
+            out_g_wp = dummies[1]
+
+        if need_hess:
+            out_h_t = torch.empty((nv, 6), dtype=torch.float64, device=dev)
+            out_h_wp = wp.from_torch(out_h_t)
+        else:
+            out_h_t = None
+            out_h_wp = dummies[2]
+
+        do_e = 1 if need_energy else 0
+        do_g = 1 if need_grad else 0
+        do_h = 1 if need_hess else 0
+        if (do_e | do_g | do_h) == 0:
+            return None, None, None
+
+        x_c = x.contiguous()
+        inert_c = inertial.contiguous()
+        x_wp = wp.from_torch(x_c, dtype=wp.vec3f)
+        inert_wp = wp.from_torch(inert_c, dtype=wp.vec3f)
+        ws = warp_stream(dev)
+
+        wp.launch(
+            _rod_vertex_f32_kernel,
+            dim=nv,
+            inputs=[
+                x_wp,
+                inert_wp,
+                wp.from_torch(self.vertex_mass.contiguous()),
+                float(1.0 / (self.dt * self.dt)),
+                float(self.gravity),
+                float(self.ground_k),
+                float(self.ground_y),
+                float(self.ground_radius),
+                float(2.0 * self.spd_eps),
+                do_e,
+                do_g,
+                do_h,
+                out_e_wp,
+                out_g_wp,
+                out_h_wp,
+            ],
+            stream=ws,
+        )
+        if ne > 0:
+            wp.launch(
+                _rod_stretch_f32_kernel,
+                dim=ne,
+                inputs=[
+                    x_wp,
+                    wp.from_torch(self.edges),
+                    wp.from_torch(self.rest_lengths.contiguous()),
+                    wp.from_torch(self.stretch_stiffness.contiguous()),
+                    do_e,
+                    do_g,
+                    do_h,
+                    out_e_wp,
+                    out_g_wp,
+                    out_h_wp,
+                ],
+                stream=ws,
+            )
+        if nh > 0:
+            wp.launch(
+                _rod_bend_f32_kernel,
+                dim=nh,
+                inputs=[
+                    x_wp,
+                    wp.from_torch(self.hinges),
+                    wp.from_torch(self.hinge_rest_lengths.contiguous()),
+                    wp.from_torch(self.bend_stiffness.contiguous()),
+                    wp.from_torch(self.rest_curvature.contiguous()),
+                    do_e,
+                    do_g,
+                    do_h,
+                    out_e_wp,
+                    out_g_wp,
+                    out_h_wp,
+                ],
+                stream=ws,
+            )
+        return (
+            None if out_e_t is None else out_e_t.squeeze(0).to(torch.float32),
+            None if out_g_t is None else out_g_t.to(torch.float32),
+            None if out_h_t is None else out_h_t.to(torch.float32),
+        )
 
 
 # A descriptive alias for callers that prefer the model name over system name.

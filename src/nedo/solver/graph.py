@@ -211,8 +211,9 @@ class IterationGraph:
         device = state.positions.device
         raw = state.collision_snapshot.contacts
         vt_reserve, ee_reserve = solver.config.graph_pair_reserve or (0, 0)
-        vt_cap = max(2 * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), vt_reserve)
-        ee_cap = max(2 * triton.next_power_of_2(max(len(raw.edge_a), 1)), ee_reserve)
+        min_cap = min(max(len(state.positions), 64), 16384) if solver.detector is not None else 0
+        vt_cap = max(2 * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), vt_reserve, min_cap)
+        ee_cap = max(2 * triton.next_power_of_2(max(len(raw.edge_a), 1)), ee_reserve, min_cap)
         self.pairs = ContactPairs(
             torch.empty(vt_cap, dtype=torch.int32, device=device),
             torch.empty(vt_cap, dtype=torch.int32, device=device),
@@ -308,8 +309,15 @@ class IterationGraph:
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         warp_stream = stream_from_torch(stream)
-        with torch.cuda.stream(stream), wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False):
-            self._warmup(state, control)
+        v2_eng = getattr(self.network, "_v2", None)
+        if v2_eng is not None:
+            v2_eng._is_warmup = True
+        try:
+            with torch.cuda.stream(stream), wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False):
+                self._warmup(state, control)
+        finally:
+            if v2_eng is not None:
+                v2_eng._is_warmup = False
         torch.cuda.current_stream(device).wait_stream(stream)
         # Private pool keeps temporary allocations valid across conditional captures.
         self.pool = torch.cuda.MemPool()
@@ -317,9 +325,16 @@ class IterationGraph:
         with (torch.cuda.graph(self.graph, stream=stream), torch.cuda.use_mem_pool(self.pool),
               wp.ScopedStream(warp_stream, sync_enter=False, sync_exit=False)):
             wp.capture_begin(stream=warp_stream, external=True)
+            v2_eng = getattr(self.network, "_v2", None)
+            if v2_eng is not None:
+                v2_eng._wp_capture_active = True
+                v2_eng._wp_capture_stream = warp_stream
             try:
                 self._capture_body(warp_stream)
             finally:
+                if v2_eng is not None:
+                    v2_eng._wp_capture_active = False
+                    v2_eng._wp_capture_stream = None
                 wp.capture_end(stream=warp_stream)
         self.snapshot_source = None
 

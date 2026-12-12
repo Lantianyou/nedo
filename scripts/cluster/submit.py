@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """Unified 3-Node Cluster Orchestrator for NeDO (`gpu-130`, `gpu-131`, `gpu-133`).
 
-Topology (23 healthy 48GB RTX 4090s):
-  DDP Lanes (4x PCIe x16 each):
-    - lane0: gpu-130:0,1,2,3  (port 29910)
-    - lane1: gpu-130:4,5,6,7  (port 29911)
-    - lane2: gpu-131:0,3,4,5  (port 29912)
-    - lane3: gpu-133:4,5,6,7  (port 29913, flex/overflow)
-  Eval Pool (6 GPUs):
-    - gpu-131:1,2,6  +  gpu-133:1,2,3
-  Exclusive Latency Slot:
-    - gpu-133:0
+Topology (23 healthy 48GB RTX 4090s — 100% addressable):
+  4-GPU DDP Lanes (16 GPUs, PCIe x16):
+    - lane0:  gpu-130:0,1,2,3  (port 29910)
+    - lane1:  gpu-130:4,5,6,7  (port 29911)
+    - lane2:  gpu-131:0,3,4,5  (port 29912)
+    - lane3:  gpu-133:4,5,6,7  (port 29913)
+  Flex / Scout Lanes (7 GPUs — eliminates idle eval-pool waste):
+    - scout0: gpu-131:1,2,6    (port 29914, 3-GPU DDP scout/ablation lane)
+    - scout1: gpu-133:1,2,3    (port 29915, 3-GPU DDP scout/ablation lane)
+    - solo0:  gpu-133:0        (port 29916, 1-GPU latency / micro-ablation slot)
 
 Subcommands:
-  status  Live 3-node GPU, lane availability, and active NFS lane leases.
+  status  Live 3-node GPU utilization, all 7 lanes (23 GPUs), leases, and queue depth.
   sync    Push current commit to NFS mirror and print immutable checkout path.
-  train   Sync SHA, atomically claim a free 4-GPU DDP lane via NFS lock, and
-          launch generalist training in an isolated process group (with optional
-          event-driven checkpoint auto-bench hook).
-  bench   Sync SHA and run unified parallel benchmark across the eval pool.
+  train   Sync SHA, atomically claim a free lane via NFS lock, and launch training
+          in an isolated process group with zero-gap queue chaining on completion.
+  queue   Manage persistent zero-gap NFS job queue (`add`, `list`, `clear`).
+  bench   Sync SHA, pre-create NFS shard dirs (zero mkdir race), pick free unlocked
+          GPUs dynamically, and run unified parallel benchmark.
   kill    Cleanly terminate a training run's process group and release its lane lock.
 """
 from __future__ import annotations
@@ -35,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "cluster" / "sync_sha.sh"
 REMOTE_PYTHON = "/data/workspace/nedo-foundation/.venv/bin/python"
 LOCK_BASE = "/data/shared/locks/lanes"
+QUEUE_BASE = "/data/shared/queue"
 LOCK_HOST = "gpu-130"
 STALE_LOCK_GRACE_SEC = 90
 
@@ -45,7 +47,36 @@ DDP_LANES: dict[str, tuple[str, str, int]] = {
     "lane3": ("gpu-133", "4,5,6,7", 29913),
 }
 
+FLEX_LANES: dict[str, tuple[str, str, int]] = {
+    "scout0": ("gpu-131", "1,2,6", 29914),
+    "scout1": ("gpu-133", "1,2,3", 29915),
+    "solo0": ("gpu-133", "0", 29916),
+}
+
+ALL_LANES: dict[str, tuple[str, str, int]] = {**DDP_LANES, **FLEX_LANES}
+
 HOSTS: tuple[str, ...] = ("gpu-130", "gpu-131", "gpu-133")
+HOST_GPU_COUNTS: dict[str, int] = {"gpu-130": 8, "gpu-131": 7, "gpu-133": 8}
+TOTAL_CLUSTER_GPUS: int = sum(HOST_GPU_COUNTS.values())
+
+DEFAULT_EVAL_SLOTS: tuple[str, ...] = (
+    "gpu-131:1",
+    "gpu-131:2",
+    "gpu-131:6",
+    "gpu-133:1",
+    "gpu-133:2",
+    "gpu-133:3",
+)
+LATENCY_SLOT = "gpu-133:0"
+ALL_CLUSTER_SLOTS: tuple[str, ...] = (
+    *(f"gpu-131:{i}" for i in (1, 2, 6)),
+    *(f"gpu-133:{i}" for i in (1, 2, 3)),
+    *(f"gpu-133:{i}" for i in (4, 5, 6, 7)),
+    *(f"gpu-131:{i}" for i in (0, 3, 4, 5)),
+    *(f"gpu-130:{i}" for i in range(8)),
+    LATENCY_SLOT,
+)
+QUEUE_BUCKETS: tuple[str, ...] = ("any", "any-4gpu", "any-flex", *ALL_LANES.keys())
 
 
 def _ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -113,13 +144,29 @@ def _release_lane_lock(lane: str) -> None:
     _ssh(LOCK_HOST, f"rm -rf {shlex.quote(lock_dir)}", check=False)
 
 
+def _candidate_lanes(lane_arg: str) -> list[str]:
+    if lane_arg == "auto":
+        return list(DDP_LANES.keys())
+    if lane_arg == "auto-flex":
+        return list(FLEX_LANES.keys())
+    if lane_arg == "auto-all":
+        return list(ALL_LANES.keys())
+    return [lane_arg]
+
+
+def _queue_search_buckets_for_lane(lane: str) -> list[str]:
+    if lane in DDP_LANES:
+        return [lane, "any-4gpu", "any"]
+    return [lane, "any-flex", "any"]
+
+
 def _try_claim_lane(lane: str, run_name: str, checkout: str) -> bool:
     """Atomically claim `lane` via POSIX `mkdir` on shared NFS.
 
     Auto-recovers stale locks only if older than STALE_LOCK_GRACE_SEC, the
     recorded PID is dead on its target host, and all lane GPUs are idle.
     """
-    host, devs, _port = DDP_LANES[lane]
+    host, devs, _port = ALL_LANES[lane]
     dev_set = {int(x) for x in devs.split(",")}
     lock_dir = _lane_lock_dir(lane)
 
@@ -177,7 +224,9 @@ def _try_claim_lane(lane: str, run_name: str, checkout: str) -> bool:
     return True
 
 
-def _update_lane_lease_pid(lane: str, run_name: str, host: str, devs: str, pid: int, checkout: str, out_dir: str) -> None:
+def _update_lane_lease_pid(
+    lane: str, run_name: str, host: str, devs: str, pid: int, checkout: str, out_dir: str
+) -> None:
     lock_dir = _lane_lock_dir(lane)
     lease_payload = json.dumps(
         {
@@ -202,81 +251,147 @@ def _update_lane_lease_pid(lane: str, run_name: str, host: str, devs: str, pid: 
     )
 
 
-def cmd_status(_args: argparse.Namespace) -> int:
-    busy_map: dict[str, set[int]] = {}
-    for host in HOSTS:
-        proc = _ssh(
-            host,
-            "nvidia-smi --query-gpu=index,pcie.link.width.current,utilization.gpu,memory.used,power.draw --format=csv,noheader",
-            check=False,
-        )
-        if proc.returncode != 0:
-            print(f"=== {host} (UNREACHABLE) ===")
-            busy_map[host] = set(range(8))
-            continue
-        busy_map[host] = _busy_gpu_indices(host)
-        print(f"=== {host} (busy={sorted(busy_map[host])}) ===")
-        for ln in proc.stdout.strip().splitlines():
-            print("  " + ln)
-    print("\n=== DDP Lanes ===")
-    for lname, (host, devs, port) in DDP_LANES.items():
-        dev_set = {int(x) for x in devs.split(",")}
-        gpu_free = dev_set.isdisjoint(busy_map.get(host, set()))
-        lease = _read_lane_lock(lname)
-        if not gpu_free:
-            state = "BUSY"
-        elif lease is not None:
-            state = f"LOCKED(name={lease.get('name', '?')}, pid={lease.get('pid', '?')})"
-        else:
-            state = "FREE"
-        print(f"  {lname}: {host}:{devs} (port {port}) -> {state}")
-    return 0
-
-
-def cmd_sync(args: argparse.Namespace) -> int:
-    out = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
-    print(out)
-    return 0
-
-
-def cmd_train(args: argparse.Namespace) -> int:
-    checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
-    candidates = list(DDP_LANES.keys()) if args.lane == "auto" else [args.lane]
-    chosen: str | None = None
-    for lname in candidates:
-        if _try_claim_lane(lname, args.name, checkout):
-            chosen = lname
-            break
-    if chosen is None:
-        if args.lane == "auto":
-            print("ERROR: no free unlocked 4-GPU DDP lane available", file=sys.stderr)
-        else:
-            print(f"ERROR: {args.lane} is busy or locked by another run", file=sys.stderr)
-        return 1
-
-    host, devs, port = DDP_LANES[chosen]
-    lock_dir = _lane_lock_dir(chosen)
-    out_dir = f"/data/shared/runs/unified/{args.name}"
-    extra = list(args.train_args)
+def _render_run_sh(
+    *,
+    lane: str,
+    host: str,
+    devs: str,
+    port: int,
+    checkout: str,
+    out_dir: str,
+    train_args: list[str],
+    auto_bench: str | None = None,
+    drain_queue: bool = True,
+) -> str:
+    lock_dir = _lane_lock_dir(lane)
+    n_gpus = len(devs.split(","))
+    extra = list(train_args)
     if extra and extra[0] == "--":
         extra = extra[1:]
     extra_str = " ".join(shlex.quote(a) for a in extra)
 
-    run_sh = f"""#!/usr/bin/env bash
+    if n_gpus > 1:
+        launch_line = (
+            f"{REMOTE_PYTHON} -u -m torch.distributed.run --standalone "
+            f"--nproc_per_node={n_gpus} --master_port={port} \\\n"
+            f"  -m nedo.train.multiphysics.generalist \\\n"
+            f"  --out {shlex.quote(out_dir)} \\\n"
+            f"  {extra_str}"
+        )
+    else:
+        launch_line = (
+            f"{REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist \\\n"
+            f"  --out {shlex.quote(out_dir)} \\\n"
+            f"  {extra_str}"
+        )
+
+    buckets_str = " ".join(shlex.quote(b) for b in _queue_search_buckets_for_lane(lane))
+    drain_block = ""
+    if drain_queue:
+        drain_block = f"""  if [ "${{NEDO_SKIP_QUEUE_DRAIN:-0}}" != "1" ]; then
+    NEXT_JSON=""
+    CLAIMED_DIR="{QUEUE_BASE}/.claimed"
+    mkdir -p "$CLAIMED_DIR"
+    for BKT in {buckets_str}; do
+      BKT_DIR="{QUEUE_BASE}/$BKT"
+      [ -d "$BKT_DIR" ] || continue
+      for CAND in "$BKT_DIR"/*.json; do
+        [ -f "$CAND" ] || continue
+        BASE="$(basename "$CAND")"
+        if mv "$CAND" "$CLAIMED_DIR/$BASE" 2>/dev/null; then
+          NEXT_JSON="$CLAIMED_DIR/$BASE"
+          break 2
+        fi
+      done
+    done
+    if [ -n "$NEXT_JSON" ]; then
+      echo "[queue] lane={lane} zero-gap chaining next job from $NEXT_JSON"
+      if {REMOTE_PYTHON} - "$NEXT_JSON" {shlex.quote(lane)} {shlex.quote(host)} {shlex.quote(devs)} {port} {shlex.quote(lock_dir)} <<'QPY'
+import json, os, shlex, subprocess, sys, time
+next_json, lane, host, devs, port_s, lock_dir = sys.argv[1:7]
+job = json.loads(open(next_json, encoding="utf-8").read())
+name = str(job["name"])
+checkout = str(job["checkout"])
+extra = list(job.get("train_args", []))
+out_dir = f"/data/shared/runs/unified/{{name}}"
+n_gpus = len(devs.split(","))
+extra_str = " ".join(shlex.quote(a) for a in extra)
+if n_gpus > 1:
+    launch = f"{REMOTE_PYTHON} -u -m torch.distributed.run --standalone --nproc_per_node={{n_gpus}} --master_port={{int(port_s)}} -m nedo.train.multiphysics.generalist --out {{shlex.quote(out_dir)}} {{extra_str}}"
+else:
+    launch = f"{REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist --out {{shlex.quote(out_dir)}} {{extra_str}}"
+os.makedirs(out_dir, exist_ok=True)
+run_sh = f'''#!/usr/bin/env bash
 set -euo pipefail
-cleanup() {{
-  rm -rf {shlex.quote(lock_dir)}
+trap 'rm -rf {{shlex.quote(lock_dir)}}' EXIT
+cd {{shlex.quote(checkout)}}
+export PYTHONPATH={{shlex.quote(checkout + '/src')}}
+export OMP_NUM_THREADS=4
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
+export CUDA_VISIBLE_DEVICES={{devs}}
+{{launch}}
+'''
+run_path = os.path.join(out_dir, "run.sh")
+with open(run_path, "w", encoding="utf-8") as f:
+    f.write(run_sh)
+os.chmod(run_path, 0o755)
+log_f = open(os.path.join(out_dir, "train.log"), "wb")
+proc = subprocess.Popen(["bash", run_path], stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+pid = proc.pid
+with open(os.path.join(out_dir, "train.pid"), "w", encoding="utf-8") as f:
+    f.write(f"{{pid}}\\n")
+lease = json.dumps({{"lane": lane, "name": name, "host": host, "devs": devs, "pid": pid, "sha_dir": checkout, "out_dir": out_dir, "claimed_at": time.time()}}, indent=2)
+with open(os.path.join(lock_dir, "lease.json"), "w", encoding="utf-8") as f:
+    f.write(lease + "\\n")
+with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as f:
+    f.write(lease + "\\n")
+print(f"[queue] launched {{name}} on {{lane}} (pgid={{pid}})")
+QPY
+      then
+        return 0
+      fi
+    fi
+  fi
+"""
+
+    auto_bench_note = f"# auto_bench={auto_bench}\n" if auto_bench else ""
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+{auto_bench_note}cleanup() {{
+{drain_block}  rm -rf {shlex.quote(lock_dir)}
 }}
 trap cleanup EXIT
 cd {shlex.quote(checkout)}
 export PYTHONPATH={shlex.quote(checkout + '/src')}
 export OMP_NUM_THREADS=4
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
 export CUDA_VISIBLE_DEVICES={devs}
-{REMOTE_PYTHON} -u -m torch.distributed.run --standalone --nproc_per_node=4 --master_port={port} \\
-  -m nedo.train.multiphysics.generalist \\
-  --out {shlex.quote(out_dir)} \\
-  {extra_str}
+{launch_line}
 """
+
+
+def _launch_on_claimed_lane(
+    *,
+    lane: str,
+    run_name: str,
+    checkout: str,
+    train_args: list[str],
+    auto_bench: str | None = None,
+) -> int:
+    host, devs, port = ALL_LANES[lane]
+    out_dir = f"/data/shared/runs/unified/{run_name}"
+    run_sh = _render_run_sh(
+        lane=lane,
+        host=host,
+        devs=devs,
+        port=port,
+        checkout=checkout,
+        out_dir=out_dir,
+        train_args=train_args,
+        auto_bench=auto_bench,
+    )
     setup_cmd = (
         f"set -e; "
         f"mkdir -p {shlex.quote(out_dir)}; "
@@ -287,14 +402,17 @@ export CUDA_VISIBLE_DEVICES={devs}
     )
     try:
         pid = int(_ssh(host, setup_cmd, check=True).stdout.strip())
-        _update_lane_lease_pid(chosen, args.name, host, devs, pid, checkout, out_dir)
+        _update_lane_lease_pid(lane, run_name, host, devs, pid, checkout, out_dir)
     except Exception:
-        _release_lane_lock(chosen)
+        _release_lane_lock(lane)
         raise
-    print(f"[train] launched {args.name} on {chosen} ({host}:{devs}) | pgid={pid} | sha_dir={checkout} | out={out_dir}")
+    n_gpus = len(devs.split(","))
+    print(
+        f"[train] launched {run_name} on {lane} ({host}:{devs}, {n_gpus} GPU) "
+        f"| pgid={pid} | sha_dir={checkout} | out={out_dir}"
+    )
 
-    if args.auto_bench:
-        # Spawn a zero-LLM-cost watcher for every save-every checkpoint (1k, 2k, 3k)
+    if auto_bench:
         watch_sh = f"""#!/usr/bin/env bash
 set -euo pipefail
 for STEP in 001000 002000 003000; do
@@ -302,8 +420,9 @@ for STEP in 001000 002000 003000; do
   /data/shared/bin/wait_ckpt_and_run.sh "$CKPT" 30 -- echo "[watch] found $CKPT"
   GPU=$(/data/shared/bin/pick_free_gpu.sh 1,2,3 || true)
   if [ -n "$GPU" ]; then
+    mkdir -p "{out_dir}/bench_${{STEP}}/shards"
     PYTHONPATH="{checkout}/src" CUDA_VISIBLE_DEVICES="$GPU" {REMOTE_PYTHON} -u -m nedo.bench_v2.unified \\
-      --profile {args.auto_bench} --ckpt "$CKPT" --name "{args.name}_${{STEP}}" \\
+      --profile {auto_bench} --ckpt "$CKPT" --name "{run_name}_${{STEP}}" \\
       --out "{out_dir}/bench_${{STEP}}" >> "{out_dir}/auto_bench.log" 2>&1 || true
   fi
 done
@@ -316,8 +435,224 @@ done
             f"setsid bash {shlex.quote(out_dir + '/watch.sh')} > {shlex.quote(out_dir + '/watch.log')} 2>&1 < /dev/null &",
             check=True,
         )
-        print(f"[train] attached zero-poll auto-bench ({args.auto_bench}) watcher on gpu-133 -> {out_dir}/auto_bench.log")
+        print(f"[train] attached zero-poll auto-bench ({auto_bench}) watcher on gpu-133 -> {out_dir}/auto_bench.log")
     return 0
+
+
+def _count_queue_jobs() -> dict[str, int]:
+    proc = _ssh(
+        LOCK_HOST,
+        f"if [ -d {shlex.quote(QUEUE_BASE)} ]; then "
+        f"  for d in {shlex.quote(QUEUE_BASE)}/*; do "
+        f"    [ -d \"$d\" ] || continue; b=$(basename \"$d\"); "
+        f"    [ \"$b\" = \".claimed\" ] && continue; "
+        f"    c=$(find \"$d\" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l); "
+        f"    [ \"$c\" -gt 0 ] && echo \"$b $c\"; "
+        f"  done; "
+        f"fi",
+        check=False,
+    )
+    out: dict[str, int] = {}
+    if proc.returncode == 0:
+        for ln in proc.stdout.splitlines():
+            parts = ln.strip().split()
+            if len(parts) == 2 and parts[1].isdigit():
+                out[parts[0]] = int(parts[1])
+    return out
+
+
+def _locked_slots() -> set[str]:
+    """Return all host:gpu slots currently covered by an active lane lock."""
+    locked: set[str] = set()
+    for lname, (host, devs, _port) in ALL_LANES.items():
+        if _read_lane_lock(lname) is not None:
+            for d in devs.split(","):
+                locked.add(f"{host}:{d}")
+    return locked
+
+
+def _select_free_bench_slots(*, all_free: bool = False, include_latency_slot: bool = False, max_slots: int = 13) -> list[str]:
+    """Probe live GPU status and lane locks to select free unlocked GPUs for parallel bench."""
+    busy_slots: set[str] = _locked_slots()
+    for host in HOSTS:
+        try:
+            for idx in _busy_gpu_indices(host):
+                busy_slots.add(f"{host}:{idx}")
+        except Exception:
+            for idx in range(HOST_GPU_COUNTS[host]):
+                busy_slots.add(f"{host}:{idx}")
+
+    pool_order = list(ALL_CLUSTER_SLOTS) if all_free else list(DEFAULT_EVAL_SLOTS)
+    if not include_latency_slot:
+        pool_order = [s for s in pool_order if s != LATENCY_SLOT]
+    free = [s for s in pool_order if s not in busy_slots]
+    if not all_free and len(free) < len(DEFAULT_EVAL_SLOTS):
+        # Automatically spill over to free unlocked GPUs if scout lanes occupy eval GPUs
+        for s in ALL_CLUSTER_SLOTS:
+            if s == LATENCY_SLOT and not include_latency_slot:
+                continue
+            if s not in busy_slots and s not in free:
+                free.append(s)
+                if len(free) >= len(DEFAULT_EVAL_SLOTS):
+                    break
+    return free[:max_slots]
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    busy_map: dict[str, set[int]] = {}
+    total_busy = 0
+    for host in HOSTS:
+        proc = _ssh(
+            host,
+            "nvidia-smi --query-gpu=index,pcie.link.width.current,utilization.gpu,memory.used,power.draw --format=csv,noheader",
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(f"=== {host} (UNREACHABLE) ===")
+            busy_map[host] = set(range(HOST_GPU_COUNTS[host]))
+            total_busy += HOST_GPU_COUNTS[host]
+            continue
+        busy_map[host] = _busy_gpu_indices(host)
+        total_busy += len(busy_map[host])
+        print(f"=== {host} (busy={sorted(busy_map[host])}) ===")
+        for ln in proc.stdout.strip().splitlines():
+            print("  " + ln)
+
+    def _print_lane_group(title: str, lanes: dict[str, tuple[str, str, int]]) -> None:
+        print(f"\n=== {title} ===")
+        for lname, (host, devs, port) in lanes.items():
+            dev_set = {int(x) for x in devs.split(",")}
+            gpu_free = dev_set.isdisjoint(busy_map.get(host, set()))
+            lease = _read_lane_lock(lname)
+            if not gpu_free:
+                lease_tag = f" (name={lease.get('name', '?')}, pid={lease.get('pid', '?')})" if lease else ""
+                state = f"BUSY{lease_tag}"
+            elif lease is not None:
+                state = f"LOCKED(name={lease.get('name', '?')}, pid={lease.get('pid', '?')})"
+            else:
+                state = "FREE"
+            print(f"  {lname:6s}: {host}:{devs:7s} ({len(dev_set)} GPU, port {port}) -> {state}")
+
+    _print_lane_group("DDP Lanes (4-GPU x16)", DDP_LANES)
+    _print_lane_group("Flex / Scout Lanes (7-GPU Overflow)", FLEX_LANES)
+
+    q_counts = _count_queue_jobs()
+    q_total = sum(q_counts.values())
+    q_desc = ", ".join(f"{k}={v}" for k, v in sorted(q_counts.items())) if q_counts else "empty"
+    print(f"\n=== Cluster Saturation: {total_busy}/{TOTAL_CLUSTER_GPUS} GPUs active ({100.0 * total_busy / TOTAL_CLUSTER_GPUS:.1f}%) | Queue: {q_total} ({q_desc}) ===")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    out = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
+    print(out)
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
+    candidates = _candidate_lanes(args.lane)
+    chosen: str | None = None
+    for lname in candidates:
+        if _try_claim_lane(lname, args.name, checkout):
+            chosen = lname
+            break
+    if chosen is None:
+        if args.lane in ("auto", "auto-flex", "auto-all"):
+            print(f"ERROR: no free unlocked lane available for --lane {args.lane}", file=sys.stderr)
+        else:
+            print(f"ERROR: {args.lane} is busy or locked by another run", file=sys.stderr)
+        return 1
+
+    return _launch_on_claimed_lane(
+        lane=chosen,
+        run_name=args.name,
+        checkout=checkout,
+        train_args=list(args.train_args),
+        auto_bench=args.auto_bench,
+    )
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    if args.queue_cmd == "add":
+        checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
+        extra = list(args.train_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+
+        # Optional immediate dispatch if a matching lane is already free
+        if not args.enqueue_only:
+            if args.target == "any-4gpu":
+                cands = list(DDP_LANES.keys())
+            elif args.target == "any-flex":
+                cands = list(FLEX_LANES.keys())
+            elif args.target == "any":
+                cands = list(ALL_LANES.keys())
+            else:
+                cands = [args.target]
+            for lname in cands:
+                if _try_claim_lane(lname, args.name, checkout):
+                    return _launch_on_claimed_lane(
+                        lane=lname,
+                        run_name=args.name,
+                        checkout=checkout,
+                        train_args=extra,
+                        auto_bench=args.auto_bench,
+                    )
+
+        ts_ms = int(time.time() * 1000)
+        bkt_dir = f"{QUEUE_BASE}/{args.target}"
+        entry_path = f"{bkt_dir}/{ts_ms}_{args.name}.json"
+        payload = json.dumps(
+            {
+                "name": args.name,
+                "target": args.target,
+                "checkout": checkout,
+                "train_args": extra,
+                "auto_bench": args.auto_bench,
+                "enqueued_at": time.time(),
+            },
+            indent=2,
+        )
+        _ssh(
+            LOCK_HOST,
+            f"mkdir -p {shlex.quote(bkt_dir)} && cat > {shlex.quote(entry_path)} <<'QEOF'\n{payload}\nQEOF",
+            check=True,
+        )
+        print(f"[queue] enqueued {args.name} -> {entry_path} (sha_dir={checkout})")
+        return 0
+
+    if args.queue_cmd == "list":
+        proc = _ssh(
+            LOCK_HOST,
+            f"if [ -d {shlex.quote(QUEUE_BASE)} ]; then "
+            f"  find {shlex.quote(QUEUE_BASE)} -mindepth 2 -maxdepth 2 -name '*.json' ! -path '*/.claimed/*' | sort; "
+            f"fi",
+            check=False,
+        )
+        files = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if not files:
+            print("[queue] empty")
+            return 0
+        for p in files:
+            print(f"  {p}")
+        return 0
+
+    if args.queue_cmd == "clear":
+        target = args.target
+        if target:
+            _ssh(LOCK_HOST, f"rm -f {shlex.quote(QUEUE_BASE + '/' + target)}/*.json 2>/dev/null || true", check=False)
+            print(f"[queue] cleared bucket={target}")
+        else:
+            _ssh(
+                LOCK_HOST,
+                f"find {shlex.quote(QUEUE_BASE)} -mindepth 2 -maxdepth 2 -name '*.json' ! -path '*/.claimed/*' -delete 2>/dev/null || true",
+                check=False,
+            )
+            print("[queue] cleared all pending jobs")
+        return 0
+
+    return 1
 
 
 def cmd_kill(args: argparse.Namespace) -> int:
@@ -364,8 +699,21 @@ def cmd_kill(args: argparse.Namespace) -> int:
 def cmd_bench(args: argparse.Namespace) -> int:
     checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
     out_dir = args.out or f"/data/shared/runs/unified/bench/{args.name}_{args.profile}"
-    # Pre-create the shared NFS shards directory to prevent parallel shard mkdir races.
-    _ssh(LOCK_HOST, f"mkdir -p {shlex.quote(f'{out_dir}/shards')}", check=True)
+
+    # Pre-create NFS shard directory once before parallel SSH workers launch (prevents NFS mkdir races).
+    _ssh(LOCK_HOST, f"mkdir -p {shlex.quote(out_dir + '/shards')}", check=True)
+
+    pool_str = getattr(args, "pool", None)
+    if not pool_str:
+        all_free = bool(getattr(args, "all_free", False))
+        include_lat = bool(getattr(args, "include_latency_slot", False))
+        free_slots = _select_free_bench_slots(all_free=all_free, include_latency_slot=include_lat)
+        if not free_slots:
+            print("ERROR: no free unlocked GPUs available for benchmark", file=sys.stderr)
+            return 1
+        pool_str = ",".join(free_slots)
+        print(f"[bench] pre-created {out_dir}/shards | dynamic pool ({len(free_slots)} GPUs): {pool_str}", flush=True)
+
     bench_args = [
         sys.executable,
         str(REPO_ROOT / "scripts" / "bench.py"),
@@ -376,48 +724,67 @@ def cmd_bench(args: argparse.Namespace) -> int:
         args.profile,
         "--name",
         args.name,
+        "--out",
+        out_dir,
+        "--pool",
+        pool_str,
     ]
     if args.ckpt:
         bench_args.extend(["--ckpt", args.ckpt])
     if args.build_baselines:
         bench_args.append("--build-baselines")
-    if args.out:
-        bench_args.extend(["--out", args.out])
     return subprocess.call(bench_args)
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="NeDO 3-Node Cluster Orchestrator")
+    ap = argparse.ArgumentParser(description="NeDO 3-Node Cluster Orchestrator (23-GPU Saturated)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_st = sub.add_parser("status", help="Show live 3-node GPU & lane availability")
+    p_st = sub.add_parser("status", help="Show live 3-node GPU, all 7 lanes, leases, and queue")
     p_st.set_defaults(func=cmd_status)
 
     p_sy = sub.add_parser("sync", help="Sync commit SHA to immutable NFS checkout")
     p_sy.add_argument("--ref", default="HEAD")
     p_sy.set_defaults(func=cmd_sync)
 
-    p_tr = sub.add_parser("train", help="Launch 4-GPU DDP training on a free x16 lane")
+    p_tr = sub.add_parser("train", help="Launch training on a free 4-GPU DDP or flex/scout lane")
     p_tr.add_argument("--name", required=True)
-    p_tr.add_argument("--lane", choices=("auto", *DDP_LANES.keys()), default="auto")
+    p_tr.add_argument("--lane", choices=("auto", "auto-flex", "auto-all", *ALL_LANES.keys()), default="auto")
     p_tr.add_argument("--ref", default="HEAD")
     p_tr.add_argument("--auto-bench", choices=("fast", "standard"), default=None)
     p_tr.add_argument("train_args", nargs=argparse.REMAINDER)
     p_tr.set_defaults(func=cmd_train)
 
+    p_qu = sub.add_parser("queue", help="Manage persistent zero-gap NFS job queue")
+    q_sub = p_qu.add_subparsers(dest="queue_cmd", required=True)
+    p_qa = q_sub.add_parser("add", help="Enqueue a training run (or launch immediately if a lane is free)")
+    p_qa.add_argument("--name", required=True)
+    p_qa.add_argument("--target", choices=QUEUE_BUCKETS, default="any-4gpu")
+    p_qa.add_argument("--ref", default="HEAD")
+    p_qa.add_argument("--auto-bench", choices=("fast", "standard"), default=None)
+    p_qa.add_argument("--enqueue-only", action="store_true", help="Always enqueue instead of dispatching immediately")
+    p_qa.add_argument("train_args", nargs=argparse.REMAINDER)
+    q_sub.add_parser("list", help="List pending queued jobs")
+    p_qc = q_sub.add_parser("clear", help="Clear pending queued jobs")
+    p_qc.add_argument("--target", choices=QUEUE_BUCKETS, default=None)
+    p_qu.set_defaults(func=cmd_queue)
+
     p_ki = sub.add_parser("kill", help="Terminate a training process group and release its lane lock")
     g_ki = p_ki.add_mutually_exclusive_group(required=True)
-    g_ki.add_argument("--lane", choices=tuple(DDP_LANES.keys()))
+    g_ki.add_argument("--lane", choices=tuple(ALL_LANES.keys()))
     g_ki.add_argument("--name")
     p_ki.set_defaults(func=cmd_kill)
 
-    p_be = sub.add_parser("bench", help="Run unified parallel benchmark on cluster eval pool")
+    p_be = sub.add_parser("bench", help="Run unified parallel benchmark on free unlocked cluster GPUs")
     p_be.add_argument("--name", required=True)
     p_be.add_argument("--ckpt", default=None)
     p_be.add_argument("--profile", choices=("fast", "standard", "full"), default="standard")
     p_be.add_argument("--build-baselines", action="store_true")
     p_be.add_argument("--out", default=None)
     p_be.add_argument("--ref", default="HEAD")
+    p_be.add_argument("--pool", default=None, help="Explicit comma-separated host:gpu pool (default: dynamic free GPUs)")
+    p_be.add_argument("--all-free", action="store_true", help="Fan out across up to 13 free GPUs cluster-wide")
+    p_be.add_argument("--include-latency-slot", action="store_true", help="Allow bench to also use gpu-133:0")
     p_be.set_defaults(func=cmd_bench)
 
     args = ap.parse_args(argv)

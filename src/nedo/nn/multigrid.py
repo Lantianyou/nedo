@@ -27,6 +27,7 @@ from .network import (
     NormalizeBackward,
     NormalizePackedBackward,
 )
+from .sa_amg import SAAMGStateCache, sa_amg_lbfgs_step
 
 COARSE_DEPTH = 2
 MAX_LOG_SCALE = 0.0
@@ -253,6 +254,8 @@ class MultigridOptimizer(nn.Module):
         krylov_dim: int = 0,
         krylov_pre_residual: bool = False,
         krylov_res_encoder: bool = False,
+        sa_amg_precond: bool | None = None,
+        sa_amg_nn_residual: float = 0.0,
     ):
         super().__init__()
         self.width = width
@@ -297,6 +300,9 @@ class MultigridOptimizer(nn.Module):
         self.krylov_dim = int(krylov_dim)
         self.krylov_pre_residual = bool(krylov_pre_residual)
         self.krylov_res_encoder = bool(krylov_res_encoder)
+        self.sa_amg_precond = (self.krylov_dim > 0) if sa_amg_precond is None else bool(sa_amg_precond)
+        self.sa_amg_nn_residual = float(sa_amg_nn_residual)
+        self._sa_amg_cache = SAAMGStateCache(max_entries=16)
         if self.krylov_dim < 0 or self.krylov_dim == 1:
             raise ValueError(f"krylov_dim must be 0 or >= 2, got {self.krylov_dim}")
         if self.interface_features and self.hessian_features == "none":
@@ -501,47 +507,56 @@ class MultigridOptimizer(nn.Module):
                     geom_4 = torch.cat((r_hat.float(), log_sig_v), dim=-1).to(hidden.dtype)
                     if self.geom_enc_proj is not None:
                         hidden = hidden + self.geom_enc_proj(geom_4)
-            w_fine = (
-                torch.exp(0.5 * features[:, self.cond_start : self.cond_start + 1].float().clamp(-10.0, 10.0))
-                if self.stiff_msg
-                else None
-            )
+            if self.stiff_msg:
+                with torch.no_grad():
+                    f_log_h_det = features[:, self.cond_start : self.cond_start + 1].detach().float()
+                    w_fine: torch.Tensor | None = torch.exp(0.5 * f_log_h_det.clamp(-10.0, 10.0))
+                    w_fine_inv_den: torch.Tensor | None = 1.0 / graph.neighbor_mean(w_fine).clamp_min(1e-12)
+            else:
+                f_log_h_det = None
+                w_fine = None
+                w_fine_inv_den = None
             for block in self.blocks:
-                hidden = block(hidden, graph, w_fine)
+                hidden = block(hidden, graph, w_fine, stiff_inv_den=w_fine_inv_den)
             coarse_dir = None
             rigid_dx = None
             if isinstance(graph, MultigridMeshGraph) and graph.coarse is not None:
-                w_coarse = (
-                    torch.exp(0.5 * graph.restrict(features[:, self.cond_start : self.cond_start + 1].float()).clamp(-10.0, 10.0))
-                    if self.stiff_msg
-                    else None
-                )
+                if self.stiff_msg and f_log_h_det is not None:
+                    with torch.no_grad():
+                        w_coarse: torch.Tensor | None = torch.exp(0.5 * graph.restrict(f_log_h_det).clamp(-10.0, 10.0))
+                        w_coarse_inv_den: torch.Tensor | None = 1.0 / graph.coarse.neighbor_mean(w_coarse).clamp_min(1e-12)
+                else:
+                    w_coarse = None
+                    w_coarse_inv_den = None
                 coarse = self.restrict_proj(graph.restrict(self.restrict_norm(hidden)))
                 if (
                     self.rodrigues_coarse
                     and self.restrict_torque_proj is not None
                     and r_hat is not None
                 ):
-                    f_g = features[:, 0:3]
-                    tau_g = graph.restrict_torque(f_g, r_hat)
-                    if self.hessian_features != "none":
-                        p_off = 21 if self.local_features else 9
-                        f_pn = features[:, p_off : p_off + 3]
-                        tau_pn = graph.restrict_torque(f_pn, r_hat)
-                    else:
-                        tau_pn = torch.zeros_like(tau_g)
-                    tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
+                    with torch.no_grad():
+                        f_g = features[:, 0:3].detach()
+                        tau_g = graph.restrict_torque(f_g, r_hat.detach())
+                        if self.hessian_features != "none":
+                            p_off = 21 if self.local_features else 9
+                            f_pn = features[:, p_off : p_off + 3].detach()
+                            tau_pn = graph.restrict_torque(f_pn, r_hat.detach())
+                        else:
+                            tau_pn = torch.zeros_like(tau_g)
+                        tau_6 = torch.cat((tau_g, tau_pn), dim=-1).to(coarse.dtype)
                     coarse = coarse + self.restrict_torque_proj(tau_6)
                 if (
                     self.krylov_res_torque_proj is not None
                     and krylov_res6 is not None
                     and r_hat is not None
                 ):
-                    tau_rg = graph.restrict_torque(krylov_res6[:, :3], r_hat)
-                    tau_rp = graph.restrict_torque(krylov_res6[:, 3:6], r_hat)
-                    coarse = coarse + self.krylov_res_torque_proj(torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype))
+                    with torch.no_grad():
+                        tau_rg = graph.restrict_torque(krylov_res6[:, :3].detach(), r_hat.detach())
+                        tau_rp = graph.restrict_torque(krylov_res6[:, 3:6].detach(), r_hat.detach())
+                        tau_kr6 = torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype)
+                    coarse = coarse + self.krylov_res_torque_proj(tau_kr6)
                 for _ in range(self.coarse_depth):
-                    coarse = self.coarse_block(coarse, graph.coarse, w_coarse)
+                    coarse = self.coarse_block(coarse, graph.coarse, w_coarse, stiff_inv_den=w_coarse_inv_den)
                 coarse_normed = self.coarse_out_norm(coarse)
                 if self.coarse_update_head is not None:
                     c_raw = F.linear(
@@ -570,22 +585,23 @@ class MultigridOptimizer(nn.Module):
                     # to step up to exp(+8) above choked fine log_scale with zero H_ortho leak.
                     s_rigid = 2.0 + 6.0 * torch.tanh(raw_twist[:, 6:7].float() / 6.0)
                     if base_log_scale_per_vertex is not None:
-                        base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
+                        with torch.no_grad():
+                            base_ls_c = graph.restrict(base_log_scale_per_vertex.detach().float())
                     else:
                         base_ls_c = s_rigid.new_full((s_rigid.shape[0], 1), -9.0)
                     step_rigid = (base_ls_c + s_rigid).clamp(MIN_LOG_SCALE, math.log(0.25)).exp()
-                    omega_scale = (step_rigid / sigma_c.float().clamp_min(0.05)).clamp_max(0.25)
+                    omega_scale = (step_rigid / sigma_c.detach().float().clamp_min(0.05)).clamp_max(0.25)
                     omega_c = omega_scale.to(raw_twist.dtype) * omega_dir
                     t_rigid_c = step_rigid.to(raw_twist.dtype) * t_dir
                     rigid_dx = graph.prolongate(t_rigid_c) + rodrigues_displacement(
-                        graph.prolongate(omega_c), r_phys,
+                        graph.prolongate(omega_c), r_phys.detach(),
                     )
                 prolongated = graph.neighbor_mean(graph.prolongate(coarse_normed))
                 hidden = hidden + self.prolong_proj(prolongated)
                 if self.geom_post_proj is not None and geom_4 is not None:
                     hidden = hidden + self.geom_post_proj(geom_4)
                 if self.post_block is not None:
-                    hidden = self.post_block(hidden, graph, w_fine)
+                    hidden = self.post_block(hidden, graph, w_fine, stiff_inv_den=w_fine_inv_den)
             return self._modulate(self.output_norm(hidden), features), coarse_dir, rigid_dx
         finally:
             if _p:
@@ -596,7 +612,7 @@ class MultigridOptimizer(nn.Module):
         film = self.film
         if film is None:
             return normalized
-        gamma, beta = film(features[:, self.cond_start : self.cond_start + self.cond_dim])
+        gamma, beta = film(features[:, self.cond_start : self.cond_start + self.cond_dim].detach())
         return (1.0 + gamma.to(normalized.dtype)) * normalized + beta.to(normalized.dtype)
 
     def _encode_hidden(self, features: torch.Tensor, graph: MeshGraph) -> torch.Tensor:
@@ -695,7 +711,7 @@ class MultigridOptimizer(nn.Module):
         if p_newton is not None:
             p_max = p_newton.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
             u_max = u_total[0].float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
-            c_trust = 16.0 + 112.0 * has_valid_krylov.to(p_max.dtype)
+            c_trust = torch.where(has_valid_krylov, p_max.new_full((), 128.0), p_max.new_full((), 16.0))
             cap = (c_trust * p_max).clamp_max(0.08)
             need_cap = (u_max > cap) & (u_max > 1e-18)
             scale = torch.where(need_cap, cap / u_max.clamp_min(1e-18), u_max.new_ones(()))
@@ -1014,8 +1030,26 @@ class MultigridOptimizer(nn.Module):
                 ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
                 orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
                 sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
-                is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
-                is_new_frame = is_frame_boundary | g_jump
+                if self.sa_amg_precond:
+                    # True frame boundaries trigger ratio > 2.2, orth break, or large g_jump;
+                    # omit sym_reset (nonlinear mid-frame rotation can push s3_err > 0.8 at K=20..30)
+                    # and protect modest mid-frame directional overshoots from suppressing backtracking.
+                    gp_s_fb = (g_prev * s_prev).sum()
+                    gc_s_fb = (g * s_prev).sum()
+                    g_sq_cur = g.square().sum()
+                    g_sq_prev = g_prev.square().sum().clamp_min(1e-24)
+                    same_frame_overshoot = (
+                        (gp_s_fb < 0.0)
+                        & (gc_s_fb > 0.0)
+                        & (0.5 * (gp_s_fb + gc_s_fb) > 0.0)
+                        & (g_sq_cur < 64.0 * g_sq_prev)
+                        & (ratio < 8.0)
+                    )
+                    is_frame_boundary = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset) & (~same_frame_overshoot))
+                    is_new_frame = is_frame_boundary | g_jump
+                else:
+                    is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
+                    is_new_frame = is_frame_boundary | g_jump
 
             # Reset ring buffer cleanly on frame boundary (zero host syncs).
             valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
@@ -1038,8 +1072,25 @@ class MultigridOptimizer(nn.Module):
             S_v = S_m.reshape(m, -1) * v_mask[:, None]
             Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
             G_sy = S_v @ Y_v.T
-            H_sub = 0.5 * (G_sy + G_sy.T)
             g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
+            # Nonlinear stale-secant recovery: when severe mid-frame rotation/deformation makes
+            # the full ring buffer strongly asymmetric (g_sy_asym > 0.65, where u_sub would otherwise
+            # be zeroed out), evict older slots outside the most recent W=min(8, m) local tangent
+            # window so Krylov immediately rebuilds a clean SPD subspace (CUDA-graph safe, zero syncs).
+            win_w = min(8, m)
+            if win_w < m:
+                slots = self._krylov_slots
+                assert isinstance(slots, torch.Tensor)
+                age = (ptr - slots - 1) % m + 1
+                win_valid = valid & (age <= win_w)
+                do_trim = (g_sy_asym > 0.65) & (valid.sum() > win_w)
+                valid = torch.where(do_trim, win_valid, valid)
+                v_mask = valid.to(torch.float64)
+                S_v = S_m.reshape(m, -1) * v_mask[:, None]
+                Y_v = Y_m.reshape(m, -1) * v_mask[:, None]
+                G_sy = S_v @ Y_v.T
+                g_sy_asym = (G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)
+            H_sub = 0.5 * (G_sy + G_sy.T)
             if g.is_cuda and torch.cuda.is_current_stream_capturing():
                 p_r = self._krylov_p_rounds
                 q_r = self._krylov_q_rounds
@@ -1130,6 +1181,55 @@ class MultigridOptimizer(nn.Module):
         finally:
             if _p:
                 _prof.pop()
+
+    def _sa_amg_combine_single(
+        self,
+        u_nn: torch.Tensor,
+        raw_gradient: torch.Tensor,
+        hessian6: torch.Tensor,
+        inertia_diag: torch.Tensor,
+        pinned: torch.Tensor,
+        graph: MeshGraph,
+        history: History,
+        S_m: torch.Tensor,
+        Y_m: torch.Tensor,
+        valid: torch.Tensor,
+        ptr: torch.Tensor,
+        is_frame_boundary: torch.Tensor,
+        positions: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Combine strictly O(N+E) 6-DOF SA-AMG Preconditioned L-BFGS with stiff-mode-filtered neural residual."""
+        pin_m = pinned[:, None]
+        live_pos_2d = None if positions is None else (positions[0] if positions.ndim == 3 else positions)
+        x_rest = None if history.positions is None else history.positions[0]
+        is_capturing = raw_gradient.is_cuda and torch.cuda.is_current_stream_capturing()
+        is_cold_start = (not is_capturing) and (
+            history.krylov_valid is None
+            or ((not bool(history.krylov_valid.any())) and float(history.last_update.detach().abs().amax()) < 1e-14)
+        )
+        p_amg, contact_active = sa_amg_lbfgs_step(
+            raw_gradient=raw_gradient[0],
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            pinned=pinned,
+            graph=graph,
+            x_rest=x_rest,
+            S_m=S_m,
+            Y_m=Y_m,
+            valid=valid,
+            ptr=ptr,
+            is_frame_boundary=is_frame_boundary,
+            cache=self._sa_amg_cache,
+            live_positions=live_pos_2d,
+            u_nn=u_nn[0],
+            nn_residual_scale=self.sa_amg_nn_residual,
+            is_cold_start=is_cold_start,
+        )
+        p_max = p_amg.detach().norm(dim=-1).amax()
+        amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
+        p_scale = torch.where((p_max > amg_cap) & (p_max > 1e-18), amg_cap / p_max.clamp_min(1e-18), torch.ones_like(p_max))
+        p_out = (p_amg * p_scale).masked_fill(pin_m, 0.0)
+        return p_out[None].to(u_nn.dtype), contact_active
 
     def forward(
         self,
@@ -1282,14 +1382,14 @@ class MultigridOptimizer(nn.Module):
             next_krylov_ptr = history.krylov_ptr
             if krylov_state is not None:
                 next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
-                update = self._krylov_combine_single(
+                u_krylov = self._krylov_combine_single(
                     update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
                 )
                 p_trust = p_newton
                 if self.krylov_pre_residual and hessian6 is not None:
                     p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
-                update, log_scale = self._apply_krylov_trust_and_backtrack_single(
-                    update,
+                u_krylov, ls_krylov = self._apply_krylov_trust_and_backtrack_single(
+                    u_krylov,
                     log_scale,
                     raw_gradient,
                     history,
@@ -1298,6 +1398,63 @@ class MultigridOptimizer(nn.Module):
                     next_krylov_valid.any(),
                     is_frame_boundary=is_frame_boundary,
                 )
+                if self.sa_amg_precond and hessian6 is not None and inertia_diag is not None:
+                    u_amg, contact_active = self._sa_amg_combine_single(
+                        update,
+                        raw_gradient,
+                        hessian6,
+                        inertia_diag,
+                        pinned,
+                        graph,
+                        history,
+                        next_krylov_s,
+                        next_krylov_y,
+                        next_krylov_valid,
+                        next_krylov_ptr,
+                        is_frame_boundary,
+                        positions=positions,
+                    )
+                    # Posterior directional secant monotone backtrack (CUDA-graph safe, zero host syncs)
+                    pin_m = pinned[:, None]
+                    g_bt = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+                    s_prev_bt = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
+                    g_prev_bt = history.last_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+                    s_n2_bt = (s_prev_bt * s_prev_bt).sum()
+                    gp_s_bt = (g_prev_bt * s_prev_bt).sum()
+                    gc_s_bt = (g_bt * s_prev_bt).sum()
+                    de_trap_bt = 0.5 * (gp_s_bt + gc_s_bt)
+                    sy_bt = gc_s_bt - gp_s_bt
+                    did_bt = (s_n2_bt > 1e-20) & (de_trap_bt > 0.0) & (gc_s_bt > 0.0) & (~is_frame_boundary)
+                    alpha_bt = torch.where(
+                        (gp_s_bt < 0.0) & (sy_bt > 1e-18),
+                        (-gp_s_bt / sy_bt.clamp_min(1e-18)).clamp(0.05, 0.5),
+                        gp_s_bt.new_full((), 0.25),
+                    )
+                    u_bt = ((alpha_bt - 1.0) * s_prev_bt).masked_fill(pin_m, 0.0)[None].to(u_amg.dtype)
+                    damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
+                    u_amg = torch.where(did_bt, u_bt, u_amg)
+                    ls_amg = torch.where(did_bt, damped_ls, ls_krylov)
+                    # Seamless zero-sync handoff to Neural Krylov + DAT when IPC contact barrier spikes engage,
+                    # or exact Galerkin polish ONLY when H_sub is strictly symmetric quadratic and spans >99.99% of residual.
+                    if history.ext_force_seen is not None:
+                        ext_unpinned = (~pinned.any()) & history.ext_force_seen.any()
+                        contact_active = contact_active | ext_unpinned
+                    g_sq_d = (d_inv_sqrt * g_bt).square().sum()
+                    g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
+                    G_sy_chk = S_v @ Y_v.T
+                    g_sy_asym_chk = (G_sy_chk - G_sy_chk.T).norm() / G_sy_chk.norm().clamp_min(1e-18)
+                    exact_polish = (
+                        (next_krylov_valid.sum() >= 2)
+                        & (g_sy_asym_chk < 1e-2)
+                        & (g_rem_sq_d < 1e-4 * g_sq_d)
+                        & (g_sq_d > 1e-24)
+                    )
+                    use_krylov = contact_active | exact_polish
+                    update = torch.where(use_krylov, u_krylov, u_amg)
+                    log_scale = torch.where(use_krylov, ls_krylov, ls_amg)
+                else:
+                    update = u_krylov
+                    log_scale = ls_krylov
             next_ext_force_seen = history.ext_force_seen
             if self.conserve_momentum:
                 fb_flag = None if krylov_state is None else krylov_state[10]

@@ -8,6 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -80,6 +81,7 @@ class _FamilyRunningStats:
     resets: int = 0
     clip_frac: list[float] = field(default_factory=list)
     dat_refreshes: list[float] = field(default_factory=list)
+    disp_err_mm: list[float] = field(default_factory=list)
     body_pen_verts: list[float] = field(default_factory=list)
 
 
@@ -222,6 +224,18 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     ema = ModelEMA(network, decay=args.ema_decay) if args.ema_decay > 0.0 else None
 
+    if args.compile and device.type == "cuda":
+        from nedo.nn import features as _feat_mod
+        from nedo.nn import multigrid as _mg_mod
+
+        compiled_pf = torch.compile(_feat_mod.packed_multigrid_node_features, dynamic=True)
+        cast(Any, _feat_mod).packed_multigrid_node_features = compiled_pf
+        cast(Any, _mg_mod).packed_multigrid_node_features = compiled_pf
+        if hasattr(network, "forward_packed"):
+            cast(Any, network).forward_packed = torch.compile(network.forward_packed, dynamic=True)
+        if rank == 0:
+            print("[compile] enabled torch.compile(dynamic=True) on packed features + forward_packed", flush=True)
+
     params = [p_t for p_t in network.parameters() if p_t.requires_grad]
     n_params = sum(p_t.numel() for p_t in params)
     layer_groups = _parameter_groups(network)
@@ -265,6 +279,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 max_verts_mesh=args.proc_cloth_max_verts,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
+                sa_amg_cotrain=args.sa_amg_cotrain,
+                sa_amg_nn_residual=args.sa_amg_nn_residual,
                 sync_k_steps=args.sync_k_steps,
             )
         elif f == "tet":
@@ -466,6 +482,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         r_stat.monotone_rate.append(float(st["monotone_rate"]))
                         r_stat.loss.append(float(st["loss"]))
                         r_stat.resets = int(st["resets"])
+                        if "disp_err_mm" in st:
+                            r_stat.disp_err_mm.append(float(st["disp_err_mm"]))
                         if "clip_frac" in st:
                             r_stat.clip_frac.append(float(st["clip_frac"]))
                             r_stat.dat_refreshes.append(float(st["dat_refreshes"]))
@@ -606,6 +624,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                                     r.clip_frac.clear()
                                     r.dat_refreshes.clear()
                                     r.body_pen_verts.clear()
+                                if r.disp_err_mm:
+                                    extra_s += f",disp={np.mean(r.disp_err_mm):.2f}mm"
+                                    fam_rec[f]["disp_err_mm"] = float(np.mean(r.disp_err_mm))
+                                    r.disp_err_mm.clear()
                                 parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r.resets}{extra_s}")
                                 r.rho_K.clear()
                                 r.monotone_rate.clear()

@@ -269,17 +269,13 @@ class PackedBatch:
         """
         q, iq = u[self.abd_from_node], inertial[self.abd_from_node]
         x = u[self.tet_from_node] if self.n_tet else None
-        terms = self.system.energy_grad_hess(
-            q, iq, x_vertices=x, need_hess=need_hess, spd_eps=spd_eps,
+        terms = self.system.energy_grad_hess_per_episode(
+            q, iq, self.body_episode, self.joint_rows, self.num_episodes,
+            x_vertices=x, need_energy=need_energy, need_hess=need_hess, spd_eps=spd_eps,
         )
         grad = terms.grad if need_grad else None
         hess6 = terms.hess6
-        energy = None
-        if need_energy:
-            energy = q.new_zeros(self.num_episodes)
-            energy.index_add_(0, self.body_episode, self._body_energies(q, iq))
-            if self.joints:
-                energy = energy + self._joint_energies(q, x)
+        energy = terms.energy if need_energy else None
         if self.n_tet:
             ix = inertial[self.tet_from_node]
             e_t, g_t, h6_t = self._tet_eval(

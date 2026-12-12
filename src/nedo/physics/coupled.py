@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 
 from ..config import SolverConfig
 from ..energy import Energy
@@ -31,6 +33,88 @@ from ..physics.abd import (
 )
 from ..physics.rod import RodSystem, rod_metrics
 from ..state import ContactPairs
+
+
+@triton.jit
+def _coupled_vs_spring_kernel(
+    X, VA, VB, K_PTR, RL_PTR, GRAD, HESS6, E_PARTS, M,
+    HAS_RL: tl.constexpr, NEED_E: tl.constexpr, NEED_G: tl.constexpr, NEED_H: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """Zero-atomic, 100% deterministic fused spring energy/grad/hess6 kernel for disjoint cross-domain springs."""
+    pid = tl.program_id(0)
+    idx = pid * ROWS + tl.arange(0, ROWS)
+    valid = idx < M
+    va = tl.load(VA + idx, valid, 0)
+    vb = tl.load(VB + idx, valid, 0)
+    k = tl.load(K_PTR + idx, valid, 0.0)
+
+    dx = tl.load(X + va * 3 + 0, valid, 0.0) - tl.load(X + vb * 3 + 0, valid, 0.0)
+    dy = tl.load(X + va * 3 + 1, valid, 0.0) - tl.load(X + vb * 3 + 1, valid, 0.0)
+    dz = tl.load(X + va * 3 + 2, valid, 0.0) - tl.load(X + vb * 3 + 2, valid, 0.0)
+
+    if HAS_RL:
+        rl = tl.load(RL_PTR + idx, valid, 0.0)
+        dist = tl.maximum(tl.sqrt(dx * dx + dy * dy + dz * dz), 1e-8)
+        stretch = dist - rl
+        inv_d = 1.0 / dist
+        nx = dx * inv_d
+        ny = dy * inv_d
+        nz = dz * inv_d
+        if NEED_E:
+            tl.store(E_PARTS + pid, tl.sum(tl.where(valid, 0.5 * k * stretch * stretch, 0.0), 0))
+        if NEED_G:
+            ks = k * stretch
+            fx = ks * nx
+            fy = ks * ny
+            fz = ks * nz
+            tl.store(GRAD + va * 3 + 0, tl.load(GRAD + va * 3 + 0, valid, 0.0) + fx, valid)
+            tl.store(GRAD + va * 3 + 1, tl.load(GRAD + va * 3 + 1, valid, 0.0) + fy, valid)
+            tl.store(GRAD + va * 3 + 2, tl.load(GRAD + va * 3 + 2, valid, 0.0) + fz, valid)
+            tl.store(GRAD + vb * 3 + 0, tl.load(GRAD + vb * 3 + 0, valid, 0.0) - fx, valid)
+            tl.store(GRAD + vb * 3 + 1, tl.load(GRAD + vb * 3 + 1, valid, 0.0) - fy, valid)
+            tl.store(GRAD + vb * 3 + 2, tl.load(GRAD + vb * 3 + 2, valid, 0.0) - fz, valid)
+        if NEED_H:
+            geo = k * tl.maximum(stretch * inv_d, 0.0)
+            k_n = tl.maximum(k - geo, 0.0)
+            h0 = geo + k_n * nx * nx
+            h1 = geo + k_n * ny * ny
+            h2 = geo + k_n * nz * nz
+            h3 = k_n * nx * ny
+            h4 = k_n * nx * nz
+            h5 = k_n * ny * nz
+            tl.store(HESS6 + va * 6 + 0, tl.load(HESS6 + va * 6 + 0, valid, 0.0) + h0, valid)
+            tl.store(HESS6 + va * 6 + 1, tl.load(HESS6 + va * 6 + 1, valid, 0.0) + h1, valid)
+            tl.store(HESS6 + va * 6 + 2, tl.load(HESS6 + va * 6 + 2, valid, 0.0) + h2, valid)
+            tl.store(HESS6 + va * 6 + 3, tl.load(HESS6 + va * 6 + 3, valid, 0.0) + h3, valid)
+            tl.store(HESS6 + va * 6 + 4, tl.load(HESS6 + va * 6 + 4, valid, 0.0) + h4, valid)
+            tl.store(HESS6 + va * 6 + 5, tl.load(HESS6 + va * 6 + 5, valid, 0.0) + h5, valid)
+            tl.store(HESS6 + vb * 6 + 0, tl.load(HESS6 + vb * 6 + 0, valid, 0.0) + h0, valid)
+            tl.store(HESS6 + vb * 6 + 1, tl.load(HESS6 + vb * 6 + 1, valid, 0.0) + h1, valid)
+            tl.store(HESS6 + vb * 6 + 2, tl.load(HESS6 + vb * 6 + 2, valid, 0.0) + h2, valid)
+            tl.store(HESS6 + vb * 6 + 3, tl.load(HESS6 + vb * 6 + 3, valid, 0.0) + h3, valid)
+            tl.store(HESS6 + vb * 6 + 4, tl.load(HESS6 + vb * 6 + 4, valid, 0.0) + h4, valid)
+            tl.store(HESS6 + vb * 6 + 5, tl.load(HESS6 + vb * 6 + 5, valid, 0.0) + h5, valid)
+    else:
+        if NEED_E:
+            tl.store(E_PARTS + pid, tl.sum(tl.where(valid, 0.5 * k * (dx * dx + dy * dy + dz * dz), 0.0), 0))
+        if NEED_G:
+            fx = k * dx
+            fy = k * dy
+            fz = k * dz
+            tl.store(GRAD + va * 3 + 0, tl.load(GRAD + va * 3 + 0, valid, 0.0) + fx, valid)
+            tl.store(GRAD + va * 3 + 1, tl.load(GRAD + va * 3 + 1, valid, 0.0) + fy, valid)
+            tl.store(GRAD + va * 3 + 2, tl.load(GRAD + va * 3 + 2, valid, 0.0) + fz, valid)
+            tl.store(GRAD + vb * 3 + 0, tl.load(GRAD + vb * 3 + 0, valid, 0.0) - fx, valid)
+            tl.store(GRAD + vb * 3 + 1, tl.load(GRAD + vb * 3 + 1, valid, 0.0) - fy, valid)
+            tl.store(GRAD + vb * 3 + 2, tl.load(GRAD + vb * 3 + 2, valid, 0.0) - fz, valid)
+        if NEED_H:
+            tl.store(HESS6 + va * 6 + 0, tl.load(HESS6 + va * 6 + 0, valid, 0.0) + k, valid)
+            tl.store(HESS6 + va * 6 + 1, tl.load(HESS6 + va * 6 + 1, valid, 0.0) + k, valid)
+            tl.store(HESS6 + va * 6 + 2, tl.load(HESS6 + va * 6 + 2, valid, 0.0) + k, valid)
+            tl.store(HESS6 + vb * 6 + 0, tl.load(HESS6 + vb * 6 + 0, valid, 0.0) + k, valid)
+            tl.store(HESS6 + vb * 6 + 1, tl.load(HESS6 + vb * 6 + 1, valid, 0.0) + k, valid)
+            tl.store(HESS6 + vb * 6 + 2, tl.load(HESS6 + vb * 6 + 2, valid, 0.0) + k, valid)
 
 
 @dataclass(frozen=True)
@@ -427,13 +511,73 @@ class CoupledSystem:
 
         # Precompute ABD coupling weights & constant Hessian blocks
         self._bv_prepared: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._bv_uniq: list[tuple[bool, bool]] = []
+        self._bv_hess_idx: torch.Tensor | None = None
+        self._bv_hess_diag: torch.Tensor | None = None
         if self.abd is not None:
             abd_off = self.slices["abd"].start
             four = torch.arange(4, device=self.device, dtype=torch.int64)
+            bv_h_acc = torch.zeros(self.num_nodes, dtype=torch.float32, device=self.device)
             for c in self.body_vertex_couplings:
                 w_a = node_weights(c.local_a, self.abd.lengths[c.body_idx])  # (C, 4)
                 b_nodes = abd_off + c.body_idx.reshape(-1, 1) * 4 + four.reshape(1, 4)  # (C, 4)
+                flat_b = b_nodes.reshape(-1)
+                b_uniq = int(flat_b.unique().numel()) == int(flat_b.numel())
+                v_uniq = int(c.vertex_idx.unique().numel()) == int(c.vertex_idx.numel())
                 self._bv_prepared.append((b_nodes, w_a, c.vertex_idx, c.stiffness))
+                self._bv_uniq.append((b_uniq, v_uniq))
+                h_body = (c.stiffness.unsqueeze(-1) * w_a.square()).reshape(-1)
+                bv_h_acc.index_add_(0, flat_b, h_body)
+                bv_h_acc.index_add_(0, c.vertex_idx, c.stiffness)
+            nz = torch.nonzero(bv_h_acc != 0.0, as_tuple=False).reshape(-1)
+            if nz.numel() > 0:
+                self._bv_hess_idx = nz
+                self._bv_hess_diag = bv_h_acc[nz].unsqueeze(-1).expand(-1, 3).contiguous()
+
+        self._vs_prepared: list[tuple[VertexSpringCoupling, bool, bool, bool, torch.Tensor | None]] = []
+        for sp in self.vertex_spring_couplings:
+            a_u = int(sp.vertex_a.unique().numel()) == int(sp.vertex_a.numel())
+            b_u = int(sp.vertex_b.unique().numel()) == int(sp.vertex_b.numel())
+            ab_disjoint = (
+                a_u
+                and b_u
+                and int(torch.cat((sp.vertex_a, sp.vertex_b)).unique().numel())
+                == int(sp.vertex_a.numel() + sp.vertex_b.numel())
+            )
+            e_buf = (
+                torch.empty(max(triton.cdiv(int(sp.vertex_a.numel()), 128), 1), dtype=torch.float32, device=self.device)
+                if (ab_disjoint and self.device.type == "cuda")
+                else None
+            )
+            self._vs_prepared.append((sp, a_u, b_u, ab_disjoint, e_buf))
+        self._dummy_f32 = torch.empty(1, dtype=torch.float32, device=self.device)
+        # Warm-load cached Triton PTX for disjoint cross-domain springs during __init__ (outside solve timers).
+        if self.device.type == "cuda":
+            for sp, _au, _bu, ab_disjoint, e_buf in self._vs_prepared:
+                if ab_disjoint and e_buf is not None and int(sp.vertex_a.numel()) > 0:
+                    m_sp = int(sp.vertex_a.numel())
+                    n_blk = triton.cdiv(m_sp, 128)
+                    g_tmp = torch.zeros((self.num_nodes, 3), dtype=torch.float32, device=self.device)
+                    h_tmp = torch.zeros((self.num_nodes, 6), dtype=torch.float32, device=self.device)
+                    for need_e, need_g, need_h in ((False, True, True), (True, False, False)):
+                        _coupled_vs_spring_kernel[(n_blk,)](
+                            self.initial_positions,
+                            sp.vertex_a,
+                            sp.vertex_b,
+                            sp.stiffness,
+                            sp.rest_length if sp.rest_length is not None else self._dummy_f32,
+                            g_tmp if need_g else self._dummy_f32,
+                            h_tmp if need_h else self._dummy_f32,
+                            e_buf,
+                            m_sp,
+                            HAS_RL=(sp.rest_length is not None),
+                            NEED_E=need_e,
+                            NEED_G=need_g,
+                            NEED_H=need_h,
+                            ROWS=128,
+                            num_warps=4,
+                        )
+                    break
 
     @torch.no_grad()
     def eval_all(
@@ -502,14 +646,13 @@ class CoupledSystem:
             if self.cloth_ground_y is not None and self.cloth_ground_k > 0.0:
                 gap = xc[:, 1] - float(self.cloth_ground_y)
                 pen = (0.002 - gap).clamp_min(0.0)
-                if bool((pen > 0.0).any()):
-                    load = self.cloth_ground_k * pen * pen
-                    if total_e is not None:
-                        total_e = total_e + (load * pen / 3.0).sum()
-                    if grad is not None:
-                        grad[sl, 1] = grad[sl, 1] - load
-                    if hess6 is not None:
-                        hess6[sl, 1] = hess6[sl, 1] + 2.0 * self.cloth_ground_k * pen
+                load = self.cloth_ground_k * pen * pen
+                if total_e is not None:
+                    total_e = total_e + (load * pen / 3.0).sum()
+                if grad is not None:
+                    grad[sl, 1] = grad[sl, 1] - load
+                if hess6 is not None:
+                    hess6[sl, 1] = hess6[sl, 1] + 2.0 * self.cloth_ground_k * pen
 
         if self.rod is not None:
             sl = self.slices["rod"].sl
@@ -525,7 +668,7 @@ class CoupledSystem:
                 hess6[sl] = h_r
 
         # Cross-domain Body -> Vertex ball joints
-        for b_nodes, w_a, v_idx, stiff in self._bv_prepared:
+        for (b_nodes, w_a, v_idx, stiff), (b_uniq, v_uniq) in zip(self._bv_prepared, self._bv_uniq):
             # p_a = sum_k w_a[c, k] * x[b_nodes[c, k]]
             q_sel = x[b_nodes]  # (C, 4, 3)
             p_a = (w_a.unsqueeze(-1) * q_sel).sum(dim=1)  # (C, 3)
@@ -536,17 +679,43 @@ class CoupledSystem:
             if grad is not None:
                 f = stiff.unsqueeze(-1) * diff  # (C, 3)
                 g_body = (w_a.unsqueeze(-1) * f.unsqueeze(1)).reshape(-1, 3)
-                grad.index_add_(0, b_nodes.reshape(-1), g_body)
-                grad.index_add_(0, v_idx, -f)
-            if hess6 is not None:
-                h_body = (stiff.unsqueeze(-1) * w_a.square()).reshape(-1)
                 flat_b = b_nodes.reshape(-1)
-                for d in range(3):
-                    hess6[:, d].index_add_(0, flat_b, h_body)
-                    hess6[:, d].index_add_(0, v_idx, stiff)
+                if b_uniq:
+                    grad[flat_b] = grad[flat_b] + g_body
+                else:
+                    grad.index_add_(0, flat_b, g_body)
+                if v_uniq:
+                    grad[v_idx] = grad[v_idx] - f
+                else:
+                    grad.index_add_(0, v_idx, -f)
+        if hess6 is not None and self._bv_hess_idx is not None and self._bv_hess_diag is not None:
+            hess6[self._bv_hess_idx, :3] = hess6[self._bv_hess_idx, :3] + self._bv_hess_diag
 
         # Cross-domain Vertex <-> Vertex springs
-        for sp in self.vertex_spring_couplings:
+        for sp, a_uniq, b_uniq, ab_disjoint, e_buf in self._vs_prepared:
+            if ab_disjoint and e_buf is not None and int(sp.vertex_a.numel()) > 0:
+                m_sp = int(sp.vertex_a.numel())
+                n_blk = triton.cdiv(m_sp, 128)
+                _coupled_vs_spring_kernel[(n_blk,)](
+                    x,
+                    sp.vertex_a,
+                    sp.vertex_b,
+                    sp.stiffness,
+                    sp.rest_length if sp.rest_length is not None else self._dummy_f32,
+                    grad if grad is not None else self._dummy_f32,
+                    hess6 if hess6 is not None else self._dummy_f32,
+                    e_buf,
+                    m_sp,
+                    HAS_RL=(sp.rest_length is not None),
+                    NEED_E=(total_e is not None),
+                    NEED_G=(grad is not None),
+                    NEED_H=(hess6 is not None),
+                    ROWS=128,
+                    num_warps=4,
+                )
+                if total_e is not None:
+                    total_e = total_e + e_buf[:n_blk].sum()
+                continue
             xa = x[sp.vertex_a]
             xb = x[sp.vertex_b]
             diff = xa - xb
@@ -556,12 +725,24 @@ class CoupledSystem:
                     total_e = total_e + 0.5 * (k * diff.square().sum(dim=-1)).sum()
                 if grad is not None:
                     f = k.unsqueeze(-1) * diff
-                    grad.index_add_(0, sp.vertex_a, f)
-                    grad.index_add_(0, sp.vertex_b, -f)
+                    if a_uniq:
+                        grad[sp.vertex_a] = grad[sp.vertex_a] + f
+                    else:
+                        grad.index_add_(0, sp.vertex_a, f)
+                    if b_uniq:
+                        grad[sp.vertex_b] = grad[sp.vertex_b] - f
+                    else:
+                        grad.index_add_(0, sp.vertex_b, -f)
                 if hess6 is not None:
-                    for d in range(3):
-                        hess6[:, d].index_add_(0, sp.vertex_a, k)
-                        hess6[:, d].index_add_(0, sp.vertex_b, k)
+                    k3 = k.unsqueeze(-1).expand(-1, 3)
+                    if a_uniq:
+                        hess6[sp.vertex_a, :3] = hess6[sp.vertex_a, :3] + k3
+                    else:
+                        hess6[:, :3].index_add_(0, sp.vertex_a, k3)
+                    if b_uniq:
+                        hess6[sp.vertex_b, :3] = hess6[sp.vertex_b, :3] + k3
+                    else:
+                        hess6[:, :3].index_add_(0, sp.vertex_b, k3)
             else:
                 dist = diff.norm(dim=-1).clamp_min(1e-8)
                 stretch = dist - sp.rest_length
@@ -570,8 +751,14 @@ class CoupledSystem:
                     total_e = total_e + 0.5 * (k * stretch.square()).sum()
                 if grad is not None:
                     f = (k * stretch).unsqueeze(-1) * n_hat
-                    grad.index_add_(0, sp.vertex_a, f)
-                    grad.index_add_(0, sp.vertex_b, -f)
+                    if a_uniq:
+                        grad[sp.vertex_a] = grad[sp.vertex_a] + f
+                    else:
+                        grad.index_add_(0, sp.vertex_a, f)
+                    if b_uniq:
+                        grad[sp.vertex_b] = grad[sp.vertex_b] - f
+                    else:
+                        grad.index_add_(0, sp.vertex_b, -f)
                 if hess6 is not None:
                     # Exact SPD Gauss-Newton + clamped positive geometric stiffness
                     geo = (k * (stretch / dist).clamp_min(0.0)).unsqueeze(-1)
@@ -582,9 +769,15 @@ class CoupledSystem:
                     h_xy = k_n * n_hat[:, 0] * n_hat[:, 1]
                     h_xz = k_n * n_hat[:, 0] * n_hat[:, 2]
                     h_yz = k_n * n_hat[:, 1] * n_hat[:, 2]
-                    for col, vals in enumerate((h_xx, h_yy, h_zz, h_xy, h_xz, h_yz)):
-                        hess6[:, col].index_add_(0, sp.vertex_a, vals)
-                        hess6[:, col].index_add_(0, sp.vertex_b, vals)
+                    h_sp = torch.stack((h_xx, h_yy, h_zz, h_xy, h_xz, h_yz), dim=-1)
+                    if a_uniq:
+                        hess6[sp.vertex_a] = hess6[sp.vertex_a] + h_sp
+                    else:
+                        hess6.index_add_(0, sp.vertex_a, h_sp)
+                    if b_uniq:
+                        hess6[sp.vertex_b] = hess6[sp.vertex_b] + h_sp
+                    else:
+                        hess6.index_add_(0, sp.vertex_b, h_sp)
 
         if hess6 is not None:
             trace = hess6[:, 0] + hess6[:, 1] + hess6[:, 2]

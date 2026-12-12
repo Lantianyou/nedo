@@ -230,6 +230,12 @@ class GeneralistConfig:
     """Pre-Krylov residual feedback: feed g_rem = g + H u_sub into MultigridOptimizer."""
     krylov_res_encoder: bool = False
     """Clean zero-init, zero-bias g_rem residual + coarse-torque encoder."""
+    sa_amg_nn_residual: float = 0.0
+    """Weight of the neural soft-mode correction in SA-AMG."""
+    sa_amg_cotrain: bool = False
+    """Enable differentiable SA-AMG co-training on proc_cloth."""
+    compile: bool = False
+    """Compile packed feature extraction and the multigrid forward pass."""
     equivariant_vec: bool = False
     """Use exact O(3)-equivariant vector-scalar multigrid with coarse axial/Featherstone coupling."""
     equiv_rigid_scale: bool = False
@@ -299,6 +305,7 @@ class GeneralistConfig:
             krylov_dim=self.krylov_dim,
             krylov_pre_residual=self.krylov_pre_residual,
             krylov_res_encoder=self.krylov_res_encoder,
+            sa_amg_nn_residual=self.sa_amg_nn_residual,
             equivariant_vec=self.equivariant_vec,
             equiv_rigid_scale=self.equiv_rigid_scale,
             equiv_scale_gap=self.equiv_scale_gap,

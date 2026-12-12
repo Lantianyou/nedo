@@ -6,7 +6,7 @@ training gradients; they are never network inputs or inference-time features.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
@@ -15,11 +15,14 @@ import torch
 
 from nedo import profile as _prof
 from nedo.data.coupled import CoupledCurriculumSampler
+from nedo.data.coupled_manifold import BUILDER_ID as MANIFOLD_BUILDER_ID
+from nedo.data.coupled_manifold import build_manifold_system
 from nedo.nn import MeshGraph
 from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
 from nedo.nn import join_multigrid_graphs as join_graphs
 from nedo.nn.network import segment_reduce
+from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_cotrain_step
 from nedo.physics.coupled import CoupledSystem
 from nedo.state import History
 from nedo.train.batch import _robust_compress_grad
@@ -28,6 +31,7 @@ from nedo.train.unroll import _unroll_weights
 from .optim import net_step_packed as _net_step_packed
 from .optim import select_episode_indices as _select_episodes
 from .optim import sync_ddp_k_steps as _sync_ddp_k_steps
+from .packed_eval import PackedCoupledBatch
 
 CoupledLossMode = Literal["global", "subdomain", "precond_h025", "precond_h050"]
 COUPLED_LOSS_MODES = ("global", "subdomain", "precond_h025", "precond_h050")
@@ -146,6 +150,7 @@ class _CoupledEpisode:
     horizon: int
     ref_x_traj: torch.Tensor | None = None
     ref_v_traj: torch.Tensor | None = None
+    sa_cache: SAAMGStateCache = field(default_factory=lambda: SAAMGStateCache(max_entries=2))
 
 
 class CoupledFamilyAdapter:
@@ -174,6 +179,8 @@ class CoupledFamilyAdapter:
         coupling_max: float = 1e6,
         mag_weight: bool = False,
         sync_k_steps: bool = True,
+        sa_amg_cotrain: bool = False,
+        sa_amg_nn_residual: float = 0.0,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -195,6 +202,8 @@ class CoupledFamilyAdapter:
         self.disp_weight = float(disp_weight)
         self.bptt_unroll = bool(bptt_unroll)
         self.mag_weight = bool(mag_weight)
+        self.sa_amg_cotrain = bool(sa_amg_cotrain)
+        self.sa_amg_nn_residual = float(sa_amg_nn_residual)
         self.rng = np.random.default_rng(seed)
         self.iteration_budgets = tuple(iteration_budgets)
         self.sampler = CoupledCurriculumSampler(
@@ -211,14 +220,16 @@ class CoupledFamilyAdapter:
                 raise FileNotFoundError(f"no scene_*.pt files found in {ref_cache_dir}")
             for cp in cache_paths:
                 self._ref_entries.append(torch.load(cp, map_location="cpu", weights_only=False))
-            first = self._ref_entries[0]
-            self._ref_sampler = CoupledCurriculumSampler(
-                seed=int(first["seed"]),
-                device=device,
-                stiffness_span_range=(1e2, float(first.get("stiffness_max", 1e5))),
-                mass_ratio_range=(1.0, 1e3),
-                coupling_stiffness_range=(1e2, float(first.get("coupling_max", 1e6))),
-            )
+            legacy_entries = [e for e in self._ref_entries if e.get("builder") != MANIFOLD_BUILDER_ID]
+            if legacy_entries:
+                first = legacy_entries[0]
+                self._ref_sampler = CoupledCurriculumSampler(
+                    seed=int(first["seed"]),
+                    device=device,
+                    stiffness_span_range=(1e2, float(first.get("stiffness_max", 1e5))),
+                    mass_ratio_range=(1.0, 1e3),
+                    coupling_stiffness_range=(1e2, float(first.get("coupling_max", 1e6))),
+                )
             self.rng.shuffle(self._ref_entries)
         self._sample_counter = 0
         self.resets = 0
@@ -230,11 +241,20 @@ class CoupledFamilyAdapter:
         self._sample_counter += 1
         ref_x_traj: torch.Tensor | None = None
         ref_v_traj: torch.Tensor | None = None
-        if self._ref_entries and self._ref_sampler is not None:
+        if self._ref_entries:
             entry = self._ref_entries[index % len(self._ref_entries)]
-            system = self._ref_sampler.sample(int(entry["index"]))
+            if entry.get("builder") == MANIFOLD_BUILDER_ID:
+                system = build_manifold_system(entry["spec"], device=self.device)
+            else:
+                assert self._ref_sampler is not None
+                system = self._ref_sampler.sample(int(entry["index"]))
             ref_x_traj = entry["x_traj"].to(self.device, dtype=torch.float32)
             ref_v_traj = entry["v_traj"].to(self.device, dtype=torch.float32)
+            if int(ref_x_traj.shape[1]) != system.num_nodes:
+                raise RuntimeError(
+                    f"ref cache vertex mismatch for {system.name}: "
+                    f"traj has {int(ref_x_traj.shape[1])}, system has {system.num_nodes}"
+                )
             start_frame = int(self.rng.integers(0, max(1, len(ref_x_traj) - 1)))
             positions = ref_x_traj[start_frame].clone()
             velocity = ref_v_traj[start_frame].clone()
@@ -300,14 +320,25 @@ class CoupledFamilyAdapter:
 
     def _sanitize_episodes(self, step: int) -> None:
         """Reset poisoned/exploded episodes before their values can enter a packed network call."""
-        for slot, ep in enumerate(self.episodes):
-            tensors = (
-                ep.positions, ep.velocity, ep.candidate, ep.inertial,
-                ep.history.last_gradient, ep.history.last_update, ep.history.log_scale,
+        if not self.episodes:
+            return
+        all_tensors = [
+            t
+            for ep in self.episodes
+            for t in (
+                ep.positions,
+                ep.velocity,
+                ep.candidate,
+                ep.inertial,
+                ep.history.last_gradient,
+                ep.history.last_update,
+                ep.history.log_scale,
             )
-            finite = all(bool(torch.isfinite(t).all()) for t in tensors)
-            bounded = bool((ep.candidate.abs() <= 50.0).all()) and bool((ep.positions.abs() <= 50.0).all())
-            if not finite or not bounded:
+        ]
+        norms = torch.stack(torch._foreach_norm(all_tensors, float("inf"))).reshape(len(self.episodes), 7)
+        ep_ok = torch.isfinite(norms).all(dim=1) & (norms[:, 0] <= 50.0) & (norms[:, 2] <= 50.0)
+        if not bool(ep_ok.all()):
+            for slot in (~ep_ok).nonzero(as_tuple=False).flatten().tolist():
                 self._reset(slot, step)
 
     def forward_loss(self, step: int) -> tuple[torch.Tensor | None, dict]:
@@ -358,6 +389,8 @@ class CoupledFamilyAdapter:
         )
 
         candidate = torch.cat([ep.candidate for ep in group]).detach()
+        inertial_packed = torch.cat([ep.inertial for ep in group]).detach()
+        current_packed = torch.cat([ep.positions for ep in group]).detach()
         pinned = torch.cat([ep.system.pinned for ep in group])
         pin_mask = pinned[:, None]
         inertia_diag = torch.cat([ep.system.inertia_diag for ep in group]).detach()
@@ -377,14 +410,36 @@ class CoupledFamilyAdapter:
             latent = torch.cat([
                 value[0] for ep in group if (value := ep.history.latent) is not None
             ]).detach()
-        need_hess = getattr(net, "hessian_features", "none") != "none" or getattr(net, "step_anchor", "none") != "none"
+        need_hess = (
+            getattr(net, "hessian_features", "none") != "none"
+            or getattr(net, "step_anchor", "none") != "none"
+            or self.sa_amg_cotrain
+        )
         krylov_dim = int(getattr(net, "krylov_dim", 0))
         krylov_pre_res = bool(getattr(net, "krylov_pre_residual", False))
         krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
-        krylov_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] | None = None
-        if krylov_dim > 0:
-            krylov_bufs = []
-            for ep, size in zip(group, sizes):
+        num_eps = len(group)
+        max_size = max(sizes)
+        krylov_enabled = krylov_dim > 0
+        S_pad: torch.Tensor | None = None
+        Y_pad: torch.Tensor | None = None
+        valid_pad: torch.Tensor | None = None
+        ptr_pad: torch.Tensor | None = None
+        pad_flat_idx: torch.Tensor | None = None
+        ep_has_hist: torch.Tensor | None = None
+        batch_arange: torch.Tensor | None = None
+        krylov_slots: torch.Tensor | None = None
+        if krylov_enabled:
+            S_pad = torch.zeros((num_eps, krylov_dim, max_size, 3), dtype=torch.float64, device=self.device)
+            Y_pad = torch.zeros((num_eps, krylov_dim, max_size, 3), dtype=torch.float64, device=self.device)
+            valid_pad = torch.zeros((num_eps, krylov_dim), dtype=torch.bool, device=self.device)
+            ptr_pad = torch.zeros((num_eps,), dtype=torch.long, device=self.device)
+            ep_has_hist = torch.tensor([ep.iteration > 0 for ep in group], dtype=torch.bool, device=self.device)
+            batch_arange = torch.arange(num_eps, dtype=torch.long, device=self.device)
+            krylov_slots = torch.arange(krylov_dim, dtype=torch.long, device=self.device)
+            idx_parts: list[torch.Tensor] = []
+            for row, (ep, size) in enumerate(zip(group, sizes)):
+                idx_parts.append(torch.arange(size, dtype=torch.long, device=self.device) + row * max_size)
                 if (
                     ep.iteration > 0
                     and ep.history.krylov_s is not None
@@ -393,58 +448,33 @@ class CoupledFamilyAdapter:
                     and ep.history.krylov_ptr is not None
                     and int(ep.history.krylov_s.shape[0]) == krylov_dim
                 ):
-                    krylov_bufs.append((
-                        ep.history.krylov_s.detach().clone(),
-                        ep.history.krylov_y.detach().clone(),
-                        ep.history.krylov_valid.detach().clone(),
-                        int(ep.history.krylov_ptr.item()),
-                    ))
-                else:
-                    krylov_bufs.append((
-                        torch.zeros((krylov_dim, size, 3), dtype=torch.float64, device=self.device),
-                        torch.zeros((krylov_dim, size, 3), dtype=torch.float64, device=self.device),
-                        torch.zeros((krylov_dim,), dtype=torch.bool, device=self.device),
-                        0,
-                    ))
+                    S_pad[row, :, :size] = ep.history.krylov_s.detach()
+                    Y_pad[row, :, :size] = ep.history.krylov_y.detach()
+                    valid_pad[row] = ep.history.krylov_valid.detach()
+                    ptr_pad[row] = ep.history.krylov_ptr.detach().reshape(())
+            pad_flat_idx = torch.cat(idx_parts, dim=0)
+
         k_steps = min(self.unroll_steps, min(max(1, ep.budget - ep.iteration) for ep in group))
         k_steps = _sync_ddp_k_steps(k_steps, self.device, self.sync_k_steps)
         weights = _unroll_weights(k_steps, "linear")
 
+        packed_physics = PackedCoupledBatch([ep.system for ep in group], device=self.device)
+
         def eval_group(x_packed: torch.Tensor, need_h: bool):
-            _eg_cm = _prof.nvtx_range("coupled.eval_group") if _prof.ENABLED else None
-            if _eg_cm is not None:
-                _eg_cm.__enter__()
-            try:
-                energies, gradients, hessians = [], [], []
-                offset = 0
-                for ep, size in zip(group, sizes):
-                    x = x_packed[offset:offset + size]
-                    offset += size
-                    energy, gradient, hess6 = ep.system.eval_all(
-                        x, ep.inertial, ep.positions,
-                        need_energy=True, need_grad=True, need_hess=need_h,
-                    )
-                    assert energy is not None and gradient is not None
-                    energies.append(energy)
-                    gradients.append(gradient)
-                    if need_h:
-                        assert hess6 is not None
-                        hessians.append(hess6)
-                return (
-                    torch.stack(energies), torch.cat(gradients),
-                    torch.cat(hessians) if need_h else None,
+            with _prof.nvtx_range("coupled.eval_group"):
+                return packed_physics.eval(
+                    x_packed, inertial_packed, current_packed,
+                    need_energy=True, need_grad=True, need_hess=need_h,
                 )
-            finally:
-                if _eg_cm is not None:
-                    _eg_cm.__exit__(None, None, None)
 
         with torch.no_grad():
             e_start, grad, hess6 = eval_group(candidate, need_hess)
+            assert e_start is not None and grad is not None
             g0_pre = (grad if preconditioner is None else grad * preconditioner).masked_fill(pin_mask, 0.0)
             g0_ep_norm = segment_reduce(g0_pre.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True).sqrt().clamp_min(1e-8)
         equiv_vec = bool(getattr(net, "equivariant_vec", False))
         e_previous = e_start
-        monotone_hits = 0
+        monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
         monotone_total = 0
         total_loss = None
         after = e_start
@@ -452,168 +482,209 @@ class CoupledFamilyAdapter:
         actual_step = last_update
         next_log_scale = log_scale
         next_latent = latent
-        episode_ok = torch.ones(len(group), dtype=torch.bool, device=self.device)
+        episode_ok = torch.ones(num_eps, dtype=torch.bool, device=self.device)
 
         for k in range(k_steps):
             true_raw_grad = grad.masked_fill(pin_mask, 0.0)
-            # Pre-prepare H-energy-norm Galerkin Krylov subspace so train and eval match 100%.
-            ep_krylov_prep: list[
-                tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None
-            ] | None = None
+            # Batched zero-sync O(m^2 N) Galerkin Krylov subspace preparation (exact parity with eval).
             grad_for_net = grad
             krylov_g_rem_packed: torch.Tensor | None = None
-            if krylov_bufs is not None:
-                _kp_cm = _prof.nvtx_range("coupled.krylov_prep") if _prof.ENABLED else None
-                if _kp_cm is not None:
-                    _kp_cm.__enter__()
-                try:
-                    ep_krylov_prep = []
-                    g_rem_parts: list[torch.Tensor] = []
-                    g_rem_zero_parts: list[torch.Tensor] = []
-                    offset = 0
-                    for row, (ep, size) in enumerate(zip(group, sizes)):
-                        sl = slice(offset, offset + size)
-                        offset += size
-                        S_m, Y_m, valid_m, ptr_m = krylov_bufs[row]
-                        pin_i = pin_mask[sl]
-                        g_i = true_raw_grad[sl].detach().double()
+            k_S_v: torch.Tensor | None = None
+            k_Y_v: torch.Tensor | None = None
+            k_H_inv: torch.Tensor | None = None
+            k_u_sub: torch.Tensor | None = None
+            k_g_rem: torch.Tensor | None = None
+            k_d_sqrt: torch.Tensor | None = None
+            k_pure_polish: torch.Tensor | None = None
+            k_has_valid: torch.Tensor | None = None
+            if krylov_enabled:
+                with _prof.nvtx_range("coupled.krylov_prep"):
+                    assert (
+                        S_pad is not None and Y_pad is not None and valid_pad is not None
+                        and ptr_pad is not None and pad_flat_idx is not None
+                        and ep_has_hist is not None and batch_arange is not None and krylov_slots is not None
+                    )
+                    with torch.no_grad():
+                        g_pad = torch.zeros((num_eps * max_size, 3), dtype=torch.float64, device=self.device)
+                        g_pad[pad_flat_idx] = true_raw_grad.detach().double()
+                        g_pad = g_pad.reshape(num_eps, max_size, 3)
+
+                        d_pad = torch.ones((num_eps * max_size,), dtype=torch.float64, device=self.device)
                         if hess6 is not None:
-                            h6_i = hess6[sl].detach().double()
-                            d_i = ((h6_i[:, 0].abs() + h6_i[:, 1].abs() + h6_i[:, 2].abs()) / 3.0).clamp_min(1e-6)
-                        else:
-                            d_i = torch.ones((size,), dtype=torch.float64, device=self.device)
-                        d_sqrt = d_i.sqrt()[:, None]
-                        d_inv_sqrt = 1.0 / d_sqrt
-                        if k > 0 or ep.iteration > 0:
-                            s_prev_i = last_update[sl].detach().double().masked_fill(pin_i, 0.0)
-                            y_k_i = g_i - last_grad[sl].detach().double().masked_fill(pin_i, 0.0)
-                            sn_d = float((d_sqrt * s_prev_i).square().sum().sqrt().item())
-                            yn_d = float((d_inv_sqrt * y_k_i).square().sum().sqrt().item())
-                            sy_i = float((s_prev_i * y_k_i).sum().item())
-                            if sn_d > 1e-12 and yn_d > 1e-12 and sy_i > 1e-4 * sn_d * yn_d and sy_i > 1e-20:
-                                inv_h = sy_i ** -0.5
-                                S_m[ptr_m] = s_prev_i * inv_h
-                                Y_m[ptr_m] = y_k_i * inv_h
-                                valid_m[ptr_m] = True
-                                ptr_m = (ptr_m + 1) % krylov_dim
-                                krylov_bufs[row] = (S_m, Y_m, valid_m, ptr_m)
-                        if bool(valid_m.any()):
-                            v_mask = valid_m.to(torch.float64)
-                            S_v = S_m.reshape(krylov_dim, -1) * v_mask[:, None]
-                            Y_v = Y_m.reshape(krylov_dim, -1) * v_mask[:, None]
-                            G_sy = S_v @ Y_v.T
-                            H_sub = 0.5 * (G_sy + G_sy.T)
-                            g_sy_asym = float(((G_sy - G_sy.T).norm() / G_sy.norm().clamp_min(1e-18)).item())
-                            evals, evecs = torch.linalg.eigh(H_sub)
-                            ev_max = float(evals.amax().clamp_min(1e-12).item())
-                            ev_neg = max(0.0, -float(evals.amin().item()))
-                            ev_floor = max(1e-3 * ev_max, ev_neg, 1e-12)
-                            inv_ev = torch.where(evals > ev_floor, 1.0 / evals.clamp_min(ev_floor), torch.zeros_like(evals))
-                            H_inv = (evecs * inv_ev[None, :]) @ evecs.T
-                            g_flat = g_i.reshape(-1)
-                            c_newt = H_inv @ (S_v @ g_flat)
-                            u_sub = -(c_newt @ S_v).reshape_as(g_i)
-                            y_step = (c_newt @ Y_v).reshape_as(g_i).masked_fill(pin_i, 0.0)
-                            r0_d = d_inv_sqrt * g_i
-                            w_d = d_inv_sqrt * y_step
-                            gw_d = float((r0_d * w_d).sum().item())
-                            ww_d = float(w_d.square().sum().item())
-                            alpha_mr = min(1.0, max(0.0, gw_d / ww_d)) if ww_d > 1e-24 else 1.0
-                            u_max = float((u_sub.norm(dim=-1).amax() if equiv_vec else u_sub.abs().amax()).item())
-                            scale_cap = 0.04 / u_max if u_max > 0.04 else 1.0
-                            scale_mr = min(scale_cap, alpha_mr)
-                            if g_sy_asym > 0.65:
-                                scale_u = 0.0
-                                scale_grem = 0.0
-                            elif g_sy_asym <= 0.35 and ev_neg <= 0.05 * ev_max:
-                                scale_u = scale_cap
-                                scale_grem = scale_mr
-                            else:
-                                scale_u = scale_mr
-                                scale_grem = scale_mr
-                            u_sub = u_sub * scale_u
-                            g_rem = (g_i - scale_grem * y_step).masked_fill(pin_i, 0.0)
-                            g_sq_d = float((d_inv_sqrt * g_i).square().sum().item())
-                            g_rem_sq_d = float((d_inv_sqrt * g_rem).square().sum().item())
-                            pure_polish = g_rem_sq_d < 0.25 * g_sq_d
-                            ep_krylov_prep.append((S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, pure_polish))
-                            g_rem_f = g_rem.to(grad.dtype)
-                            g_rem_parts.append(g_rem_f)
-                            g_rem_zero_parts.append(g_rem_f)
-                        else:
-                            ep_krylov_prep.append(None)
-                            g_rem_parts.append(grad[sl])
-                            g_rem_zero_parts.append(torch.zeros_like(grad[sl]))
-                    if krylov_pre_res:
-                        grad_for_net = torch.cat(g_rem_parts, dim=0)
-                    if krylov_res_enc:
-                        krylov_g_rem_packed = torch.cat(g_rem_zero_parts, dim=0)
-                finally:
-                    if _kp_cm is not None:
-                        _kp_cm.__exit__(None, None, None)
+                            h6_d = hess6.detach().double()
+                            d_active = ((h6_d[:, 0].abs() + h6_d[:, 1].abs() + h6_d[:, 2].abs()) / 3.0).clamp_min(1e-6)
+                            d_pad[pad_flat_idx] = d_active
+                        d_pad = d_pad.reshape(num_eps, max_size)
+                        k_d_sqrt = d_pad.sqrt().unsqueeze(-1)
+                        d_inv_sqrt = 1.0 / k_d_sqrt
+
+                        can_push = torch.ones((num_eps,), dtype=torch.bool, device=self.device) if k > 0 else ep_has_hist
+                        s_prev_pad = torch.zeros((num_eps * max_size, 3), dtype=torch.float64, device=self.device)
+                        s_prev_pad[pad_flat_idx] = last_update.detach().double().masked_fill(pin_mask, 0.0)
+                        s_prev_pad = s_prev_pad.reshape(num_eps, max_size, 3)
+
+                        g_prev_pad = torch.zeros((num_eps * max_size, 3), dtype=torch.float64, device=self.device)
+                        g_prev_pad[pad_flat_idx] = last_grad.detach().double().masked_fill(pin_mask, 0.0)
+                        g_prev_pad = g_prev_pad.reshape(num_eps, max_size, 3)
+
+                        y_k = g_pad - g_prev_pad
+                        sn_d = (k_d_sqrt * s_prev_pad).square().sum(dim=(1, 2)).sqrt()
+                        yn_d = (d_inv_sqrt * y_k).square().sum(dim=(1, 2)).sqrt()
+                        sy = (s_prev_pad * y_k).sum(dim=(1, 2))
+                        push_ok = can_push & (sn_d > 1e-12) & (yn_d > 1e-12) & (sy > 1e-4 * sn_d * yn_d) & (sy > 1e-20)
+                        inv_h = torch.where(push_ok, sy.clamp_min(1e-24).rsqrt(), torch.zeros_like(sy))
+                        S_pad[batch_arange, ptr_pad] = torch.where(
+                            push_ok[:, None, None], s_prev_pad * inv_h[:, None, None], S_pad[batch_arange, ptr_pad],
+                        )
+                        Y_pad[batch_arange, ptr_pad] = torch.where(
+                            push_ok[:, None, None], y_k * inv_h[:, None, None], Y_pad[batch_arange, ptr_pad],
+                        )
+                        valid_pad = valid_pad | (push_ok[:, None] & (krylov_slots[None, :] == ptr_pad[:, None]))
+                        ptr_pad = torch.where(push_ok, (ptr_pad + 1) % krylov_dim, ptr_pad)
+
+                        k_has_valid = valid_pad.any(dim=1)
+                        v_mask = valid_pad.to(torch.float64)
+                        k_S_v = S_pad.reshape(num_eps, krylov_dim, -1) * v_mask[:, :, None]
+                        k_Y_v = Y_pad.reshape(num_eps, krylov_dim, -1) * v_mask[:, :, None]
+                        G_sy = torch.bmm(k_S_v, k_Y_v.transpose(1, 2))
+                        g_sy_asym = (G_sy - G_sy.transpose(1, 2)).flatten(1).norm(dim=1) / G_sy.flatten(1).norm(dim=1).clamp_min(1e-18)
+                        win_w = min(8, krylov_dim)
+                        if win_w < krylov_dim:
+                            need_evict = (g_sy_asym > 0.65) & (valid_pad.sum(dim=1) > win_w)
+                            age = (ptr_pad[:, None] - krylov_slots[None, :] - 1) % krylov_dim + 1
+                            valid_evict = valid_pad & (age <= win_w)
+                            valid_pad = torch.where(need_evict[:, None], valid_evict, valid_pad)
+                            v_mask = valid_pad.to(torch.float64)
+                            k_S_v = S_pad.reshape(num_eps, krylov_dim, -1) * v_mask[:, :, None]
+                            k_Y_v = Y_pad.reshape(num_eps, krylov_dim, -1) * v_mask[:, :, None]
+                            G_sy = torch.bmm(k_S_v, k_Y_v.transpose(1, 2))
+                            g_sy_asym = (G_sy - G_sy.transpose(1, 2)).flatten(1).norm(dim=1) / G_sy.flatten(1).norm(dim=1).clamp_min(1e-18)
+                        H_sub = 0.5 * (G_sy + G_sy.transpose(1, 2))
+                        evals, evecs = torch.linalg.eigh(H_sub)
+                        ev_max = evals.amax(dim=1).clamp_min(1e-12)
+                        ev_neg = (-evals.amin(dim=1)).clamp_min(0.0)
+                        ev_floor = torch.maximum((1e-3 * ev_max).clamp_min(1e-12), ev_neg)
+                        inv_ev = torch.where(
+                            evals > ev_floor[:, None], 1.0 / evals.clamp_min(ev_floor[:, None]), torch.zeros_like(evals),
+                        )
+                        k_H_inv = torch.bmm(evecs * inv_ev[:, None, :], evecs.transpose(1, 2))
+                        g_flat = g_pad.reshape(num_eps, -1, 1)
+                        c_newt = torch.bmm(k_H_inv, torch.bmm(k_S_v, g_flat)).squeeze(-1)
+                        u_sub = -torch.bmm(c_newt[:, None, :], k_S_v).reshape(num_eps, max_size, 3)
+                        y_step = torch.bmm(c_newt[:, None, :], k_Y_v).reshape(num_eps, max_size, 3)
+                        r0_d = d_inv_sqrt * g_pad
+                        w_d = d_inv_sqrt * y_step
+                        gw_d = (r0_d * w_d).sum(dim=(1, 2))
+                        ww_d = w_d.square().sum(dim=(1, 2))
+                        alpha_mr = torch.where(ww_d > 1e-24, (gw_d / ww_d.clamp_min(1e-24)).clamp(0.0, 1.0), torch.ones_like(ww_d))
+                        u_max = u_sub.norm(dim=-1).amax(dim=1) if equiv_vec else u_sub.abs().amax(dim=(1, 2))
+                        scale_cap = torch.where(u_max > 0.04, 0.04 / u_max.clamp_min(1e-18), torch.ones_like(u_max))
+                        scale_mr = torch.minimum(scale_cap, alpha_mr)
+                        sub_clean = (g_sy_asym <= 0.35) & (ev_neg <= 0.05 * ev_max)
+                        sub_bad = g_sy_asym > 0.65
+                        scale_u = torch.where(sub_bad, torch.zeros_like(scale_cap), torch.where(sub_clean, scale_cap, scale_mr))
+                        scale_grem = torch.where(sub_bad, torch.zeros_like(scale_mr), scale_mr)
+                        k_u_sub = u_sub * scale_u[:, None, None]
+                        k_g_rem = g_pad - scale_grem[:, None, None] * y_step
+                        g_sq_d = (d_inv_sqrt * g_pad).square().sum(dim=(1, 2))
+                        g_rem_sq_d = (d_inv_sqrt * k_g_rem).square().sum(dim=(1, 2))
+                        k_pure_polish = g_rem_sq_d < 0.25 * g_sq_d
+
+                        if krylov_pre_res or krylov_res_enc:
+                            g_rem_packed = k_g_rem.reshape(-1, 3)[pad_flat_idx].to(grad.dtype).masked_fill(pin_mask, 0.0)
+                            hv_nodes = k_has_valid[node_ids, None]
+                            if krylov_pre_res:
+                                grad_for_net = torch.where(hv_nodes, g_rem_packed, grad)
+                            if krylov_res_enc:
+                                krylov_g_rem_packed = torch.where(hv_nodes, g_rem_packed, torch.zeros_like(g_rem_packed))
 
             updates, next_log_scale, next_latent, _ = _net_step_packed(
                 net, grad_for_net, last_grad, last_update, log_scale, latent,
                 pinned, lengths, node_ids, graph,
                 hess6 if need_hess else None,
                 inertia_diag if need_hess else None,
-                grad_scale=candidate.new_tensor(weights[k] / max(1, len(group))),
+                grad_scale=candidate.new_tensor(weights[k] / max(1, num_eps)),
                 positions=candidate.detach(),
                 krylov_g_rem=krylov_g_rem_packed,
             )
             raw_grad = true_raw_grad
             updates_free = updates.masked_fill(pin_mask, 0.0)
-            if ep_krylov_prep is not None:
-                _kj_cm = _prof.nvtx_range("coupled.krylov_proj") if _prof.ENABLED else None
-                if _kj_cm is not None:
-                    _kj_cm.__enter__()
-                try:
-                    # Differentiable O(m^2 N) Galerkin Neural Krylov projection per coupled episode:
-                    # gradients flow through z_orth = z - S H_sub^{-1} (Y^T z), training the network to
-                    # generate diverse H-orthogonal global transport basis vectors.
-                    proj_parts: list[torch.Tensor] = []
-                    offset = 0
-                    for row, size in enumerate(sizes):
-                        sl = slice(offset, offset + size)
-                        offset += size
-                        pin_i = pin_mask[sl]
-                        z_i = updates_free[sl]
-                        prep = ep_krylov_prep[row]
-                        if prep is not None:
-                            S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt_i, pure_polish = prep
-                            z_d = z_i.double().reshape(-1)
-                            c_z = H_inv @ (Y_v @ z_d)
-                            z_orth = (z_d - (c_z @ S_v)).reshape_as(z_i).to(z_i.dtype)
-                            d_sqrt_i = 1.0 / d_inv_sqrt_i
-                            zn_d = float((d_sqrt_i * z_i.detach().double()).square().sum().sqrt().item())
-                            zon_d = float((d_sqrt_i * z_orth.detach().double()).square().sum().sqrt().item())
-                            if zon_d > 1.5 * max(zn_d, 1e-18):
-                                z_orth = z_orth * ((1.5 * max(zn_d, 1e-18)) / max(zon_d, 1e-18))
-                            zg = float((z_orth.detach().double() * g_rem).sum().item())
-                            if zg > 0.0:
-                                z_orth = -z_orth
-                            zo_max = float((z_orth.detach().norm(dim=-1).amax() if equiv_vec else z_orth.detach().abs().amax()).item())
-                            if zo_max > 0.04:
-                                z_orth = z_orth * (0.04 / zo_max)
-                            if pure_polish:
-                                p_i = u_sub.to(z_i.dtype) + 0.0 * z_orth
-                            else:
-                                p_i = u_sub.to(z_i.dtype) + z_orth
-                        else:
-                            p_i = z_i
-                        p_max = float((p_i.detach().norm(dim=-1).amax() if equiv_vec else p_i.detach().abs().amax()).item())
-                        if p_max > 0.08:
-                            p_i = p_i * (0.08 / p_max)
-                        proj_parts.append(p_i.masked_fill(pin_i, 0.0))
-                    updates_free = torch.cat(proj_parts, dim=0)
-                finally:
-                    if _kj_cm is not None:
-                        _kj_cm.__exit__(None, None, None)
+            if (
+                self.sa_amg_cotrain
+                and self.sa_amg_nn_residual > 0.0
+                and krylov_enabled
+                and hess6 is not None
+            ):
+                assert (
+                    S_pad is not None and Y_pad is not None
+                    and valid_pad is not None and ptr_pad is not None
+                )
+                p_parts: list[torch.Tensor] = []
+                off_sa = 0
+                for row, (ep, size) in enumerate(zip(group, sizes)):
+                    sl_sa = slice(off_sa, off_sa + size)
+                    off_sa += size
+                    p_ep, _p_amg, _ca = sa_amg_cotrain_step(
+                        raw_gradient=true_raw_grad[sl_sa],
+                        hessian6=hess6[sl_sa],
+                        inertia_diag=inertia_diag[sl_sa],
+                        pinned=pinned[sl_sa],
+                        graph=ep.graph,
+                        x_rest=ep.system.initial_positions,
+                        S_m=S_pad[row, :, :size],
+                        Y_m=Y_pad[row, :, :size],
+                        valid=valid_pad[row],
+                        ptr=ptr_pad[row],
+                        step_in_frame=ep.iteration + k,
+                        cache=ep.sa_cache,
+                        u_nn=updates_free[sl_sa],
+                        nn_residual_scale=self.sa_amg_nn_residual,
+                        live_positions=None,
+                        n_cg=8,
+                        is_cold_start=(ep.frame == 0 and ep.iteration + k == 0),
+                    )
+                    p_parts.append(p_ep)
+                updates_free = torch.cat(p_parts, dim=0).masked_fill(pin_mask, 0.0)
+            elif krylov_enabled:
+                with _prof.nvtx_range("coupled.krylov_proj"):
+                    assert (
+                        pad_flat_idx is not None and k_S_v is not None and k_Y_v is not None
+                        and k_H_inv is not None and k_u_sub is not None and k_g_rem is not None
+                        and k_d_sqrt is not None and k_pure_polish is not None and k_has_valid is not None
+                    )
+                    # Batched differentiable O(m^2 N) Galerkin Neural Krylov projection (zero host syncs):
+                    # gradients flow through z_orth = z - S H_sub^{-1} (Y^T z).
+                    z_pad = updates_free.new_zeros((num_eps * max_size, 3)).index_copy(0, pad_flat_idx, updates_free).reshape(num_eps, max_size, 3)
+                    z_d = z_pad.double().reshape(num_eps, -1, 1)
+                    c_z = torch.bmm(k_H_inv, torch.bmm(k_Y_v, z_d)).squeeze(-1)
+                    z_orth = (z_d.squeeze(-1) - torch.bmm(c_z[:, None, :], k_S_v).squeeze(1)).reshape(num_eps, max_size, 3).to(updates_free.dtype)
+                    with torch.no_grad():
+                        zn_d = (k_d_sqrt * z_pad.detach().double()).square().sum(dim=(1, 2)).sqrt().clamp_min(1e-18)
+                        zon_d = (k_d_sqrt * z_orth.detach().double()).square().sum(dim=(1, 2)).sqrt()
+                        amp_s = torch.where(zon_d > 1.5 * zn_d, (1.5 * zn_d) / zon_d.clamp_min(1e-18), torch.ones_like(zon_d)).to(z_orth.dtype)
+                    z_orth = z_orth * amp_s[:, None, None]
+                    with torch.no_grad():
+                        zg = (z_orth.detach().double() * k_g_rem).sum(dim=(1, 2))
+                        sign_z = torch.where(zg > 0.0, -torch.ones_like(zg), torch.ones_like(zg)).to(z_orth.dtype)
+                    z_orth = z_orth * sign_z[:, None, None]
+                    with torch.no_grad():
+                        zo_max = z_orth.detach().norm(dim=-1).amax(dim=1) if equiv_vec else z_orth.detach().abs().amax(dim=(1, 2))
+                        sz_cap = torch.where(zo_max > 0.04, 0.04 / zo_max.clamp_min(1e-18), torch.ones_like(zo_max)).to(z_orth.dtype)
+                    z_orth = z_orth * sz_cap[:, None, None]
+                    z_w = torch.where(k_pure_polish, torch.zeros_like(sz_cap), torch.ones_like(sz_cap))
+                    p_k = k_u_sub.to(z_orth.dtype) + z_w[:, None, None] * z_orth
+                    p_pad = torch.where(k_has_valid[:, None, None], p_k, z_pad)
+                    with torch.no_grad():
+                        p_max = p_pad.detach().norm(dim=-1).amax(dim=1) if equiv_vec else p_pad.detach().abs().amax(dim=(1, 2))
+                        sp_cap = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max)).to(z_orth.dtype)
+                    p_pad = p_pad * sp_cap[:, None, None]
+                    updates_free = p_pad.reshape(-1, 3)[pad_flat_idx].masked_fill(pin_mask, 0.0)
             proposal = candidate + updates_free
             with torch.no_grad():
                 after, proposal_grad, next_hess6 = eval_group(
                     proposal.detach(), need_hess and k + 1 < k_steps,
                 )
+                assert after is not None and proposal_grad is not None
                 prop_ok = segment_reduce(
                     torch.isfinite(proposal.detach()).all(-1).float(), "min", lengths=lengths, unsafe=True,
                 ).bool()
@@ -622,10 +693,10 @@ class CoupledFamilyAdapter:
                 ).bool()
                 step_ok = (
                     torch.isfinite(after) & prop_ok & grad_ok
-                    & torch.isfinite(next_log_scale).reshape(len(group), -1).all(dim=-1)
+                    & torch.isfinite(next_log_scale).reshape(num_eps, -1).all(dim=-1)
                 )
-                monotone_hits += int((after <= e_previous + 1e-5 * e_previous.abs()).sum().item())
-                monotone_total += len(group)
+                monotone_hits_t = monotone_hits_t + (after <= e_previous + 1e-5 * e_previous.abs()).sum()
+                monotone_total += num_eps
                 e_previous = torch.where(step_ok, after, e_previous)
 
             # Invalid proposals never enter the backward graph, preventing 0 * NaN
@@ -709,27 +780,63 @@ class CoupledFamilyAdapter:
 
         with torch.no_grad():
             rho = ((e_start - after) / (e_start.abs() + 1e-6)).clamp(-5.0, 1.0)
-            rho_mean = float(rho[episode_ok].mean().item()) if bool(episode_ok.any()) else 0.0
+            cand_det = candidate.detach()
+            cand_finite_bounded = segment_reduce(
+                (torch.isfinite(cand_det) & (cand_det.abs() <= 50.0)).all(-1).float(),
+                "min",
+                lengths=lengths,
+                unsafe=True,
+            ).bool()
+            row_ok = episode_ok & cand_finite_bounded
+            any_ok_t = episode_ok.any()
+            rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
+            valid_frac_t = episode_ok.float().mean()
+            loss_val_t = total_loss.detach() if total_loss is not None else rho.new_zeros(())
+            if x_star_packed is not None:
+                diff_end = (cand_det - x_star_packed).masked_fill(pin_mask, 0.0)
+                ep_disp_rms = (
+                    segment_reduce(diff_end.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True)
+                    / lengths.to(diff_end.dtype).clamp_min(1.0)
+                ).sqrt()
+                disp_err_mm_t = (
+                    torch.where(episode_ok, ep_disp_rms, torch.zeros_like(ep_disp_rms)).sum()
+                    / episode_ok.float().sum().clamp_min(1.0)
+                ) * 1000.0
+            else:
+                disp_err_mm_t = rho.new_zeros(())
+            row_ok_list = row_ok.cpu().tolist()
+            scalar_host = torch.stack((
+                rho_mean_t.float(),
+                monotone_hits_t.float(),
+                valid_frac_t.float(),
+                loss_val_t.float(),
+                any_ok_t.float(),
+                disp_err_mm_t.float(),
+            )).cpu().tolist()
+            rho_mean = float(scalar_host[0])
+            monotone_hits = int(scalar_host[1])
+            valid_frac = float(scalar_host[2])
+            loss_val = float(scalar_host[3]) if total_loss is not None else 0.0
+            any_ep_ok = scalar_host[4] > 0.5
+            disp_err_mm = float(scalar_host[5])
+
             offset = 0
             for row, (slot, ep, size) in enumerate(zip(selected, group, sizes)):
                 sl = slice(offset, offset + size)
                 offset += size
-                c_i = candidate[sl].detach()
-                if (
-                    not bool(episode_ok[row]) or not bool(torch.isfinite(c_i).all())
-                    or float(c_i.abs().max()) > 50.0
-                ):
+                c_i = cand_det[sl]
+                if not row_ok_list[row]:
                     self._reset(slot, step)
                     continue
                 ep.candidate = c_i
                 lat_i = next_latent[sl][None].detach() if next_latent is not None else None
                 ks_i = ky_i = kv_i = kp_i = None
-                if krylov_bufs is not None:
-                    S_m, Y_m, valid_m, ptr_m = krylov_bufs[row]
-                    ks_i = S_m.detach()
-                    ky_i = Y_m.detach()
-                    kv_i = valid_m.detach()
-                    kp_i = torch.tensor([ptr_m], dtype=torch.long, device=self.device)
+                if krylov_enabled:
+                    assert S_pad is not None and Y_pad is not None and valid_pad is not None and ptr_pad is not None
+                    ks_i = S_pad[row, :, :size].detach().clone()
+                    ky_i = Y_pad[row, :, :size].detach().clone()
+                    kv_i = valid_pad[row].detach().clone()
+                    kp_i = ptr_pad[row:row + 1].detach().clone()
                 ep.history = History(
                     last_grad[sl][None].detach(),
                     actual_step[sl][None].detach(),
@@ -772,15 +879,17 @@ class CoupledFamilyAdapter:
                             ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
+        stats: dict[str, object] = {
             "rho_K": rho_mean,
             "monotone_rate": monotone_hits / max(1, monotone_total),
             "resets": self.resets,
-            "valid_frac": float(episode_ok.float().mean().item()),
-            "loss": float(total_loss.detach().item()) if total_loss is not None else 0.0,
+            "valid_frac": valid_frac,
+            "loss": loss_val,
             "loss_mode": self.loss_mode,
         }
-        if not bool(episode_ok.any()):
+        if x_star_packed is not None:
+            stats["disp_err_mm"] = disp_err_mm
+        if not any_ep_ok:
             return None, stats
         return total_loss, stats
 
