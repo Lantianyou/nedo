@@ -40,7 +40,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -76,7 +76,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: false # local persistent cache instead of the GitHub cache service
