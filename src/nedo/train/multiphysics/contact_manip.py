@@ -323,6 +323,10 @@ class ContactManipFamilyAdapter:
         dat_gamma: float = 0.85,
         krylov_cotrain: bool = True,
         bptt_unroll: bool = True,
+        mag_weight: bool = False,
+        overshoot_weight: float = 0.0,
+        cold_reset_prob: float = 0.0,
+        regime_probs: tuple[float, float, float, float] | None = None,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
         sync_k_steps: bool = True,
@@ -344,6 +348,9 @@ class ContactManipFamilyAdapter:
         self.dat_gamma = float(dat_gamma)
         self.krylov_cotrain = bool(krylov_cotrain)
         self.bptt_unroll = bool(bptt_unroll)
+        self.mag_weight = bool(mag_weight)
+        self.overshoot_weight = float(overshoot_weight)
+        self.cold_reset_prob = float(cold_reset_prob)
         self.iteration_budgets = tuple(iteration_budgets)
         self.rng = np.random.default_rng(seed)
         self.resets = 0
@@ -354,7 +361,14 @@ class ContactManipFamilyAdapter:
             "narrow_slot_insert",
             "bilateral_shear_slide",
         )
-        self._regime_probs = (0.35, 0.30, 0.20, 0.15)
+        if regime_probs is None:
+            self._regime_probs = (0.35, 0.30, 0.20, 0.15)
+        else:
+            p_arr = np.asarray(regime_probs, dtype=np.float64)
+            if p_arr.shape != (4,) or float(p_arr.sum()) <= 0.0 or bool((p_arr < 0.0).any()):
+                raise ValueError(f"Invalid contact_manip regime_probs: {regime_probs!r}")
+            p_arr = p_arr / p_arr.sum()
+            self._regime_probs = tuple(float(v) for v in p_arr)
         self.episodes = [self._make_episode(0) for _ in range(pool_size)]
 
     @torch.no_grad()
@@ -430,10 +444,15 @@ class ContactManipFamilyAdapter:
         elif regime == "multilayer_pinch_lift":
             nx = int(rng.integers(5, 8))
             ny = int(rng.integers(5, 8))
-            layers = int(rng.integers(2, 4))
+            layers = int(rng.choice([2, 3, 3]))
             side = float(rng.uniform(0.14, 0.24))
-            layer_gap = float(rng.uniform(1.35, 1.70)) * d_hat
-            plate_clr = float(rng.uniform(1.15, 1.50)) * d_hat
+            pre_pinched = bool(rng.random() < 0.65)
+            if pre_pinched:
+                layer_gap = float(rng.uniform(0.88, 1.15)) * d_hat
+                plate_clr = float(rng.uniform(0.85, 1.20)) * d_hat
+            else:
+                layer_gap = float(rng.uniform(1.25, 1.60)) * d_hat
+                plate_clr = float(rng.uniform(1.10, 1.45)) * d_hat
             y_levels = [plate_clr + k * layer_gap for k in range(layers)]
             v_np, f_np = _make_cloth_layers_np(nx, ny, side, side, y_levels)
             rest_loc = torch.as_tensor(v_np, dtype=torch.float32, device=dev)
@@ -441,25 +460,33 @@ class ContactManipFamilyAdapter:
             pinned = torch.zeros(len(rest_loc), dtype=torch.bool, device=dev)
 
             table_he = torch.tensor([0.55 * side, 0.015, 0.70 * side], dtype=torch.float32, device=dev)
-            finger_he = torch.tensor([0.18 * side, 0.008, 0.35 * side], dtype=torch.float32, device=dev)
+            finger_he = torch.tensor([0.20 * side, 0.008, 0.38 * side], dtype=torch.float32, device=dev)
             he = torch.stack((table_he, finger_he, finger_he), dim=0)
             eye_boxes = torch.eye(3, dtype=torch.float32, device=dev).unsqueeze(0).expand(3, 3, 3).clone()
             rot_boxes = torch.matmul(q_rot.unsqueeze(0), eye_boxes)
 
-            overhang_x = 0.36 * side
-            y_bot0 = -finger_he[1].item() - 0.6 * d_hat
-            y_top0 = y_levels[-1] + plate_clr + finger_he[1].item() + 0.6 * d_hat
-            pinch_half = 0.5 * ((layers - 1) * layer_gap + 1.45 * d_hat) + finger_he[1].item()
+            overhang_x = 0.34 * side
             y_mid = 0.5 * (y_levels[0] + y_levels[-1])
-            lift_dy = float(rng.uniform(0.03, 0.08))
+            if pre_pinched:
+                finger_clr0 = float(rng.uniform(0.62, 0.90)) * d_hat
+                y_bot0 = y_levels[0] - finger_clr0 - finger_he[1].item()
+                y_top0 = y_levels[-1] + finger_clr0 + finger_he[1].item()
+                pinch_half = 0.5 * (y_levels[-1] - y_levels[0]) + 0.58 * d_hat + finger_he[1].item()
+                pinch_frac = 0.15
+            else:
+                y_bot0 = y_levels[0] - 1.25 * d_hat - finger_he[1].item()
+                y_top0 = y_levels[-1] + 1.25 * d_hat + finger_he[1].item()
+                pinch_half = 0.5 * ((layers - 1) * layer_gap + 1.25 * d_hat) + finger_he[1].item()
+                pinch_frac = 0.25
+            lift_dy = float(rng.uniform(0.04, 0.09))
             lift_dx = float(rng.uniform(0.02, 0.06))
             t_total = 48.0 * dt
 
             def box_pose_at(t: float) -> tuple[torch.Tensor, torch.Tensor]:
                 u = min(1.0, max(0.0, t / max(t_total, 1e-6)))
-                s_pinch = min(1.0, u / 0.35)
+                s_pinch = min(1.0, u / pinch_frac)
                 s_pinch = s_pinch * s_pinch * (3.0 - 2.0 * s_pinch)
-                s_lift = max(0.0, (u - 0.35) / 0.65)
+                s_lift = max(0.0, (u - pinch_frac) / (1.0 - pinch_frac))
                 s_lift = s_lift * s_lift * (3.0 - 2.0 * s_lift)
                 yb = (1.0 - s_pinch) * y_bot0 + s_pinch * (y_mid - pinch_half) + s_lift * lift_dy
                 yt = (1.0 - s_pinch) * y_top0 + s_pinch * (y_mid + pinch_half) + s_lift * lift_dy
@@ -488,16 +515,32 @@ class ContactManipFamilyAdapter:
             query_radius = max(0.009, 4.5 * d_hat)
 
         elif regime == "narrow_slot_insert":
-            nx = int(rng.integers(8, 13))
+            nx = int(rng.integers(8, 14))
             ny = int(rng.integers(5, 8))
             lx = float(rng.uniform(0.16, 0.26))
             lz = float(rng.uniform(0.08, 0.14))
-            tilt_deg = float(rng.uniform(1.5, 7.5)) * float(rng.choice([-1.0, 1.0]))
-            slot_half = float(rng.uniform(1.15, 1.55)) * d_hat
+            pre_inserted = bool(rng.random() < 0.65)
+            slot_half = float(rng.uniform(0.85, 1.25)) * d_hat
             wall_thick = 0.025
-            v_np, f_np = _make_cloth_layers_np(nx, ny, lx, lz, [0.0], tilt_deg=tilt_deg)
-            # Shift sheet so leading edge starts just ahead of slot entry (x_entry = 0.0)
-            v_np[:, 0] -= (0.5 * lx + 0.008)
+            throat_len = 1.2 * lx
+            funnel_len = 0.08
+
+            if pre_inserted:
+                # Start sheet already partially inside the parallel narrow throat with gentle
+                # bending wave so bilateral throat IPC + axial friction + bending fire at iter 0!
+                v_np, f_np = _make_cloth_layers_np(nx, ny, lx, lz, [0.0], tilt_deg=0.0)
+                insert_frac = float(rng.uniform(0.30, 0.75))
+                v_np[:, 0] += (insert_frac - 0.5) * lx
+                wave_amp = float(rng.uniform(0.25, 0.38)) * slot_half
+                phase = float(rng.uniform(0.0, math.pi))
+                u_x = (v_np[:, 0] - v_np[:, 0].min()) / max(lx, 1e-6)
+                v_np[:, 1] = wave_amp * np.sin(math.pi * u_x + phase)
+            else:
+                tilt_deg = float(rng.uniform(1.5, 6.0)) * float(rng.choice([-1.0, 1.0]))
+                v_np, f_np = _make_cloth_layers_np(nx, ny, lx, lz, [0.0], tilt_deg=tilt_deg)
+                # Leading edge enters chamfer right next to throat entry (x = -0.004)
+                v_np[:, 0] -= (0.5 * lx + 0.004)
+
             rest_loc = torch.as_tensor(v_np, dtype=torch.float32, device=dev)
             faces = torch.as_tensor(f_np, dtype=torch.long, device=dev)
             ids = torch.arange(nx * ny, dtype=torch.long, device=dev).reshape(nx, ny)
@@ -505,27 +548,36 @@ class ContactManipFamilyAdapter:
             pinned[ids[0, :]] = True
             pin_rest_loc = rest_loc[pinned].clone()
 
-            # Converging angled slot: two slightly angled guide blocks forming a chamfer throat
-            chamfer_deg = float(rng.uniform(4.0, 10.0))
+            # 4-OBB watertight-style converging chamfer funnel + parallel narrow throat
+            chamfer_deg = float(rng.uniform(10.0, 18.0))
             th_c = math.radians(chamfer_deg)
             c_c, s_c = math.cos(th_c), math.sin(th_c)
-            r_bot = torch.tensor([[c_c, s_c, 0.0], [-s_c, c_c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
-            r_top = torch.tensor([[c_c, -s_c, 0.0], [s_c, c_c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
-            box_lx = 0.5 * lx + 0.08
+            r_eye = torch.eye(3, dtype=torch.float32, device=dev)
+            r_fbot = torch.tensor([[c_c, -s_c, 0.0], [s_c, c_c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
+            r_ftop = torch.tensor([[c_c, s_c, 0.0], [-s_c, c_c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
+
+            hz_wall = 0.65 * lz + 0.04
             he = torch.tensor(
-                [[box_lx, 0.5 * wall_thick, 0.65 * lz + 0.04],
-                 [box_lx, 0.5 * wall_thick, 0.65 * lz + 0.04]],
+                [[0.5 * throat_len, 0.5 * wall_thick, hz_wall],
+                 [0.5 * throat_len, 0.5 * wall_thick, hz_wall],
+                 [0.5 * funnel_len, 0.5 * wall_thick, hz_wall],
+                 [0.5 * funnel_len, 0.5 * wall_thick, hz_wall]],
                 dtype=torch.float32, device=dev,
             )
-            # Position blocks so throat at x = +box_lx has half-gap == slot_half and entry at x = 0 is wider
-            y_off = slot_half + 0.5 * wall_thick + box_lx * math.sin(th_c)
+            # Parallel throat occupies x in [0, throat_len], y outside [-slot_half, +slot_half]
+            # Chamfer blocks occupy x < 0, sloping outward away from y = 0 as x becomes more negative
+            fx_c = -0.5 * funnel_len * c_c - 0.5 * wall_thick * s_c
+            fy_c = slot_half + 0.5 * funnel_len * s_c + 0.5 * wall_thick * c_c + 0.002
             c_static = torch.tensor(
-                [[box_lx + 0.005, -y_off, 0.0], [box_lx + 0.005, +y_off, 0.0]],
+                [[0.5 * throat_len, -(slot_half + 0.5 * wall_thick), 0.0],
+                 [0.5 * throat_len, +(slot_half + 0.5 * wall_thick), 0.0],
+                 [fx_c, -fy_c, 0.0],
+                 [fx_c, +fy_c, 0.0]],
                 dtype=torch.float32, device=dev,
             )
             c_world = c_static @ q_rot.T
-            r_world = torch.matmul(q_rot.unsqueeze(0), torch.stack((r_bot, r_top), dim=0))
-            push_speed = float(rng.uniform(0.12, 0.30))
+            r_world = torch.matmul(q_rot.unsqueeze(0), torch.stack((r_eye, r_eye, r_fbot, r_ftop), dim=0))
+            push_speed = float(rng.uniform(0.10, 0.28))
 
             def box_pose_at(t: float) -> tuple[torch.Tensor, torch.Tensor]:
                 del t
@@ -817,6 +869,7 @@ class ContactManipFamilyAdapter:
                     cloth_pairs=ep.collision_snapshot.contacts if ep.cloth_contact else None,
                     body_stiffness=ep.body_k,
                     cloth_stiffness=ep.cloth_k if ep.cloth_contact else 0.0,
+                    current=ep.positions,
                 )
                 h_list.append(h_ep)
                 i_list.append(i_ep)
@@ -841,6 +894,10 @@ class ContactManipFamilyAdapter:
             inertia_diag: torch.Tensor | None = None
             if need_any_hess:
                 hess6, inertia_diag = _eval_hess(cand)
+            g0_pre = _precond(grad.masked_fill(pin_mask, 0.0), hess6)
+            g0_ep_norm = segment_reduce(
+                g0_pre.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+            ).sqrt().clamp_min(1e-8)
 
         e_prev = e_start
         monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
@@ -967,6 +1024,30 @@ class ContactManipFamilyAdapter:
                 )
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
+                g_before_free = true_raw_grad.detach().float()
+                g_after_free = proposal_grad.detach().float().masked_fill(pin_mask, 0.0)
+                dx_free = (proposal.detach() - cand_det_k).float().masked_fill(pin_mask, 0.0)
+                g_before_sq = segment_reduce(
+                    g_before_free.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                g_after_sq = segment_reduce(
+                    g_after_free.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                gp_s = segment_reduce(
+                    (g_before_free * dx_free).sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                gc_s = segment_reduce(
+                    (g_after_free * dx_free).sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                )
+                # Scale-invariant valley-crossing overshoot ratio: 0 whenever gc_s <= 0 (no valley crossing),
+                # >0 when step crosses the valley floor ((gp_s < 0) & (gc_s > 0)) across all 12 orders of energy.
+                valley_ov = torch.where(
+                    (gp_s < -1e-12) & (gc_s > 0.0),
+                    (gc_s / (-gp_s).clamp_min(1e-12)).clamp(0.0, 1e4),
+                    torch.zeros_like(gp_s),
+                )
+                ov_rel = ((after - e_prev).clamp_min(0.0) / (e_prev.abs() + 1e-6)).clamp(0.0, 1e4)
+                g_jump_rel = ((g_after_sq / g_before_sq.clamp_min(1e-12)) - 4.0).clamp(0.0, 1e4)
                 e_prev = torch.where(step_ok, after, e_prev)
                 next_hess6: torch.Tensor | None = None
                 next_inertia_diag: torch.Tensor | None = None
@@ -1002,7 +1083,26 @@ class ContactManipFamilyAdapter:
                 local_loss_ep = (1.0 - self.dat_unproj_weight) * e_local + self.dat_unproj_weight * u_local
             else:
                 local_loss_ep = e_local
-            local_mean = _safe_masked_mean(local_loss_ep, episode_ok & step_ok)
+            ep_mag_w: torch.Tensor | None = None
+            if self.mag_weight or self.overshoot_weight > 0.0:
+                with torch.no_grad():
+                    w_ep = torch.ones_like(local_loss_ep)
+                    if self.mag_weight:
+                        gk_ep_norm = segment_reduce(
+                            clean_prop_grad.float().square().sum(dim=-1), "sum", lengths=lengths, unsafe=True,
+                        ).sqrt()
+                        w_ep = w_ep * torch.log1p((gk_ep_norm / g0_ep_norm).clamp(0.0, 1e4)).clamp(0.25, 6.0).to(w_ep.dtype)
+                    if self.overshoot_weight > 0.0:
+                        w_ov = (
+                            1.0
+                            + self.overshoot_weight * torch.log1p(ov_rel + valley_ov)
+                            + 0.5 * self.overshoot_weight * torch.log1p(g_jump_rel)
+                        ).clamp(1.0, 10.0).to(w_ep.dtype)
+                        w_ep = w_ep * w_ov
+                    ep_mag_w = w_ep
+                local_mean = _safe_masked_mean(local_loss_ep * ep_mag_w, episode_ok & step_ok)
+            else:
+                local_mean = _safe_masked_mean(local_loss_ep, episode_ok & step_ok)
             if self.bptt_unroll and k == k_steps - 1:
                 e_term = _TotalEnergyNormalized.apply(
                     proposal, after_clean, clean_prop_grad,
@@ -1018,7 +1118,8 @@ class ContactManipFamilyAdapter:
                     term_loss_ep = (1.0 - self.dat_unproj_weight) * e_term + self.dat_unproj_weight * u_term
                 else:
                     term_loss_ep = e_term
-                w_loss = 0.5 * weights[k] * local_mean + 0.5 * _safe_masked_mean(term_loss_ep, episode_ok & step_ok)
+                term_weighted = term_loss_ep * ep_mag_w if ep_mag_w is not None else term_loss_ep
+                w_loss = 0.5 * weights[k] * local_mean + 0.5 * _safe_masked_mean(term_weighted, episode_ok & step_ok)
             else:
                 w_loss = (0.5 if self.bptt_unroll else 1.0) * weights[k] * local_mean
             total_loss = w_loss if total_loss is None else (total_loss + w_loss)
@@ -1136,6 +1237,8 @@ class ContactManipFamilyAdapter:
                     if ep.pin_targets is not None and bool(ep.model.pinned.any()):
                         cand_n[ep.model.pinned] = ep.pin_targets
                     ep.candidate = cand_n
+                    if self.cold_reset_prob > 0.0 and float(self.rng.random()) < self.cold_reset_prob:
+                        ep.history = self.network.initial_history(ep.positions[None])
 
         stats = {
             "rho_K": float(scalars[0]),
