@@ -14,6 +14,8 @@ import numpy as np
 import torch
 
 from nedo.data.coupled import CoupledCurriculumSampler
+from nedo.data.coupled_manifold import BUILDER_ID as MANIFOLD_BUILDER_ID
+from nedo.data.coupled_manifold import build_manifold_system
 from nedo.nn import MeshGraph
 from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
@@ -211,14 +213,16 @@ class CoupledFamilyAdapter:
                 raise FileNotFoundError(f"no scene_*.pt files found in {ref_cache_dir}")
             for cp in cache_paths:
                 self._ref_entries.append(torch.load(cp, map_location="cpu", weights_only=False))
-            first = self._ref_entries[0]
-            self._ref_sampler = CoupledCurriculumSampler(
-                seed=int(first["seed"]),
-                device=device,
-                stiffness_span_range=(1e2, float(first.get("stiffness_max", 1e5))),
-                mass_ratio_range=(1.0, 1e3),
-                coupling_stiffness_range=(1e2, float(first.get("coupling_max", 1e6))),
-            )
+            legacy_entries = [e for e in self._ref_entries if e.get("builder") != MANIFOLD_BUILDER_ID]
+            if legacy_entries:
+                first = legacy_entries[0]
+                self._ref_sampler = CoupledCurriculumSampler(
+                    seed=int(first["seed"]),
+                    device=device,
+                    stiffness_span_range=(1e2, float(first.get("stiffness_max", 1e5))),
+                    mass_ratio_range=(1.0, 1e3),
+                    coupling_stiffness_range=(1e2, float(first.get("coupling_max", 1e6))),
+                )
             self.rng.shuffle(self._ref_entries)
         self._sample_counter = 0
         self.resets = 0
@@ -230,11 +234,20 @@ class CoupledFamilyAdapter:
         self._sample_counter += 1
         ref_x_traj: torch.Tensor | None = None
         ref_v_traj: torch.Tensor | None = None
-        if self._ref_entries and self._ref_sampler is not None:
+        if self._ref_entries:
             entry = self._ref_entries[index % len(self._ref_entries)]
-            system = self._ref_sampler.sample(int(entry["index"]))
+            if entry.get("builder") == MANIFOLD_BUILDER_ID:
+                system = build_manifold_system(entry["spec"], device=self.device)
+            else:
+                assert self._ref_sampler is not None
+                system = self._ref_sampler.sample(int(entry["index"]))
             ref_x_traj = entry["x_traj"].to(self.device, dtype=torch.float32)
             ref_v_traj = entry["v_traj"].to(self.device, dtype=torch.float32)
+            if int(ref_x_traj.shape[1]) != system.num_nodes:
+                raise RuntimeError(
+                    f"ref cache vertex mismatch for {system.name}: "
+                    f"traj has {int(ref_x_traj.shape[1])}, system has {system.num_nodes}"
+                )
             start_frame = int(self.rng.integers(0, max(1, len(ref_x_traj) - 1)))
             positions = ref_x_traj[start_frame].clone()
             velocity = ref_v_traj[start_frame].clone()
@@ -719,6 +732,18 @@ class CoupledFamilyAdapter:
             rho_mean_t = torch.where(episode_ok, rho, torch.zeros_like(rho)).sum() / episode_ok.float().sum().clamp_min(1.0)
             valid_frac_t = episode_ok.float().mean()
             loss_val_t = total_loss.detach() if total_loss is not None else rho.new_zeros(())
+            if x_star_packed is not None:
+                diff_end = (cand_det - x_star_packed).masked_fill(pin_mask, 0.0)
+                ep_disp_rms = (
+                    segment_reduce(diff_end.square().sum(dim=-1), "sum", lengths=lengths, unsafe=True)
+                    / lengths.to(diff_end.dtype).clamp_min(1.0)
+                ).sqrt()
+                disp_err_mm_t = (
+                    torch.where(episode_ok, ep_disp_rms, torch.zeros_like(ep_disp_rms)).sum()
+                    / episode_ok.float().sum().clamp_min(1.0)
+                ) * 1000.0
+            else:
+                disp_err_mm_t = rho.new_zeros(())
             row_ok_list = row_ok.cpu().tolist()
             scalar_host = torch.stack((
                 rho_mean_t.float(),
@@ -726,12 +751,14 @@ class CoupledFamilyAdapter:
                 valid_frac_t.float(),
                 loss_val_t.float(),
                 any_ok_t.float(),
+                disp_err_mm_t.float(),
             )).cpu().tolist()
             rho_mean = float(scalar_host[0])
             monotone_hits = int(scalar_host[1])
             valid_frac = float(scalar_host[2])
             loss_val = float(scalar_host[3]) if total_loss is not None else 0.0
             any_ep_ok = scalar_host[4] > 0.5
+            disp_err_mm = float(scalar_host[5])
 
             offset = 0
             for row, (slot, ep, size) in enumerate(zip(selected, group, sizes)):
@@ -792,7 +819,7 @@ class CoupledFamilyAdapter:
                             ep.inertial[ep.system.pinned] = ep.positions[ep.system.pinned]
                         ep.candidate = ep.inertial.clone()
 
-        stats = {
+        stats: dict[str, object] = {
             "rho_K": rho_mean,
             "monotone_rate": monotone_hits / max(1, monotone_total),
             "resets": self.resets,
@@ -800,6 +827,8 @@ class CoupledFamilyAdapter:
             "loss": loss_val,
             "loss_mode": self.loss_mode,
         }
+        if x_star_packed is not None:
+            stats["disp_err_mm"] = disp_err_mm
         if not any_ep_ok:
             return None, stats
         return total_loss, stats

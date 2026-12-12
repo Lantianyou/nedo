@@ -566,7 +566,10 @@ def main():
     log_path = out_dir / "train.jsonl"
     conflict_path = out_dir / "grad_conflict.jsonl"
     running = {
-        f: {"rho_K": [], "monotone_rate": [], "loss": [], "resets": 0, "clip_frac": [], "dat_refreshes": [], "body_pen_verts": []}
+        f: {
+            "rho_K": [], "monotone_rate": [], "loss": [], "resets": 0,
+            "clip_frac": [], "dat_refreshes": [], "body_pen_verts": [], "disp_err_mm": [],
+        }
         for f in families
     }
     skipped_steps = 0
@@ -598,6 +601,8 @@ def main():
                 running[f]["clip_frac"].append(st["clip_frac"])
                 running[f]["dat_refreshes"].append(st["dat_refreshes"])
                 running[f]["body_pen_verts"].append(st["body_pen_verts"])
+            if "disp_err_mm" in st:
+                running[f]["disp_err_mm"].append(st["disp_err_mm"])
 
             if loss_f is None or not bool(torch.isfinite(loss_f)):
                 if need_separate_grads:
@@ -723,6 +728,11 @@ def main():
                         r["clip_frac"].clear()
                         r["dat_refreshes"].clear()
                         r["body_pen_verts"].clear()
+                    if r["disp_err_mm"]:
+                        dm_m = float(np.mean(r["disp_err_mm"]))
+                        rec["families"][f]["disp_err_mm"] = dm_m
+                        extra_s += f",disp={dm_m:.2f}mm"
+                        r["disp_err_mm"].clear()
                     parts.append(f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r['resets']}{extra_s}")
                     r["rho_K"].clear()
                     r["monotone_rate"].clear()
