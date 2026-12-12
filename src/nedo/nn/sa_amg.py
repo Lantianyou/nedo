@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -653,6 +654,83 @@ class ExactCliqueTopology:
         c_map_t = torch.tensor(c_map, dtype=torch.long, device=dev)
         self.f2c_top = c_map_t[f2c_dense]
         self.C_top = c_cur
+        # Pure local 1D rod chain detection (O(N + E), zero family IDs):
+        # Activate on non-ABD deformable graphs (num_cliques == 0, matching allow_galerkin so rigid
+        # clique ball-joint tails under 1e8:1 contrast remain untouched). An interior 1D rod hinge
+        # center v has exact simple undirected degree 2, and its two distinct neighbors (u, w) are not
+        # connected to each other, share no other common neighbor (excludes 4-cycles/quads), and each
+        # have degree <= 2.
+        if self.num_cliques == 0 and int(self.u_e.numel()) > 0:
+            u_list = self.u_e.detach().cpu().tolist()
+            v_list = self.v_e.detach().cpu().tolist()
+            in_clq_l = in_clique.detach().cpu().tolist()
+            is_jv_l = is_joint_v.detach().cpu().tolist()
+            adj_simple: list[set[int]] = [set() for _ in range(n)]
+            for uu, vv in zip(u_list, v_list):
+                adj_simple[uu].add(vv)
+                adj_simple[vv].add(uu)
+            rod_triples: list[tuple[int, int, int]] = []
+            rod_v_set: set[int] = set()
+            for vv in range(n):
+                if (not in_clq_l[vv]) and (not is_jv_l[vv]) and len(adj_simple[vv]) == 2:
+                    uu, ww = sorted(adj_simple[vv])
+                    if (
+                        (not in_clq_l[uu])
+                        and (not in_clq_l[ww])
+                        and (not is_jv_l[uu])
+                        and (not is_jv_l[ww])
+                        and (ww not in adj_simple[uu])
+                        and len(adj_simple[uu]) <= 2
+                        and len(adj_simple[ww]) <= 2
+                        and len(adj_simple[uu] & adj_simple[ww]) == 1
+                    ):
+                        rod_triples.append((uu, vv, ww))
+                        rod_v_set.add(vv)
+            if rod_triples:
+                self.rod_u = torch.tensor([t[0] for t in rod_triples], dtype=torch.long, device=dev)
+                self.rod_v = torch.tensor([t[1] for t in rod_triples], dtype=torch.long, device=dev)
+                self.rod_w = torch.tensor([t[2] for t in rod_triples], dtype=torch.long, device=dev)
+                self.rod_h_div = torch.tensor(
+                    [4.0 + (1.0 if uu in rod_v_set else 0.0) + (1.0 if ww in rod_v_set else 0.0) for (uu, _, ww) in rod_triples],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                self.rod_deg_v = torch.tensor(
+                    [max(len(adj_simple[i]), 1) for i in range(n)], dtype=torch.float64, device=dev,
+                )
+                self.rod_edge_mask = torch.tensor(
+                    [(uu in rod_v_set) or (vv in rod_v_set) for uu, vv in zip(u_list, v_list)],
+                    dtype=torch.bool,
+                    device=dev,
+                )
+                rod_nm = torch.zeros(n, dtype=torch.bool, device=dev)
+                rod_nm[self.rod_u] = True
+                rod_nm[self.rod_v] = True
+                rod_nm[self.rod_w] = True
+                self.rod_node_mask = rod_nm
+                self.rod_v_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+                self.rod_v_mask[self.rod_v] = True
+                self.num_rod_hinges = len(rod_triples)
+            else:
+                self.rod_u = torch.empty(0, dtype=torch.long, device=dev)
+                self.rod_v = torch.empty(0, dtype=torch.long, device=dev)
+                self.rod_w = torch.empty(0, dtype=torch.long, device=dev)
+                self.rod_h_div = torch.empty(0, dtype=torch.float64, device=dev)
+                self.rod_deg_v = torch.ones(n, dtype=torch.float64, device=dev)
+                self.rod_edge_mask = torch.zeros(int(self.u_e.numel()), dtype=torch.bool, device=dev)
+                self.rod_node_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+                self.rod_v_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+                self.num_rod_hinges = 0
+        else:
+            self.rod_u = torch.empty(0, dtype=torch.long, device=dev)
+            self.rod_v = torch.empty(0, dtype=torch.long, device=dev)
+            self.rod_w = torch.empty(0, dtype=torch.long, device=dev)
+            self.rod_h_div = torch.empty(0, dtype=torch.float64, device=dev)
+            self.rod_deg_v = torch.ones(n, dtype=torch.float64, device=dev)
+            self.rod_edge_mask = torch.empty(0, dtype=torch.bool, device=dev)
+            self.rod_node_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+            self.rod_v_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+            self.num_rod_hinges = 0
         self.has_geometry = has_x0
         self.r_rest = torch.zeros((n, 3), dtype=torch.float64, device=dev)
         self.normal_proj = torch.zeros((n, 3, 3), dtype=torch.float64, device=dev)
@@ -750,8 +828,6 @@ class ExactCliqueTopology:
             cov.index_add_(0, self.u_e, outer)
             cov.index_add_(0, self.v_e, outer)
             if dev.type == "cuda":
-                from typing import Any
-
                 from .fused.sa_amg_kernels import sa_eigh3x3_sym_kernel
 
                 ev_cov = torch.empty((n, 3), dtype=torch.float64, device=dev)
@@ -793,6 +869,7 @@ class SAAMGSceneState:
     prev_axes: torch.Tensor        # (B, 3, 3) float64 live ABD axes tracker
     step_in_frame: torch.Tensor    # () int64 within-frame step counter
     contact_cooldown: torch.Tensor # () int64 per-frame planar contact hysteresis latch
+    rod_k: torch.Tensor            # (R,) float64 2-hop discrete-curvature rod hinge stiffnesses
     x_rest_ptr: int = 0            # data_ptr of initial x_rest
     x_rest_ref: torch.Tensor | None = None  # exact snapshot for cold-start validation (prevents allocator reuse hits)
 
@@ -887,6 +964,7 @@ class SAAMGStateCache:
         prev_axes = topo.clique_r0_axes.clone()
         step_in_frame = torch.zeros((), dtype=torch.long, device=dev)
         contact_cooldown = torch.zeros((), dtype=torch.long, device=dev)
+        rod_k = torch.zeros(topo.num_rod_hinges, dtype=torch.float64, device=dev)
         state = SAAMGSceneState(
             topo=topo,
             k_rest_tr=k_rest_tr,
@@ -894,6 +972,7 @@ class SAAMGStateCache:
             prev_axes=prev_axes,
             step_in_frame=step_in_frame,
             contact_cooldown=contact_cooldown,
+            rod_k=rod_k,
             x_rest_ptr=x_ptr,
             x_rest_ref=None if x_rest is None else x_rest.detach().clone(),
         )
@@ -917,6 +996,102 @@ def _min_rot_apply(a: torch.Tensor, b: torch.Tensor, v: torch.Tensor) -> torch.T
     return v + kv + kkv / (1.0 + c).clamp_min(1e-6)
 
 
+def apply_rod_biharmonic_surrogate(
+    k_el: torch.Tensor,
+    w_e: torch.Tensor,
+    k_contact: torch.Tensor,
+    pos_ref: torch.Tensor,
+    u_e: torch.Tensor,
+    v_e: torch.Tensor,
+    rod_u: torch.Tensor,
+    rod_v: torch.Tensor,
+    rod_w: torch.Tensor,
+    rod_h_div: torch.Tensor,
+    rod_deg_v: torch.Tensor,
+    rod_edge_mask: torch.Tensor,
+    rod_node_mask: torch.Tensor,
+    *,
+    scale_gamma: float = 0.98,
+    rod_lap_alpha: float = 0.10,
+    rod_aniso_max: float = 80.0,
+    eigh3_fn: Any = _eigh3x3_fast,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """O(3)-equivariant, strictly SPD 1D rod biharmonic bending + axial stretch surrogate decomposition.
+
+    Decomposes 1D rod elasticity into:
+      - Bend-angle-invariant 1-hop axial stretching ``w_ax * (eh eh^T)`` plus ``rod_lap_alpha``
+        transverse tension Laplacian ``w_tr * (I - eh eh^T)``;
+      - 2-hop discrete-curvature biharmonic hinges ``rod_k * ||x_u - 2 x_v + x_w||^2`` for the
+        remaining ``(1 - rod_lap_alpha)`` transverse bending stiffness;
+      - Transverse-only SPD diagonal preservation ``P_perp (k_el - d_new) P_perp`` added to
+        ``k_contact`` so external radial barriers (e.g. peg/EE contact) are never dropped while
+        axial rounding residuals never create artificial ground anchors.
+    Zero host syncs, zero cuSOLVER, 100% CUDA-graph capture safe.
+    """
+    dev = k_el.device
+    eye3 = torch.eye(3, dtype=torch.float64, device=dev)
+    ev_k, vec_k = eigh3_fn(k_el)
+    l0 = ev_k[:, 0].clamp_min(0.0)
+    l1 = ev_k[:, 1].clamp_min(0.0)
+    l2 = ev_k[:, 2].clamp_min(0.0)
+
+    # Gate 2-hop biharmonic hinges on moderate rod stretch/bend anisotropy (majority of interior hinges
+    # satisfy l2 / l0 <= rod_aniso_max). Whole-rod majority gating avoids mixed partial-chain hybrids
+    # on extreme-anisotropy cantilever whips (l2 / l0 ~ 360, where centrifugal tension can transiently
+    # dip near the pinned root) while staying immune to isolated contact spikes on moderate rods
+    # (l2 / l0 ~ 25-50). Purely O(3)-invariant, zero sort, zero host syncs, CUDA-graph safe.
+    ok_h_v = l2[rod_v] <= (rod_aniso_max * l0[rod_v].clamp_min(1e-12))
+    ok_chain = ok_h_v.to(dtype=k_el.dtype).mean() > 0.5
+    ok_h = ok_chain.expand_as(ok_h_v)
+    ok_node = rod_node_mask & ok_chain
+    ok_edge = rod_edge_mask & ok_chain
+
+    k_ax_v = (l2 + l1 - 2.0 * l0).clamp_min(0.0) / rod_deg_v
+    ku = k_ax_v[u_e]
+    kv = k_ax_v[v_e]
+    w_ax_s = scale_gamma * (2.0 * ku * kv) / (ku + kv).clamp_min(1e-12)
+    kt_v = (rod_lap_alpha * l0) / rod_deg_v
+    w_tr_s = 0.5 * (kt_v[u_e] + kt_v[v_e])
+    rod_k_raw = ((1.0 - rod_lap_alpha) * l0[rod_v]) / rod_h_div
+    rod_k = torch.where(ok_h, rod_k_raw, torch.zeros_like(rod_k_raw))
+
+    # Derive exact live 1D rod edge tangents directly from the dominant eigenvector v2 of k_el
+    # (sign-aligned midpoint between endpoint tangents). This is strictly O(3)-equivariant and
+    # remains exact under arbitrary 3D rotations (e.g. 90-deg+ cantilever whip swings or twisted
+    # cables) even when pos_ref is stale frame-0 rest geometry!
+    v2 = vec_k[:, :, 2]
+    tu = v2[u_e]
+    tv = v2[v_e]
+    tv_al = torch.where((tu * tv).sum(dim=-1, keepdim=True) < 0.0, -tv, tv)
+    t_mid = tu + tv_al
+    t_len = t_mid.norm(dim=-1, keepdim=True)
+    x_d = pos_ref.detach().double()
+    de = x_d[v_e] - x_d[u_e]
+    eh_pos = de / de.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    aniso_e = ((l2[u_e] > 1.25 * l1[u_e]) | (l2[v_e] > 1.25 * l1[v_e])) & (t_len.squeeze(-1) > 1e-6)
+    eh = torch.where(aniso_e[:, None], t_mid / t_len.clamp_min(1e-12), eh_pos)
+    p_ax = eh[:, :, None] * eh[:, None, :]
+    p_tr = eye3[None] - p_ax
+    w_proj = w_ax_s[:, None, None] * p_ax + w_tr_s[:, None, None] * p_tr
+    w_new = torch.where(ok_edge[:, None, None], w_proj, w_e)
+
+    d_new = torch.zeros_like(k_el)
+    d_new.index_add_(0, u_e, w_new)
+    d_new.index_add_(0, v_e, w_new)
+    rk3 = rod_k[:, None, None] * eye3[None]
+    d_new.index_add_(0, rod_u, rk3)
+    d_new.index_add_(0, rod_v, 4.0 * rk3)
+    d_new.index_add_(0, rod_w, rk3)
+
+    p_perp_v = eye3[None] - v2[:, :, None] * v2[:, None, :]
+    diff_tr = torch.bmm(p_perp_v, torch.bmm(k_el - d_new, p_perp_v))
+    diff_tr = 0.5 * (diff_tr + diff_tr.transpose(-1, -2))
+    ev_r, vec_r = eigh3_fn(diff_tr)
+    k_res = torch.bmm(vec_r * ev_r.clamp_min(0.0)[:, None, :], vec_r.transpose(-1, -2))
+    k_contact_new = k_contact + torch.where(ok_node[:, None, None], k_res, torch.zeros_like(k_res))
+    return w_new, k_contact_new, rod_k
+
+
 def build_exact_coupled_surrogate(
     h6: torch.Tensor,
     k_rest_tr: torch.Tensor,
@@ -926,6 +1101,7 @@ def build_exact_coupled_surrogate(
     *,
     pos_ref: torch.Tensor | None = None,
     pinned: torch.Tensor | None = None,
+    rod_k_out: torch.Tensor | None = None,
     scale_gamma: float = 0.98,
     contact_mult: float = 50.0,
     shell_normal_alpha: float = 1.0,
@@ -934,6 +1110,7 @@ def build_exact_coupled_surrogate(
     shell_edge_beta_n: float = 0.02,
     shell_edge_beta_t: float = 0.02,
     shell_edge_l1_ratio: float = 1000.0,
+    rod_lap_alpha: float = 0.10,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1131,8 +1308,21 @@ def build_exact_coupled_surrogate(
             tr_new = (w_proj[:, 0, 0] + w_proj[:, 1, 1] + w_proj[:, 2, 2]).clamp_min(1e-12)
             w_proj = w_proj * (tr_old / tr_new).clamp_max(3.0)[:, None, None]
             w_e = torch.where(ok_e[:, None, None], w_proj, w_e)
+
+        if rod_k_out is not None and topo.num_rod_hinges > 0 and pos_ref is not None:
+            w_e, k_contact, rk_rod = apply_rod_biharmonic_surrogate(
+                k_el, w_e, k_contact, pos_ref, u_e, v_e,
+                topo.rod_u, topo.rod_v, topo.rod_w, topo.rod_h_div, topo.rod_deg_v,
+                topo.rod_edge_mask, topo.rod_node_mask,
+                scale_gamma=scale_gamma, rod_lap_alpha=rod_lap_alpha,
+            )
+            rod_k_out.copy_(rk_rod)
+        elif rod_k_out is not None and rod_k_out.numel() > 0:
+            rod_k_out.zero_()
     else:
         w_e = torch.empty((0, 3, 3), dtype=torch.float64, device=dev)
+        if rod_k_out is not None and rod_k_out.numel() > 0:
+            rod_k_out.zero_()
 
     return w_e, k_contact, joint_k, abd_h12, a_orth, a_signed, contact_active
 
@@ -1154,6 +1344,7 @@ class SAAMGSolver:
         abd_h12: torch.Tensor | None,
         a_orth: torch.Tensor | None,
         live_positions: torch.Tensor | None = None,
+        rod_k: torch.Tensor | None = None,
     ):
         dev = m_diag.device
         n = int(m_diag.shape[0])
@@ -1164,6 +1355,7 @@ class SAAMGSolver:
         self.k_contact = k_contact
         self.joint_k = joint_k
         self.abd_h12 = abd_h12
+        self.rod_k = rod_k if (rod_k is not None and topo.num_rod_hinges > 0) else None
         self.free_m = (~pinned)[:, None]
         self.m_d = m_diag.detach().double().clamp_min(1e-12)
         eye3 = torch.eye(3, dtype=torch.float64, device=dev)
@@ -1173,6 +1365,11 @@ class SAAMGSolver:
         if topo.u_e.numel() > 0:
             d_v.index_add_(0, topo.u_e, w_e)
             d_v.index_add_(0, topo.v_e, w_e)
+        if self.rod_k is not None:
+            rk3 = self.rod_k[:, None, None] * eye3[None]
+            d_v.index_add_(0, topo.rod_u, rk3)
+            d_v.index_add_(0, topo.rod_v, 4.0 * rk3)
+            d_v.index_add_(0, topo.rod_w, rk3)
         if joint_k.numel() > 0:
             d_v.index_add_(0, topo.joint_v, joint_k[:, None, None] * eye3[None])
             for s in range(4):
@@ -1271,6 +1468,19 @@ class SAAMGSolver:
             a_blk.index_add_(0, c_clq * c_cnt + c_ext, cross_j)
             a_blk.index_add_(0, c_ext * c_cnt + c_clq, cross_j.transpose(-1, -2))
 
+        if self.rod_k is not None:
+            rod_nodes = (topo.rod_u, topo.rod_v, topo.rod_w)
+            rod_wts = (1.0, -2.0, 1.0)
+            for na, wa in zip(rod_nodes, rod_wts):
+                ca = f2c[na]
+                ba = self.b_i[na]
+                for nb, wb in zip(rod_nodes, rod_wts):
+                    cb = f2c[nb]
+                    bb = self.b_i[nb]
+                    a_blk.index_add_(
+                        0, ca * c_cnt + cb, (wa * wb * self.rod_k)[:, None, None] * torch.bmm(ba.transpose(-1, -2), bb),
+                    )
+
         ac = a_blk.reshape(c_cnt, c_cnt, 6, 6).permute(0, 2, 1, 3).reshape(6 * c_cnt, 6 * c_cnt)
         ac = 0.5 * (ac + ac.T)
         # O(3)-equivariant isotropic 3x3-block trace regularization for both translation and rotation DOFs
@@ -1299,6 +1509,12 @@ class SAAMGSolver:
             # Single vectorized scatter across all 5 joint slots!
             fj_all = (topo.joint_w5[:, :, None, None] * fj[:, None, :, :]).reshape(-1, 3, x.shape[-1])
             y.index_add_(0, topo.joint_nodes5_flat, fj_all)
+        if self.rod_k is not None:
+            d_rod = x[topo.rod_u] - 2.0 * x[topo.rod_v] + x[topo.rod_w]
+            f_rod = self.rod_k[:, None, None] * d_rod
+            y.index_add_(0, topo.rod_u, f_rod)
+            y.index_add_(0, topo.rod_v, -2.0 * f_rod)
+            y.index_add_(0, topo.rod_w, f_rod)
         if self.abd_h12 is not None and topo.num_cliques > 0:
             k_col = x.shape[-1]
             x_c = x[topo.clique_nodes].reshape(topo.num_cliques, 12, k_col)
@@ -1439,7 +1655,8 @@ def sa_amg_lbfgs_step(
 
     pos_ref = live_positions if live_positions is not None else x_rest
     w_e, k_contact, joint_k, abd_h12, a_orth, a_signed, contact_active = build_exact_coupled_surrogate(
-        hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, pos_ref=pos_ref, pinned=pinned,
+        hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes,
+        pos_ref=pos_ref, pinned=pinned, rod_k_out=state.rod_k,
     )
     # 60-iteration contact hysteresis latch (2 frames @ K=30 / 4 frames @ K=15): immune to mid-frame
     # DAT/Krylov resets, prevents barrier chatter when a pinched planar sheet momentarily separates by ~1e-5m,
@@ -1454,7 +1671,8 @@ def sa_amg_lbfgs_step(
         state.prev_axes.copy_(torch.where(update_ax, a_signed.detach(), state.prev_axes))
 
     solver = SAAMGSolver(
-        inertia_diag, pinned, topo, w_e, k_contact, joint_k, abd_h12, a_orth, live_positions=live_positions,
+        inertia_diag, pinned, topo, w_e, k_contact, joint_k, abd_h12, a_orth,
+        live_positions=live_positions, rod_k=state.rod_k if pos_ref is not None else None,
     )
 
     # Extract chronological window of most recent valid secants from (S_m, Y_m).
@@ -1698,7 +1916,8 @@ def sa_amg_cotrain_step(
             ref_axes = torch.stack(ax_list, dim=1)
         pos_ref_ct = live_positions if live_positions is not None else x_rest
         w_e, k_contact, joint_k, abd_h12, a_orth, a_signed, contact_active = build_exact_coupled_surrogate(
-            hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, pos_ref=pos_ref_ct, pinned=pinned,
+            hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes,
+            pos_ref=pos_ref_ct, pinned=pinned, rod_k_out=state.rod_k,
         )
         cd_next = torch.where(contact_active, torch.full_like(state.contact_cooldown, 60), (state.contact_cooldown - 1).clamp_min(0))
         state.contact_cooldown.copy_(cd_next)
@@ -1706,7 +1925,8 @@ def sa_amg_cotrain_step(
         if a_signed is not None and topo.num_cliques > 0 and live_positions is None and step_in_frame >= 1:
             state.prev_axes.copy_(a_signed.detach())
         solver = SAAMGSolver(
-            inertia_diag, pinned, topo, w_e, k_contact, joint_k, abd_h12, a_orth, live_positions=live_positions,
+            inertia_diag, pinned, topo, w_e, k_contact, joint_k, abd_h12, a_orth,
+            live_positions=live_positions, rod_k=state.rod_k if pos_ref_ct is not None else None,
         )
         m = int(S_m.shape[0])
         w = min(lbfgs_window, m)
