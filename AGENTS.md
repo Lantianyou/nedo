@@ -3,9 +3,9 @@
 ## 1. Repository & Version Control (Colocated `jj` + Git)
 - **Single local clone (colocated `jj`)**: `/home/lantianyou/nedo` is the only local clone, initialized with **`jj git init --colocate`** (`.jj/` + `.git/` coexist). Never clone extra `~/nedo-*` directories.
 - **Primary VCS**: Use **`jj`** for daily version control (`jj status`, `jj diff`, `jj log`, `jj describe`, `jj commit`, `jj new`, `jj rebase`, `jj abandon`, `jj op undo`, `jj git fetch`, `jj git push`).
-- **Active integration bookmark**: `nedo/unified` (`main` tracks sealed V3 baseline `main@fork`).
-  - Advance mainline cleanly after passing `just verify-diff` + `just check`: `jj bookmark set nedo/unified -r @-`.
-  - Push to fork when approved: `jj git push --remote fork --bookmark nedo/unified`.
+- **Active integration bookmark**: `main` (tracks `main@fork`; upstream `zhojyu/nedo` lives at `main@origin`, and the sealed V3 baseline is preserved at tag `v3-final-baseline`).
+  - Advance mainline cleanly after passing `just verify-diff` + `just check`: `jj bookmark set main -r @-`.
+  - Push to fork when approved: `jj git push --remote fork --bookmark main`.
 - **Parallel isolation (T3 worktrees + `jj` workspaces)**: Never let multiple editing agents mutate `/home/lantianyou/nedo` concurrently.
   - Default T3 workflow: top-level Coordinator thread (Gemini 4 Neon) delegates 2–4 parallel Neon children via **`delegate_task(isolation="worktree", mode="async")`** (1:1 aligned with `lane0..lane3`). T3 creates Git worktrees under `~/.t3/worktrees/nedo/`; colocated `jj` automatically imports their commits on the next `jj` command in `/home/lantianyou/nedo`, and `just verify-diff` / `just sync` / `just train` / `just bench` / `just log-exp` work identically in both `jj` workspaces and T3 Git worktrees.
   - T3 project setup (`worktree-setup`) automatically symlinks `/home/lantianyou/nedo/.venv` into every new worktree (`.venv` is gitignored so `jj` never auto-snapshots the symlink).
@@ -13,9 +13,9 @@
 - **Ops separation**: Hardware, NVIDIA drivers, BIOS, Tailscale, Grafana, and NFS cleanup belong in the separate T3 project `cluster-ops` (`/home/lantianyou/Projects/cluster-ops`), never in `nedo` threads.
 
 ## 2. Hard Red Lines (Immutable Exam & Anti-Clutter)
-- **Never edit locked evaluation files** during research loops: `src/nedo/eval/*` (enforced by `.auto/eval_v2_lock.sha256` and `scripts/hooks/pre-commit`) and `src/nedo/bench_v2/*`. Because `jj` does not run Git `pre-commit` hooks, **always run `just verify-diff`** before advancing `nedo/unified` or syncing to the cluster. Upgrading the benchmark requires a dedicated human-approved commit with `NEDO_ALLOW_EXAM_EDIT=1`.
+- **Never edit locked evaluation files** during research loops: `src/nedo/eval/*` (enforced by `.auto/eval_v2_lock.sha256` and `scripts/hooks/pre-commit`) and `src/nedo/bench_v2/*`. Because `jj` does not run Git `pre-commit` hooks, **always run `just verify-diff`** before advancing `main` or syncing to the cluster. Upgrading the benchmark requires a dedicated human-approved commit with `NEDO_ALLOW_EXAM_EDIT=1`.
 - **Never hand-transcribe experiment metrics**: always ingest script-generated JSON via `just log-exp --metrics-json ...` into `research/EXPERIMENTS.jsonl` and query with `just leaderboard` / `just query` / `just cluster-ledger`.
-- **Never leave `wip/*` clutter or stale anonymous heads**: every experiment ends in a binary `KEEP` (rebased/merged and `jj bookmark set nedo/unified`) or `DISCARD` (logged to `research/EXPERIMENTS.jsonl` + falsified lesson added to `research/HYPOTHESES.md`, then `jj abandon <rev>` and workspace/worktree removed).
+- **Never leave `wip/*` clutter or stale anonymous heads**: every experiment ends in a binary `KEEP` (rebased/merged and `jj bookmark set main`) or `DISCARD` (logged to `research/EXPERIMENTS.jsonl` + falsified lesson added to `research/HYPOTHESES.md`, then `jj abandon <rev>` and workspace/worktree removed).
 - **Never poll GPUs or child delegates with sleep loops**: rely on T3 async wakeup, `scripts/cluster/submit.py` atomic NFS lane locks, and `--auto-bench` event hooks.
 
 ## 3. Standard Commands (Always Use `just`)

@@ -1,4 +1,20 @@
-# Neural Deformable Optimizer
+# NeDO Research Fork — Towards a 100× Better Neural Dynamics Solver
+
+> **Repository Mission (`main`)**: This repository is an experimental research lab built on top of upstream [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) (`origin/main`), with one primary goal: **build a 100× better general neural dynamics solver through systematic, falsifiable experiments** across Cloth, 3D Volumetric Tets, Articulated Rigid/ABD Bodies, 1D Rods/Cables, and Tight Multi-Physics IPC Contact.
+>
+> **Current Mainline Status**: Unified physics-preconditioned Multigrid + Galerkin Neural Krylov + Newton Trust-Region + IPC/DAT solver achieving **`K=30` ALL PASS (13/13 Stage-1 Hard Gates GREEN, 0 violations)** and **33×–385× lower error than `BlockJacobiPCG`** across all 4 Tier-1 groups on RTX 4090.
+>
+> **Key Research & Engineering Docs**:
+> - [`research/PROGRAM.md`](research/PROGRAM.md) — Experiment mission, 2-stage funnel, and binary Keep/Discard ratchet.
+> - [`research/HYPOTHESES.md`](research/HYPOTHESES.md) — Active priority gaps, proven keeps, and falsified blacklist.
+> - [`docs/MAINLINE_HANDOFF.md`](docs/MAINLINE_HANDOFF.md) — Current champion table, cluster topology, and next priorities.
+> - [`AGENTS.md`](AGENTS.md) & [`Justfile`](Justfile) — Colocated `jj` + Git workflow, immutable exam locks, and `just` commands (`just check`, `just status`, `just train`, `just scout`, `just gate`, `just leaderboard`).
+
+---
+
+## Upstream NeDO Overview
+
+### Neural Deformable Optimizer
 
 Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, Anka He Chen†
 

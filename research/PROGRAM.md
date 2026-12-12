@@ -3,7 +3,7 @@
 > Modeled on Karpathy's `autoresearch` ratchet + T3 Code native Hub-and-Spoke orchestration (`delegate_task` with `isolation: "worktree"`, all-Neon) over the 3-node 23×4090 cluster.
 
 ## 1. Mission
-Advance NeDO's unified physics-preconditioned learned dynamics solver (`nedo/unified`) on the locked `bench_v2` / `eval-v2.2` physical gates — eliminating stiff articulated freezing, rod locking, and contact penetration while preserving single-family accuracy and RTX 4090 E2E latency.
+Build a **100× better general neural dynamics solver** on top of upstream NeDO (`zhojyu/nedo`) through systematic, falsifiable experiments on `main` — advancing our physics-preconditioned learned dynamics solver on the locked `bench_v2` / `eval-v2.2` physical gates to eliminate stiff articulated freezing, rod locking, large-`dt` rotational drift, and contact penetration while pushing RTX 4090 E2E latency and cross-family accuracy orders of magnitude beyond classical and baseline neural solvers.
 
 ## 2. Cluster Budget & Two-Stage Funnel
 - **Training lanes (4 × 4-GPU PCIe x16 DDP, atomically locked via NFS)**:
@@ -37,7 +37,7 @@ Otherwise the experiment is `DISCARD`:
 1. Open one top-level thread in T3 Code `nedo` (defaults to Gemini 4 Neon High + worktree mode).
 2. Read only 3 sources: `research/PROGRAM.md`, `research/HYPOTHESES.md`, and `just leaderboard`.
 3. Ask the Coordinator to fan out 2–4 orthogonal hypotheses using T3 `delegate_task(isolation="worktree", mode="async")` (Neon calling Neon).
-4. Review results from `EXPERIMENTS.jsonl` / `just cluster-ledger`, merge only the single verified winner into `nedo/unified`, and settle finished threads via T3.
+4. Review results from `EXPERIMENTS.jsonl` / `just cluster-ledger`, merge only the single verified winner into `main`, and settle finished threads via T3.
 
 ## 6. Human Checkpoints
 Humans retain exclusive control over:

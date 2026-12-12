@@ -28,7 +28,7 @@ check:
     bash .auto/checks.sh
 
 # Pre-merge audit: confirm zero diff in locked exam paths vs base (jj or git) + run check-fast
-verify-diff base="nedo/unified":
+verify-diff base="main":
     @if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then \
         TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --name-only src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256 || true)"; \
     else \
@@ -95,7 +95,7 @@ log-exp *args:
     {{py}} scripts/research/log_exp.py {{args}}
 
 # Create an isolated jj workspace sharing the main .venv (zero duplicate 6GB venv)
-ws-new name rev="nedo/unified":
+ws-new name rev="main":
     @mkdir -p "$HOME/.t3/worktrees/nedo"
     @WS="$HOME/.t3/worktrees/nedo/{{name}}"; \
     MAIN_ROOT="$(dirname "$(jj --no-pager git root)")"; \

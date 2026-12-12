@@ -1,11 +1,11 @@
-# NeDO Unified Mainline Handoff (`nedo/unified`)
+# NeDO Unified Mainline Handoff (`main`)
 
-> **Single Source of Truth** for the unified NeDO engineering + research mainline.
+> **Single Source of Truth** for the unified NeDO engineering + research mainline (`main`, promoted from `nedo/unified`).
 > Updated after achieving **first-ever `K=30` ALL PASS (13/13 Stage-1 Hard Gates GREEN + 33×–385× better than `BlockJacobiPCG` across all 4 Tier-1 groups)**.
 
 ---
 
-## 1. What Is Already Merged & Verified on `nedo/unified` (HEAD = `1ff698a`)
+## 1. What Is Already Merged & Verified on `main` (baseline unified HEAD `1ff698a` -> `da88b87`)
 
 | Component | Commit | Verified Status |
 |---|---|---|
