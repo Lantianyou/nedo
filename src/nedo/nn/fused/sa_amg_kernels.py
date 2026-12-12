@@ -281,14 +281,15 @@ def sa_surr_vert_kernel(
     c00, c11, c22 = n00 - e00, n11 - e11, n22 - e22
     c01, c02, c12 = n01 - e01, n02 - e02, n12 - e12
 
-    ca_flag = is_contact
+    ca_hard = is_contact
+    ca_planar = tl.zeros((ROWS,), tl.int1)
     if ANY_PLANAR:
         has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
         tr_k = tl.maximum(n00 + n11 + n22, 1e-12)
         frob2 = n00 * n00 + n11 * n11 + n22 * n22 + 2.0 * (n01 * n01 + n02 * n02 + n12 * n12)
         rank1_spike = (frob2 > 0.58 * tr_k * tr_k) & (tr_k > 15.0 * m_d)
         trace_spike = k_el_tr > 1.10 * k_rest
-        ca_flag = ca_flag | (has_n & (trace_spike | rank1_spike))
+        ca_planar = has_n & (trace_spike | rank1_spike)
 
     if HAS_CLIQUES:
         clq_contact = in_clq & (k_tr > k_cap)
@@ -300,7 +301,7 @@ def sa_surr_vert_kernel(
         c01 = c01 + k01 * clq_fac
         c02 = c02 + k02 * clq_fac
         c12 = c12 + k12 * clq_fac
-        ca_flag = ca_flag | clq_contact
+        ca_hard = ca_hard | clq_contact
 
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     tl.store(K_CONTACT6 + rows * 6 + 0, c00.to(PTYPE), valid)
@@ -330,8 +331,10 @@ def sa_surr_vert_kernel(
         tl.store(K_INV6 + rows * 6 + 4, i02, valid)
         tl.store(K_INV6 + rows * 6 + 5, i12, valid)
 
-    ca_any = (tl.sum(ca_flag.to(tl.int32), 0) > 0).to(tl.uint8)
-    tl.store(CA_PARTS + pid, ca_any)
+    # Bit 0 = hard contact (50x rest cap / clique), Bit 1 = planar 1.10x barrier (gated on ~secant_f32_lim)
+    ca_hard_any = (tl.sum(ca_hard.to(tl.int32), 0) > 0).to(tl.uint8)
+    ca_planar_any = (tl.sum(ca_planar.to(tl.int32), 0) > 0).to(tl.uint8)
+    tl.store(CA_PARTS + pid, ca_hard_any | (ca_planar_any << 1))
     is_pin = valid & (tl.load(PIN + rows, valid, 0) != 0)
     pin_any = (tl.sum(is_pin.to(tl.int32), 0) > 0).to(tl.uint8)
     tl.store(PIN_PARTS + pid, pin_any)
@@ -435,7 +438,12 @@ def sa_branch_decide_kernel(
     next_step = tl.where(is_fb, tl.zeros((), tl.int64), cur_step + 1)
     tl.store(STEP_IN_FRAME, next_step)
 
-    ca_now = tl.sum(tl.load(CA_PARTS + p, pm, 0).to(tl.int32), 0) > 0
+    h_tr_max = tl.max(tl.load(H_TR_MAX_PARTS + p, pm, 0.0), 0)
+    h_tr_min = tl.maximum(tl.min(tl.load(H_TR_MIN_PARTS + p, pm, 1e30), 0), 1e-12)
+    secant_f32_lim = (h_tr_max / h_tr_min) > 1e7
+
+    ca_bits = tl.load(CA_PARTS + p, pm, 0).to(tl.int32)
+    ca_now = (tl.sum(ca_bits & 1, 0) > 0) | ((tl.sum((ca_bits >> 1) & 1, 0) > 0) & (~secant_f32_lim))
     cd_prev = tl.load(CONTACT_COOLDOWN)
     cd_next = tl.where(ca_now, tl.full((), 60, tl.int64), tl.maximum(cd_prev - 1, 0))
     tl.store(CONTACT_COOLDOWN, cd_next)
@@ -447,10 +455,6 @@ def sa_branch_decide_kernel(
     else:
         ext_any = False
     contact_active = ca_eff | ((~any_pin) & ext_any)
-
-    h_tr_max = tl.max(tl.load(H_TR_MAX_PARTS + p, pm, 0.0), 0)
-    h_tr_min = tl.maximum(tl.min(tl.load(H_TR_MIN_PARTS + p, pm, 1e30), 0), 1e-12)
-    secant_f32_lim = (h_tr_max / h_tr_min) > 1e7
 
     slots = tl.arange(0, M_PAD)
     sm = slots < M
@@ -1906,7 +1910,7 @@ def sa_cg_update_p_kernel(
 def sa_lbfgs_bwd_scalars_kernel(
     G_RAW, SG_RAW, VALID, PTR, KSCALAR, STEP_IN_FRAME, BLEND_META,
     IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W,
-    M: tl.constexpr, W: tl.constexpr, UPDATE_STEP: tl.constexpr = True,
+    M: tl.constexpr, W: tl.constexpr, BASE_W: tl.constexpr = 8, UPDATE_STEP: tl.constexpr = True,
 ):
     """Single-block exact Nocedal-Wright backward recurrence using Stage-0 ``G_RAW`` & ``SG_RAW``."""
     cur_step = tl.load(STEP_IN_FRAME)
@@ -1919,14 +1923,44 @@ def sa_lbfgs_bwd_scalars_kernel(
 
     secant_lim = tl.load(BLEND_META + 7) > 0.5
     ptr_v = tl.load(PTR)
-    # Compute chronological window indices, sy_w, ok_w, rho_w
+    # Pass 1: chronological window indices & candidate mask (for exact G_RAW symmetry check)
+    cand_cnt = tl.zeros((), tl.int32)
     for i in range(W):
         idx = (ptr_v - W + i + 4 * M) % M
         tl.store(IDX_W + i, idx)
         v_i = tl.load(VALID + idx) != 0
         skip0 = (idx == 0) & (next_step <= M)
+        cand_i = v_i & (~skip0)
+        tl.store(OK_W + i, cand_i.to(tl.uint8))
+        cand_cnt += cand_i.to(tl.int32)
+    tl.debug_barrier()
+
+    # Exact symmetry ratio ||G_w - G_w^T||_F / ||G_w||_F over active candidate slots (only needed when secant_lim)
+    ext_sym_ok = tl.zeros((), tl.int1)
+    if secant_lim:
+        diff_sq = tl.zeros((), tl.float64)
+        norm_sq = tl.zeros((), tl.float64)
+        for i in range(W):
+            if tl.load(OK_W + i) != 0:
+                idx_i = tl.load(IDX_W + i)
+                for j in range(W):
+                    if tl.load(OK_W + j) != 0:
+                        idx_j = tl.load(IDX_W + j)
+                        gij = tl.load(G_RAW + idx_i * M + idx_j)
+                        gji = tl.load(G_RAW + idx_j * M + idx_i)
+                        d = gij - gji
+                        diff_sq += d * d
+                        norm_sq += gij * gij
+        asym_w = tl.sqrt(diff_sq) / tl.maximum(tl.sqrt(norm_sq), 1e-18)
+        ext_sym_ok = (cand_cnt >= 4) & (asym_w < 0.03)
+
+    # Pass 2: finalize sy_w, ok_w, rho_w
+    for i in range(W):
+        idx = tl.load(IDX_W + i)
+        cand_i = tl.load(OK_W + i) != 0
         sy = tl.load(G_RAW + idx * M + idx)
-        ok = v_i & (~skip0) & (sy > 1e-24) & (~secant_lim)
+        in_base = i >= (W - BASE_W)
+        ok = cand_i & (sy > 1e-24) & tl.where(secant_lim, ext_sym_ok, in_base)
         rho = tl.where(ok, 1.0 / tl.maximum(sy, 1e-24), 0.0)
         tl.store(SY_W + i, sy)
         tl.store(OK_W + i, ok.to(tl.uint8))
@@ -2063,7 +2097,9 @@ def sa_lbfgs_fwd_scalars_kernel(
     has_last = tl.load(OK_W + (W - 1)) != 0
     bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
     use_gal = (tl.load(BLEND_META + 6) > 0.5) if ALLOW_GALERKIN else False
-    fb_gamma = tl.where(use_gal, 0.50, INIT_STEP)
+    secant_lim = tl.load(BLEND_META + 7) > 0.5
+    eff_init = tl.where(secant_lim, 0.20, INIT_STEP)
+    fb_gamma = tl.where(use_gal, 0.50, eff_init)
     eff_gmax = tl.where(use_gal, GAMMA_MAX_GAL, GAMMA_MAX)
     gamma = tl.where(
         bb2_ok,
@@ -2324,13 +2360,19 @@ def sa_final_blend_reduce_kernel(
     s_n2_bt = tl.load(BLEND_META + 1)
     gp_s_bt = tl.load(BLEND_META + 2)
     gc_s_bt = tl.load(BLEND_META + 3)
+    sec_lim_bt = tl.load(BLEND_META + 7) > 0.5
     is_fb = tl.load(KSCALAR + 0) > 0.5
     de_trap_bt = 0.5 * (gp_s_bt + gc_s_bt)
     sy_bt = gc_s_bt - gp_s_bt
-    did_bt_amg = (s_n2_bt > 1e-20) & (de_trap_bt > 0.0) & (gc_s_bt > 0.0) & (~is_fb)
+    did_bt_amg = (s_n2_bt > 1e-20) & (~is_fb) & tl.where(
+        sec_lim_bt,
+        (gp_s_bt < 0.0) & (gc_s_bt > -0.25 * gp_s_bt),
+        (de_trap_bt > 0.0) & (gc_s_bt > 0.0),
+    )
+    alpha_hi = tl.where(sec_lim_bt, 0.80, 0.50)
     alpha_bt = tl.where(
         (gp_s_bt < 0.0) & (sy_bt > 1e-18),
-        tl.minimum(tl.maximum(-gp_s_bt / tl.maximum(sy_bt, 1e-18), 0.05), 0.5),
+        tl.minimum(tl.maximum(-gp_s_bt / tl.maximum(sy_bt, 1e-18), 0.05), alpha_hi),
         0.25,
     )
     bt_coeff_amg = alpha_bt - 1.0
@@ -2562,7 +2604,9 @@ def sa_bt_reduce_kernel(
     if UPDATE_COOLDOWN:
         any_pin = (tl.sum(tl.load(BT_PARTS + 0 * PARTS + p, pm, 0.0), 0) > 0.5).to(tl.float64)
         tl.store(BLEND_META + 0, any_pin)
-        ca_now = tl.sum(tl.load(CA_PARTS + p, pm, 0).to(tl.int32), 0) > 0
+        secant_lim_bt = tl.load(BLEND_META + 7) > 0.5
+        ca_bits = tl.load(CA_PARTS + p, pm, 0).to(tl.int32)
+        ca_now = (tl.sum(ca_bits & 1, 0) > 0) | ((tl.sum((ca_bits >> 1) & 1, 0) > 0) & (~secant_lim_bt))
         cd_prev = tl.load(CONTACT_COOLDOWN)
         cd_next = tl.where(ca_now, tl.full((), 60, tl.int64), tl.maximum(cd_prev - 1, 0))
         tl.store(CONTACT_COOLDOWN, cd_next)
