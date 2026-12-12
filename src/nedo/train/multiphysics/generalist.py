@@ -157,8 +157,49 @@ def _parse_kv_float(spec: str, defaults: dict[str, float]) -> dict[str, float]:
     return out
 
 
-def main():
-    p = argparse.ArgumentParser(description="Rung 3 & Rung 4 Unified Multi-Physics Foundation Trainer")
+def network_config(args: argparse.Namespace) -> NetworkConfig:
+    return NetworkConfig(
+        width=args.width,
+        depth=args.depth,
+        multigrid=True,
+        coarse_depth=args.coarse_depth,
+        coarse_levels=args.coarse_levels,
+        post_smooth=True,
+        per_vertex_scale=True,
+        local_features=True,
+        latent_dim=args.latent_dim,
+        hessian_features=args.hessian_features,
+        step_anchor=args.step_anchor,
+        coarsen_mode=args.coarsen_mode,
+        target_coarsen_ratio=args.target_coarsen_ratio,
+        amg_ratio_threshold=args.amg_ratio_threshold,
+        offset_min=args.offset_min,
+        offset_max=args.offset_max,
+        coarse_skip=args.coarse_skip,
+        interface_features=args.interface_features,
+        spectral_film=args.spectral_film,
+        secant_momentum=args.secant_momentum,
+        hessian_frame=args.hessian_frame,
+        stiff_msg=args.stiff_msg,
+        rodrigues_coarse=args.rodrigues_coarse,
+        monotone_guard=args.monotone_guard,
+        coarse_local_scale=args.coarse_local_scale,
+        conserve_momentum=args.conserve_momentum,
+        geom_features=args.geom_features,
+        jacobi_smoother=args.jacobi_smoother,
+        zero_dir_bias=args.zero_dir_bias,
+        krylov_dim=args.krylov_dim,
+        krylov_pre_residual=args.krylov_pre_residual,
+        krylov_res_encoder=args.krylov_res_encoder,
+        sa_amg_nn_residual=args.sa_amg_nn_residual,
+        equivariant_vec=args.equivariant_vec,
+        equiv_rigid_scale=args.equiv_rigid_scale,
+        equiv_scale_gap=args.equiv_scale_gap,
+    )
+
+
+def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(allow_abbrev=False, description="Rung 3 & Rung 4 Unified Multi-Physics Foundation Trainer")
     p.add_argument("--out", type=str, required=True)
     p.add_argument("--families", type=str, default="cloth,tet,rod,abd")
     p.add_argument("--batch-spec", type=str, default="cloth=4,tet=4,rod=2,abd=2")
@@ -315,7 +356,7 @@ def main():
     p.add_argument("--screen-k", type=int, default=30)
     p.add_argument("--screen-patience", type=int, default=0, help="Stop after N consecutive failed checkpoint screens (0 keeps training)")
     p.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), help=argparse.SUPPRESS)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.save_every is None:
         args.save_every = 250 if args.auto_bench == "funnel" else 10000
     if min(args.steps, args.log_every, args.save_every, args.screen_k) < 1 or min(args.max_inactive_steps, args.screen_patience) < 0:
@@ -328,6 +369,11 @@ def main():
         from nedo.bench_v2.unified import PROFILES
         if args.screen_scene not in PROFILES["all"]["scenes"]:
             p.error(f"Unknown screen scene {args.screen_scene}")
+    return args
+
+
+def main():
+    args = parse_options()
     events = Path(args.out) / "auto_bench"
     iteration_budgets: tuple[int, ...] = args.iter_budgets
 
@@ -378,44 +424,7 @@ def main():
     w_sum = sum(weight_spec[f] for f in families)
     fam_weights = {f: weight_spec[f] / max(1e-8, w_sum) for f in families}
 
-    net_cfg = NetworkConfig(
-        width=args.width,
-        depth=args.depth,
-        multigrid=True,
-        coarse_depth=args.coarse_depth,
-        coarse_levels=args.coarse_levels,
-        post_smooth=True,
-        per_vertex_scale=True,
-        local_features=True,
-        latent_dim=args.latent_dim,
-        hessian_features=args.hessian_features,
-        step_anchor=args.step_anchor,
-        coarsen_mode=args.coarsen_mode,
-        target_coarsen_ratio=args.target_coarsen_ratio,
-        amg_ratio_threshold=args.amg_ratio_threshold,
-        offset_min=args.offset_min,
-        offset_max=args.offset_max,
-        coarse_skip=args.coarse_skip,
-        interface_features=args.interface_features,
-        spectral_film=args.spectral_film,
-        secant_momentum=args.secant_momentum,
-        hessian_frame=args.hessian_frame,
-        stiff_msg=args.stiff_msg,
-        rodrigues_coarse=args.rodrigues_coarse,
-        monotone_guard=args.monotone_guard,
-        coarse_local_scale=args.coarse_local_scale,
-        conserve_momentum=args.conserve_momentum,
-        geom_features=args.geom_features,
-        jacobi_smoother=args.jacobi_smoother,
-        zero_dir_bias=args.zero_dir_bias,
-        krylov_dim=args.krylov_dim,
-        krylov_pre_residual=args.krylov_pre_residual,
-        krylov_res_encoder=args.krylov_res_encoder,
-        sa_amg_nn_residual=args.sa_amg_nn_residual,
-        equivariant_vec=args.equivariant_vec,
-        equiv_rigid_scale=args.equiv_rigid_scale,
-        equiv_scale_gap=args.equiv_scale_gap,
-    )
+    net_cfg = network_config(args)
     network = build_from_config(net_cfg, device, train=True)
 
     if args.init_weights:

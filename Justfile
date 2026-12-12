@@ -175,3 +175,31 @@ worktree-rm name:
 # Alias for clean-vcs (backwards compatible)
 clean-git:
     just clean-vcs
+
+# CPU validation with the same parser and network factory as training
+[positional-arguments]
+preflight *args:
+    {{py}} scripts/cluster/preflight.py "$@"
+
+# Submit a research sweep to T3 or preview with --plan
+[positional-arguments]
+sweep +args:
+    {{py}} scripts/cluster/sweep.py "$@"
+
+sweep-status job:
+    {{py}} scripts/cluster/sweep.py stage status {{quote(job)}}
+
+# Stop unstarted work and allow in-flight points to finish
+sweep-cancel job:
+    {{py}} scripts/cluster/sweep.py stage cancel {{quote(job)}}
+
+# Cross-worktree research ownership, dependencies and evidence
+[positional-arguments]
+board +args:
+    {{py}} scripts/cluster/board.py "$@"
+
+queue-dispatch:
+    {{py}} scripts/cluster/submit.py queue dispatch
+
+install-workflow:
+    {{py}} scripts/cluster/install_workflow.py
