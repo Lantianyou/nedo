@@ -1025,6 +1025,7 @@ class FusedMultigridV2Engine:
             is_contact_u8=torch.zeros(n, dtype=torch.uint8, device=device),
             ca_parts=torch.zeros(self.parts_p2, dtype=torch.uint8, device=device),
             pin_parts=torch.zeros(self.parts_p2, dtype=torch.uint8, device=device),
+            planar_parts=torch.zeros(self.parts_p2, dtype=torch.uint8, device=device),
             w_raw6=torch.zeros(max(e_cnt, 1), 6, dtype=torch.float64, device=device),
             w_tr=torch.zeros(max(e_cnt, 1), dtype=torch.float64, device=device),
             s_vert=torch.zeros(n, dtype=torch.float64, device=device),
@@ -1069,12 +1070,12 @@ class FusedMultigridV2Engine:
             p_amg=torch.zeros(n, 3, dtype=torch.float64, device=device),
             amg_stat=torch.zeros(6 * self.parts_p2, dtype=torch.float64, device=device),
             bt_parts=torch.zeros(5 * self.parts_p2, dtype=torch.float64, device=device),
-            blend_meta=torch.zeros(6, dtype=torch.float64, device=device),
+            blend_meta=torch.zeros(7, dtype=torch.float64, device=device),
         )
         self._auto_graphs.clear()
         self.cuda_graph = None
         # Pre-load cached Triton PTX for in-place geometry refresh during __init__ (outside solve_step timers).
-        if (b_cnt == 0) and (e_cnt > 0):
+        if (b_cnt == 0) and (e_cnt > 0) and topo.has_surface_deg:
             b = self._sa_bufs
             sa_planar_normal_kernel[(b.sa_parts,)](
                 b.r_live, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
@@ -1104,7 +1105,7 @@ class FusedMultigridV2Engine:
                 sa_rlive_sub_kernel[(triton.cdiv(self.vertices, 256),)](
                     x_c, b.f2c, b.cm_sum, b.r_live, self.vertices, ROWS=256, num_warps=4,
                 )
-                if b.n_e > 0:
+                if b.n_e > 0 and topo.has_surface_deg:
                     sa_planar_normal_kernel[(b.sa_parts,)](
                         x_c, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
                         self.vertices, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
@@ -2160,12 +2161,12 @@ class FusedMultigridV2Engine:
         sa_surr_vert_kernel[(parts,)](
             io.hessian6, io.inertia_diag, b.k_rest_tr, b.in_clique_u8, b.has_normal_u8, b.k33_adj6, io.pinned,
             b.k_contact6, b.k_el6, b.k_el_c, b.k_inv6, b.k_tr_max_parts, b.is_contact_u8, b.ca_parts, b.pin_parts,
-            n, 50.0,
+            b.planar_parts, n, 50.0,
             ROWS=rows, HAS_JOINTS=b.has_joints, ANY_PLANAR=b.any_planar, HAS_CLIQUES=b.has_cliques,
             PCG_F32=b.use_f32_pcg, num_warps=4,
         )
         sa_branch_decide_kernel[(1,)](
-            b.ca_parts, b.pin_parts, self.kscalar, self.kmeta, self.kstep_stat, self.grem_sq_parts,
+            b.ca_parts, b.pin_parts, b.planar_parts, self.kscalar, self.kmeta, self.kstep_stat, self.grem_sq_parts,
             io.krylov_valid, io.ext_force_seen,
             b.step_in_frame, b.contact_cooldown, b.surr_valid, b.blend_meta,
             b.flag_run_gnn, b.flag_run_krylov, b.flag_run_sa, b.flag_rebuild_surr,
@@ -2340,13 +2341,12 @@ class FusedMultigridV2Engine:
             M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
         )
 
-        allow_gal = (not b.has_cliques) and (not b.any_planar)
-        gamma_max = 1.0 if allow_gal else 0.60
+        allow_gal = not b.has_cliques
 
         # 2. Build batched RHS = [rhs0, y_last, (d_soft * u_nn)] and zero X_PCG
         sa_lbfgs_build_rhs_kernel[sa_grid](
             self.g64, self.g_exact_rem, io.krylov_y.view(m, n * 3), b.d_soft, self.update, io.pinned,
-            b.idx_w, b.alphas_w, b.ok_w, self.kmeta,
+            b.idx_w, b.alphas_w, b.ok_w, b.blend_meta,
             b.r_pcg, b.x_pcg, n, n * 3, b.stride_k,
             W=b.lbfgs_w, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, ALLOW_GALERKIN=allow_gal, num_warps=4,
         )
@@ -2425,24 +2425,24 @@ class FusedMultigridV2Engine:
             n, n * 3, b.stride_k, partsp, W=b.lbfgs_w, ROWS=rows, num_warps=4,
         )
         sa_lbfgs_fwd_scalars_kernel[(1,)](
-            self.g_raw, b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w, b.yr_parts, b.yhy_parts, self.kmeta,
-            b.cfwd_w, b.gamma_buf, b.gal_yz_raw, parts, 0.15, gamma_max, 0.30,
+            self.g_raw, b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w, b.yr_parts, b.yhy_parts, b.blend_meta,
+            b.cfwd_w, b.gamma_buf, b.gal_yz_raw, parts, 0.15, 0.60, 1.0, 0.30,
             M=m, M_PAD=self.m_pad, W=b.lbfgs_w, PARTS=partsp, ALLOW_GALERKIN=allow_gal, num_warps=4,
         )
         if allow_gal:
             sa_gal_prep_yz_kernel[(parts,)](
-                b.x_pcg, io.pinned, b.gamma_buf, y_flat, io.krylov_valid, self.kmeta,
+                b.x_pcg, io.pinned, b.gamma_buf, y_flat, io.krylov_valid, b.blend_meta,
                 self.z64, b.gal_yz_raw, n, n * 3, b.stride_k, M=m, ROWS=rows, num_warps=4,
             )
             v2_krylov_cz_kernel[(1,)](
                 self.h_inv, b.gal_yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=self.m_pad, num_warps=4,
             )
             sa_gal_zproj_dots_kernel[(parts,)](
-                self.z64, s_flat, self.c_z, io.krylov_valid, self.kmeta, self.g_exact_rem, io.pinned,
+                self.z64, s_flat, self.c_z, io.krylov_valid, b.blend_meta, self.g_exact_rem, io.pinned,
                 self.z_proj, b.gal_stat, n, n * 3, M=m, PARTS=partsp, ROWS=rows, num_warps=4,
             )
         sa_lbfgs_assemble_stats_kernel[(parts,)](
-            b.x_pcg, s_flat, self.g64, self.u_sub, self.z64, self.z_proj, b.gal_stat, self.kmeta,
+            b.x_pcg, s_flat, self.g64, self.u_sub, self.z64, self.z_proj, b.gal_stat, b.blend_meta,
             b.d_v_inv6, io.pinned, b.idx_w, b.cfwd_w, b.ok_w, b.gamma_buf,
             b.p_amg, b.amg_stat, n, n * 3, parts, b.stride_k, 0.30,
             W=b.lbfgs_w, K=b.k_cols, PARTS=partsp, ROWS=rows, ALLOW_GALERKIN=allow_gal, num_warps=4,

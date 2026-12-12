@@ -222,7 +222,7 @@ def _add_block66_atomic(
 @triton.jit
 def sa_surr_vert_kernel(
     HESS6, INERT, K_REST_TR, IN_CLIQUE, HAS_NORMAL, K33_ADJ6, PIN,
-    K_CONTACT6, K_EL6, K_EL_C, K_INV6, K_TR_MAX_PARTS, IS_CONTACT_U8, CA_PARTS, PIN_PARTS,
+    K_CONTACT6, K_EL6, K_EL_C, K_INV6, K_TR_MAX_PARTS, IS_CONTACT_U8, CA_PARTS, PIN_PARTS, PLANAR_PARTS,
     N, CONTACT_MULT,
     ROWS: tl.constexpr, HAS_JOINTS: tl.constexpr, ANY_PLANAR: tl.constexpr, HAS_CLIQUES: tl.constexpr,
     PCG_F32: tl.constexpr = False,
@@ -331,6 +331,11 @@ def sa_surr_vert_kernel(
     is_pin = valid & (tl.load(PIN + rows, valid, 0) != 0)
     pin_any = (tl.sum(is_pin.to(tl.int32), 0) > 0).to(tl.uint8)
     tl.store(PIN_PARTS + pid, pin_any)
+    if ANY_PLANAR:
+        has_n_any = (tl.sum((valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)).to(tl.int32), 0) > 0).to(tl.uint8)
+    else:
+        has_n_any = tl.zeros((), tl.uint8)
+    tl.store(PLANAR_PARTS + pid, has_n_any)
 
 
 @triton.jit
@@ -391,7 +396,7 @@ def sa_surr_planar_delock_kernel(
 
 @triton.jit
 def sa_branch_decide_kernel(
-    CA_PARTS, PIN_PARTS, KSCALAR, KMETA, KSTEP_STAT, GREM_SQ_PARTS, VALID, EXT_IN,
+    CA_PARTS, PIN_PARTS, PLANAR_PARTS, KSCALAR, KMETA, KSTEP_STAT, GREM_SQ_PARTS, VALID, EXT_IN,
     STEP_IN_FRAME, CONTACT_COOLDOWN, SURR_VALID, BLEND_META,
     FLAG_RUN_GNN, FLAG_RUN_KRYLOV, FLAG_RUN_SA, FLAG_REBUILD_SURR,
     NPARTS, SURR_INTERVAL,
@@ -441,8 +446,12 @@ def sa_branch_decide_kernel(
     next_surr_valid = tl.where(run_sa, tl.where(need_surr, 1, surr_ok.to(tl.int32)), 0)
     tl.store(SURR_VALID, next_surr_valid)
 
+    any_planar_dyn = tl.sum(tl.load(PLANAR_PARTS + p, pm, 0).to(tl.int32), 0) > 0
+    use_gal_eff = (tl.load(KMETA + 4) > 0.5) & (~any_planar_dyn)
+
     tl.store(BLEND_META + 0, any_pin.to(tl.float64))
     tl.store(BLEND_META + 5, ca_eff.to(tl.float64))
+    tl.store(BLEND_META + 6, use_gal_eff.to(tl.float64))
     tl.store(FLAG_RUN_GNN, run_gnn.to(tl.int32))
     tl.store(FLAG_RUN_KRYLOV, use_krylov.to(tl.int32))
     tl.store(FLAG_RUN_SA, run_sa.to(tl.int32))
@@ -1799,7 +1808,7 @@ def sa_lbfgs_bwd_scalars_kernel(
 
 @triton.jit
 def sa_lbfgs_build_rhs_kernel(
-    G64, G_EXACT_REM, Y_M, INERT, U_NN, PIN, IDX_W, ALPHAS_W, OK_W, KMETA,
+    G64, G_EXACT_REM, Y_M, INERT, U_NN, PIN, IDX_W, ALPHAS_W, OK_W, BLEND_META,
     RHS_OUT, X_ZERO, N, N3, STRIDE_K,
     W: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr,
     PCG_F32: tl.constexpr = False, ALLOW_GALERKIN: tl.constexpr = True,
@@ -1810,7 +1819,7 @@ def sa_lbfgs_build_rhs_kernel(
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
-    use_gal = (tl.load(KMETA + 4) > 0.5) if ALLOW_GALERKIN else False
+    use_gal = (tl.load(BLEND_META + 6) > 0.5) if ALLOW_GALERKIN else False
 
     if use_gal:
         qx = tl.where(free, tl.load(G_EXACT_REM + rows * 3 + 0, valid, 0.0), 0.0)
@@ -1899,8 +1908,8 @@ def sa_lbfgs_fwd_dots_kernel(
 
 @triton.jit
 def sa_lbfgs_fwd_scalars_kernel(
-    G_RAW, IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W, YR_PARTS, YHY_PARTS, KMETA,
-    CFWD_W, GAMMA_OUT, GAL_YZ_RAW, NPARTS, GAMMA_MIN, GAMMA_MAX, INIT_STEP,
+    G_RAW, IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W, YR_PARTS, YHY_PARTS, BLEND_META,
+    CFWD_W, GAMMA_OUT, GAL_YZ_RAW, NPARTS, GAMMA_MIN, GAMMA_MAX, GAMMA_MAX_GAL, INIT_STEP,
     M: tl.constexpr, M_PAD: tl.constexpr, W: tl.constexpr, PARTS: tl.constexpr,
     ALLOW_GALERKIN: tl.constexpr = True,
 ):
@@ -1911,11 +1920,12 @@ def sa_lbfgs_fwd_scalars_kernel(
     sy_last = tl.load(SY_W + (W - 1))
     has_last = tl.load(OK_W + (W - 1)) != 0
     bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
-    use_gal = (tl.load(KMETA + 4) > 0.5) if ALLOW_GALERKIN else False
+    use_gal = (tl.load(BLEND_META + 6) > 0.5) if ALLOW_GALERKIN else False
     fb_gamma = tl.where(use_gal, 0.50, INIT_STEP)
+    eff_gmax = tl.where(use_gal, GAMMA_MAX_GAL, GAMMA_MAX)
     gamma = tl.where(
         bb2_ok,
-        tl.minimum(tl.maximum(sy_last / tl.maximum(yhy, 1e-24), GAMMA_MIN), GAMMA_MAX),
+        tl.minimum(tl.maximum(sy_last / tl.maximum(yhy, 1e-24), GAMMA_MIN), eff_gmax),
         fb_gamma,
     )
     tl.store(GAMMA_OUT, gamma)
@@ -1941,11 +1951,11 @@ def sa_lbfgs_fwd_scalars_kernel(
 
 @triton.jit
 def sa_gal_prep_yz_kernel(
-    SOL, PIN, GAMMA_IN, Y_M, VALID, KMETA, Z64, GAL_YZ_RAW, N, N3, STRIDE_K,
+    SOL, PIN, GAMMA_IN, Y_M, VALID, BLEND_META, Z64, GAL_YZ_RAW, N, N3, STRIDE_K,
     M: tl.constexpr, ROWS: tl.constexpr,
 ):
     """Fused ``z_gal = -gamma * sol[:, :, 0]`` and incremental active-slot ``GAL_YZ_RAW = Y_M @ z_gal``."""
-    if tl.load(KMETA + 4) <= 0.5:
+    if tl.load(BLEND_META + 6) <= 0.5:
         return
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
@@ -1972,11 +1982,11 @@ def sa_gal_prep_yz_kernel(
 
 @triton.jit
 def sa_gal_zproj_dots_kernel(
-    Z64, S_M, C_Z, VALID, KMETA, G_EXACT_REM, PIN, Z_PROJ, GAL_STAT, N, N3,
+    Z64, S_M, C_Z, VALID, BLEND_META, G_EXACT_REM, PIN, Z_PROJ, GAL_STAT, N, N3,
     M: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
 ):
     """Fused ``z_proj = S_M^T @ c_z`` + per-part float64 dots ``(z_n2, zo_n2, zo_g)`` for Galerkin SA-AMG."""
-    if tl.load(KMETA + 4) <= 0.5:
+    if tl.load(BLEND_META + 6) <= 0.5:
         return
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
@@ -2014,7 +2024,7 @@ def sa_gal_zproj_dots_kernel(
 
 @triton.jit
 def sa_lbfgs_assemble_stats_kernel(
-    SOL, S_M, G64, U_SUB, Z64, Z_PROJ, GAL_STAT, KMETA, D_V_INV6, PIN, IDX_W, CFWD_W, OK_W, GAMMA_IN,
+    SOL, S_M, G64, U_SUB, Z64, Z_PROJ, GAL_STAT, BLEND_META, D_V_INV6, PIN, IDX_W, CFWD_W, OK_W, GAMMA_IN,
     P_AMG, AMG_STAT, N, N3, NPARTS, STRIDE_K, INIT_STEP,
     W: tl.constexpr, K: tl.constexpr, PARTS: tl.constexpr, ROWS: tl.constexpr,
     ALLOW_GALERKIN: tl.constexpr = True,
@@ -2028,7 +2038,7 @@ def sa_lbfgs_assemble_stats_kernel(
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
-    use_gal = (tl.load(KMETA + 4) > 0.5) if ALLOW_GALERKIN else False
+    use_gal = (tl.load(BLEND_META + 6) > 0.5) if ALLOW_GALERKIN else False
 
     if use_gal:
         p = tl.arange(0, PARTS)

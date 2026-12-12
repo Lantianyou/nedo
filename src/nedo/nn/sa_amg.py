@@ -507,6 +507,7 @@ class ExactCliqueTopology:
         self.is_joint_v = is_joint_v
 
         deg = graph.row_ptr[1:] - graph.row_ptr[:-1]
+        self.has_surface_deg = bool(((deg >= 3) & (~in_clique)).any()) if n > 0 else False
         src = torch.repeat_interleave(torch.arange(n, device=dev), deg)
         dst = graph.neighbors
         em = (src < dst) & (~in_clique[src]) & (~in_clique[dst])
@@ -736,9 +737,10 @@ class ExactCliqueTopology:
                 self.r_rest[self.clique_nodes[:, k + 1]] = x0_d[self.clique_nodes[:, k + 1]] - x0_d[self.clique_nodes[:, 0]]
 
         # Update per-vertex planar edge-span normal projector in-place (zero cuSOLVER on CUDA!)
+        # 1D rods have max non-clique vertex degree <= 2 (not 2D surfaces), so exclude them via has_surface_deg.
         self.normal_proj.zero_()
         self.has_normal_space.zero_()
-        if int(self.u_e.numel()) > 0:
+        if self.has_surface_deg and int(self.u_e.numel()) > 0:
             de = x0_d[self.v_e] - x0_d[self.u_e]
             de_n = de / de.norm(dim=-1, keepdim=True).clamp_min(1e-12)
             outer = de_n[:, :, None] * de_n[:, None, :]
