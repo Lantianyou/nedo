@@ -22,7 +22,7 @@ check-fast:
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
     {{py}} .auto/repo_lint.py --check-docs
-    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py
+    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py
 
 # Run CPU-only unit tests (no CUDA GPU required)
 test-cpu:
