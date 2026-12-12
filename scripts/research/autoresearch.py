@@ -18,12 +18,17 @@ cluster while staying strictly orthogonal to active solver/fused work:
         (zero GPU polling).
       * Hands completed checkpoints to an async Eval & Ratchet worker on the
         eval pool so DDP lanes immediately start the next training run.
-  - Quantitative Keep/Discard ratchet:
-      * Enforces Core 13 K=15/K=30 hard zero-regression gate.
+  - Quantitative Keep/Discard ratchet (NEDO_HOI_SPEC §5.2 Tiered Pareto Gate):
+      * Enforces Core 13 K=15/K=30 hard zero-regression gate (13/13 PASS, 0 violations).
       * Optimizes Extended 10 Newton-Parity distance toward Wave-2 promotion
         (>=3/4 active groups <= 2.0x Newton).
+      * Enforces tiered Pareto anti-seesaw guardrails on Extended 10 K=30 groups:
+          - Green-zone groups (incumbent <= 2.0x): pass if <= 1.5x, or <= 2.0x
+            with <= 15% regression vs historical best.
+          - Unmet gap groups (incumbent > 2.0x): forbid > 10% regression
+            (> 1.10x) vs incumbent; violating candidates are demoted to SCOUT.
       * Promotes a new champion only beyond the calibrated +-5.23% noise floor
-        (or on a strict violation/Wave-2 group milestone).
+        (or on a strict violation/Wave-2 group milestone) with zero Pareto breaches.
 """
 from __future__ import annotations
 
@@ -73,6 +78,10 @@ PREFLIGHT_SCRIPT = SCRIPTS_CLUSTER / "preflight.py"
 DEFAULT_SSH_HOST = "gpu-130"
 NOISE_FLOOR_PCT = 5.23
 ACTIVE_EXT_GROUPS: tuple[str, ...] = ("nonlin_lowfreq", "contact_filter", "friction_time", "manip")
+PARETO_GREEN_ZONE_THRESHOLD = 2.0
+PARETO_GREEN_SAFE_CEILING = 1.5
+PARETO_GREEN_MAX_REGRESSION_RATIO = 1.15
+PARETO_GAP_MAX_REGRESSION_RATIO = 1.10
 
 # ---------------------------------------------------------------------------
 # Strict Pydantic Specifications & State Schemas
@@ -366,14 +375,108 @@ def score_bench_summaries(
     )
 
 
+def compute_best_champion_group_ratios(state: CampaignState) -> dict[str, float]:
+    """Return the historical best (lowest) K=30 Newton-parity ratio per group across anchor and KEEP champions."""
+    best: dict[str, float] = {}
+    scores = [state.anchor.score, state.champion.score]
+    scores.extend(t.score for t in state.trials if t.decision == "KEEP" and t.score is not None)
+    for sc in scores:
+        for group, val in sc.ext10_newton_ratios_k30.items():
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(float(val))
+                and float(val) > 0.0
+            ):
+                fv = float(val)
+                if group not in best or fv < best[group]:
+                    best[group] = fv
+    return best
+
+
+def check_tiered_pareto_guard(
+    candidate: ScoreBreakdown,
+    incumbent: ScoreBreakdown,
+    *,
+    best_group_ratios: dict[str, float] | None = None,
+    green_zone_threshold: float = PARETO_GREEN_ZONE_THRESHOLD,
+    green_safe_ceiling: float = PARETO_GREEN_SAFE_CEILING,
+    green_max_regression_ratio: float = PARETO_GREEN_MAX_REGRESSION_RATIO,
+    gap_max_regression_ratio: float = PARETO_GAP_MAX_REGRESSION_RATIO,
+) -> list[str]:
+    """Enforce NEDO_HOI_SPEC §5.2 tiered Pareto anti-seesaw guardrails on Extended 10 K=30 groups.
+
+    - Green-zone groups (incumbent <= 2.0x Newton): pass if candidate <= 1.5x,
+      OR (candidate <= 2.0x and regression vs historical best <= 15%).
+    - Unmet gap groups (incumbent > 2.0x Newton): strictly forbid > 10%
+      regression relative to incumbent (candidate / incumbent > 1.10x).
+    """
+    inc_ratios = incumbent.ext10_newton_ratios_k30
+    cand_ratios = candidate.ext10_newton_ratios_k30
+    if not inc_ratios:
+        return []
+
+    eps = 1e-9
+    violations: list[str] = []
+    ordered_groups = [g for g in ACTIVE_EXT_GROUPS if g in inc_ratios]
+    for g in sorted(inc_ratios):
+        if g not in ordered_groups:
+            ordered_groups.append(g)
+
+    for group in ordered_groups:
+        inc_val = float(inc_ratios[group])
+        if not (math.isfinite(inc_val) and inc_val > 0.0):
+            continue
+        raw_cand = cand_ratios.get(group)
+        if (
+            raw_cand is None
+            or not isinstance(raw_cand, (int, float))
+            or isinstance(raw_cand, bool)
+            or not math.isfinite(float(raw_cand))
+        ):
+            violations.append(f"{group}:missing(inc={inc_val:.2f}x)")
+            continue
+        cand_val = float(raw_cand)
+
+        if inc_val <= green_zone_threshold + eps:
+            # Already-passing green-zone group (<= 2.0x Newton).
+            if cand_val <= green_safe_ceiling + eps:
+                continue
+            ref_best = inc_val
+            if best_group_ratios and group in best_group_ratios:
+                hb = float(best_group_ratios[group])
+                if math.isfinite(hb) and hb > 0.0:
+                    ref_best = min(ref_best, hb)
+            ratio_vs_best = cand_val / ref_best
+            if cand_val <= green_zone_threshold + eps and ratio_vs_best <= green_max_regression_ratio + eps:
+                continue
+            pct = 100.0 * (ratio_vs_best - 1.0)
+            if cand_val > green_zone_threshold + eps:
+                violations.append(f"{group}:green_exit({inc_val:.2f}x->{cand_val:.2f}x>{green_zone_threshold:.1f}x)")
+            else:
+                violations.append(f"{group}:green_reg({ref_best:.2f}x->{cand_val:.2f}x,{pct:+.1f}%)")
+        else:
+            # Unmet gap group (> 2.0x Newton): forbid > 10% regression vs incumbent.
+            ratio = cand_val / inc_val
+            if ratio > gap_max_regression_ratio + eps:
+                pct = 100.0 * (ratio - 1.0)
+                violations.append(f"{group}:{inc_val:.2f}x->{cand_val:.2f}x({pct:+.1f}%)")
+    return violations
+
+
 def decide_ratchet(
     candidate: ScoreBreakdown,
     incumbent: ScoreBreakdown,
     *,
     noise_floor_pct: float = NOISE_FLOOR_PCT,
+    best_group_ratios: dict[str, float] | None = None,
+    green_zone_threshold: float = PARETO_GREEN_ZONE_THRESHOLD,
+    green_safe_ceiling: float = PARETO_GREEN_SAFE_CEILING,
+    green_max_regression_ratio: float = PARETO_GREEN_MAX_REGRESSION_RATIO,
+    gap_max_regression_ratio: float = PARETO_GAP_MAX_REGRESSION_RATIO,
 ) -> tuple[Literal["KEEP", "SCOUT", "DISCARD"], str, float]:
-    """Compare candidate against incumbent with zero-regression guards and +-5.23% noise floor."""
-    if not (candidate.core13_pass_k15 and candidate.core13_pass_k30):
+    """Compare candidate against incumbent with Stage-1 redlines, tiered Pareto guard, and +-5.23% noise floor."""
+    if not (candidate.core13_pass_k15 and candidate.core13_pass_k30 and candidate.core13_violations == 0):
         return (
             "DISCARD",
             f"core13_guard_regression(k15={candidate.core13_pass_k15},k30={candidate.core13_pass_k30},viol={candidate.core13_violations})",
@@ -395,22 +498,48 @@ def decide_ratchet(
     denom = max(incumbent.composite_score, 1e-9)
     improvement_pct = 100.0 * (incumbent.composite_score - candidate.composite_score) / denom
 
+    would_keep_viol = (
+        candidate.ext10_violations_k30 < incumbent.ext10_violations_k30
+        and improvement_pct >= -noise_floor_pct
+    )
+    would_keep_wave2 = (
+        candidate.n_groups_le_2x_newton_k30 > incumbent.n_groups_le_2x_newton_k30
+        and improvement_pct >= -noise_floor_pct
+    )
+    would_keep_comp = improvement_pct > noise_floor_pct
+
+    pareto_violations = check_tiered_pareto_guard(
+        candidate,
+        incumbent,
+        best_group_ratios=best_group_ratios,
+        green_zone_threshold=green_zone_threshold,
+        green_safe_ceiling=green_safe_ceiling,
+        green_max_regression_ratio=green_max_regression_ratio,
+        gap_max_regression_ratio=gap_max_regression_ratio,
+    )
+    if pareto_violations and (would_keep_viol or would_keep_wave2 or would_keep_comp or improvement_pct > 0.0):
+        return (
+            "SCOUT",
+            f"pareto_seesaw_blocked(delta={improvement_pct:+.2f}%,groups={','.join(pareto_violations)})",
+            round(improvement_pct, 3),
+        )
+
     # Structural milestone win: strictly fewer Extended 10 violations or more Wave-2 <=2x Newton groups
-    # without degrading composite score beyond the noise floor.
-    if candidate.ext10_violations_k30 < incumbent.ext10_violations_k30 and improvement_pct >= -noise_floor_pct:
+    # without degrading composite score beyond the noise floor (and passing tiered Pareto guard).
+    if would_keep_viol:
         return (
             "KEEP",
             f"ext10_k30_violations_reduced({incumbent.ext10_violations_k30}->{candidate.ext10_violations_k30},delta={improvement_pct:+.2f}%)",
             round(improvement_pct, 3),
         )
-    if candidate.n_groups_le_2x_newton_k30 > incumbent.n_groups_le_2x_newton_k30 and improvement_pct >= -noise_floor_pct:
+    if would_keep_wave2:
         return (
             "KEEP",
             f"wave2_newton_groups_increased({incumbent.n_groups_le_2x_newton_k30}->{candidate.n_groups_le_2x_newton_k30},delta={improvement_pct:+.2f}%)",
             round(improvement_pct, 3),
         )
 
-    if improvement_pct > noise_floor_pct:
+    if would_keep_comp:
         return (
             "KEEP",
             f"composite_improved_beyond_noise({improvement_pct:+.2f}%>{noise_floor_pct:.2f}%)",
@@ -1399,11 +1528,14 @@ class AutoresearchEngine:
                     ext_p = _load_json_local_or_remote(ext_path)
 
             score = score_bench_summaries(core_p, ext_p)
-            incumbent = self.store.load().champion.score
+            cur_state = self.store.load()
+            incumbent = cur_state.champion.score
+            best_group_ratios = compute_best_champion_group_ratios(cur_state)
             decision, reason, imp_pct = decide_ratchet(
                 score,
                 incumbent,
                 noise_floor_pct=self.spec.noise_floor_pct,
+                best_group_ratios=best_group_ratios,
             )
 
             record.core_summary_path = core_path
@@ -1439,7 +1571,12 @@ class AutoresearchEngine:
             opt_num = self._optuna_trial_map.pop(record.trial_id, None)
             if opt_num is not None:
                 with self._optuna_lock:
-                    penalty = score.composite_score if (score.core13_pass_k15 and score.core13_pass_k30) else 1e5
+                    if not (score.core13_pass_k15 and score.core13_pass_k30 and score.core13_violations == 0):
+                        penalty = 1e5
+                    elif "pareto_seesaw_blocked" in reason:
+                        penalty = max(score.composite_score, incumbent.composite_score * 1.15)
+                    else:
+                        penalty = score.composite_score
                     try:
                         self._optuna_study.tell(opt_num, penalty)
                     except Exception:
@@ -1464,7 +1601,7 @@ class AutoresearchEngine:
                     f"ar-keep-{record.trial_id}",
                 )
             print(
-                f"[autoresearch] {record.trial_id} ({record.lane}) -> {decision} "
+                f"[autoresearch] {record.trial_id} ({record.lane}) -> {decision} ({reason}) "
                 f"| composite={score.composite_score:.4f} ({imp_pct:+.2f}%) "
                 f"| ext30_np_gm={score.ext10_newton_parity_gm_k30:.3f} "
                 f"| le2x={score.n_groups_le_2x_newton_k30}/4 "
@@ -1778,7 +1915,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("\n--- Recent Trials (last 12) ---")
         for t in state.trials[-12:]:
             sc_s = f"comp={t.score.composite_score:.4f} np30={t.score.ext10_newton_parity_gm_k30:.2f}x le2x={t.score.n_groups_le_2x_newton_k30}/4" if t.score else t.status
-            print(f"  {t.trial_id:22s} {t.lane:6s} {t.decision:7s} {sc_s:42s} | {t.source}")
+            extra = f" [{t.decision_reason}]" if (t.decision == "SCOUT" and "pareto_seesaw_blocked" in t.decision_reason) else ""
+            print(f"  {t.trial_id:22s} {t.lane:6s} {t.decision:7s} {sc_s:42s} | {t.source}{extra}")
     return 0
 
 
