@@ -307,6 +307,7 @@ class ClothFamilyAdapter:
                     cloth_pairs=ep.state.collision_snapshot.contacts if ep.cloth_contact else None,
                     body_stiffness=body_k,
                     cloth_stiffness=cloth_k if ep.cloth_contact else 0.0,
+                    current=ep.state.positions,
                 )
                 h_list.append(h_ep)
                 i_list.append(i_ep)

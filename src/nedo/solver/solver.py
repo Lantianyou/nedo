@@ -318,6 +318,7 @@ class Solver:
         pair_counts=None,
         body_stiffness=None,
         cloth_stiffness=None,
+        current: torch.Tensor | None = None,
         out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """3x3 vertex block-diagonal Hessian ``(hess6, inertia_diag)``.
@@ -366,6 +367,7 @@ class Solver:
                     body_stiffness=body_stiffness,
                     cloth_stiffness=cloth_stiffness,
                     edge_epsilon=self.config.edge_eps,
+                    current=current,
                 )
                 if isinstance(self.energy, StitchEnergy):
                     self.energy.add_block_hessian6(hess6)
@@ -378,6 +380,7 @@ class Solver:
                 body_stiffness=body_stiffness,
                 cloth_stiffness=cloth_stiffness,
                 edge_epsilon=self.config.edge_eps,
+                current=current,
                 out=out,
             )
             if isinstance(self.energy, StitchEnergy):
@@ -414,6 +417,7 @@ class Solver:
                     cloth_pairs=state.collision_snapshot.contacts,
                     body_stiffness=body_stiffness,
                     cloth_stiffness=cloth_stiffness,
+                    current=state.positions,
                 )
             elif self.hessian_due(state):
                 hess6, inertia_diag = self._compute_block_hessian(
@@ -422,6 +426,7 @@ class Solver:
                     cloth_pairs=state.collision_snapshot.contacts,
                     body_stiffness=body_stiffness,
                     cloth_stiffness=cloth_stiffness,
+                    current=state.positions,
                     out=self._hess_cache,
                 )
                 self._hess_cache = (hess6, inertia_diag)

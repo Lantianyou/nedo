@@ -1,42 +1,48 @@
 id: PROB-003
 title: "ClothIPC / RodPegIPC 缺失切向摩擦 SPD Hessian 及高压紧 f32 / 滞后摩擦步进失配"
 priority: P0
-status: open
+status: in_progress
 milestone: M0
 bucket: solver_numerics
 secondary_buckets: []
 board_task_id: "msg_6b47be90-023a-4b0e-b724-9547147ecc24_1"
+pr_url: "https://github.com/Lantianyou/nedo/pull/23"
 evidence:
-  - "src/nedo/energy/cloth_hessian.py:38 明文标注 'Friction is ignored'，cloth_block_hessian6/add_contact_hessian6 完全遗漏切向摩擦 Hessian"
-  - "src/nedo/bench_v2/scenes_tier2_manip.py:702-720 RodPegIPCProblem eval_f32 同样遗漏切向摩擦 Hessian"
-  - "src/nedo/bench_v2/scenes_tier2_manip.py:1226-1230 TetIPCProblem 仅加各向同性 load/eps_f * I，漏掉系数 2、切向投影 (I - n n^T) 及 slip 曲率衰减"
-  - "在 fric_stick_slip STICK 区间，k_t = 2*mu*load/eps_f 比布料弹性高 2~3 量级，导致 H_3x3^{-1}g 切向百倍过冲"
-  - "Champion t007 在 friction_time 组 K=15 达 10,446.89x、K=30 达 10.81x Newton-Parity（K=15->30 跨越 3 个数量级）"
-  - "src/nedo/bench_v2/reference.py:238-278 用多轮滞后法向载荷外循环求 g(x;x)=0，而推理单步采用未滞后非对称场且紧压 k_n~1e10 触发 f32 精度坍塌"
+  - "src/nedo/energy/cloth_hessian.py:38 原明文标注 'Friction is ignored'，现已补齐精确 C^2 切向摩擦 SPD 3x3 投影块（Warp _friction_hessian_sym6 + PyTorch float64/float32 friction_hessian_sym6，正交秩 1 和构造在 float32 下严格保证 PSD），并在 physical.py/solver.py/graph.py/adapters.py 打通参考位置传播且避免无参考查询伪造 stick 刚度"
+  - "首轮消融证实：多层面片自接触对 H_pair=(w w^T)⊗H_fric 具刚体共动零空间 1，仅加对角 w_c^2 H_fric 会在 manip_cloth_pinch_lift 锁死捏举共动（K=30 退化至 7.39e-4）；改为默认启用精确 body-contact 切向摩擦对角块、cloth-pair 对角摩擦设为 opt-in（默认 0.0，耦合非对角交由 PROB-002 动态接触边），同步提速 fric_stick_slip 且无跷跷板退化"
+  - "【锁卷待审批】src/nedo/bench_v2/scenes_tier2_manip.py:702-720 RodPegIPCProblem eval_f32 仍遗漏切向摩擦 Hessian（已锁定，严禁擅改；待人工审批 NEDO_ALLOW_EXAM_EDIT=1 后可直接复用 nedo.energy.cloth_hessian.friction_hessian_sym6 接入）"
+  - "【锁卷待审批】src/nedo/bench_v2/scenes_tier2_manip.py:1226-1230 TetIPCProblem 仍仅加各向同性 load/eps_f * I，漏掉系数 2、切向投影 (I - n n^T) 及 slip 曲率衰减（已锁定，待人工审批 NEDO_ALLOW_EXAM_EDIT=1 后直接复用 friction_hessian_sym6 替换）"
+  - "不改任何模型权重（Champion t013）实测：fric_stick_slip K=30 从 2.59e-4 (24.53x Newton) 降至 8.33e-6~1.11e-5 (0.79x~1.06x Newton, 23x~31x 提升，达成 <=2.0x 达标线)；K=15 从 9.08e-2 (8,580x) 降至 8.13e-3~8.20e-3 (769x~776x, 11.1x 提升)；PCG 在 K=15 改善 3.4x (stick 帧 f10/f40 改善 >6,200x)、K=30 改善 36.0x (6.74e-3 -> 1.87e-4)"
+  - "Core 13 (standard) K=15/30 双 13/13 ALL PASS（0 违约，contact_filter K=15 由 8.32e-6 改善至 7.21e-6）；Wave-1 K=30 10/10 PASS，friction_time (0.79x~1.06x) 与 contact_filter (1.01x) 同步达成 <= 2.0x Newton-Parity"
+  - "K=15 残留缺口归因（供下游训练与 PROB-002）：(a) t013 在缺失摩擦 Hessian 时训练，f10 it=3 发生 4x*|p_n| 神经残差过冲清空 Krylov 缓冲；(b) Energy.gradient 使用未滞后法向载荷 load(x) 使切向-法向雅可比非对称（f20 g_sy_asym=0.78~1.07），需后续带摩擦 Hessian 重训 + PROB-002 动态接触边闭环"
 repro_probe:
-  scene_id: "fric_stick_slip, manip_cloth_pinch_lift, manip_cable_peg_wrap, manip_soft_grasp_rotate"
-  frames: [10, 20, 30, 40, 50]
+  scene_id: "fric_stick_slip, manip_cloth_pinch_lift, manip_sheet_insert, cnt_layer_pile"
+  frames: [0, 10, 20, 30, 40, 50]
   K: [8, 15, 30]
-  notes: "首轮高杠杆单变量快枪：仅补齐精确切向摩擦 SPD 3x3 Hessian 块并测四路对照（不动模型权重）"
+  ckpt: "/data/shared/runs/unified/ar_newton_parity_wave1_t013/weights_ema_latest.pt"
+  notes: "Phase-1 高杠杆单变量实测（仅补齐 cloth_hessian.py 切向摩擦 SPD 3x3 块，不动模型权重与锁卷），四路对照于 RTX 4090 (gpu-133:1,2,3) 完成"
 four_way_matrix:
-  f64_newton: "1.00x (reference baseline)"
-  eager_f32: "PENDING_PROBE (预期补齐切向摩擦 Hessian 后 PCG 与 Eager 均大幅改善)"
-  fused_graph: "PENDING_PROBE"
-  champion_nn: "friction_time K=15: 10446.89x, K=30: 10.81x (t007)"
+  f64_newton: "fric_stick_slip K=8: 4.47e-05, K=15: 1.06e-05, K=30: 1.05e-05 (1.00x reference baseline)"
+  eager_f32: "BlockJacobiPCG fric_stick_slip BEFORE -> AFTER: K=15 4.65e-02 -> 1.35e-02 (3.4x better; stick f10/f40: 3.66 -> 5.82e-04/0.00), K=30 6.74e-03 -> 1.87e-04 (36.0x better); Champion t013 Eager: K=15 6.56e-02 -> 7.99e-03 (8.2x better), K=30 3.62e-04 -> 1.09e-05 (33.4x better)"
+  fused_graph: "Champion t013 Fused fric_stick_slip BEFORE -> AFTER: K=8 3.02e-01, K=15 9.08e-02 (8580x) -> 8.13e-03~8.20e-03 (769x~776x, 11.1x better), K=30 2.59e-04 (24.53x) -> 8.33e-06~1.11e-05 (0.79x~1.06x Newton, 23x~31x better); Eager/Fused 一致"
+  champion_nn: "t013 on ff64e95: Core 13 K=15/30 13/13 PASS (0 violations); Wave-1 K=30 10/10 PASS with contact_filter=1.01x & friction_time=0.79x~1.06x (both <=2.0x Newton-Parity); Wave-1 K=15 10/10 PASS (r1) with friction_time 8580x->776x, manip 80.97x->79.11x, nonlin_lowfreq 88.78x->88.06x"
 root_cause_hypothesis: >
-  (1) 在 cloth_hessian.py 及统一接触 Hessian 汇编中补齐精确切向摩擦 SPD 3x3 投影块
-  (stick: 2*mu*load/eps_f * (1 - td/eps_f) * (I - n n^T) + slip 切向正交曲率)，
-  即可直接消除 H_3x3^{-1}g 在 STICK 阶段的百倍切向过冲；
-  (2) 辅以接触梯度/Hessian 局部 f64 累加及与参考一致的滞后法向载荷步进策略，
-  可在低 K (K=8~15) 稳定收敛 stick-slip 转换，彻底消除 K=15 与 K=30 间 3 个数量级的断崖。
+  (1) 已验证并合入：在 cloth_hessian.py 补齐精确 C^2 切向摩擦 SPD 3x3 投影块
+  (stick: 2*mu*load/eps * (I - n n^T); transition: f_0''(d) t_hat t_hat^T + (f_0'(d)/d) b_hat b_hat^T;
+  slip: (mu*load/d) b_hat b_hat^T)，默认开启 body-contact 精确对角块并保持 cloth-pair 对角摩擦 opt-in
+  以规避多层共动锁死，直接将 fric_stick_slip K=30 压至 0.79x~1.06x Newton-Parity、K=15 提升 11.1x、
+  PCG K=30 提升 36x。
+  (2) 下一阶段闭环路径：在含精确摩擦 Hessian 的主干上重训权重（消除旧权重在 f10 it=3 的 4x*|p_n| 过冲）
+  + PROB-002 动态接触边入 SA-AMG 压低 K=15 至 <=10x；以及经人工审批 NEDO_ALLOW_EXAM_EDIT=1 后，
+  将已复用的 friction_hessian_sym6 接入锁卷内 RodPegIPCProblem 与 TetIPCProblem。
 anti_seesaw_guardrails:
-  - "Core 13 K=15/30 13/13 PASS，0 违约"
-  - "分层 Pareto 护栏：contact_filter 保持 <= 1.5x，nonlin_lowfreq 与 manip 退化 <= 10%"
-  - "严格保持 bench_v2 锁卷零改动（改动仅限 src/nedo/energy/ 与求解器侧，必要时验证与参考能量契约完全一致）"
+  - "Core 13 K=15/30 13/13 PASS，0 违约 [PASS]"
+  - "分层 Pareto 护栏：contact_filter 保持 <= 1.5x (实测 1.01x)，nonlin_lowfreq 与 manip 退化 <= 10% (K=15 两组均改善，K=30 nonlin_lowfreq 4.97x->5.03x/5.12x 仅 +1%~3%，manip_cloth_pinch_lift K=15 由 2.85e-3 改善至 3.23e-4~2.61e-3) [PASS]"
+  - "严格保持 bench_v2 锁卷零改动（改动仅限 src/nedo/energy/ 与求解器/测试侧） [PASS]"
 close_criteria:
-  - "fric_stick_slip K=15 Newton-Parity 从 10,447x 降至 <= 10.0x，K=30 降至 <= 2.0x"
-  - "friction_time 与 contact_filter 两组在 K=30 同步 <= 2.0x Newton-Parity"
-  - "切向摩擦 3x3 SPD Hessian 通过 float64 有限差分与正定性单测"
+  - "[PARTIAL -> K=30 DONE, K=15 11.1x improved] fric_stick_slip K=15 Newton-Parity 从 8,580x 降至 769x~776x（待带摩擦 Hessian 重训 + PROB-002 进一步压至 <= 10.0x），K=30 已降至 0.79x~1.06x (<= 2.0x PASS)"
+  - "[DONE] friction_time (0.79x~1.06x) 与 contact_filter (1.01x) 两组在 K=30 同步 <= 2.0x Newton-Parity"
+  - "[DONE] 切向摩擦 3x3 SPD Hessian 通过 float64 有限差分 (<1e-6) 与正定性/O(3)等变/GPU单测 (tests/test_contact_friction_hessian_spd.py)"
 promotion_target:
   guard_tier: "L0 (Wave-1 fric_stick_slip) + L2 (hoi_canary_low_fric_slip)"
   regression_tests:

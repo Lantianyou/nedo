@@ -6,7 +6,7 @@ the layout used by :mod:`nedo.energy.tet_hessian` and ``solve_sym3x3``.  ``hess6
 1. **inertia**     ``(m_i / dt^2) * I``                                  (also returned as ``inertia_diag``)
 2. **stretching**  ``sum_T area * (mu * ||w_a||^2 * I + bulk * n_a n_a^T)``
 3. **bending**     ``sum_H weight * h_a h_a^T``  with ``h_a = dtheta / dx_a``  (Gauss-Newton)
-4. **contact**     ``k_eff * (w_c n)(w_c n)^T`` on the active vertices of body / cloth contacts
+4. **contact**     ``k_eff * (w_c n)(w_c n)^T + w_c^2 H_fric`` on the active vertices of body / cloth contacts
 
 Exactness of the stretching block
 ---------------------------------
@@ -35,7 +35,8 @@ Body contact is exact for fixed collision planes (the gap is affine in ``x``).  
 barycentric weights of ``kernels._resolve_cloth_pair`` exactly like the gradient does (``dd/dx_c = w_c n``) and
 uses ``k_eff = d(load)/d(pen)`` (``2 k pen / r`` for the cubic model, ``d^2 V / dd^2`` for the IPC barrier); the
 exact block would additionally carry the coupling terms of the moving closest point (``d bary/dx``, ``dn/dx``, a
-few percent).  Friction is ignored.
+few percent).  Tangential Coulomb friction (``contact.friction_work``) contributes its exact globally PSD 3x3
+tangential Hessian ``f_0''(d) t_hat t_hat^T + (f_0'(d) / d) b_hat b_hat^T`` with lagged normal load.
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ import warp as wp
 
 from ..state import ContactPairs
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
-from .contact import CONTACT_MODEL_IDS
+from .contact import CONTACT_MODEL_IDS, cloth_contact_potential_mode, contact_potential_mode
 from .kernels import _resolve_cloth_pair, normal_derivative
 
 wp.set_module_options({"enable_backward": False})
@@ -121,6 +122,70 @@ def _contact_stiffness_mode(distance: float, radius: float, stiffness: float, mo
     if use_ipc:
         return _ipc_contact_stiffness(distance, radius, stiffness, barrier_eps)
     return _cubic_contact_stiffness(distance, radius, stiffness)
+
+
+@wp.func
+def _friction_hessian_sym6(relative: wp.vec3, normal: wp.vec3, friction_load: float, epsilon: float):
+    """Exact globally PSD 3x3 tangential Hessian of ``contact.friction_work`` packed as ``(xx, yy, zz, xy, xz, yz)``.
+
+    For ``W(t) = f_0(||t||)`` with ``t = (I - n n^T) relative`` and frozen normal load ``L = friction_load``,
+    the exact Hessian in orthonormal tangent frame ``{e1, e2}`` (with ``e1 = t / ||t||``, ``e2 = n x e1``) is:
+      - stick (``d <= 1e-6 * eps``): ``(2 L / eps) * (e1 e1^T + e2 e2^T) = (2 L / eps) * (I - n n^T)``
+      - transition (``0 < d < eps``): ``f_0''(d) e1 e1^T + (f_0'(d) / d) e2 e2^T``
+      - slip (``d >= eps``): ``(L / d) e2 e2^T``
+    Sum-of-outer-products form with nonnegative weights guarantees PSD symmetry even in float32.
+    """
+    if friction_load <= 0.0 or epsilon <= 0.0:
+        return float(0.0), float(0.0), float(0.0), float(0.0), float(0.0), float(0.0)
+    n_sq = wp.dot(normal, normal)
+    if n_sq <= 0.0:
+        return float(0.0), float(0.0), float(0.0), float(0.0), float(0.0), float(0.0)
+    n = normal / wp.sqrt(n_sq)
+    tangent = relative - wp.dot(relative, n) * n
+    dist = wp.length(tangent)
+    s1 = float(0.0)
+    s2 = float(0.0)
+    e1 = wp.vec3(0.0)
+    e2 = wp.vec3(0.0)
+    if dist <= 1.0e-6 * epsilon:
+        k_stick = 2.0 * friction_load / epsilon
+        s1 = k_stick
+        s2 = k_stick
+        ref = wp.vec3(1.0, 0.0, 0.0)
+        if wp.abs(n[0]) >= 0.9:
+            ref = wp.vec3(0.0, 1.0, 0.0)
+        u = wp.cross(n, ref)
+        u_len = wp.length(u)
+        if u_len > 0.0:
+            e1 = u / u_len
+            v = wp.cross(n, e1)
+            v_len = wp.length(v)
+            if v_len > 0.0:
+                e2 = v / v_len
+    else:
+        if dist < epsilon:
+            ratio = dist / epsilon
+            s1 = (friction_load / epsilon) * (2.0 - ratio)
+            s2 = (2.0 * friction_load / epsilon) * (1.0 - ratio)
+        else:
+            s1 = friction_load / dist
+            s2 = float(0.0)
+        t_dir = tangent / dist
+        t_dir = t_dir - wp.dot(t_dir, n) * n
+        t_len = wp.length(t_dir)
+        if t_len > 0.0:
+            e1 = t_dir / t_len
+            b_dir = wp.cross(n, e1)
+            b_len = wp.length(b_dir)
+            if b_len > 0.0:
+                e2 = b_dir / b_len
+    xx = s2 * e1[0] * e1[0] + s1 * e2[0] * e2[0]
+    yy = s2 * e1[1] * e1[1] + s1 * e2[1] * e2[1]
+    zz = s2 * e1[2] * e1[2] + s1 * e2[2] * e2[2]
+    xy = s2 * e1[0] * e1[1] + s1 * e2[0] * e2[1]
+    xz = s2 * e1[0] * e1[2] + s1 * e2[0] * e2[2]
+    yz = s2 * e1[1] * e1[2] + s1 * e2[1] * e2[2]
+    return xx, yy, zz, xy, xz, yz
 
 
 @wp.func
@@ -210,12 +275,16 @@ def _bending_theta_gradient(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3):
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def _vertex_inertia_body_contact_kernel(
     x: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
     mass: wp.array[float],
     dt: float,
     points: wp.array2d[wp.vec3],
+    body_displacement: wp.array2d[wp.vec3],
     normals: wp.array2d[wp.vec3],
     body_radius: float,
     body_stiffness: float,
+    body_friction: float,
+    friction_eps: float,
     contact_mode: int,
     barrier_eps: float,
     hess6: wp.array2d[float],
@@ -241,6 +310,23 @@ def _vertex_inertia_body_contact_kernel(
                 xy += stiffness * normal[0] * normal[1]
                 xz += stiffness * normal[0] * normal[2]
                 yz += stiffness * normal[1] * normal[2]
+                if body_friction > 0.0 and friction_eps > 0.0:
+                    _, load = contact_potential_mode(gap, body_radius, body_stiffness, contact_mode, barrier_eps)
+                    if load > 0.0:
+                        rel = wp.vec3(0.0)
+                        if current.shape[0] > 0:
+                            rel = x[i] - current[i]
+                        if body_displacement.shape[0] > 0:
+                            rel = rel - body_displacement[i, shape]
+                        fxx, fyy, fzz, fxy, fxz, fyz = _friction_hessian_sym6(
+                            rel, normal, body_friction * load, friction_eps
+                        )
+                        xx += fxx
+                        yy += fyy
+                        zz += fzz
+                        xy += fxy
+                        xz += fxz
+                        yz += fyz
     inertia_diag[i] = inertia
     hess6[i, 0] = xx
     hess6[i, 1] = yy
@@ -253,10 +339,14 @@ def _vertex_inertia_body_contact_kernel(
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def _body_contact_add_blocks_kernel(
     x: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
     points: wp.array2d[wp.vec3],
+    body_displacement: wp.array2d[wp.vec3],
     normals: wp.array2d[wp.vec3],
     body_radius: float,
     body_stiffness: float,
+    body_friction: float,
+    friction_eps: float,
     contact_mode: int,
     barrier_eps: float,
     hess6: wp.array2d[float],
@@ -268,12 +358,35 @@ def _body_contact_add_blocks_kernel(
             gap = wp.dot(x[i] - points[i, shape], normal)
             stiffness = _contact_stiffness_mode(gap, body_radius, body_stiffness, contact_mode, barrier_eps, False)
             if stiffness > 0.0:
-                hess6[i, 0] += stiffness * normal[0] * normal[0]
-                hess6[i, 1] += stiffness * normal[1] * normal[1]
-                hess6[i, 2] += stiffness * normal[2] * normal[2]
-                hess6[i, 3] += stiffness * normal[0] * normal[1]
-                hess6[i, 4] += stiffness * normal[0] * normal[2]
-                hess6[i, 5] += stiffness * normal[1] * normal[2]
+                dxx = stiffness * normal[0] * normal[0]
+                dyy = stiffness * normal[1] * normal[1]
+                dzz = stiffness * normal[2] * normal[2]
+                dxy = stiffness * normal[0] * normal[1]
+                dxz = stiffness * normal[0] * normal[2]
+                dyz = stiffness * normal[1] * normal[2]
+                if body_friction > 0.0 and friction_eps > 0.0:
+                    _, load = contact_potential_mode(gap, body_radius, body_stiffness, contact_mode, barrier_eps)
+                    if load > 0.0:
+                        rel = wp.vec3(0.0)
+                        if current.shape[0] > 0:
+                            rel = x[i] - current[i]
+                        if body_displacement.shape[0] > 0:
+                            rel = rel - body_displacement[i, shape]
+                        fxx, fyy, fzz, fxy, fxz, fyz = _friction_hessian_sym6(
+                            rel, normal, body_friction * load, friction_eps
+                        )
+                        dxx += fxx
+                        dyy += fyy
+                        dzz += fzz
+                        dxy += fxy
+                        dxz += fxz
+                        dyz += fyz
+                hess6[i, 0] += dxx
+                hess6[i, 1] += dyy
+                hess6[i, 2] += dzz
+                hess6[i, 3] += dxy
+                hess6[i, 4] += dxz
+                hess6[i, 5] += dyz
 
 
 @wp.kernel(module="unique", module_options={"enable_backward": False})
@@ -321,6 +434,7 @@ def _stretch_bend_blocks_kernel(
 @wp.kernel(module="unique", module_options={"enable_backward": False})
 def _cloth_pair_contact_blocks_kernel(
     x: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
     faces: wp.array2d[wp.int32],
     edges: wp.array2d[wp.int32],
     vertices: wp.array[wp.int32],
@@ -329,6 +443,8 @@ def _cloth_pair_contact_blocks_kernel(
     second_edges: wp.array[wp.int32],
     radius: float,
     stiffness: float,
+    cloth_friction: float,
+    friction_eps: float,
     edge_epsilon: float,
     contact_mode: int,
     barrier_eps: float,
@@ -354,10 +470,26 @@ def _cloth_pair_contact_blocks_kernel(
             if wp.isfinite(distance) and distance > 0.0 and distance < radius:
                 stiffness_eff = _contact_stiffness_mode(distance, radius, stiffness, contact_mode, barrier_eps, True)
                 normal = separation / distance
+                bxx, byy, bzz, bxy, bxz, byz = _outer_sym6(normal, stiffness_eff, 0.0)
+                if cloth_friction > 0.0 and friction_eps > 0.0:
+                    _, load = cloth_contact_potential_mode(distance, radius, stiffness, contact_mode, barrier_eps)
+                    if load > 0.0:
+                        rel = wp.vec3(0.0)
+                        if current.shape[0] > 0:
+                            for corner in range(4):
+                                rel += weights[corner] * (x[ids[corner]] - current[ids[corner]])
+                        fxx, fyy, fzz, fxy, fxz, fyz = _friction_hessian_sym6(
+                            rel, normal, cloth_friction * load, friction_eps
+                        )
+                        bxx += fxx
+                        byy += fyy
+                        bzz += fzz
+                        bxy += fxy
+                        bxz += fxz
+                        byz += fyz
                 for corner in range(4):
-                    scale = stiffness_eff * weights[corner] * weights[corner]
-                    xx, yy, zz, xy, xz, yz = _outer_sym6(normal, scale, 0.0)
-                    _atomic_add_sym6(hess6, ids[corner], xx, yy, zz, xy, xz, yz)
+                    w2 = weights[corner] * weights[corner]
+                    _atomic_add_sym6(hess6, ids[corner], w2 * bxx, w2 * byy, w2 * bzz, w2 * bxy, w2 * bxz, w2 * byz)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -396,6 +528,75 @@ def spd_floor_sym6(hess6: torch.Tensor, floor: float) -> torch.Tensor:
     return matrix_to_sym6((evecs * evals.unsqueeze(-2)) @ evecs.transpose(-1, -2))
 
 
+def friction_hessian_sym6(
+    relative: torch.Tensor,
+    normal: torch.Tensor,
+    friction_load: torch.Tensor,
+    epsilon: float,
+) -> torch.Tensor:
+    """Exact globally PSD 3x3 tangential friction Hessian blocks ``(..., 6)`` matching ``contact.friction_work``.
+
+    Works in both ``float32`` and ``float64`` across stick, transition, and slip regimes:
+      - stick (``d <= tol * eps``): ``(2 L / eps) * (I - n n^T)``
+      - transition (``0 < d < eps``): ``(2 L / eps) (1 - d/eps) t_hat t_hat^T + (L / eps) (2 - d/eps) b_hat b_hat^T``
+      - slip (``d >= eps``): ``(L / d) b_hat b_hat^T``
+    where ``t_hat = t / ||t||`` and ``b_hat = n x t_hat``.
+    """
+    dtype = relative.dtype
+    device = relative.device
+    out_shape = (*relative.shape[:-1], 6)
+    if epsilon <= 0.0:
+        return torch.zeros(out_shape, dtype=dtype, device=device)
+
+    n_norm = normal.norm(dim=-1, keepdim=True)
+    valid_n = n_norm.squeeze(-1) > 0.0
+    n = torch.where(valid_n.unsqueeze(-1), normal / n_norm.clamp_min(1e-30), torch.zeros_like(normal))
+    active = valid_n & (friction_load > 0.0)
+
+    tangent = relative - (relative * n).sum(dim=-1, keepdim=True) * n
+    dist = tangent.norm(dim=-1)
+    tol = 1e-12 if dtype == torch.float64 else 1e-6
+    is_stick = dist <= tol * epsilon
+    is_trans = (~is_stick) & (dist < epsilon)
+
+    # Orthonormal tangent frame {e1, e2} orthogonal to n in every regime
+    ref_x = torch.zeros_like(n)
+    ref_x[..., 0] = 1.0
+    ref_y = torch.zeros_like(n)
+    ref_y[..., 1] = 1.0
+    ref = torch.where(n[..., 0:1].abs() >= 0.9, ref_y, ref_x)
+    u_stick = torch.linalg.cross(n, ref, dim=-1)
+    u_stick = u_stick / u_stick.norm(dim=-1, keepdim=True).clamp_min(1e-30)
+
+    t_dir = tangent / dist.clamp_min(1e-30).unsqueeze(-1)
+    t_dir = t_dir - (t_dir * n).sum(dim=-1, keepdim=True) * n
+    t_dir = t_dir / t_dir.norm(dim=-1, keepdim=True).clamp_min(1e-30)
+
+    e1 = torch.where(is_stick.unsqueeze(-1), u_stick, t_dir)
+    e2 = torch.linalg.cross(n, e1, dim=-1)
+    e2 = e2 / e2.norm(dim=-1, keepdim=True).clamp_min(1e-30)
+
+    k_stick = (2.0 / epsilon) * friction_load
+    ratio = (dist / epsilon).clamp(0.0, 1.0)
+    s1_trans = (friction_load / epsilon) * (2.0 - ratio)
+    s2_trans = (2.0 * friction_load / epsilon) * (1.0 - ratio)
+    s1_slip = friction_load / dist.clamp_min(1e-30)
+    zero = torch.zeros_like(friction_load)
+
+    s1 = torch.where(is_stick, k_stick, torch.where(is_trans, s1_trans, s1_slip))
+    s2 = torch.where(is_stick, k_stick, torch.where(is_trans, s2_trans, zero))
+    s1 = torch.where(active, s1, zero)
+    s2 = torch.where(active, s2, zero)
+
+    xx = s2 * e1[..., 0] * e1[..., 0] + s1 * e2[..., 0] * e2[..., 0]
+    yy = s2 * e1[..., 1] * e1[..., 1] + s1 * e2[..., 1] * e2[..., 1]
+    zz = s2 * e1[..., 2] * e1[..., 2] + s1 * e2[..., 2] * e2[..., 2]
+    xy = s2 * e1[..., 0] * e1[..., 1] + s1 * e2[..., 0] * e2[..., 1]
+    xz = s2 * e1[..., 0] * e1[..., 2] + s1 * e2[..., 0] * e2[..., 2]
+    yz = s2 * e1[..., 1] * e1[..., 2] + s1 * e2[..., 1] * e2[..., 2]
+    return torch.stack((xx, yy, zz, xy, xz, yz), dim=-1)
+
+
 # ---------------------------------------------------------------------------------------------
 # Static per-model / per-group caches
 # ---------------------------------------------------------------------------------------------
@@ -429,6 +630,7 @@ class _StaticTopology:
         self.bending_weight = from_torch(bw)
         self.edges = from_torch(e)
         self.empty_planes = from_torch(m.new_empty((0, 0, 3)), dtype=wp.vec3)
+        self.empty_vec3 = from_torch(m.new_empty((0, 3)), dtype=wp.vec3)
         self.empty_indices = from_torch(f.new_empty(0))
         self.empty_counts = from_torch(f.new_empty(0))
 
@@ -440,6 +642,8 @@ class _ModelCache:
             model.bending_indices, model.bending_weight, model.edges,
         )
         self.launcher = KernelLauncher()
+        self.last_x: torch.Tensor | None = None
+        self.last_current: torch.Tensor | None = None
 
 
 _MODEL_CACHES: dict[int, tuple[weakref.ref, _ModelCache]] = {}
@@ -456,6 +660,33 @@ def _model_cache(model) -> _ModelCache:
     cache = _ModelCache(model)
     _MODEL_CACHES[id(model)] = (weakref.ref(model), cache)
     return cache
+
+
+def record_friction_reference(model, x: torch.Tensor, current: torch.Tensor) -> None:
+    """Record the latest ``(x, current)`` pair from ``Energy`` so callers that omit ``current`` get exact slip."""
+    entry = _MODEL_CACHES.get(id(model))
+    if entry is not None and entry[0]() is model:
+        cache = entry[1]
+    else:
+        cache = _model_cache(model)
+    cache.last_x = x
+    cache.last_current = current
+
+
+def _resolve_current(cache: _ModelCache, x: torch.Tensor, current: torch.Tensor | None) -> torch.Tensor | None:
+    if current is not None:
+        return current
+    last_x = cache.last_x
+    last_current = cache.last_current
+    if (
+        last_x is not None
+        and last_current is not None
+        and last_x.data_ptr() == x.data_ptr()
+        and last_x.shape == x.shape
+        and last_x.device == x.device
+    ):
+        return last_current
+    return None
 
 
 class PackedClothTopology(_StaticTopology):
@@ -522,6 +753,37 @@ class PackedClothTopology(_StaticTopology):
             normals[offset:offset + size, :planes.shape[1]] = contact.collision_normals
         return points, normals
 
+    def body_displacements(self):
+        """Pack the per-episode ``state.body_contact.collision_displacement``, zero-padded to the widest episode."""
+        shapes = 0
+        disps = []
+        for episode in self.episodes:
+            contact = getattr(episode.state, "body_contact", None)
+            disp = None if contact is None else getattr(contact, "collision_displacement", None)
+            disps.append(disp)
+            if disp is not None and disp.shape[1] > shapes:
+                shapes = disp.shape[1]
+        if shapes == 0:
+            return None
+        device = self.tensors[0].device
+        out = torch.zeros((self.vertex_count, shapes, 3), device=device)
+        for offset, size, disp in zip(self.offsets, self.sizes, disps):
+            if disp is None:
+                continue
+            out[offset:offset + size, :disp.shape[1]] = disp
+        return out
+
+    def current_positions(self):
+        """Pack per-episode ``state.positions`` if available on every episode."""
+        device = self.tensors[0].device
+        parts = []
+        for episode in self.episodes:
+            pos = getattr(episode.state, "positions", None)
+            if pos is None:
+                return None
+            parts.append(pos.to(device=device, dtype=torch.float32))
+        return torch.cat(parts, dim=0).contiguous() if parts else None
+
     def cloth_pairs(self):
         """Pack the per-episode collision pairs of episodes with ``cloth_contact`` enabled."""
         device = self.tensors[0].device
@@ -555,6 +817,9 @@ def _same_physics(first, second) -> bool:
         and a.cloth_contact_stiffness == b.cloth_contact_stiffness
         and a.contact_model == b.contact_model
         and a.barrier_eps == b.barrier_eps
+        and a.friction_eps == b.friction_eps
+        and first.material.friction == second.material.friction
+        and first.material.cloth_friction == second.material.cloth_friction
     )
 
 
@@ -598,6 +863,11 @@ def _evaluate(
     barrier_eps: float,
     edge_epsilon: float,
     geometric: bool,
+    current: torch.Tensor | None = None,
+    body_displacement: torch.Tensor | None = None,
+    body_friction: float = 0.0,
+    cloth_friction: float = 0.0,
+    friction_eps: float = 0.0,
     pair_counts: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -618,10 +888,21 @@ def _evaluate(
                 f"out buffers must be ({count}, 6) and ({count},), got {tuple(hess6.shape)} and {tuple(inertia_diag.shape)}"
             )
     if points is None or len(points) == 0 or points.shape[1] == 0:
-        planes = [topology.empty_planes, topology.empty_planes]
+        pts_wp = topology.empty_planes
+        disp_wp = topology.empty_planes
+        nrms_wp = topology.empty_planes
     else:
-        planes = [from_torch(points.to(torch.float32).contiguous(), dtype=wp.vec3),
-                  from_torch(normals.to(torch.float32).contiguous(), dtype=wp.vec3)]
+        pts_wp = from_torch(points.to(torch.float32).contiguous(), dtype=wp.vec3)
+        nrms_wp = from_torch(normals.to(torch.float32).contiguous(), dtype=wp.vec3)
+        if body_displacement is not None and len(body_displacement) == len(points) and body_displacement.shape[1] == points.shape[1]:
+            disp_wp = from_torch(body_displacement.to(torch.float32).contiguous(), dtype=wp.vec3)
+        else:
+            disp_wp = topology.empty_planes
+    cur_wp = (
+        topology.empty_vec3
+        if current is None
+        else from_torch(current.detach().to(torch.float32).contiguous(), dtype=wp.vec3)
+    )
     vertex_ids, face_ids, edge_a, edge_b = _pair_arrays(pairs, topology)
     counts_wp = topology.empty_counts if pair_counts is None else from_torch(pair_counts)
     pair_count = len(vertex_ids) + len(edge_a)
@@ -632,7 +913,8 @@ def _evaluate(
         launcher.launch(
             _vertex_inertia_body_contact_kernel, count,
             inputs=[
-                (x, wp.vec3), topology.mass, dt, *planes, body_radius, body_stiffness, mode, barrier_eps,
+                (x, wp.vec3), cur_wp, topology.mass, dt, pts_wp, disp_wp, nrms_wp,
+                body_radius, body_stiffness, body_friction, friction_eps, mode, barrier_eps,
                 hess6, inertia_diag,
             ], device=device,
         )
@@ -649,8 +931,9 @@ def _evaluate(
             launcher.launch(
                 _cloth_pair_contact_blocks_kernel, pair_count,
                 inputs=[
-                    (x, wp.vec3), topology.faces, topology.edges, vertex_ids, face_ids, edge_a, edge_b,
-                    cloth_radius, cloth_stiffness, edge_epsilon, mode, barrier_eps, counts_wp, hess6,
+                    (x, wp.vec3), cur_wp, topology.faces, topology.edges, vertex_ids, face_ids, edge_a, edge_b,
+                    cloth_radius, cloth_stiffness, cloth_friction, friction_eps, edge_epsilon, mode, barrier_eps,
+                    counts_wp, hess6,
                 ], device=device,
             )
     return hess6, inertia_diag
@@ -670,30 +953,65 @@ def add_contact_hessian6(
     contact_model: str | None = None,
     barrier_eps: float | None = None,
     edge_epsilon: float = 1e-5,
+    current: torch.Tensor | None = None,
+    body_friction: float | None = None,
+    cloth_friction: float | None = None,
+    friction_eps: float | None = None,
 ) -> torch.Tensor:
-    """Add body-plane and surface VT/EE contact 3x3 diagonal blocks into ``hess6`` in-place (works for cloth & tet)."""
+    """Add body-plane and surface VT/EE normal + tangential friction 3x3 diagonal blocks into ``hess6`` in-place."""
     config = model.config
+    material = model.material
     contact_model = config.contact_model if contact_model is None else contact_model
     if contact_model not in CONTACT_MODEL_IDS:
         raise ValueError(f"Unknown contact_model: {contact_model!r}")
     barrier_eps = config.barrier_eps if barrier_eps is None else float(barrier_eps)
     body_k = config.body_contact_stiffness if body_stiffness is None else float(body_stiffness)
     cloth_k = config.cloth_contact_stiffness if cloth_stiffness is None else float(cloth_stiffness)
+    body_mu = float(material.friction) if body_friction is None else float(body_friction)
+    # Cloth-cloth self-contact friction pairs have H_pair = (w w^T) (x) H_fric with rigid co-motion
+    # nullspace 1 (sum_c w_c = 0). Adding only diagonal w_c^2 H_fric without off-diagonal coupling
+    # creates a spurious world-space anchor that locks multi-layer pinched cloth co-motion; keep it
+    # opt-in while enabling exact diagonal body-contact friction by default.
+    cloth_mu = 0.0 if cloth_friction is None else float(cloth_friction)
+    fric_smooth = (
+        float(config.friction_eps) * float(config.dt)
+        if friction_eps is None
+        else float(friction_eps) * float(config.dt)
+    )
     mode = CONTACT_MODEL_IDS[contact_model]
     has_body = body_contact is not None and body_k > 0.0 and len(body_contact.collision_points) > 0 and body_contact.collision_points.shape[1] > 0
     has_pairs = cloth_pairs is not None and cloth_k > 0.0
     if not has_body and not has_pairs:
         return hess6
-    x = x.detach().to(torch.float32).contiguous()
     cache = _model_cache(model)
+    resolved_current = _resolve_current(cache, x, current)
+    if resolved_current is None:
+        # Without a matching previous-step position reference (e.g. rest-pose graph init or
+        # Hessian-only preconditioner queries), never fabricate stick stiffness on unknown slip.
+        body_mu = 0.0
+        cloth_mu = 0.0
+    x = x.detach().to(torch.float32).contiguous()
+    cur_wp = (
+        cache.topology.empty_vec3
+        if resolved_current is None
+        else from_torch(resolved_current.detach().to(torch.float32).contiguous(), dtype=wp.vec3)
+    )
     device = str(x.device)
     with wp.ScopedStream(warp_stream(x.device), sync_enter=False, sync_exit=False):
         if has_body:
             pts = from_torch(body_contact.collision_points.to(torch.float32).contiguous(), dtype=wp.vec3)
             nrms = from_torch(body_contact.collision_normals.to(torch.float32).contiguous(), dtype=wp.vec3)
+            body_disp = getattr(body_contact, "collision_displacement", None)
+            if body_disp is not None and len(body_disp) == len(body_contact.collision_points) and body_disp.shape[1] == body_contact.collision_points.shape[1]:
+                disp_wp = from_torch(body_disp.to(torch.float32).contiguous(), dtype=wp.vec3)
+            else:
+                disp_wp = cache.topology.empty_planes
             cache.launcher.launch(
                 _body_contact_add_blocks_kernel, len(x),
-                inputs=[(x, wp.vec3), pts, nrms, config.body_contact_radius, body_k, mode, barrier_eps, hess6],
+                inputs=[
+                    (x, wp.vec3), cur_wp, pts, disp_wp, nrms,
+                    config.body_contact_radius, body_k, body_mu, fric_smooth, mode, barrier_eps, hess6,
+                ],
                 device=device,
             )
         if has_pairs:
@@ -704,9 +1022,10 @@ def add_contact_hessian6(
                 cache.launcher.launch(
                     _cloth_pair_contact_blocks_kernel, pair_count,
                     inputs=[
-                        (x, wp.vec3), cache.topology.faces, cache.topology.edges,
+                        (x, wp.vec3), cur_wp, cache.topology.faces, cache.topology.edges,
                         vertex_ids, face_ids, edge_a, edge_b,
-                        config.cloth_contact_radius, cloth_k, edge_epsilon, mode, barrier_eps, counts_wp, hess6,
+                        config.cloth_contact_radius, cloth_k, cloth_mu, fric_smooth, edge_epsilon,
+                        mode, barrier_eps, counts_wp, hess6,
                     ], device=device,
                 )
     return hess6
@@ -746,12 +1065,17 @@ def cloth_block_hessian6(
     spd_floor: float = 1e-6,
     edge_epsilon: float = 1e-5,
     pair_counts: torch.Tensor | None = None,
+    current: torch.Tensor | None = None,
+    body_friction: float | None = None,
+    cloth_friction: float | None = None,
+    friction_eps: float | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SPD 3x3 vertex block-diagonal Hessian ``(hess6, inertia_diag)`` of the cloth incremental potential.
 
     ``hess6`` is ``(V, 6)`` packed ``(xx, yy, zz, xy, xz, yz)`` (see :func:`nedo.energy.tet_hessian.solve_sym3x3`)
-    and sums inertia, stretching, bending and contact blocks; ``inertia_diag`` is ``(V,)`` ``= vertex_mass / dt^2``.
+    and sums inertia, stretching, bending and contact (normal + tangential friction) blocks;
+    ``inertia_diag`` is ``(V,)`` ``= vertex_mass / dt^2``.
 
     Args:
         model: NeDO cloth ``Model`` (``faces``, ``dm_inverse``, ``face_area``, ``bending_indices``, ...).
@@ -764,6 +1088,11 @@ def cloth_block_hessian6(
             rest) and floor the eigenvalues to ``spd_floor * lambda_max`` so the blocks stay strictly SPD.
         spd_floor: relative eigenvalue floor used with ``geometric=True`` (``<= 0`` disables the floor).
         edge_epsilon: closest-point regularization for edge-edge pairs (``SolverConfig.edge_eps``).
+        current: optional previous-step positions ``(V, 3)`` for tangential friction slip; falls back to the
+            last ``(x, current)`` recorded by ``Energy`` or zero cloth displacement (stick regime).
+        body_friction / cloth_friction / friction_eps: override ``material.friction`` (default for body contact),
+            diagonal cloth-pair friction (defaults to ``0.0`` to avoid locking multi-layer co-motion; opt-in), and
+            ``config.friction_eps`` (velocity smoothing threshold; multiplied by ``dt`` internally).
         out: optional static ``(hess6, inertia_diag)`` buffers to write into in-place (CUDA Graph capture /
             lagged Hessian reuse); when given, both returned tensors are exactly these buffers.
     """
@@ -772,19 +1101,37 @@ def cloth_block_hessian6(
     barrier_eps = config.barrier_eps if barrier_eps is None else float(barrier_eps)
     body_k = config.body_contact_stiffness if body_stiffness is None else float(body_stiffness)
     cloth_k = config.cloth_contact_stiffness if cloth_stiffness is None else float(cloth_stiffness)
+    body_mu = float(material.friction) if body_friction is None else float(body_friction)
+    # Cloth-cloth self-contact friction pairs have H_pair = (w w^T) (x) H_fric with rigid co-motion
+    # nullspace 1 (sum_c w_c = 0). Adding only diagonal w_c^2 H_fric without off-diagonal coupling
+    # creates a spurious world-space anchor that locks multi-layer pinched cloth co-motion; keep it
+    # opt-in while enabling exact diagonal body-contact friction by default.
+    cloth_mu = 0.0 if cloth_friction is None else float(cloth_friction)
+    fric_smooth = (
+        float(config.friction_eps) * float(config.dt)
+        if friction_eps is None
+        else float(friction_eps) * float(config.dt)
+    )
     mu, bulk = _stretching_coefficients(material)
     cache = _model_cache(model)
-    points = normals = None
+    resolved_current = _resolve_current(cache, x, current)
+    if resolved_current is None:
+        body_mu = 0.0
+        cloth_mu = 0.0
+    points = normals = body_disp = None
     if body_contact is not None and body_k > 0.0:
         points, normals = body_contact.collision_points, body_contact.collision_normals
+        body_disp = getattr(body_contact, "collision_displacement", None)
     if cloth_pairs is not None and cloth_k <= 0.0:
         cloth_pairs = None
     hess6, inertia_diag = _evaluate(
         cache.launcher, cache.topology, x, points, normals, cloth_pairs,
         dt=config.dt, mu=mu, bulk=bulk, body_radius=config.body_contact_radius, body_stiffness=body_k,
         cloth_radius=config.cloth_contact_radius, cloth_stiffness=cloth_k, contact_model=contact_model,
-        barrier_eps=barrier_eps, edge_epsilon=edge_epsilon, geometric=geometric, pair_counts=pair_counts,
-        out=out,
+        barrier_eps=barrier_eps, edge_epsilon=edge_epsilon, geometric=geometric,
+        current=resolved_current, body_displacement=body_disp,
+        body_friction=body_mu, cloth_friction=cloth_mu, friction_eps=fric_smooth,
+        pair_counts=pair_counts, out=out,
     )
     return _finish(hess6, geometric, spd_floor, inplace=out is not None), inertia_diag
 
@@ -802,6 +1149,10 @@ def cloth_block_hessian6_packed(
     spd_floor: float = 1e-6,
     edge_epsilon: float = 1e-5,
     pair_counts: torch.Tensor | None = None,
+    current_packed: torch.Tensor | None = None,
+    body_friction: float | None = None,
+    cloth_friction: float | None = None,
+    friction_eps: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Batched :func:`cloth_block_hessian6` for a packed group of episodes (single kernel launches).
 
@@ -820,15 +1171,34 @@ def cloth_block_hessian6_packed(
     barrier_eps = config.barrier_eps if barrier_eps is None else float(barrier_eps)
     body_k = config.body_contact_stiffness if body_stiffness is None else float(body_stiffness)
     cloth_k = config.cloth_contact_stiffness if cloth_stiffness is None else float(cloth_stiffness)
+    body_mu = float(material.friction) if body_friction is None else float(body_friction)
+    # Cloth-cloth self-contact friction pairs have H_pair = (w w^T) (x) H_fric with rigid co-motion
+    # nullspace 1 (sum_c w_c = 0). Adding only diagonal w_c^2 H_fric without off-diagonal coupling
+    # creates a spurious world-space anchor that locks multi-layer pinched cloth co-motion; keep it
+    # opt-in while enabling exact diagonal body-contact friction by default.
+    cloth_mu = 0.0 if cloth_friction is None else float(cloth_friction)
+    fric_smooth = (
+        float(config.friction_eps) * float(config.dt)
+        if friction_eps is None
+        else float(friction_eps) * float(config.dt)
+    )
     mu, bulk = _stretching_coefficients(material)
-    points = normals = None
+    points = normals = body_disp = None
     if body_k > 0.0:
         points, normals = topology.body_planes()
+        body_disp = topology.body_displacements()
     pairs = topology.cloth_pairs() if cloth_k > 0.0 else None
+    current = topology.current_positions() if current_packed is None else current_packed
+    if current is None:
+        body_mu = 0.0
+        cloth_mu = 0.0
     hess6, inertia_diag = _evaluate(
         topology.launcher, topology, x_packed, points, normals, pairs,
         dt=config.dt, mu=mu, bulk=bulk, body_radius=config.body_contact_radius, body_stiffness=body_k,
         cloth_radius=config.cloth_contact_radius, cloth_stiffness=cloth_k, contact_model=contact_model,
         barrier_eps=barrier_eps, edge_epsilon=edge_epsilon, geometric=geometric,
+        current=current, body_displacement=body_disp,
+        body_friction=body_mu, cloth_friction=cloth_mu, friction_eps=fric_smooth,
+        pair_counts=pair_counts,
     )
     return _finish(hess6, geometric, spd_floor), inertia_diag
