@@ -35,5 +35,6 @@ close_criteria:
   - "SA-AMG 对含关节限位与 PD 伺服的 ABD 链保持稳定低 K 收敛（解锁 PROB-002 / PROB-006 联调）"
 promotion_target:
   guard_tier: "L2-MVP (#1, #3)"
+  pr_url: "https://github.com/Lantianyou/nedo/pull/17"
   regression_tests:
     - "tests/test_abd_joint_limits_pd_servo.py"
