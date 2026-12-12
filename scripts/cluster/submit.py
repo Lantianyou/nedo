@@ -327,6 +327,8 @@ trap 'rm -rf {{shlex.quote(lock_dir)}}' EXIT
 cd {{shlex.quote(checkout)}}
 export PYTHONPATH={{shlex.quote(checkout + '/src')}}
 export OMP_NUM_THREADS=4
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
 export CUDA_VISIBLE_DEVICES={{devs}}
 {{launch}}
 '''
@@ -363,6 +365,8 @@ trap cleanup EXIT
 cd {shlex.quote(checkout)}
 export PYTHONPATH={shlex.quote(checkout + '/src')}
 export OMP_NUM_THREADS=4
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
 export CUDA_VISIBLE_DEVICES={devs}
 {launch_line}
 """

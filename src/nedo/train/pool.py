@@ -247,13 +247,17 @@ class EpisodePool:
             x = seq.initial_positions.to(self.device).clone()
             pinned = seq.pin_mask.to(self.device)
             pin_m = pinned[:, None]
+            # Initial clearance push + single BVH refit of target body (body mesh is static during relaxation).
+            bc = bq.query(x, b_tgt, b0, refit=True)
+            pen = (min_clr - bc.clearance).clamp(0.0, 0.015)
+            x = x + (pen[:, None] * bc.outward_normals).masked_fill(pin_m, 0.0)
+            # Each relax step clamps ||dx|| <= 5mm (vs ~20mm query_radius), so refreshing broadphase every 3 iters
+            # keeps all active pairs covered while cutting ~2.5x redundant BVH rebuilds & 2x redundant bq.query calls.
+            pairs = None
             for relax_it in range(relax_iters):
-                bc = bq.query(x, b_tgt, b0, refit=(relax_it == 0))
-                pen = (min_clr - bc.clearance).clamp(0.0, 0.015)
-                if bool((pen > 0.0).any()):
-                    x = x + (pen[:, None] * bc.outward_normals).masked_fill(pin_m, 0.0)
-                    bc = bq.query(x, b_tgt, b0, refit=False)
-                pairs = det.detect(x, solver_cfg.query_radius, capture=False)
+                bc = bq.query(x, b_tgt, b0, refit=False)
+                if pairs is None or (relax_it % 3 == 0):
+                    pairs = det.detect(x, solver_cfg.query_radius, capture=False)
                 g = en_cub.gradient(x, x, x, bc, cloth_pairs=pairs, cloth_stiffness=1000.0, body_stiffness=2000.0)
                 h6, _ = cloth_block_hessian6(
                     m_cub, x, body_contact=bc, cloth_pairs=pairs, body_stiffness=2000.0, cloth_stiffness=1000.0,
@@ -261,7 +265,8 @@ class EpisodePool:
                 dx = -0.5 * solve_sym3x3_blocks(h6, g, eps=1e-6, reg_rel=1e-2)
                 dn = dx.norm(dim=-1, keepdim=True).clamp_min(1e-12)
                 dx = dx * (0.005 / dn).clamp_max(1.0)
-                x = x + dx.masked_fill(pin_m, 0.0)
+                pen = (min_clr - bc.clearance).clamp(0.0, 0.015)
+                x = x + (dx + pen[:, None] * bc.outward_normals).masked_fill(pin_m, 0.0)
 
             # Final strict clearance projection against frame-0 target body (body_next) so iter-0 has 0 penetration.
             bc_f = bq.query(x, b_tgt, b0, refit=False)

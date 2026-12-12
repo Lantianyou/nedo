@@ -291,6 +291,11 @@ def main():
     p.add_argument("--log-every", type=int, default=200)
     p.add_argument("--conflict-every", type=int, default=1000)
     p.add_argument("--save-every", type=int, default=10000)
+    p.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile(dynamic=True) on packed feature extraction and MultigridOptimizer.forward_packed.",
+    )
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
     iteration_budgets: tuple[int, ...] = args.iter_budgets
@@ -405,6 +410,18 @@ def main():
             dist.broadcast(p_tensor.data, src=0)
 
     ema = ModelEMA(network, decay=args.ema_decay) if args.ema_decay > 0.0 else None
+
+    if args.compile and device.type == "cuda":
+        from nedo.nn import features as _feat_mod
+        from nedo.nn import multigrid as _mg_mod
+
+        compiled_pf = torch.compile(_feat_mod.packed_multigrid_node_features, dynamic=True)
+        _feat_mod.packed_multigrid_node_features = compiled_pf
+        _mg_mod.packed_multigrid_node_features = compiled_pf
+        if hasattr(network, "forward_packed"):
+            network.forward_packed = torch.compile(network.forward_packed, dynamic=True)
+        if rank == 0:
+            print("[compile] enabled torch.compile(dynamic=True) on packed features + forward_packed", flush=True)
 
     params = [p_t for p_t in network.parameters() if p_t.requires_grad]
     n_params = sum(p_t.numel() for p_t in params)
