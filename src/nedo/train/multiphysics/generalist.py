@@ -298,6 +298,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 sa_amg_cotrain=args.sa_amg_cotrain,
                 sa_amg_nn_residual=args.sa_amg_nn_residual,
                 sync_k_steps=args.sync_k_steps,
+                buckling_prob=args.proc_cloth_buckling_prob,
+                prebuckled_prob=args.proc_cloth_prebuckled_prob,
+                loss_mode=args.proc_cloth_loss_mode,
+                bptt_unroll=args.proc_cloth_bptt_unroll,
+                cold_reset_prob=args.proc_cloth_cold_reset_prob,
             )
         elif f == "tet":
             adapters[f] = TetFamilyAdapter(

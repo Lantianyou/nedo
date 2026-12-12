@@ -141,6 +141,18 @@ class GeneralistConfig:
     """Optional per-family total vertex budget per batch (0 = unlimited; e.g. 16384 for 24GB 4090s)."""
     proc_cloth_min_verts: int = 150
     proc_cloth_max_verts: int = 2000
+    proc_cloth_buckling_prob: float = 0.0
+    """Probability of drawing an SO(3)-equivariant progressive in-plane buckling episode in ProcClothFamilyAdapter."""
+    proc_cloth_prebuckled_prob: float = 0.45
+    """Fraction of procedural buckling episodes initialized directly on the curved post-buckling manifold."""
+    proc_cloth_loss_mode: Literal[
+        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
+    ] = "global"
+    """Optional isotropic or anisotropic 3x3 Hessian-diagonal loss preconditioning in ProcClothFamilyAdapter."""
+    proc_cloth_bptt_unroll: bool = False
+    """Enable balanced local + terminal telescoping BPTT unroll in ProcClothFamilyAdapter."""
+    proc_cloth_cold_reset_prob: float = 0.0
+    """Probability of resetting History to cold-start zeros at frame boundaries in ProcClothFamilyAdapter."""
     data_root: str = ""
     wide_cloth_material: bool = True
     multi_dt_cloth: bool = True
