@@ -951,9 +951,10 @@ def v2_krylov_combine_pmax_kernel(
 
 @triton.jit
 def v2_trust_mom_reduce_kernel(
-    P_RAW, PMAX_PARTS, UPDATE_IN, RAW, LG, LU, PN, INERT, PIN, TM_STAT, N, NPARTS,
+    P_RAW, PMAX_PARTS, UPDATE_IN, RAW, LG, LU, PN, HESS, INERT, PIN, TM_STAT, N, NPARTS,
     ROWS: tl.constexpr, PARTS: tl.constexpr,
     HAS_KRYLOV: tl.constexpr, HAS_MONOTONE: tl.constexpr, HAS_CONSERVE: tl.constexpr, HAS_INERT: tl.constexpr,
+    SOLVE_P_TRUST: tl.constexpr = False,
 ):
     """Apply final Krylov 0.08 cap (if enabled) and accumulate all trust/backtrack/momentum reductions.
 
@@ -1009,9 +1010,37 @@ def v2_trust_mom_reduce_kernel(
     tl.store(TM_STAT + 4 * PARTS + pid, tl.sum(gpx * gpx + gpy * gpy + gpz * gpz, 0))
 
     if HAS_KRYLOV:
-        pnx = tl.where(free, tl.load(PN + rows * 3 + 0, valid, 0.0), 0.0)
-        pny = tl.where(free, tl.load(PN + rows * 3 + 1, valid, 0.0), 0.0)
-        pnz = tl.where(free, tl.load(PN + rows * 3 + 2, valid, 0.0), 0.0)
+        if SOLVE_P_TRUST:
+            a0 = tl.load(HESS + rows * 6 + 0, free, 1.0)
+            b0 = tl.load(HESS + rows * 6 + 1, free, 1.0)
+            c0 = tl.load(HESS + rows * 6 + 2, free, 1.0)
+            d0 = tl.load(HESS + rows * 6 + 3, free, 0.0)
+            e0 = tl.load(HESS + rows * 6 + 4, free, 0.0)
+            f0 = tl.load(HESS + rows * 6 + 5, free, 0.0)
+            sc = tl.maximum((a0 + b0 + c0) / 3.0, 1e-9)
+            inv_sc = 1.0 / sc
+            reg = 1e-4 + 1e-9 * inv_sc
+            a = a0 * inv_sc + reg
+            b = b0 * inv_sc + reg
+            c = c0 * inv_sc + reg
+            d = d0 * inv_sc
+            e = e0 * inv_sc
+            f = f0 * inv_sc
+            c00 = b * c - f * f
+            c01 = e * f - d * c
+            c02 = d * f - b * e
+            c11 = a * c - e * e
+            c12 = d * e - a * f
+            c22 = a * b - d * d
+            det = tl.maximum(a * c00 + d * c01 + e * c02, 1e-18)
+            ids = inv_sc / det
+            pnx = tl.where(free, (c00 * gx + c01 * gy + c02 * gz) * ids, 0.0)
+            pny = tl.where(free, (c01 * gx + c11 * gy + c12 * gz) * ids, 0.0)
+            pnz = tl.where(free, (c02 * gx + c12 * gy + c22 * gz) * ids, 0.0)
+        else:
+            pnx = tl.where(free, tl.load(PN + rows * 3 + 0, valid, 0.0), 0.0)
+            pny = tl.where(free, tl.load(PN + rows * 3 + 1, valid, 0.0), 0.0)
+            pnz = tl.where(free, tl.load(PN + rows * 3 + 2, valid, 0.0), 0.0)
         p_n = libdevice.sqrt(pnx * pnx + pny * pny + pnz * pnz)
         u_n = libdevice.sqrt(ux * ux + uy * uy + uz * uz)
         tl.store(TM_STAT + 5 * PARTS + pid, tl.max(p_n, 0))

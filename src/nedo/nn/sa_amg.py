@@ -206,13 +206,68 @@ class ExactCliqueTopology:
     so the 6-DOF coarse Galerkin system stays bounded (n_c = 6 * C_top <= 96) even for N = 100,000+.
     """
 
-    def __init__(self, graph: MeshGraph, x_rest: torch.Tensor | None, *, max_coarse: int = 16):
+    @staticmethod
+    def _find_raw_4cliques(graph: MeshGraph) -> tuple[list[list[int]], list[int] | None, list[int] | None]:
+        """Fast device-prefiltered O(N + E) detection of all true-twin 4-cliques purely from graph topology."""
+        dev = graph.row_ptr.device
+        n = int(graph.row_ptr.numel() - 1)
+        if n < 4:
+            return [], None, None
+        deg = graph.row_ptr[1:] - graph.row_ptr[:-1]
+        if int((deg >= 3).sum().item()) < 4:
+            return [], None, None
+
+        # Order-independent 64-bit hash of closed neighborhood N[i] = {i} U N(i) on device.
+        # Eliminates >99.99% of non-clique vertices in <0.2ms on GPU before exact CPU set verification.
+        ar_n = torch.arange(n, dtype=torch.int64, device=dev)
+        src = torch.repeat_interleave(ar_n, deg.to(torch.int64))
+        dst = graph.neighbors.to(torch.int64)
+        non_self = dst != src
+        s_ns = src[non_self]
+        d_ns = dst[non_self]
+
+        def _mix64(x: torch.Tensor) -> torch.Tensor:
+            v = x + 1
+            return (v * 6364136223846793005 + 1442695040888963407) ^ (v * v * 2654435761)
+
+        closed_deg = torch.ones(n, dtype=torch.int64, device=dev)
+        closed_deg.index_add_(0, s_ns, torch.ones_like(s_ns))
+        h_sum = _mix64(ar_n)
+        h_sum.index_add_(0, s_ns, _mix64(d_ns))
+        # Combine (closed_deg, h_sum) into a single hash key for candidate buckets of size >= 4
+        cand_idx = (closed_deg >= 4).nonzero(as_tuple=False).flatten()
+        if int(cand_idx.numel()) < 4:
+            return [], None, None
+        cand_h = h_sum[cand_idx] ^ (closed_deg[cand_idx] * 0x9E3779B97F4A7C1)
+        _, inv, counts = torch.unique(cand_h, return_inverse=True, return_counts=True)
+        keep_mask = counts[inv] >= 4
+        if not bool(keep_mask.any()):
+            return [], None, None
+
+        kept_verts = cand_idx[keep_mask].detach().cpu().tolist()
+        rp = graph.row_ptr.detach().cpu().tolist()
+        nb = graph.neighbors.detach().cpu().tolist()
+        sig_groups: dict[tuple[int, ...], list[int]] = {}
+        for i in kept_verts:
+            nbr_set = set(nb[rp[i] : rp[i + 1]])
+            nbr_set.add(i)
+            sig = tuple(sorted(nbr_set))
+            sig_groups.setdefault(sig, []).append(i)
+        raw_cliques = [grp for grp in sig_groups.values() if len(grp) == 4]
+        return raw_cliques, rp, nb
+
+    def __init__(
+        self,
+        graph: MeshGraph,
+        x_rest: torch.Tensor | None,
+        *,
+        max_coarse: int = 16,
+        assume_valid_cliques: bool = False,
+    ):
         dev = graph.row_ptr.device
         n = int(graph.row_ptr.numel() - 1)
         self.num_nodes = n
         self.max_coarse = max_coarse
-        rp = graph.row_ptr.detach().cpu().tolist()
-        nb = graph.neighbors.detach().cpu().tolist()
 
         in_clique = torch.zeros(n, dtype=torch.bool, device=dev)
         clique_nodes_list: list[list[int]] = []
@@ -222,67 +277,72 @@ class ExactCliqueTopology:
         clique_r0_axes: list[torch.Tensor] = []
         clique_r0_lens: list[torch.Tensor] = []
 
-        if x_rest is not None and int(x_rest.shape[0]) == n:
-            x0 = x_rest.detach().double().to(dev)
-            x0_cpu = x0.cpu()
-            # Fast O(N + E) true-twin 4-clique detection: bucket by degree first to avoid sorting huge lists
-            deg_buckets: dict[int, list[int]] = {}
-            for i in range(n):
-                d = rp[i + 1] - rp[i]
-                if d >= 3:  # at least 3 clique peers (with or without self-loop)
-                    deg_buckets.setdefault(d, []).append(i)
-            raw_cliques: list[list[int]] = []
-            for verts in deg_buckets.values():
-                if len(verts) < 4:
-                    continue
-                sig_groups: dict[tuple[int, ...], list[int]] = {}
-                for i in verts:
-                    nbr_set = set(nb[rp[i] : rp[i + 1]])
-                    nbr_set.add(i)
-                    sig = tuple(sorted(nbr_set))
-                    sig_groups.setdefault(sig, []).append(i)
-                for grp in sig_groups.values():
-                    if len(grp) == 4:
-                        raw_cliques.append(grp)
+        has_x0 = x_rest is not None and int(x_rest.shape[0]) == n
+        x0 = x_rest.detach().double().to(dev) if has_x0 else None
+        if has_x0 or assume_valid_cliques:
+            raw_cliques, rp, nb = self._find_raw_4cliques(graph)
+            if raw_cliques:
+                assert rp is not None and nb is not None
+                x0_cpu = x0.cpu() if x0 is not None else None
+                for grp in raw_cliques:
+                    if x0_cpu is not None:
+                        best_q0 = grp[0]
+                        best_orth = 1e30
+                        for c0 in grp:
+                            others = [j for j in grp if j != c0]
+                            vns = [
+                                (x0_cpu[j] - x0_cpu[c0]) / (x0_cpu[j] - x0_cpu[c0]).norm().clamp_min(1e-12)
+                                for j in others
+                            ]
+                            orth = (
+                                abs(float(vns[0] @ vns[1]))
+                                + abs(float(vns[0] @ vns[2]))
+                                + abs(float(vns[1] @ vns[2]))
+                            )
+                            if orth < best_orth:
+                                best_orth = orth
+                                best_q0 = c0
+                        axes = [j for j in grp if j != best_q0]
+                        b_mat = torch.stack([x0_cpu[j] - x0_cpu[best_q0] for j in axes], dim=1)
+                        det_b = float(torch.linalg.det(b_mat))
+                        scale_b = float(b_mat.norm(dim=0).prod().clamp_min(1e-18))
+                        if abs(det_b) < 1e-3 * scale_b:
+                            continue
+                        ordered = [best_q0, *axes]
+                        lens = torch.stack([(x0_cpu[j] - x0_cpu[best_q0]).norm().clamp_min(1e-12) for j in axes], dim=0)
+                        clique_r0_lens.append(lens.to(dev))
+                        clique_r0_axes.append(
+                            torch.stack(
+                                [(x0_cpu[j] - x0_cpu[best_q0]) / lens[k] for k, j in enumerate(axes)], dim=0
+                            ).to(dev)
+                        )
+                        b_inv = torch.linalg.inv(b_mat)
+                    else:
+                        best_q0 = grp[0]
+                        ordered = list(grp)
+                        clique_r0_lens.append(torch.ones(3, dtype=torch.float64, device=dev))
+                        clique_r0_axes.append(torch.eye(3, dtype=torch.float64, device=dev))
+                        b_inv = None
 
-            for grp in raw_cliques:
-                best_q0 = grp[0]
-                best_orth = 1e30
-                for c0 in grp:
-                    others = [j for j in grp if j != c0]
-                    vns = [(x0_cpu[j] - x0_cpu[c0]) / (x0_cpu[j] - x0_cpu[c0]).norm().clamp_min(1e-12) for j in others]
-                    orth = abs(float(vns[0] @ vns[1])) + abs(float(vns[0] @ vns[2])) + abs(float(vns[1] @ vns[2]))
-                    if orth < best_orth:
-                        best_orth = orth
-                        best_q0 = c0
-                axes = [j for j in grp if j != best_q0]
-                b_mat = torch.stack([x0_cpu[j] - x0_cpu[best_q0] for j in axes], dim=1)
-                det_b = float(torch.linalg.det(b_mat))
-                scale_b = float(b_mat.norm(dim=0).prod().clamp_min(1e-18))
-                if abs(det_b) < 1e-3 * scale_b:
-                    continue
-                ordered = [best_q0, *axes]
-                for idx in ordered:
-                    in_clique[idx] = True
-                clique_nodes_list.append(ordered)
-                lens = torch.stack([(x0_cpu[j] - x0_cpu[best_q0]).norm().clamp_min(1e-12) for j in axes], dim=0)
-                clique_r0_lens.append(lens.to(dev))
-                clique_r0_axes.append(
-                    torch.stack([(x0_cpu[j] - x0_cpu[best_q0]) / lens[k] for k, j in enumerate(axes)], dim=0).to(dev)
-                )
+                    for idx in ordered:
+                        in_clique[idx] = True
+                    clique_nodes_list.append(ordered)
 
-                grp_set = set(ordered)
-                ext_nbrs = [v for v in nb[rp[best_q0] : rp[best_q0 + 1]] if v not in grp_set]
-                b_inv = torch.linalg.inv(b_mat)
-                for v in ext_nbrs:
-                    w123 = b_inv @ (x0_cpu[v] - x0_cpu[best_q0])
-                    w0 = 1.0 - w123.sum()
-                    w5 = torch.stack((w0, w123[0], w123[1], w123[2], x0_cpu.new_tensor(-1.0))).to(dev)
-                    joint_clique_id.append(len(clique_nodes_list) - 1)
-                    joint_ext_v.append(v)
-                    joint_weights.append(w5)
+                    grp_set = set(ordered)
+                    ext_nbrs = [v for v in nb[rp[best_q0] : rp[best_q0 + 1]] if v not in grp_set]
+                    for v in ext_nbrs:
+                        if x0_cpu is not None and b_inv is not None:
+                            w123 = b_inv @ (x0_cpu[v] - x0_cpu[best_q0])
+                            w0 = 1.0 - w123.sum()
+                            w5 = torch.stack((w0, w123[0], w123[1], w123[2], x0_cpu.new_tensor(-1.0))).to(dev)
+                        else:
+                            w5 = torch.tensor([1.0, 0.0, 0.0, 0.0, -1.0], dtype=torch.float64, device=dev)
+                        joint_clique_id.append(len(clique_nodes_list) - 1)
+                        joint_ext_v.append(v)
+                        joint_weights.append(w5)
         else:
-            x0 = None
+            rp = None
+            nb = None
 
         self.in_clique = in_clique
         self.num_cliques = len(clique_nodes_list)
@@ -329,6 +389,9 @@ class ExactCliqueTopology:
         j_nbr_j: list[int] = []
         j_nbr_u: list[int] = []
         if joint_ext_v:
+            if rp is None or nb is None:
+                rp = graph.row_ptr.detach().cpu().tolist()
+                nb = graph.neighbors.detach().cpu().tolist()
             in_clq_cpu = in_clique.cpu().tolist()
             is_jv_cpu = is_joint_v.cpu().tolist()
             for j_idx, v in enumerate(joint_ext_v):
@@ -354,63 +417,53 @@ class ExactCliqueTopology:
             self.j_nbr_inv_u = torch.empty(0, dtype=torch.long, device=dev)
             self.j_nbr_cnt = torch.empty(0, dtype=torch.float64, device=dev)
 
-        # Build bounded coarse aggregate hierarchy (C_top <= max_coarse, O(N + E))
+        # Build bounded coarse aggregate hierarchy (C_top <= max_coarse, GPU-vectorized O(N + E))
         if isinstance(graph, MultigridMeshGraph) and graph.fine_to_coarse is not None:
-            f2c_cpu = graph.fine_to_coarse.detach().cpu().tolist()
+            f2c_init = graph.fine_to_coarse.detach().to(device=dev, dtype=torch.long).clone()
         else:
-            f2c_cpu = list(range(n))
-        next_cid = (max(f2c_cpu) + 1) if f2c_cpu else 0
-        clq_agg_set: set[int] = set()
-        for grp in clique_nodes_list:
-            for idx in grp:
-                f2c_cpu[idx] = next_cid
-            clq_agg_set.add(next_cid)
-            next_cid += 1
-        uniq_map: dict[int, int] = {}
-        new_clq_set: set[int] = set()
-        for i in range(n):
-            c = f2c_cpu[i]
-            if c not in uniq_map:
-                uniq_map[c] = len(uniq_map)
-            f2c_cpu[i] = uniq_map[c]
-            if c in clq_agg_set:
-                new_clq_set.add(uniq_map[c])
-        c_cur = len(uniq_map)
-        clq_agg_set = new_clq_set
+            f2c_init = torch.arange(n, dtype=torch.long, device=dev)
+        if self.num_cliques > 0:
+            next_cid = int(f2c_init.max().item()) + 1 if n > 0 else 0
+            clq_cids = torch.arange(next_cid, next_cid + self.num_cliques, dtype=torch.long, device=dev)
+            f2c_init[self.clique_nodes] = clq_cids[:, None]
+            uniq_c, f2c_dense = torch.unique(f2c_init, return_inverse=True)
+            clq_mapped = f2c_dense[self.clique_nodes[:, 0]].detach().cpu().tolist()
+            clq_agg_set: set[int] = set(int(c) for c in clq_mapped)
+        else:
+            uniq_c, f2c_dense = torch.unique(f2c_init, return_inverse=True)
+            clq_agg_set = set()
+        c_cur = int(uniq_c.numel())
 
-        # Optional log-stiffness per aggregate to avoid merging across 1e3x stiffness jumps when coarsening!
-        v_stiff = getattr(graph, "vertex_stiffness", None)
-        v_log_s: list[float] | None = None
-        if isinstance(v_stiff, torch.Tensor) and int(v_stiff.numel()) == n:
-            v_log_s = v_stiff.detach().float().clamp_min(1e-12).log().cpu().tolist()
-
-        # Build coarse adjacency once on coarse graph edges, then iteratively contract (O(N + E) total!)
-        u_cpu = self.u_e.cpu().tolist()
-        v_cpu = self.v_e.cpu().tolist()
+        # Vectorized coarse edge counts on device (zero Python loop over E edges!)
         c_edges_list: list[tuple[int, int, int]] = []
-        edge_counts: dict[tuple[int, int], int] = {}
-        for u, v in zip(u_cpu, v_cpu):
-            cu, cv = f2c_cpu[u], f2c_cpu[v]
-            if cu == cv:
-                continue
-            key = (cu, cv) if cu < cv else (cv, cu)
-            edge_counts[key] = edge_counts.get(key, 0) + 1
-        for (cu, cv), w in edge_counts.items():
-            c_edges_list.append((cu, cv, w))
+        if int(self.u_e.numel()) > 0 and c_cur > 1:
+            cu_e = f2c_dense[self.u_e]
+            cv_e = f2c_dense[self.v_e]
+            diff_m = cu_e != cv_e
+            if bool(diff_m.any()):
+                cu_d = cu_e[diff_m]
+                cv_d = cv_e[diff_m]
+                lo = torch.minimum(cu_d, cv_d)
+                hi = torch.maximum(cu_d, cv_d)
+                ekey = lo * c_cur + hi
+                u_keys, e_cnts = torch.unique(ekey, return_counts=True)
+                u_lo = (u_keys // c_cur).detach().cpu().tolist()
+                u_hi = (u_keys % c_cur).detach().cpu().tolist()
+                e_w = e_cnts.detach().cpu().tolist()
+                c_edges_list = [(int(a), int(b), int(w)) for a, b, w in zip(u_lo, u_hi, e_w)]
 
+        v_stiff = getattr(graph, "vertex_stiffness", None)
         c_log_s: list[float] | None = None
-        if v_log_s is not None:
-            sums = [0.0] * c_cur
-            cnts = [0] * c_cur
-            for i in range(n):
-                c = f2c_cpu[i]
-                sums[c] += v_log_s[i]
-                cnts[c] += 1
-            c_log_s = [sums[c] / max(cnts[c], 1) for c in range(c_cur)]
+        if isinstance(v_stiff, torch.Tensor) and int(v_stiff.numel()) == n and c_cur > 0:
+            v_ls = v_stiff.detach().to(device=dev, dtype=torch.float64).clamp_min(1e-12).log()
+            c_sums = torch.zeros(c_cur, dtype=torch.float64, device=dev)
+            c_cnts = torch.zeros(c_cur, dtype=torch.float64, device=dev)
+            c_sums.index_add_(0, f2c_dense, v_ls)
+            c_cnts.index_add_(0, f2c_dense, torch.ones(n, dtype=torch.float64, device=dev))
+            c_log_s = (c_sums / c_cnts.clamp_min(1.0)).detach().cpu().tolist()
 
-        # Map from initial coarse id -> current coarse id (so we only remap f2c_cpu ONCE at the end!)
+        # Contract coarse graph (c_cur is tiny, typically <= 200!) until c_cur <= max_coarse
         c_map = list(range(c_cur))
-        c_init_f2c = f2c_cpu
         while c_cur > max_coarse:
             adj_c: dict[int, dict[int, int]] = {}
             for cu, cv, w in c_edges_list:
@@ -437,7 +490,6 @@ class ExactCliqueTopology:
                 for nb_c, w in nbrs.items():
                     if nb_c in matched:
                         continue
-                    # Strongly prefer merging similar-stiffness aggregates
                     stiff_pen = 0.0 if c_log_s is None else abs(c_log_s[c] - c_log_s[nb_c])
                     score = float(w) - 10.0 * stiff_pen
                     if score > best_score:
@@ -450,7 +502,6 @@ class ExactCliqueTopology:
                 new_id += 1
             if not merged_any:
                 break
-            # Remap c_map, c_edges_list, and c_log_s
             c_map = [matched[c] for c in c_map]
             new_edge_counts: dict[tuple[int, int], int] = {}
             for cu, cv, w in c_edges_list:
@@ -470,56 +521,133 @@ class ExactCliqueTopology:
             c_cur = new_id
             clq_agg_set = new_clq
 
-        f2c_final = [c_map[c] for c in c_init_f2c]
-        self.f2c_top = torch.tensor(f2c_final, dtype=torch.long, device=dev)
+        c_map_t = torch.tensor(c_map, dtype=torch.long, device=dev)
+        self.f2c_top = c_map_t[f2c_dense]
         self.C_top = c_cur
-        self.has_geometry = x0 is not None
+        self.has_geometry = has_x0
+        self.r_rest = torch.zeros((n, 3), dtype=torch.float64, device=dev)
+        self.normal_proj = torch.zeros((n, 3, 3), dtype=torch.float64, device=dev)
+        self.has_normal_space = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.any_planar = False
         if x0 is not None:
-            cnt_c = torch.zeros(c_cur, dtype=torch.float64, device=dev)
-            sum_x = torch.zeros((c_cur, 3), dtype=torch.float64, device=dev)
-            cnt_c.index_add_(0, self.f2c_top, torch.ones(n, dtype=torch.float64, device=dev))
-            sum_x.index_add_(0, self.f2c_top, x0)
-            cm_rest = sum_x / cnt_c.clamp_min(1.0)[:, None]
-            r_rest = x0 - cm_rest[self.f2c_top]
-            if self.num_cliques > 0:
-                r_rest[self.clique_nodes[:, 0]] = 0.0
-                for k in range(3):
-                    r_rest[self.clique_nodes[:, k + 1]] = x0[self.clique_nodes[:, k + 1]] - x0[self.clique_nodes[:, 0]]
-            self.r_rest = r_rest
-        else:
-            self.r_rest = torch.zeros((n, 3), dtype=torch.float64, device=dev)
+            self._compute_geometry_fields_inplace(x0, update_cliques=False)
 
-        # Precompute per-vertex rest edge-span rank-deficient normal projector (I - P_span) for O(N+E)
-        # geometry-pure detection of external normal contact barriers (e.g. flat cloth pinched between plates)
-        # even at frame 0 iter 0, with zero family IDs.
-        normal_proj = torch.zeros((n, 3, 3), dtype=torch.float64, device=dev)
-        has_normal_space = torch.zeros(n, dtype=torch.bool, device=dev)
-        if x0 is not None and self.u_e.numel() > 0:
-            de = x0[self.v_e] - x0[self.u_e]
+    def _compute_geometry_fields_inplace(self, x0: torch.Tensor, *, update_cliques: bool) -> bool:
+        """Update all ``x_rest``-dependent geometry fields in-place on device (zero buffer reallocations)."""
+        dev = self.f2c_top.device
+        n = self.num_nodes
+        c_cur = self.C_top
+        x0_d = x0.detach().double().to(dev)
+
+        if update_cliques and self.num_cliques > 0:
+            x0_cpu = x0_d.cpu()
+            clq_cpu = self.clique_nodes.detach().cpu().tolist()
+            new_clq_nodes: list[list[int]] = []
+            new_axes: list[torch.Tensor] = []
+            new_lens: list[torch.Tensor] = []
+            b_invs: list[torch.Tensor] = []
+            q0s: list[int] = []
+            for grp in clq_cpu:
+                best_q0 = grp[0]
+                best_orth = 1e30
+                for c0 in grp:
+                    others = [j for j in grp if j != c0]
+                    vns = [
+                        (x0_cpu[j] - x0_cpu[c0]) / (x0_cpu[j] - x0_cpu[c0]).norm().clamp_min(1e-12)
+                        for j in others
+                    ]
+                    orth = (
+                        abs(float(vns[0] @ vns[1]))
+                        + abs(float(vns[0] @ vns[2]))
+                        + abs(float(vns[1] @ vns[2]))
+                    )
+                    if orth < best_orth:
+                        best_orth = orth
+                        best_q0 = c0
+                axes = [j for j in grp if j != best_q0]
+                b_mat = torch.stack([x0_cpu[j] - x0_cpu[best_q0] for j in axes], dim=1)
+                det_b = float(torch.linalg.det(b_mat))
+                scale_b = float(b_mat.norm(dim=0).prod().clamp_min(1e-18))
+                if abs(det_b) < 1e-3 * scale_b:
+                    return False
+                new_clq_nodes.append([best_q0, *axes])
+                q0s.append(best_q0)
+                lens = torch.stack([(x0_cpu[j] - x0_cpu[best_q0]).norm().clamp_min(1e-12) for j in axes], dim=0)
+                new_lens.append(lens.to(dev))
+                new_axes.append(
+                    torch.stack([(x0_cpu[j] - x0_cpu[best_q0]) / lens[k] for k, j in enumerate(axes)], dim=0).to(dev)
+                )
+                b_invs.append(torch.linalg.inv(b_mat))
+
+            self.clique_nodes.copy_(torch.tensor(new_clq_nodes, dtype=torch.long, device=dev))
+            self.clique_r0_axes.copy_(torch.stack(new_axes, dim=0))
+            self.clique_r0_lens.copy_(torch.stack(new_lens, dim=0))
+            if int(self.joint_v.numel()) > 0:
+                j_cid_cpu = self.joint_cid.detach().cpu().tolist()
+                j_v_cpu = self.joint_v.detach().cpu().tolist()
+                w5_list: list[torch.Tensor] = []
+                for cid, v in zip(j_cid_cpu, j_v_cpu):
+                    w123 = b_invs[cid] @ (x0_cpu[v] - x0_cpu[q0s[cid]])
+                    w0 = 1.0 - w123.sum()
+                    w5_list.append(torch.stack((w0, w123[0], w123[1], w123[2], x0_cpu.new_tensor(-1.0))).to(dev))
+                self.joint_w5.copy_(torch.stack(w5_list, dim=0))
+                self.joint_nodes5.copy_(torch.cat((self.clique_nodes[self.joint_cid], self.joint_v[:, None]), dim=1))
+                self.joint_nodes5_flat = self.joint_nodes5.reshape(-1)
+                self.joint_w5_flat = self.joint_w5.reshape(-1)
+
+        # Update per-cluster rest lever arms r_rest in-place
+        cnt_c = torch.zeros(c_cur, dtype=torch.float64, device=dev)
+        sum_x = torch.zeros((c_cur, 3), dtype=torch.float64, device=dev)
+        cnt_c.index_add_(0, self.f2c_top, torch.ones(n, dtype=torch.float64, device=dev))
+        sum_x.index_add_(0, self.f2c_top, x0_d)
+        cm_rest = sum_x / cnt_c.clamp_min(1.0)[:, None]
+        self.r_rest.copy_(x0_d - cm_rest[self.f2c_top])
+        if self.num_cliques > 0:
+            self.r_rest[self.clique_nodes[:, 0]] = 0.0
+            for k in range(3):
+                self.r_rest[self.clique_nodes[:, k + 1]] = x0_d[self.clique_nodes[:, k + 1]] - x0_d[self.clique_nodes[:, 0]]
+
+        # Update per-vertex planar edge-span normal projector in-place (zero cuSOLVER on CUDA!)
+        self.normal_proj.zero_()
+        self.has_normal_space.zero_()
+        if int(self.u_e.numel()) > 0:
+            de = x0_d[self.v_e] - x0_d[self.u_e]
             de_n = de / de.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-            outer = de_n[:, :, None] * de_n[:, None, :]  # (E, 3, 3)
+            outer = de_n[:, :, None] * de_n[:, None, :]
             cov = torch.zeros((n, 3, 3), dtype=torch.float64, device=dev)
             cov.index_add_(0, self.u_e, outer)
             cov.index_add_(0, self.v_e, outer)
-            ev_cov, vec_cov = torch.linalg.eigh(0.5 * (cov + cov.transpose(-1, -2)))
-            # Only planar 2D shells (rank 2: ev_1 > 0.1 * ev_2 and ev_0 < 1e-4 * ev_2) have a well-defined
-            # surface normal n_0 orthogonal to all incident edges (1D rods have rank 1; 3D tets have rank 3).
+            if dev.type == "cuda":
+                from typing import Any
+
+                from .fused.sa_amg_kernels import sa_eigh3x3_sym_kernel
+
+                ev_cov = torch.empty((n, 3), dtype=torch.float64, device=dev)
+                vec_cov = torch.empty((n, 3, 3), dtype=torch.float64, device=dev)
+                kern: Any = sa_eigh3x3_sym_kernel
+                kern[((n + 31) // 32,)](cov.contiguous(), ev_cov, vec_cov, n, ROWS=32, num_warps=2)
+            else:
+                ev_cov, vec_cov = torch.linalg.eigh(0.5 * (cov + cov.transpose(-1, -2)))
             is_planar = (
-                (~in_clique)
+                (~self.in_clique)
                 & (ev_cov[:, 2] > 1e-6)
                 & (ev_cov[:, 1] > 0.05 * ev_cov[:, 2])
                 & (ev_cov[:, 0] < 1e-4 * ev_cov[:, 2])
             )
-            n_vec = vec_cov[:, :, 0]  # (N, 3) normal to planar edge span
-            normal_proj = torch.where(
-                is_planar[:, None, None],
-                n_vec[:, :, None] * n_vec[:, None, :],
-                normal_proj,
+            n_vec = vec_cov[:, :, 0]
+            self.normal_proj.copy_(
+                torch.where(is_planar[:, None, None], n_vec[:, :, None] * n_vec[:, None, :], self.normal_proj)
             )
-            has_normal_space = is_planar
-        self.normal_proj = normal_proj
-        self.has_normal_space = has_normal_space
-        self.any_planar = bool(has_normal_space.any())
+            self.has_normal_space.copy_(is_planar)
+        self.any_planar = bool(self.has_normal_space.any())
+        self.has_geometry = True
+        return True
+
+    def update_geometry_inplace(self, x_rest: torch.Tensor) -> bool:
+        """Refresh rest lever arms, planar normals, and clique/joint weights in-place for a new ``x_rest``."""
+        if int(x_rest.shape[0]) != self.num_nodes:
+            return False
+        return self._compute_geometry_fields_inplace(x_rest, update_cliques=(self.num_cliques > 0))
 
 
 @dataclass

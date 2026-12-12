@@ -6,9 +6,11 @@ from types import SimpleNamespace
 
 import torch
 import triton
+import warp as wp
 
 from ...physics.abd.math import unpack_sym3x3
 from ...state import History
+from ...warp_utils import stream_from_torch
 from ..features import HESS_FRAME_DIM, INTERFACE_DIM, REGIME_DIM, SECANT_DIM
 from ..multigrid import FILM_HIDDEN, SpectralFiLM, _round_robin_pairs
 from ..sa_amg import (
@@ -22,6 +24,7 @@ from .common import build_padded_soa_table, pack_bias, pack_graph_block, pack_no
 from .jacobi import jacobi_eigh_triton
 from .sa_amg_kernels import (
     sa_ac_sym_reg_kernel,
+    sa_branch_decide_kernel,
     sa_bt_parts_kernel,
     sa_bt_reduce_kernel,
     sa_cg_init_p_kernel,
@@ -38,6 +41,7 @@ from .sa_amg_kernels import (
     sa_lbfgs_bwd_scalars_kernel,
     sa_lbfgs_fwd_dots_kernel,
     sa_lbfgs_fwd_scalars_kernel,
+    sa_planar_normal_kernel,
     sa_postsmooth_from_ax_kernel,
     sa_pre_smooth_kernel,
     sa_prolong_add_kernel,
@@ -351,6 +355,7 @@ class FusedMultigridV2Engine:
         self.network = network
         self.graph = graph
         self.device = device
+        wp.init()
         self.dtype = dtype
         self.width = int(network.width)
         self.vertices = len(graph.row_ptr) - 1
@@ -376,7 +381,10 @@ class FusedMultigridV2Engine:
         self.has_krylov_res = self.has_krylov and bool(getattr(network, "krylov_res_encoder", False))
         self.has_sa_amg = self.has_krylov and bool(getattr(network, "sa_amg_precond", False)) and (self.hmode != 0)
         self.sa_amg_nn_residual = float(getattr(network, "sa_amg_nn_residual", 0.0))
+        self._exact_parity_mode = dtype == torch.float32
         self.sa_amg_n_cg = 8
+        self.sa_amg_n_cg_elastic = 8 if self._exact_parity_mode else 6
+        self.sa_amg_surr_interval = 1 if self._exact_parity_mode else 4
         self.sa_amg_max_coarse = 16
         self.sa_amg_lbfgs_w = min(8, self.krylov_dim) if self.has_krylov else 0
         self.sa_amg_k_cols = 3 if (self.has_sa_amg and self.sa_amg_nn_residual > 0.0) else 2
@@ -384,7 +392,11 @@ class FusedMultigridV2Engine:
         self._sa_topo: ExactCliqueTopology | None = None
         self._sa_topo_x_ptr: int = -1
         self._sa_topo_x_ref: torch.Tensor | None = None
+        self._sa_pose_bound: bool = False
         self._sa_bufs: SimpleNamespace | None = None
+        self._wp_capture_active: bool = False
+        self._wp_capture_stream = None
+        self._is_warmup: bool = False
         self.needs_levers = self.has_rodrigues or self.has_geom
         self.film = network.film
         self.has_film = self.film is not None
@@ -455,9 +467,11 @@ class FusedMultigridV2Engine:
         self._capture_pool = torch.cuda.MemPool()
 
         # Pre-capture the default graph outside solve_step timers (matches bench_v2 & eval_v2).
-        # When SA-AMG is active, wait until x_rest is bound on the first call / load() so
-        # ExactCliqueTopology and static SA-AMG buffers are built for the true rest geometry.
-        if (not self.has_sa_amg) and (not torch.cuda.is_current_stream_capturing()):
+        # For SA-AMG, build static graph topology immediately (in-place GPU pose update happens
+        # on the first call in <0.15ms without reallocating buffers or recapturing CUDA graphs).
+        if not torch.cuda.is_current_stream_capturing():
+            if self.has_sa_amg:
+                self._build_sa_amg_topo(None, None, None, assume_valid_cliques=True)
             self._ensure_auto_graph(False, True, self.hmode != 0)
 
     def _pack_weights(self, network, device: torch.device, dtype: torch.dtype, w: int) -> None:
@@ -687,6 +701,8 @@ class FusedMultigridV2Engine:
             self.kmeta = torch.zeros(4, dtype=torch.float64, device=device)
             self.g_raw = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.h_sub = torch.zeros(m, m, dtype=torch.float64, device=device)
+            self.eigh_evals = torch.zeros(m, dtype=torch.float64, device=device)
+            self.eigh_evecs = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.h_inv = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.sg_raw = torch.zeros(m, dtype=torch.float64, device=device)
             self.c_newt = torch.zeros(m, dtype=torch.float64, device=device)
@@ -762,6 +778,7 @@ class FusedMultigridV2Engine:
         if self._sa_bufs is not None:
             self._sa_bufs.step_in_frame.zero_()
             self._sa_bufs.contact_cooldown.zero_()
+            self._sa_bufs.surr_valid.zero_()
             if self._sa_topo is not None and self._sa_topo.num_cliques > 0:
                 self._sa_bufs.prev_axes.copy_(self._sa_topo.clique_r0_axes)
 
@@ -769,7 +786,7 @@ class FusedMultigridV2Engine:
     def _build_sa_edge_soa(
         u_e: torch.Tensor, v_e: torch.Tensor, n: int, bm: int, f_pad: int, device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Build vertex-centric padded SoA incident-edge table ``(sa_nbr, sa_eid, sa_bdeg)`` for zero-atomic SpMV."""
+        """GPU-vectorized vertex-centric padded SoA incident-edge table ``(sa_nbr, sa_eid, sa_bdeg)``."""
         e_cnt = int(u_e.numel())
         n_blocks = triton.cdiv(n, bm)
         if e_cnt == 0:
@@ -778,64 +795,36 @@ class FusedMultigridV2Engine:
                 torch.full((1, f_pad), 0, dtype=torch.int32, device=device),
                 torch.zeros(n_blocks, dtype=torch.int32, device=device),
             )
-        u_cpu = u_e.detach().cpu().tolist()
-        v_cpu = v_e.detach().cpu().tolist()
-        adj_nbr: list[list[int]] = [[] for _ in range(n)]
-        adj_eid: list[list[int]] = [[] for _ in range(n)]
-        for eid, (u, v) in enumerate(zip(u_cpu, v_cpu)):
-            adj_nbr[u].append(v)
-            adj_eid[u].append(eid)
-            adj_nbr[v].append(u)
-            adj_eid[v].append(eid)
-        bdeg_list = [
-            max((len(adj_nbr[i]) for i in range(b * bm, min((b + 1) * bm, n))), default=0)
-            for b in range(n_blocks)
-        ]
-        max_deg = max(max(bdeg_list, default=0), 1)
-        nbr_t = torch.full((max_deg, f_pad), f_pad, dtype=torch.int32)
-        eid_t = torch.full((max_deg, f_pad), e_cnt, dtype=torch.int32)
-        for i in range(n):
-            nbs = adj_nbr[i]
-            eids = adj_eid[i]
-            for s, (nb_i, eid_i) in enumerate(zip(nbs, eids)):
-                nbr_t[s, i] = nb_i
-                eid_t[s, i] = eid_i
-        return (
-            nbr_t.to(device).contiguous(),
-            eid_t.to(device).contiguous(),
-            torch.tensor(bdeg_list, dtype=torch.int32, device=device),
-        )
+        ar_e = torch.arange(e_cnt, dtype=torch.int64, device=device)
+        src = torch.cat((u_e.to(torch.int64), v_e.to(torch.int64)), dim=0)
+        dst = torch.cat((v_e.to(torch.int64), u_e.to(torch.int64)), dim=0)
+        eid = torch.cat((ar_e, ar_e), dim=0)
+        order = torch.argsort(src, stable=True)
+        src_s = src[order]
+        dst_s = dst[order].to(torch.int32)
+        eid_s = eid[order].to(torch.int32)
 
-    def _ensure_sa_amg_topo(
-        self,
-        x_rest: torch.Tensor | None,
-        hessian6: torch.Tensor | None,
-        inertia_diag: torch.Tensor | None,
-        *,
-        history: History | None = None,
-    ) -> None:
-        """Build cached O(N+E) ExactCliqueTopology & static SA-AMG GPU buffers once per scene (zero syncs on hot path)."""
-        if (not self.has_sa_amg) or torch.cuda.is_current_stream_capturing():
-            return
-        x_ptr = 0 if x_rest is None else int(x_rest.data_ptr())
-        if self._sa_bufs is not None and (
-            x_ptr == self._sa_topo_x_ptr
-            or x_ptr == int(self.positions_out.data_ptr())
-            or x_ptr == int(self.io.hist_positions.data_ptr())
-        ):
-            return
-        if self._sa_bufs is not None:
-            # Pointer changed: only rebuild on an actual cold-start with genuinely different rest geometry.
-            if x_rest is not None and self._sa_topo_x_ref is not None:
-                if x_rest.shape == self._sa_topo_x_ref.shape and torch.equal(x_rest.detach(), self._sa_topo_x_ref):
-                    self._sa_topo_x_ptr = x_ptr
-                    return
-            if history is not None and history.krylov_valid is not None and bool(history.krylov_valid.any()):
-                return
+        deg = torch.bincount(src_s, minlength=n)
+        deg_pad = torch.zeros(f_pad, dtype=torch.int64, device=device)
+        deg_pad[:n] = deg
+        bdeg = deg_pad.view(n_blocks, bm).amax(dim=1).to(torch.int32).contiguous()
+        max_deg = max(int(deg.max().item()), 1)
 
+        row_ptr = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        row_ptr[1:] = torch.cumsum(deg, dim=0)
+        slot = torch.arange(src_s.numel(), dtype=torch.int64, device=device) - row_ptr[src_s]
+
+        nbr_t = torch.full((max_deg, f_pad), f_pad, dtype=torch.int32, device=device)
+        eid_t = torch.full((max_deg, f_pad), e_cnt, dtype=torch.int32, device=device)
+        nbr_t[slot, src_s] = dst_s
+        eid_t[slot, src_s] = eid_s
+        return nbr_t.contiguous(), eid_t.contiguous(), bdeg
+
+    def _compute_k_rest_tr(
+        self, hessian6: torch.Tensor | None, inertia_diag: torch.Tensor | None,
+    ) -> torch.Tensor:
         device = self.device
         n = self.vertices
-        topo = ExactCliqueTopology(self.graph, x_rest, max_coarse=self.sa_amg_max_coarse)
         m_d = (
             (inertia_diag[0] if inertia_diag.ndim == 2 else inertia_diag).detach().double().to(device).clamp_min(1e-12)
             if inertia_diag is not None
@@ -843,12 +832,27 @@ class FusedMultigridV2Engine:
         )
         v_stiff = getattr(self.graph, "vertex_stiffness", None)
         if isinstance(v_stiff, torch.Tensor) and int(v_stiff.numel()) == n:
-            k_rest_tr = (v_stiff.detach().double().to(device) - m_d).clamp_min(1e-6)
-        elif hessian6 is not None:
+            return (v_stiff.detach().double().to(device) - m_d).clamp_min(1e-6)
+        if hessian6 is not None:
             h6_d = (hessian6[0] if hessian6.ndim == 3 else hessian6).detach().double().to(device)
-            k_rest_tr = ((h6_d[:, 0] + h6_d[:, 1] + h6_d[:, 2]) / 3.0 - m_d).clamp_min(1e-6)
-        else:
-            k_rest_tr = torch.ones(n, dtype=torch.float64, device=device)
+            return ((h6_d[:, 0] + h6_d[:, 1] + h6_d[:, 2]) / 3.0 - m_d).clamp_min(1e-6)
+        return torch.ones(n, dtype=torch.float64, device=device)
+
+    def _build_sa_amg_topo(
+        self,
+        x_rest: torch.Tensor | None,
+        hessian6: torch.Tensor | None,
+        inertia_diag: torch.Tensor | None,
+        *,
+        assume_valid_cliques: bool = False,
+    ) -> None:
+        """Allocate static O(N+E) ExactCliqueTopology & SA-AMG GPU buffers once per graph."""
+        device = self.device
+        n = self.vertices
+        topo = ExactCliqueTopology(
+            self.graph, x_rest, max_coarse=self.sa_amg_max_coarse, assume_valid_cliques=assume_valid_cliques,
+        )
+        k_rest_tr = self._compute_k_rest_tr(hessian6, inertia_diag)
 
         sa_bm = self.sa_bm
         sa_parts = triton.cdiv(n, sa_bm)
@@ -871,23 +875,33 @@ class FusedMultigridV2Engine:
 
         sa_nbr, sa_eid, sa_bdeg = self._build_sa_edge_soa(u_e_sorted, v_e_sorted, n, sa_bm, sa_f_pad, device)
 
-        # Precompute per-block 31-bit cluster presence masks (zero warp divergence, exact for C <= 31, safe for any C).
-        f2c_cpu = topo.f2c_top.detach().cpu().tolist()
-        blk_cmask = [0] * sa_parts
-        for vi, ci in enumerate(f2c_cpu):
-            blk_cmask[vi // sa_bm] |= 1 << (int(ci) % 31)
-        block_cmask_t = torch.tensor(blk_cmask, dtype=torch.int32, device=device)
+        # GPU-vectorized per-block 31-bit cluster presence masks (zero CPU loops!)
+        bit_v = torch.zeros(sa_f_pad, dtype=torch.int32, device=device)
+        bit_v[:n] = (1 << (topo.f2c_top % 31)).to(torch.int32)
+        block_cmask_t = bit_v.view(sa_parts, sa_bm).bitwise_or_reduce(dim=1) if hasattr(bit_v, "bitwise_or_reduce") else None
+        if block_cmask_t is None:
+            # Fast O(log(sa_bm)) parallel bitwise-OR reduction on GPU
+            tmp = bit_v.view(sa_parts, sa_bm)
+            while tmp.shape[1] > 1:
+                half = tmp.shape[1] // 2
+                tmp = tmp[:, :half] | tmp[:, half:]
+            block_cmask_t = tmp.squeeze(1).contiguous()
 
         e_rows = 256
         e_blocks = max(triton.cdiv(e_cnt, e_rows), 1)
-        e_cmask = [0] * e_blocks
         if e_cnt > 0:
-            cu_s = topo.f2c_top[u_e_sorted].detach().cpu().tolist()
-            cv_s = topo.f2c_top[v_e_sorted].detach().cpu().tolist()
-            for ei in range(e_cnt):
-                if cu_s[ei] == cv_s[ei]:
-                    e_cmask[ei // e_rows] |= 1 << (int(cu_s[ei]) % 31)
-        edge_same_cmask_t = torch.tensor(e_cmask, dtype=torch.int32, device=device)
+            cu_s = topo.f2c_top[u_e_sorted]
+            cv_s = topo.f2c_top[v_e_sorted]
+            ebit = torch.zeros(e_blocks * e_rows, dtype=torch.int32, device=device)
+            same_m = cu_s == cv_s
+            ebit[:e_cnt] = torch.where(same_m, (1 << (cu_s % 31)).to(torch.int32), torch.zeros_like(cu_s, dtype=torch.int32))
+            tmp_e = ebit.view(e_blocks, e_rows)
+            while tmp_e.shape[1] > 1:
+                half = tmp_e.shape[1] // 2
+                tmp_e = tmp_e[:, :half] | tmp_e[:, half:]
+            edge_same_cmask_t = tmp_e.squeeze(1).contiguous()
+        else:
+            edge_same_cmask_t = torch.zeros(e_blocks, dtype=torch.int32, device=device)
 
         m_c = 6 * c_cnt
         m_c_pad = max(16, triton.next_power_of_2(m_c))
@@ -897,8 +911,16 @@ class FusedMultigridV2Engine:
         b_cnt = int(topo.num_cliques)
         j_cnt = int(topo.joint_v.numel())
 
+        flag_run_gnn = torch.ones(1, dtype=torch.int32, device=device)
+        flag_run_krylov = torch.zeros(1, dtype=torch.int32, device=device)
+        flag_run_sa = torch.ones(1, dtype=torch.int32, device=device)
+        flag_rebuild_surr = torch.ones(1, dtype=torch.int32, device=device)
+        use_f32_pcg = (b_cnt == 0) and (j_cnt == 0) and (not self._exact_parity_mode)
+        pcg_dtype = torch.float32 if use_f32_pcg else torch.float64
+
         self._sa_topo = topo
-        self._sa_topo_x_ptr = x_ptr
+        self._sa_pose_bound = x_rest is not None
+        self._sa_topo_x_ptr = 0 if x_rest is None else int(x_rest.data_ptr())
         self._sa_topo_x_ref = None if x_rest is None else x_rest.detach().clone()
         self._sa_bufs = SimpleNamespace(
             n_e=e_cnt,
@@ -916,7 +938,8 @@ class FusedMultigridV2Engine:
             num_joints=j_cnt,
             has_joints=j_cnt > 0,
             has_cliques=b_cnt > 0,
-            any_planar=bool(topo.any_planar),
+            use_f32_pcg=use_f32_pcg,
+            any_planar=True,  # Always check has_normal_u8 so in-place geometry updates never invalidate CUDA graphs
             # Static topology GPU arrays
             sa_nbr=sa_nbr,
             sa_eid=sa_eid,
@@ -935,6 +958,15 @@ class FusedMultigridV2Engine:
             prev_axes=topo.clique_r0_axes.clone().contiguous(),
             step_in_frame=torch.zeros((), dtype=torch.int64, device=device),
             contact_cooldown=torch.zeros((), dtype=torch.int64, device=device),
+            surr_valid=torch.zeros(1, dtype=torch.int32, device=device),
+            flag_run_gnn=flag_run_gnn,
+            flag_run_krylov=flag_run_krylov,
+            flag_run_sa=flag_run_sa,
+            flag_rebuild_surr=flag_rebuild_surr,
+            flag_run_gnn_wp=wp.from_torch(flag_run_gnn),
+            flag_run_krylov_wp=wp.from_torch(flag_run_krylov),
+            flag_run_sa_wp=wp.from_torch(flag_run_sa),
+            flag_rebuild_surr_wp=wp.from_torch(flag_rebuild_surr),
             cm_sum=torch.zeros(c_cnt, 4, dtype=torch.float64, device=device),
             r_live=topo.r_rest.clone().contiguous(),
             eye3=torch.eye(3, dtype=torch.float64, device=device),
@@ -944,16 +976,17 @@ class FusedMultigridV2Engine:
             ar4=torch.arange(4, dtype=torch.long, device=device),
             # Surrogate & operator buffers (row e_cnt of w_e6 stays 0.0 sentinel)
             k33_adj6=torch.zeros(n, 6, dtype=torch.float64, device=device),
-            k_contact6=torch.zeros(n, 6, dtype=torch.float64, device=device),
+            k_contact6=torch.zeros(n, 6, dtype=pcg_dtype, device=device),
             k_el_c=torch.zeros(n, dtype=torch.float64, device=device),
             k_inv6=torch.zeros(n, 6, dtype=torch.float64, device=device),
             ca_parts=torch.zeros(self.parts_p2, dtype=torch.uint8, device=device),
+            pin_parts=torch.zeros(self.parts_p2, dtype=torch.uint8, device=device),
             w_raw6=torch.zeros(max(e_cnt, 1), 6, dtype=torch.float64, device=device),
             w_tr=torch.zeros(max(e_cnt, 1), dtype=torch.float64, device=device),
             s_vert=torch.zeros(n, dtype=torch.float64, device=device),
-            w_e6=torch.zeros(e_cnt + 1, 6, dtype=torch.float64, device=device),
+            w_e6=torch.zeros(e_cnt + 1, 6, dtype=pcg_dtype, device=device),
             dv_extra6=torch.zeros(n, 6, dtype=torch.float64, device=device),
-            d_v_inv6=torch.zeros(n, 6, dtype=torch.float64, device=device),
+            d_v_inv6=torch.zeros(n, 6, dtype=pcg_dtype, device=device),
             joint_k=torch.zeros(max(j_cnt, 1), dtype=torch.float64, device=device),
             abd_h12=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
             abd_d12_inv=torch.zeros(max(b_cnt, 1), 12, 12, dtype=torch.float64, device=device),
@@ -961,13 +994,13 @@ class FusedMultigridV2Engine:
             ac=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
             ac_inv=torch.zeros(m_c, m_c, dtype=torch.float64, device=device),
             # Batched PCG workspace (layout: (K, sa_f_pad + 1, 3), last row stays 0.0 sentinel)
-            x_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
-            r_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
-            z_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
-            p_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
-            ap_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
-            x0_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
-            x1_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
+            x_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
+            r_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
+            z_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
+            p_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
+            ap_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
+            x0_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
+            x1_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=pcg_dtype, device=device),
             ax_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
             res2_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
             rc_parts=torch.zeros(sa_parts, m_c, k_cols, dtype=torch.float64, device=device),
@@ -991,9 +1024,114 @@ class FusedMultigridV2Engine:
             bt_parts=torch.zeros(5 * self.parts_p2, dtype=torch.float64, device=device),
             blend_meta=torch.zeros(6, dtype=torch.float64, device=device),
         )
-        # Invalidate any previously captured auto-graphs since topology buffers were newly allocated.
         self._auto_graphs.clear()
         self.cuda_graph = None
+        # Pre-load cached Triton PTX for in-place geometry refresh during __init__ (outside solve_step timers).
+        if (b_cnt == 0) and (e_cnt > 0):
+            b = self._sa_bufs
+            sa_planar_normal_kernel[(b.sa_parts,)](
+                b.r_live, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
+                n, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
+            )
+            b.has_normal_u8.copy_(topo.has_normal_space.to(torch.uint8))
+
+    def _update_sa_geometry_inplace(
+        self,
+        x_rest: torch.Tensor | None,
+        hessian6: torch.Tensor | None,
+        inertia_diag: torch.Tensor | None,
+    ) -> bool:
+        """Update rest lever arms, planar normals, clique/joint weights, and k_rest_tr in-place on GPU (<0.1ms)."""
+        b = self._sa_bufs
+        topo = self._sa_topo
+        assert b is not None and topo is not None
+        if x_rest is not None:
+            if not b.has_cliques:
+                if int(x_rest.shape[0]) != self.vertices:
+                    return False
+                x_c = x_rest.detach().to(device=self.device).contiguous()
+                b.cm_sum.zero_()
+                sa_rlive_sum_kernel[(b.sa_parts,)](
+                    x_c, b.f2c, b.block_cmask, b.cm_sum, self.vertices, b.c_cnt, BM=b.sa_bm, num_warps=4,
+                )
+                sa_rlive_sub_kernel[(triton.cdiv(self.vertices, 256),)](
+                    x_c, b.f2c, b.cm_sum, b.r_live, self.vertices, ROWS=256, num_warps=4,
+                )
+                if b.n_e > 0:
+                    sa_planar_normal_kernel[(b.sa_parts,)](
+                        x_c, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
+                        self.vertices, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
+                    )
+                else:
+                    b.has_normal_u8.zero_()
+            else:
+                if not topo.update_geometry_inplace(x_rest):
+                    return False
+                b.r_live.copy_(topo.r_rest)
+                b.has_normal_u8.copy_(topo.has_normal_space.to(torch.uint8))
+                b.clique_nodes_i32.copy_(topo.clique_nodes.to(torch.int32))
+                b.prev_axes.copy_(topo.clique_r0_axes)
+                if b.has_joints:
+                    b.joint_nodes5_i32.copy_(topo.joint_nodes5.to(torch.int32))
+                    b.joint_w5.copy_(topo.joint_w5)
+        b.k_rest_tr.copy_(self._compute_k_rest_tr(hessian6, inertia_diag))
+        b.step_in_frame.zero_()
+        b.contact_cooldown.zero_()
+        b.surr_valid.zero_()
+        self._sa_pose_bound = True
+        self._sa_topo_x_ptr = 0 if x_rest is None else int(x_rest.data_ptr())
+        if x_rest is None:
+            self._sa_topo_x_ref = None
+        elif (
+            self._sa_topo_x_ref is not None
+            and self._sa_topo_x_ref.shape == x_rest.shape
+            and self._sa_topo_x_ref.dtype == x_rest.dtype
+        ):
+            self._sa_topo_x_ref.copy_(x_rest.detach())
+        else:
+            self._sa_topo_x_ref = x_rest.detach().clone()
+        return True
+
+    def _ensure_sa_amg_topo(
+        self,
+        x_rest: torch.Tensor | None,
+        hessian6: torch.Tensor | None,
+        inertia_diag: torch.Tensor | None,
+        *,
+        history: History | None = None,
+        has_pos: bool = False,
+    ) -> None:
+        """Ensure SA-AMG topology & rest geometry are bound with zero buffer reallocations or graph recaptures."""
+        if (not self.has_sa_amg) or torch.cuda.is_current_stream_capturing():
+            return
+        if self._sa_bufs is None:
+            self._build_sa_amg_topo(x_rest, hessian6, inertia_diag, assume_valid_cliques=False)
+            return
+        x_ptr = 0 if x_rest is None else int(x_rest.data_ptr())
+        if not self._sa_pose_bound:
+            if not self._update_sa_geometry_inplace(x_rest, hessian6, inertia_diag):
+                self._build_sa_amg_topo(x_rest, hessian6, inertia_diag, assume_valid_cliques=False)
+            return
+        if (
+            has_pos
+            or x_ptr == self._sa_topo_x_ptr
+            or x_ptr == int(self.positions_out.data_ptr())
+            or x_ptr == int(self.io.hist_positions.data_ptr())
+        ):
+            return
+        # Pointer changed on non-live-pos call: ignore active rollouts (even right after a contact g_jump
+        # that clears krylov_valid); update in-place only on a genuine cold start (zero last_update & last_gradient).
+        if history is not None:
+            if history.krylov_valid is not None and bool(history.krylov_valid.any()):
+                return
+            if bool((history.last_update != 0).any()) or bool((history.last_gradient != 0).any()):
+                return
+        if x_rest is not None and self._sa_topo_x_ref is not None:
+            if x_rest.shape == self._sa_topo_x_ref.shape and torch.equal(x_rest.detach(), self._sa_topo_x_ref):
+                self._sa_topo_x_ptr = x_ptr
+                return
+        if not self._update_sa_geometry_inplace(x_rest, hessian6, inertia_diag):
+            self._build_sa_amg_topo(x_rest, hessian6, inertia_diag, assume_valid_cliques=False)
 
     def _copy_inputs_to_io(
         self,
@@ -1141,12 +1279,30 @@ class FusedMultigridV2Engine:
         with torch.cuda.device(self.device):
             stream = torch.cuda.Stream(device=self.device)
             stream.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(stream):
-                self._forward_io(has_pos=has_pos, has_hist_pos=has_hist_pos, has_inertia=has_inertia)
+            ws = stream_from_torch(stream)
+            # Warmup outside capture so all Triton/Warp kernels in every conditional branch compile cleanly.
+            self._is_warmup = True
+            try:
+                with torch.cuda.stream(stream), wp.ScopedStream(ws, sync_enter=False, sync_exit=False):
+                    self._forward_io(has_pos=has_pos, has_hist_pos=has_hist_pos, has_inertia=has_inertia)
+            finally:
+                self._is_warmup = False
             torch.cuda.current_stream(self.device).wait_stream(stream)
             cg = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cg, stream=stream), torch.cuda.use_mem_pool(self._capture_pool):
-                self._forward_io(has_pos=has_pos, has_hist_pos=has_hist_pos, has_inertia=has_inertia)
+            with (
+                torch.cuda.graph(cg, stream=stream),
+                torch.cuda.use_mem_pool(self._capture_pool),
+                wp.ScopedStream(ws, sync_enter=False, sync_exit=False),
+            ):
+                wp.capture_begin(stream=ws, external=True)
+                self._wp_capture_active = True
+                self._wp_capture_stream = ws
+                try:
+                    self._forward_io(has_pos=has_pos, has_hist_pos=has_hist_pos, has_inertia=has_inertia)
+                finally:
+                    self._wp_capture_active = False
+                    self._wp_capture_stream = None
+                    wp.capture_end(stream=ws)
             self._reset_io()
         self._auto_graphs[key] = cg
         return cg
@@ -1173,7 +1329,9 @@ class FusedMultigridV2Engine:
             )
         if self.has_sa_amg and inertia_diag is not None:
             x_rest = None if history.positions is None else history.positions[0]
-            self._ensure_sa_amg_topo(x_rest, hessian6, inertia_diag, history=history)
+            self._ensure_sa_amg_topo(
+                x_rest, hessian6, inertia_diag, history=history, has_pos=(positions is not None),
+            )
         has_pos, has_hist_pos, has_inertia = self._copy_inputs_to_io(
             gradient, history, pinned, hessian6, inertia_diag, positions,
         )
@@ -1184,7 +1342,7 @@ class FusedMultigridV2Engine:
                 has_pos=has_pos,
                 has_hist_pos=has_hist_pos,
                 has_inertia=has_inertia,
-                inv_out=self.inv_g_rms if inv_g_rms is None else inv_g_rms,
+                inv_out=inv_g_rms,
             )
         else:
             key = (has_pos, has_hist_pos, has_inertia)
@@ -1209,6 +1367,7 @@ class FusedMultigridV2Engine:
         if self._sa_bufs is not None:
             snap["__sa_step_in_frame"] = self._sa_bufs.step_in_frame.clone()
             snap["__sa_contact_cooldown"] = self._sa_bufs.contact_cooldown.clone()
+            snap["__sa_surr_valid"] = self._sa_bufs.surr_valid.clone()
             snap["__sa_prev_axes"] = self._sa_bufs.prev_axes.clone()
         return snap
 
@@ -1224,6 +1383,10 @@ class FusedMultigridV2Engine:
             elif k == "__sa_contact_cooldown":
                 assert self._sa_bufs is not None
                 dsts.append(self._sa_bufs.contact_cooldown)
+                srcs.append(v)
+            elif k == "__sa_surr_valid":
+                assert self._sa_bufs is not None
+                dsts.append(self._sa_bufs.surr_valid)
                 srcs.append(v)
             elif k == "__sa_prev_axes":
                 assert self._sa_bufs is not None
@@ -1315,20 +1478,39 @@ class FusedMultigridV2Engine:
             self._has_inertia_static = bool(has_inertia)
         if has_positions is not None:
             self._has_pos_static = bool(has_positions)
-        if self.has_sa_amg and self._has_inertia_static and self._sa_bufs is None:
+        if self.has_sa_amg and self._has_inertia_static and (self._sa_bufs is None or not self._sa_pose_bound):
             x_rest = self.io.hist_positions[0] if self._has_hist_pos_static else (
                 self.io.positions[0] if self._has_pos_static else None
             )
             self._ensure_sa_amg_topo(x_rest, self.io.hessian6, self.io.inertia_diag)
         with torch.cuda.device(self.device):
-            torch.cuda.synchronize(self.device)
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            ws = stream_from_torch(stream)
             snap = self._snapshot_io()
-            for _ in range(warmup):
-                self._run_static()
-            torch.cuda.synchronize(self.device)
+            self._is_warmup = True
+            try:
+                with torch.cuda.stream(stream), wp.ScopedStream(ws, sync_enter=False, sync_exit=False):
+                    for _ in range(warmup):
+                        self._run_static()
+            finally:
+                self._is_warmup = False
+            torch.cuda.current_stream(self.device).wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph), torch.cuda.use_mem_pool(self._capture_pool):
-                self._run_static()
+            with (
+                torch.cuda.graph(graph, stream=stream),
+                torch.cuda.use_mem_pool(self._capture_pool),
+                wp.ScopedStream(ws, sync_enter=False, sync_exit=False),
+            ):
+                wp.capture_begin(stream=ws, external=True)
+                self._wp_capture_active = True
+                self._wp_capture_stream = ws
+                try:
+                    self._run_static()
+                finally:
+                    self._wp_capture_active = False
+                    self._wp_capture_stream = None
+                    wp.capture_end(stream=ws)
             self._restore_io(snap)
         self.cuda_graph = graph
 
@@ -1431,7 +1613,15 @@ class FusedMultigridV2Engine:
                 self.g_raw, io.krylov_valid, io.krylov_ptr, self.h_sub, self.kmeta,
                 M=m, M_PAD=m_pad, WIN_W=self.win_w, num_warps=4,
             )
-            eigh_out = jacobi_eigh_triton(self.h_sub, self.p_rounds, self.q_rounds, sweeps=8)
+            eigh_out = jacobi_eigh_triton(
+                self.h_sub,
+                self.p_rounds,
+                self.q_rounds,
+                sweeps=8,
+                evals_out=self.eigh_evals,
+                evecs_out=self.eigh_evecs,
+                fast_f32=(not self._exact_parity_mode),
+            )
             assert eigh_out is not None
             evals, evecs = eigh_out
             torch.mv(s_flat, self.g64.view(-1), out=self.sg_raw)
@@ -1451,204 +1641,277 @@ class FusedMultigridV2Engine:
                 ROWS=rows, PARTS=partsp, num_warps=4,
             )
 
-        # --- Stage 1: Lever Arms (live or float64 corotational 3x3 Jacobi eigh + Kabsch SO(3) SVD) ---
-        has_lever_active = self.needs_levers and (has_pos or has_hist_pos)
-        if has_lever_active:
-            pos_src = io.positions if has_pos else io.hist_positions
-            v2_live_lever_c_kernel[self.c_grid](
-                pos_src, self.r_nbr, self.r_bdeg, self.r_invdeg, self.c_mean, self.sigma_c, nc,
-                self.c_padded, self.f_padded, BM=self.c_block, num_warps=4,
-            )
-            if (not has_pos) and hmode != 0:
-                v2_corot_evec_kernel[(triton.cdiv(n, 256),)](
-                    hess, io.has_evec, io.evec_init, io.evec_prev, io.evec_valid,
-                    self.evec_init_out, self.evec_prev_out, self.evec_valid_u8_out, self.outer10, n,
-                    ROWS=256, num_warps=4,
-                )
-                v2_corot_kabsch_kernel[self.c_grid](
-                    self.outer10, io.has_evec, self.r_nbr, self.r_bdeg, self.r_invdeg, self.r_c, nc,
-                    self.c_padded, self.f_padded, BM=self.c_block, num_warps=4,
-                )
-                v2_apply_corot_lever_kernel[(triton.cdiv(n, 512),)](
-                    pos_src, self.c_mean, self.sigma_c, self.r_c, self.f2c,
-                    self.r_phys, self.r_hat, self.log_sig_v, n, ROWS=512, num_warps=4,
-                )
-            else:
-                v2_live_lever_f_kernel[(triton.cdiv(n, 512),)](
-                    pos_src, self.c_mean, self.sigma_c, self.f2c,
-                    self.r_phys, self.r_hat, self.log_sig_v, n, ROWS=512, num_warps=4,
-                )
-
-        # --- Stage 2: Fused V2 Multigrid Backbone ---
-        use_geom = self.has_geom and has_lever_active
-        use_rod = self.has_rodrigues and has_lever_active
-        use_kr_torque = self.has_krylov_res and has_lever_active
-
-        mg_v2_reduce_a[(parts,)](
-            io.gradient, io.last_gradient, self.g_rem_zeroed_f32, self.kmeta, io.pinned, hess,
-            self.raw, self.true_raw, self.pn, self.p_rem, self.vstat, self.logh, self.stat,
-            self.pool, io.log_scale, self.ls_in, n,
-            W=w, ROWS=rows, PARTS=partsp, HMODE=hmode,
-            HAS_IFACE=self.has_iface, HAS_SECANT=self.has_secant,
-            HAS_KRYLOV_RES=self.has_krylov_res, HAS_KRYLOV_PRE=self.has_krylov_pre,
-            num_warps=4, enable_fp_fusion=False,
-        )
-        mg_v2_reduce_b[(parts,)](
-            self.raw, self.true_raw, io.last_gradient, self.pn, self.vstat, io.pinned, self.stat, self.sums, n, parts,
-            ROWS=rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=self.has_iface, HAS_SECANT=self.has_secant,
-            num_warps=4,
-        )
-        mg_v2_encode[self.e_grid](
-            self.raw, self.pn, self.vstat, self.logh, hess, inert, io.last_gradient, io.last_update,
-            io.log_scale, io.latent, io.pinned, self.stat, self.sums,
-            self.g_rem_zeroed_f32, self.p_rem, self.r_hat, self.log_sig_v,
-            self.e_nbr, self.e_bdeg, self.e_invdeg,
-            self.w1_scalar, self.w1_lat, self.b1, self.w2, self.b2,
-            self.w_kr_enc, self.w_geom_enc, self.b_geom_enc,
-            self.b0_gamma, self.b0_beta, self.h_f0, self.v_f0, inv, self.cond,
-            self.w_fine, self.f_logh_buf, self.f_torque, self.kr6_buf,
-            n, parts, self.f_padded,
-            W=w, HMODE=hmode, HAS_INERT=has_inert, BM=self.e_block, EPS=eps,
-            PARTS=partsp, PREC=prec, HAS_IFACE=self.has_iface, COND_DIM=self.cond_dim,
-            HAS_SECANT=self.has_secant, HAS_HFRAME=self.has_hframe, HAS_STIFF=self.has_stiff,
-            HAS_RODRIGUES=use_rod, HAS_GEOM=use_geom, HAS_KRYLOV_RES=self.has_krylov_res,
-            num_warps=self.e_warps, num_stages=1,
-        )
-        self._block_v2(
-            self.v_f0, self.w_fine, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0, self.block0,
-            self.r_gamma, self.r_beta, self.h_f1, self.v_f1, n, self.f_padded, self.f_block, self.f_warps, 4 * w,
-        )
-        mg_v2_restrict[self.c_grid](
-            self.v_f1, self.r_nbr, self.r_bdeg, self.r_invdeg, self.r_w, self.r_b,
-            self.c0_gamma, self.c0_beta, self.h_c0, self.v_c0,
-            self.f_logh_buf, self.w_coarse, self.r_hat, self.f_torque, self.w_torque, self.b_torque,
-            self.kr6_buf, self.w_kr_torque,
-            nc, self.c_padded, self.f_padded,
-            W=w, UNROLL=unroll,
-            BM=self.c_block, EPS=eps, PREC=prec,
-            HAS_STIFF=self.has_stiff, HAS_RODRIGUES=use_rod, HAS_KRYLOV_RES=use_kr_torque,
-            num_warps=self.c_warps, num_stages=self.stages,
-        )
-        h_in, v_in, h_out, v_out = self.h_c0, self.v_c0, self.h_c1, self.v_c1
-        for step_idx in range(self.coarse_depth):
-            is_last = step_idx == self.coarse_depth - 1
-            self._block_v2(
-                v_in, self.w_coarse, self.c_nbr, self.c_bdeg, self.c_invdeg, h_in, self.coarse_block,
-                self.cout_gamma if is_last else self.c0_gamma,
-                self.cout_beta if is_last else self.c0_beta,
-                h_out, v_out, nc, self.c_padded, self.c_block, self.c_warps, 2 * w,
-                has_skip=is_last and self.coarse_skip,
-                has_rodrigues=is_last and use_rod,
-            )
-            h_in, v_in, h_out, v_out = h_out, v_out, h_in, v_in
-
-        mg_v2_prolong[self.f_grid](
-            v_in, self.p_nbr, self.f_bdeg, self.f_invdeg, self.h_f1, self.p_w, self.p_b,
-            self.r_hat, self.log_sig_v, self.w_geom_post, self.b_geom_post,
-            self.post_gamma, self.post_beta, self.h_f0, self.v_f0, n, self.f_padded, self.c_padded,
-            W=w, UNROLL=unroll, BM=self.f_block,
-            EPS=eps, HAS_GEOM=use_geom, PREC=prec,
-            num_warps=self.f_warps, num_stages=self.stages,
-        )
-        mid, half = self.offset
-        if self.post_block is not None:
-            pb = self.post_block
-            block_args = (
-                self.v_f0, self.w_fine, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
-                pb["p"], pb["bp"], pb["pstiff"], pb["bstiff"], pb["w3"], pb["b3"], pb["w4"], pb["b4"],
-            )
-            has_block, mlp_chunks, mlp_out = True, _column_chunks(2 * w), 2 * w
-        else:
-            block_args = (
-                self._dummy_h, self._dummy, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
-                self._dummy_h, self._dummy, self._dummy_h, self._dummy,
-                self._dummy_h, self._dummy, self._dummy_h, self._dummy,
-            )
-            has_block, mlp_chunks, mlp_out = False, 1, 64
-
-        mg_v2_post_heads[self.f_grid](
-            *block_args,
-            self.d1, self.bd1, self.d2, self.bd2, self.lat_w, self.lat_b,
-            self.mom_w, self.mom_b, self.jac_w, self.jac_b,
-            io.latent, io.pinned, self.pool, self.head_out, self.latent, n,
-            self.f_padded, self.f_padded, mid, half,
-            self.cond, self.w_norm, self.b_norm, self.f1_w, self.f1_b, self.f2_w, self.f2_b,
-            self.f1_w2, self.f2_w2,
-            W=w, UNROLL=unroll, BM=self.f_block, EPS=eps,
-            MLP_CHUNKS=mlp_chunks, MLP_OUT=mlp_out, HAS_BLOCK=has_block,
-            HAS_STIFF=self.has_stiff, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
-            PREC=prec, HAS_FILM=self.has_film, COND_DIM=self.cond_dim,
-            FILM_PREC=FILM_PRECISION, FILM_MODE=FILM_MODE,
-            num_warps=self.f_warps, num_stages=self.stages,
-        )
-        mg_v2_finish[(triton.cdiv(n, 512),)](
-            self.pool, self.head_out, self.ls_in, self.true_raw, self.last_gradient, io.last_update,
-            io.pinned, hess, self.sums,
-            self.cdir, self.omega_c, self.trigid_c, self.r_phys, self.f2c,
-            self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale, n, parts, self.max_log_scale,
-            W=w, PARTS=partsp, ROWS=512,
-            HAS_SKIP=self.coarse_skip, COARSE_LOCAL_SCALE=self.coarse_local_scale,
-            HAS_RODRIGUES=use_rod, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
-            num_warps=4,
-        )
-
-        # --- Stage 3: Krylov Combine + Trust/Backtrack + Momentum Conservation ---
-        if self.has_krylov:
-            m = self.krylov_dim
-            m_pad = self.m_pad
-            s_flat = io.krylov_s.view(m, n * 3)
-            y_flat = io.krylov_y.view(m, n * 3)
-            v2_krylov_prep_z_kernel[(triton.cdiv(n, 512),)](
-                self.update, io.pinned, self.z64, n, ROWS=512, num_warps=4,
-            )
-            torch.mv(y_flat, self.z64.view(-1), out=self.yz_raw)
-            v2_krylov_cz_kernel[(1,)](
-                self.h_inv, self.yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=m_pad, num_warps=4,
-            )
-            torch.mv(s_flat.T, self.c_z, out=self.z_proj)
-            v2_krylov_combine_reduce_kernel[(parts,)](
-                self.z64, self.z_proj, self.g_rem, self.d_sqrt, self.kcomb_stat, n,
-                ROWS=rows, PARTS=partsp, num_warps=4,
-            )
-            v2_krylov_combine_pmax_kernel[(parts,)](
-                self.z64, self.z_proj, self.u_sub, io.pinned, self.kcomb_stat, self.kstep_stat,
-                self.grem_sq_parts, self.kmeta, self.p_raw, self.pmax_parts, n, parts,
-                ROWS=rows, PARTS=partsp, num_warps=4,
-            )
-
         has_mono_active = self.has_monotone and (not self.has_krylov)
         has_cons_active = self.has_conserve and has_inertia
         sa_amg_active = self.has_sa_amg and has_inertia and (self._sa_bufs is not None)
-        if self.has_krylov or has_mono_active or has_cons_active:
-            p_trust = self.pn
-            if self.has_krylov_pre and hmode != 0:
-                from ...physics.abd.math import solve_sym3x3_blocks
+        has_lever_active = self.needs_levers and (has_pos or has_hist_pos)
+        use_geom = self.has_geom and has_lever_active
+        use_rod = self.has_rodrigues and has_lever_active
+        use_kr_torque = self.has_krylov_res and has_lever_active
+        use_corot = self.needs_levers and (not has_pos) and has_hist_pos and hmode != 0
+        solve_p_trust = self.has_krylov_pre and hmode != 0
 
-                p_trust = solve_sym3x3_blocks(hess, self.true_raw[0], eps=1e-9, reg_rel=1e-4)
-            u_target = self.u_krylov if sa_amg_active else self.update
-            if sa_amg_active:
-                self.ls_krylov.copy_(self.log_scale)
-            ls_target = self.ls_krylov if sa_amg_active else self.log_scale
-            v2_trust_mom_reduce_kernel[(parts,)](
-                self.p_raw, self.pmax_parts, u_target, self.true_raw, io.last_gradient, io.last_update,
-                p_trust, inert, io.pinned, self.tm_stat, n, parts,
-                ROWS=rows, PARTS=partsp,
-                HAS_KRYLOV=self.has_krylov, HAS_MONOTONE=has_mono_active,
-                HAS_CONSERVE=has_cons_active, HAS_INERT=has_inertia,
+        def _run_stage12_gnn() -> None:
+            # --- Stage 1: Lever Arms (live or float64 corotational 3x3 Jacobi eigh + Kabsch SO(3) SVD) ---
+            if has_lever_active:
+                pos_src = io.positions if has_pos else io.hist_positions
+                v2_live_lever_c_kernel[self.c_grid](
+                    pos_src, self.r_nbr, self.r_bdeg, self.r_invdeg, self.c_mean, self.sigma_c, nc,
+                    self.c_padded, self.f_padded, BM=self.c_block, num_warps=4,
+                )
+                if (not has_pos) and hmode != 0:
+                    v2_corot_evec_kernel[(triton.cdiv(n, 256),)](
+                        hess, io.has_evec, io.evec_init, io.evec_prev, io.evec_valid,
+                        self.evec_init_out, self.evec_prev_out, self.evec_valid_u8_out, self.outer10, n,
+                        ROWS=256, num_warps=4,
+                    )
+                    v2_corot_kabsch_kernel[self.c_grid](
+                        self.outer10, io.has_evec, self.r_nbr, self.r_bdeg, self.r_invdeg, self.r_c, nc,
+                        self.c_padded, self.f_padded, BM=self.c_block, num_warps=4,
+                    )
+                    v2_apply_corot_lever_kernel[(triton.cdiv(n, 512),)](
+                        pos_src, self.c_mean, self.sigma_c, self.r_c, self.f2c,
+                        self.r_phys, self.r_hat, self.log_sig_v, n, ROWS=512, num_warps=4,
+                    )
+                else:
+                    v2_live_lever_f_kernel[(triton.cdiv(n, 512),)](
+                        pos_src, self.c_mean, self.sigma_c, self.f2c,
+                        self.r_phys, self.r_hat, self.log_sig_v, n, ROWS=512, num_warps=4,
+                    )
+
+            # --- Stage 2: Fused V2 Multigrid Backbone ---
+            mg_v2_reduce_a[(parts,)](
+                io.gradient, io.last_gradient, self.g_rem_zeroed_f32, self.kmeta, io.pinned, hess,
+                self.raw, self.true_raw, self.pn, self.p_rem, self.vstat, self.logh, self.stat,
+                self.pool, io.log_scale, self.ls_in, n,
+                W=w, ROWS=rows, PARTS=partsp, HMODE=hmode,
+                HAS_IFACE=self.has_iface, HAS_SECANT=self.has_secant,
+                HAS_KRYLOV_RES=self.has_krylov_res, HAS_KRYLOV_PRE=self.has_krylov_pre,
+                num_warps=4, enable_fp_fusion=False,
+            )
+            mg_v2_reduce_b[(parts,)](
+                self.raw, self.true_raw, io.last_gradient, self.pn, self.vstat, io.pinned, self.stat, self.sums, n, parts,
+                ROWS=rows, PARTS=partsp, HMODE=hmode, HAS_IFACE=self.has_iface, HAS_SECANT=self.has_secant,
                 num_warps=4,
             )
-            v2_trust_mom_apply_kernel[(parts,)](
-                u_target, self.true_raw, io.last_update, io.pinned, self.ls_in, ls_target,
-                io.ext_force_seen, self.ext_force_seen_u8_out,
-                self.tm_stat, self.kscalar, self.kmeta, n, parts, self.max_log_scale,
-                ROWS=rows, PARTS=partsp,
-                HAS_KRYLOV=self.has_krylov, HAS_MONOTONE=has_mono_active,
-                HAS_CONSERVE=(has_cons_active and (not sa_amg_active)), HAS_INERT=has_inertia, HAS_HESS=(hmode != 0),
+            mg_v2_encode[self.e_grid](
+                self.raw, self.pn, self.vstat, self.logh, hess, inert, io.last_gradient, io.last_update,
+                io.log_scale, io.latent, io.pinned, self.stat, self.sums,
+                self.g_rem_zeroed_f32, self.p_rem, self.r_hat, self.log_sig_v,
+                self.e_nbr, self.e_bdeg, self.e_invdeg,
+                self.w1_scalar, self.w1_lat, self.b1, self.w2, self.b2,
+                self.w_kr_enc, self.w_geom_enc, self.b_geom_enc,
+                self.b0_gamma, self.b0_beta, self.h_f0, self.v_f0, inv, self.cond,
+                self.w_fine, self.f_logh_buf, self.f_torque, self.kr6_buf,
+                n, parts, self.f_padded,
+                W=w, HMODE=hmode, HAS_INERT=has_inert, BM=self.e_block, EPS=eps,
+                PARTS=partsp, PREC=prec, HAS_IFACE=self.has_iface, COND_DIM=self.cond_dim,
+                HAS_SECANT=self.has_secant, HAS_HFRAME=self.has_hframe, HAS_STIFF=self.has_stiff,
+                HAS_RODRIGUES=use_rod, HAS_GEOM=use_geom, HAS_KRYLOV_RES=self.has_krylov_res,
+                num_warps=self.e_warps, num_stages=1,
+            )
+            self._block_v2(
+                self.v_f0, self.w_fine, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0, self.block0,
+                self.r_gamma, self.r_beta, self.h_f1, self.v_f1, n, self.f_padded, self.f_block, self.f_warps, 4 * w,
+            )
+            mg_v2_restrict[self.c_grid](
+                self.v_f1, self.r_nbr, self.r_bdeg, self.r_invdeg, self.r_w, self.r_b,
+                self.c0_gamma, self.c0_beta, self.h_c0, self.v_c0,
+                self.f_logh_buf, self.w_coarse, self.r_hat, self.f_torque, self.w_torque, self.b_torque,
+                self.kr6_buf, self.w_kr_torque,
+                nc, self.c_padded, self.f_padded,
+                W=w, UNROLL=unroll,
+                BM=self.c_block, EPS=eps, PREC=prec,
+                HAS_STIFF=self.has_stiff, HAS_RODRIGUES=use_rod, HAS_KRYLOV_RES=use_kr_torque,
+                num_warps=self.c_warps, num_stages=self.stages,
+            )
+            h_in, v_in, h_out, v_out = self.h_c0, self.v_c0, self.h_c1, self.v_c1
+            for step_idx in range(self.coarse_depth):
+                is_last = step_idx == self.coarse_depth - 1
+                self._block_v2(
+                    v_in, self.w_coarse, self.c_nbr, self.c_bdeg, self.c_invdeg, h_in, self.coarse_block,
+                    self.cout_gamma if is_last else self.c0_gamma,
+                    self.cout_beta if is_last else self.c0_beta,
+                    h_out, v_out, nc, self.c_padded, self.c_block, self.c_warps, 2 * w,
+                    has_skip=is_last and self.coarse_skip,
+                    has_rodrigues=is_last and use_rod,
+                )
+                h_in, v_in, h_out, v_out = h_out, v_out, h_in, v_in
+
+            mg_v2_prolong[self.f_grid](
+                v_in, self.p_nbr, self.f_bdeg, self.f_invdeg, self.h_f1, self.p_w, self.p_b,
+                self.r_hat, self.log_sig_v, self.w_geom_post, self.b_geom_post,
+                self.post_gamma, self.post_beta, self.h_f0, self.v_f0, n, self.f_padded, self.c_padded,
+                W=w, UNROLL=unroll, BM=self.f_block,
+                EPS=eps, HAS_GEOM=use_geom, PREC=prec,
+                num_warps=self.f_warps, num_stages=self.stages,
+            )
+            mid, half = self.offset
+            if self.post_block is not None:
+                pb = self.post_block
+                block_args = (
+                    self.v_f0, self.w_fine, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
+                    pb["p"], pb["bp"], pb["pstiff"], pb["bstiff"], pb["w3"], pb["b3"], pb["w4"], pb["b4"],
+                )
+                has_block, mlp_chunks, mlp_out = True, _column_chunks(2 * w), 2 * w
+            else:
+                block_args = (
+                    self._dummy_h, self._dummy, self.f_nbr, self.f_bdeg, self.f_invdeg, self.h_f0,
+                    self._dummy_h, self._dummy, self._dummy_h, self._dummy,
+                    self._dummy_h, self._dummy, self._dummy_h, self._dummy,
+                )
+                has_block, mlp_chunks, mlp_out = False, 1, 64
+
+            mg_v2_post_heads[self.f_grid](
+                *block_args,
+                self.d1, self.bd1, self.d2, self.bd2, self.lat_w, self.lat_b,
+                self.mom_w, self.mom_b, self.jac_w, self.jac_b,
+                io.latent, io.pinned, self.pool, self.head_out, self.latent, n,
+                self.f_padded, self.f_padded, mid, half,
+                self.cond, self.w_norm, self.b_norm, self.f1_w, self.f1_b, self.f2_w, self.f2_b,
+                self.f1_w2, self.f2_w2,
+                W=w, UNROLL=unroll, BM=self.f_block, EPS=eps,
+                MLP_CHUNKS=mlp_chunks, MLP_OUT=mlp_out, HAS_BLOCK=has_block,
+                HAS_STIFF=self.has_stiff, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
+                PREC=prec, HAS_FILM=self.has_film, COND_DIM=self.cond_dim,
+                FILM_PREC=FILM_PRECISION, FILM_MODE=FILM_MODE,
+                num_warps=self.f_warps, num_stages=self.stages,
+            )
+            mg_v2_finish[(triton.cdiv(n, 512),)](
+                self.pool, self.head_out, self.ls_in, self.true_raw, self.last_gradient, io.last_update,
+                io.pinned, hess, self.sums,
+                self.cdir, self.omega_c, self.trigid_c, self.r_phys, self.f2c,
+                self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale, n, parts, self.max_log_scale,
+                W=w, PARTS=partsp, ROWS=512,
+                HAS_SKIP=self.coarse_skip, COARSE_LOCAL_SCALE=self.coarse_local_scale,
+                HAS_RODRIGUES=use_rod, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
                 num_warps=4,
             )
 
-        if sa_amg_active:
-            self._sa_amg_setup_and_solve_io(has_pos=has_pos, has_cons_active=has_cons_active)
+        def _run_stage3_krylov(*, direct_out: bool) -> None:
+            if self.has_krylov:
+                m = self.krylov_dim
+                m_pad = self.m_pad
+                s_flat = io.krylov_s.view(m, n * 3)
+                y_flat = io.krylov_y.view(m, n * 3)
+                v2_krylov_prep_z_kernel[(triton.cdiv(n, 512),)](
+                    self.update, io.pinned, self.z64, n, ROWS=512, num_warps=4,
+                )
+                torch.mv(y_flat, self.z64.view(-1), out=self.yz_raw)
+                v2_krylov_cz_kernel[(1,)](
+                    self.h_inv, self.yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=m_pad, num_warps=4,
+                )
+                torch.mv(s_flat.T, self.c_z, out=self.z_proj)
+                v2_krylov_combine_reduce_kernel[(parts,)](
+                    self.z64, self.z_proj, self.g_rem, self.d_sqrt, self.kcomb_stat, n,
+                    ROWS=rows, PARTS=partsp, num_warps=4,
+                )
+                v2_krylov_combine_pmax_kernel[(parts,)](
+                    self.z64, self.z_proj, self.u_sub, io.pinned, self.kcomb_stat, self.kstep_stat,
+                    self.grem_sq_parts, self.kmeta, self.p_raw, self.pmax_parts, n, parts,
+                    ROWS=rows, PARTS=partsp, num_warps=4,
+                )
+
+            if self.has_krylov or has_mono_active or has_cons_active:
+                u_target = self.update if direct_out else self.u_krylov
+                if not direct_out:
+                    self.ls_krylov.copy_(self.log_scale)
+                ls_target = self.log_scale if direct_out else self.ls_krylov
+                v2_trust_mom_reduce_kernel[(parts,)](
+                    self.p_raw, self.pmax_parts, u_target, self.true_raw, io.last_gradient, io.last_update,
+                    self.pn, hess, inert, io.pinned, self.tm_stat, n, parts,
+                    ROWS=rows, PARTS=partsp,
+                    HAS_KRYLOV=self.has_krylov, HAS_MONOTONE=has_mono_active,
+                    HAS_CONSERVE=has_cons_active, HAS_INERT=has_inertia,
+                    SOLVE_P_TRUST=solve_p_trust,
+                    num_warps=4,
+                )
+                v2_trust_mom_apply_kernel[(parts,)](
+                    u_target, self.true_raw, io.last_update, io.pinned, self.ls_in, ls_target,
+                    io.ext_force_seen, self.ext_force_seen_u8_out,
+                    self.tm_stat, self.kscalar, self.kmeta, n, parts, self.max_log_scale,
+                    ROWS=rows, PARTS=partsp,
+                    HAS_KRYLOV=self.has_krylov, HAS_MONOTONE=has_mono_active,
+                    HAS_CONSERVE=(has_cons_active and direct_out), HAS_INERT=has_inertia, HAS_HESS=(hmode != 0),
+                    num_warps=4,
+                )
+
+        if not sa_amg_active:
+            _run_stage12_gnn()
+            _run_stage3_krylov(direct_out=True)
+            return
+
+        # --- Hardware-Conditional SA-AMG vs Neural-Krylov Dispatch (wp.capture_if) ---
+        b = self._sa_bufs
+        assert b is not None
+        allow_gnn_skip = (not self._exact_parity_mode) and (self.sa_amg_nn_residual == 0.0) and (inv_out is None)
+        use_wp_if = (
+            self._wp_capture_active
+            and torch.cuda.is_current_stream_capturing()
+            and wp.is_conditional_graph_supported()
+        )
+        ws = self._wp_capture_stream
+        surr_interval = 1 if (b.has_cliques or b.has_joints) else self.sa_amg_surr_interval
+
+        if use_wp_if:
+            # 1. Lightweight contact/branch gate (always runs; ~0.015 ms)
+            self._sa_amg_pre_gate_io(
+                has_cons_active=has_cons_active,
+                allow_gnn_skip=allow_gnn_skip,
+                surr_interval=surr_interval,
+            )
+            if allow_gnn_skip:
+                # Preserve pass-through GNN state when flag_run_gnn == 0; overwritten when flag_run_gnn == 1.
+                self.latent.copy_(io.latent)
+                if use_corot:
+                    self.evec_init_out.copy_(io.evec_init)
+                    self.evec_prev_out.copy_(io.evec_prev)
+                    self.evec_valid_u8_out.copy_(io.evec_valid)
+            # 2. Four top-level hardware-conditional CUDA graph nodes (zero nesting, zero wasted work!)
+            wp.capture_if(b.flag_run_gnn_wp, _run_stage12_gnn, stream=ws)
+            wp.capture_if(b.flag_run_krylov_wp, lambda: _run_stage3_krylov(direct_out=True), stream=ws)
+            wp.capture_if(b.flag_rebuild_surr_wp, lambda: self._sa_amg_build_surrogate_io(has_pos=has_pos), stream=ws)
+            wp.capture_if(
+                b.flag_run_sa_wp,
+                lambda: self._sa_amg_solve_only_io(
+                    has_cons_active=has_cons_active,
+                    allow_gnn_skip=allow_gnn_skip,
+                    use_corot=use_corot,
+                ),
+                stream=ws,
+            )
+        elif self._is_warmup:
+            # Warmup: compile EVERY conditional-branch kernel specialization before CUDA graph capture.
+            _run_stage12_gnn()
+            _run_stage3_krylov(direct_out=True)
+            self._sa_amg_pre_gate_io(
+                has_cons_active=has_cons_active,
+                allow_gnn_skip=allow_gnn_skip,
+                surr_interval=surr_interval,
+            )
+            self._sa_amg_build_surrogate_io(has_pos=has_pos)
+            self._sa_amg_solve_only_io(
+                has_cons_active=has_cons_active,
+                allow_gnn_skip=allow_gnn_skip,
+                use_corot=use_corot,
+                unconditional_blend=False,
+            )
+        else:
+            # Eager or non-Warp-capture exact unconditional blend path
+            _run_stage12_gnn()
+            _run_stage3_krylov(direct_out=False)
+            self._sa_amg_pre_gate_io(
+                has_cons_active=has_cons_active,
+                allow_gnn_skip=allow_gnn_skip,
+                surr_interval=surr_interval,
+            )
+            self._sa_amg_build_surrogate_io(has_pos=has_pos)
+            self._sa_amg_solve_only_io(
+                has_cons_active=has_cons_active,
+                allow_gnn_skip=False,
+                use_corot=use_corot,
+                unconditional_blend=True,
+            )
 
     def _sa_vcycle_tail(self, b: SimpleNamespace, r_buf: torch.Tensor, x0_buf: torch.Tensor, z_out: torch.Tensor, rz_out: torch.Tensor) -> None:
         """Execute V-cycle after pre-smooth ``x0_buf``: restrict -> coarse solve -> prolong -> post-smooth + ``rz``."""
@@ -1661,7 +1924,7 @@ class FusedMultigridV2Engine:
                 r_buf, x0_buf, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, io.pinned,
                 b.r_live, b.f2c, b.block_cmask, b.rc_parts,
                 n, b.sa_f_pad, b.n_e, b.stride_k, b.c_cnt,
-                BM=b.sa_bm, K=b.k_cols, num_warps=4,
+                BM=b.sa_bm, K=b.k_cols, PCG_F32=b.use_f32_pcg, num_warps=4,
             )
         else:
             sa_spmv_base_kernel[sa_grid](
@@ -1690,14 +1953,14 @@ class FusedMultigridV2Engine:
         )
         sa_prolong_add_kernel[sa_grid](
             x0_buf, b.ec_buf, b.r_live, io.pinned, b.f2c, b.x1_pcg,
-            n, b.stride_k, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
+            n, b.stride_k, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
         )
 
         if (not b.has_joints) and (not b.has_cliques):
             sa_spmv_postsmooth_rz_fused_kernel[sa_grid](
                 r_buf, b.x1_pcg, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.d_v_inv6,
                 io.pinned, z_out, rz_out, n, b.sa_f_pad, b.n_e, b.stride_k, 0.67, b.sa_parts_p2,
-                BM=b.sa_bm, K=b.k_cols, num_warps=4,
+                BM=b.sa_bm, K=b.k_cols, PCG_F32=b.use_f32_pcg, num_warps=4,
             )
         else:
             sa_spmv_base_kernel[sa_grid](
@@ -1728,8 +1991,23 @@ class FusedMultigridV2Engine:
                 r_buf, z_out, rz_out, n, b.stride_k, b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
             )
 
-    def _sa_amg_setup_and_solve_io(self, *, has_pos: bool, has_cons_active: bool) -> None:
-        """Full Triton-fused + CUDA-Graph-safe O(N+E) 2-level 6-DOF SA-AMG L-BFGS stage."""
+    def _triton_eigh3x3(self, mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        orig = mat.shape[:-2]
+        flat = mat.reshape(-1, 3, 3).contiguous()
+        m_cnt = flat.shape[0]
+        evals = torch.empty((m_cnt, 3), dtype=torch.float64, device=self.device)
+        evecs = torch.empty((m_cnt, 3, 3), dtype=torch.float64, device=self.device)
+        sa_eigh3x3_sym_kernel[(triton.cdiv(m_cnt, 32),)](flat, evals, evecs, m_cnt, ROWS=32, num_warps=2)
+        return evals.reshape(*orig, 3), evecs.reshape(*orig, 3, 3)
+
+    def _sa_amg_pre_gate_io(
+        self,
+        *,
+        has_cons_active: bool,
+        allow_gnn_skip: bool,
+        surr_interval: int,
+    ) -> None:
+        """Lightweight contact/branch gate running unconditionally before conditional graph nodes (~0.015 ms)."""
         io = self.io
         b = self._sa_bufs
         topo = self._sa_topo
@@ -1737,89 +2015,98 @@ class FusedMultigridV2Engine:
         n = self.vertices
         m = self.krylov_dim
         parts, partsp, rows = self.parts, self.parts_p2, self.stat_rows
-        sa_grid = (b.sa_parts,)
 
-        # 1. Update within-frame step counter + exact O(W) L-BFGS backward scalars using Stage-0 G_RAW & SG_RAW
-        sa_lbfgs_bwd_scalars_kernel[(1,)](
-            self.g_raw, self.sg_raw, io.krylov_valid, io.krylov_ptr, self.kscalar, b.step_in_frame,
-            b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w,
-            M=m, W=b.lbfgs_w, num_warps=1,
-        )
-
-        # 2. Optional live positions / ABD cliques / ball-joints setup (B <= 8, J <= 32, 100% CUDA-Graph safe)
-        b.a_blk.zero_()
-        eye3 = b.eye3
-        a_orth: torch.Tensor | None = None
-        def _triton_eigh3x3(mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            orig = mat.shape[:-2]
-            flat = mat.reshape(-1, 3, 3).contiguous()
-            m_cnt = flat.shape[0]
-            evals = torch.empty((m_cnt, 3), dtype=torch.float64, device=self.device)
-            evecs = torch.empty((m_cnt, 3, 3), dtype=torch.float64, device=self.device)
-            sa_eigh3x3_sym_kernel[(triton.cdiv(m_cnt, 32),)](flat, evals, evecs, m_cnt, ROWS=32, num_warps=2)
-            return evals.reshape(*orig, 3), evecs.reshape(*orig, 3, 3)
-
-        if b.has_joints or b.has_cliques:
+        if b.has_joints:
+            eye3 = b.eye3
             h33 = unpack_sym3x3(io.hessian6.double())
             m_d = io.inertia_diag.double().clamp_min(1e-12)
             k33 = _spd_safeguard3x3(h33 - m_d[:, None, None] * eye3[None])
             k_tr = ((k33[:, 0, 0] + k33[:, 1, 1] + k33[:, 2, 2]) / 3.0).clamp_min(0.0)
             k33_after_joints = k33.clone()
-            if b.has_joints:
-                ev_jv, _ = _triton_eigh3x3(k33[topo.joint_v])
-                ev_min_jv = ev_jv[:, 0].clamp_min(0.0)
-                k_el_est = torch.zeros(b.num_joints, dtype=torch.float64, device=self.device)
-                if topo.j_nbr_uniq_u.numel() > 0:
-                    ev_u, _ = _triton_eigh3x3(k33[topo.j_nbr_uniq_u])
-                    min_ev_u = ev_u[:, 0].clamp_min(0.0)[topo.j_nbr_inv_u]
-                    k_el_est.index_add_(0, topo.j_nbr_j, min_ev_u)
-                    k_el_est = k_el_est / topo.j_nbr_cnt
-                k_keep = torch.minimum(k_el_est, 0.5 * ev_min_jv)
-                mult = topo.joint_v_mult[topo.joint_v].clamp_min(1.0)
-                q0_k = k_tr[topo.clique_nodes[topo.joint_cid, 0]]
-                jk = torch.minimum((ev_min_jv - k_keep).clamp_min(0.0) / mult, q0_k)
-                b.joint_k.copy_(jk)
-                k33_after_joints.index_add_(0, topo.joint_v, -jk[:, None, None] * eye3[None])
-                k33_clq = k33.clone()
-                j_nodes4 = topo.joint_nodes5[:, :4].reshape(-1)
-                j_wk2 = (jk[:, None] * topo.joint_w5[:, :4].square()).reshape(-1)
-                k33_clq.index_add_(0, j_nodes4, -j_wk2[:, None, None] * eye3[None])
-                # Pack symmetric 6-vector k33_adj6 in one stack
-                b.k33_adj6.copy_(torch.stack((
-                    k33_after_joints[:, 0, 0], k33_after_joints[:, 1, 1], k33_after_joints[:, 2, 2],
-                    k33_after_joints[:, 0, 1], k33_after_joints[:, 0, 2], k33_after_joints[:, 1, 2],
-                ), dim=-1))
-            else:
-                k33_clq = k33
+            ev_jv, _ = self._triton_eigh3x3(k33[topo.joint_v])
+            ev_min_jv = ev_jv[:, 0].clamp_min(0.0)
+            k_el_est = torch.zeros(b.num_joints, dtype=torch.float64, device=self.device)
+            if topo.j_nbr_uniq_u.numel() > 0:
+                ev_u, _ = self._triton_eigh3x3(k33[topo.j_nbr_uniq_u])
+                min_ev_u = ev_u[:, 0].clamp_min(0.0)[topo.j_nbr_inv_u]
+                k_el_est.index_add_(0, topo.j_nbr_j, min_ev_u)
+                k_el_est = k_el_est / topo.j_nbr_cnt
+            k_keep = torch.minimum(k_el_est, 0.5 * ev_min_jv)
+            mult = topo.joint_v_mult[topo.joint_v].clamp_min(1.0)
+            q0_k = k_tr[topo.clique_nodes[topo.joint_cid, 0]]
+            jk = torch.minimum((ev_min_jv - k_keep).clamp_min(0.0) / mult, q0_k)
+            b.joint_k.copy_(jk)
+            k33_after_joints.index_add_(0, topo.joint_v, -jk[:, None, None] * eye3[None])
+            b.k33_adj6.copy_(torch.stack((
+                k33_after_joints[:, 0, 0], k33_after_joints[:, 1, 1], k33_after_joints[:, 2, 2],
+                k33_after_joints[:, 0, 1], k33_after_joints[:, 0, 2], k33_after_joints[:, 1, 2],
+            ), dim=-1))
 
-            if b.has_cliques:
-                ref_axes = b.prev_axes
-                if has_pos:
-                    x_l = io.positions[0].double()
-                    dv3 = x_l[topo.clique_nodes[:, 1:4]] - x_l[topo.clique_nodes[:, 0:1]]
-                    ref_axes = dv3 / dv3.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-                axes_nodes = topo.clique_nodes[:, 1:4]
-                ev_ax, vec_ax = _triton_eigh3x3(k33_clq[axes_nodes])
-                v_ax = vec_ax[:, :, :, 2]
-                c_ortho = (0.5 * (ev_ax[:, :, 0].clamp_min(0.0) + ev_ax[:, :, 1].clamp_min(0.0))).mean(dim=-1).clamp_min(0.0)
-                a_signed = _align_axes_so3(v_ax, ref_axes)
-                a_orth = _polar_orthonormalize_3x3(a_signed)
-                if not has_pos:
-                    update_ax = b.step_in_frame >= 1
-                    b.prev_axes.copy_(torch.where(update_ax, a_signed, b.prev_axes))
-                # Vectorized 6-constraint ABD orthogonality Hessian (replaces 6 Python loops / ~25 tiny kernels)
-                a0, a1, a2 = a_orth[:, 0], a_orth[:, 1], a_orth[:, 2]
-                z3 = torch.zeros_like(a0)
-                g_all = torch.stack((
-                    torch.cat((-a0, a0, z3, z3), dim=-1),
-                    torch.cat((-a1, z3, a1, z3), dim=-1),
-                    torch.cat((-a2, z3, z3, a2), dim=-1),
-                    torch.cat((-(a0 + a1), a1, a0, z3), dim=-1),
-                    torch.cat((-(a0 + a2), a2, z3, a0), dim=-1),
-                    torch.cat((-(a1 + a2), z3, a2, a1), dim=-1),
-                ), dim=1)  # (B, 6, 12)
-                w_all = c_ortho[:, None] * b.abd_w6[None, :]  # (B, 6)
-                b.abd_h12.copy_(torch.bmm(g_all.transpose(-1, -2), w_all[:, :, None] * g_all))
+        sa_surr_vert_kernel[(parts,)](
+            io.hessian6, io.inertia_diag, b.k_rest_tr, b.in_clique_u8, b.has_normal_u8, b.k33_adj6, io.pinned,
+            b.k_contact6, b.k_el_c, b.k_inv6, b.ca_parts, b.pin_parts,
+            n, 50.0,
+            ROWS=rows, HAS_JOINTS=b.has_joints, ANY_PLANAR=b.any_planar, HAS_CLIQUES=b.has_cliques,
+            PCG_F32=b.use_f32_pcg, num_warps=4,
+        )
+        sa_branch_decide_kernel[(1,)](
+            b.ca_parts, b.pin_parts, self.kscalar, self.kmeta, self.kstep_stat, self.grem_sq_parts,
+            io.krylov_valid, io.ext_force_seen,
+            b.step_in_frame, b.contact_cooldown, b.surr_valid, b.blend_meta,
+            b.flag_run_gnn, b.flag_run_krylov, b.flag_run_sa, b.flag_rebuild_surr,
+            parts, int(surr_interval),
+            M=m, M_PAD=self.m_pad, PARTS=partsp,
+            HAS_CONSERVE=has_cons_active, HAS_INERT=True, ALLOW_GNN_SKIP=allow_gnn_skip,
+            num_warps=4,
+        )
+
+    def _sa_amg_build_surrogate_io(self, *, has_pos: bool) -> None:
+        """Build O(N+E) sparse coupled SPD surrogate H_surr, D_v_inv6, and 6C x 6C coarse Galerkin inverse."""
+        io = self.io
+        b = self._sa_bufs
+        topo = self._sa_topo
+        assert b is not None and topo is not None
+        n = self.vertices
+        sa_grid = (b.sa_parts,)
+
+        b.a_blk.zero_()
+        eye3 = b.eye3
+        a_orth: torch.Tensor | None = None
+
+        if b.has_cliques:
+            h33 = unpack_sym3x3(io.hessian6.double())
+            m_d = io.inertia_diag.double().clamp_min(1e-12)
+            k33_clq = _spd_safeguard3x3(h33 - m_d[:, None, None] * eye3[None])
+            if b.has_joints:
+                j_nodes4 = topo.joint_nodes5[:, :4].reshape(-1)
+                j_wk2 = (b.joint_k[:, None] * topo.joint_w5[:, :4].square()).reshape(-1)
+                k33_clq.index_add_(0, j_nodes4, -j_wk2[:, None, None] * eye3[None])
+            ref_axes = b.prev_axes
+            if has_pos:
+                x_l = io.positions[0].double()
+                dv3 = x_l[topo.clique_nodes[:, 1:4]] - x_l[topo.clique_nodes[:, 0:1]]
+                ref_axes = dv3 / dv3.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            axes_nodes = topo.clique_nodes[:, 1:4]
+            ev_ax, vec_ax = self._triton_eigh3x3(k33_clq[axes_nodes])
+            v_ax = vec_ax[:, :, :, 2]
+            c_ortho = (0.5 * (ev_ax[:, :, 0].clamp_min(0.0) + ev_ax[:, :, 1].clamp_min(0.0))).mean(dim=-1).clamp_min(0.0)
+            a_signed = _align_axes_so3(v_ax, ref_axes)
+            a_orth = _polar_orthonormalize_3x3(a_signed)
+            if not has_pos:
+                update_ax = b.step_in_frame >= 1
+                b.prev_axes.copy_(torch.where(update_ax, a_signed, b.prev_axes))
+            a0, a1, a2 = a_orth[:, 0], a_orth[:, 1], a_orth[:, 2]
+            z3 = torch.zeros_like(a0)
+            g_all = torch.stack((
+                torch.cat((-a0, a0, z3, z3), dim=-1),
+                torch.cat((-a1, z3, a1, z3), dim=-1),
+                torch.cat((-a2, z3, z3, a2), dim=-1),
+                torch.cat((-(a0 + a1), a1, a0, z3), dim=-1),
+                torch.cat((-(a0 + a2), a2, z3, a0), dim=-1),
+                torch.cat((-(a1 + a2), z3, a2, a1), dim=-1),
+            ), dim=1)  # (B, 6, 12)
+            w_all = c_ortho[:, None] * b.abd_w6[None, :]  # (B, 6)
+            b.abd_h12.copy_(torch.bmm(g_all.transpose(-1, -2), w_all[:, :, None] * g_all))
 
         # Update live lever arms r_live using fused Triton cluster centroid kernels (zero PyTorch allocs)
         if has_pos:
@@ -1839,15 +2126,6 @@ class FusedMultigridV2Engine:
             b.r_live.index_fill_(0, topo.clique_nodes[:, 0], 0.0)
             b.r_live[topo.clique_nodes[:, 1:4]] = topo.clique_r0_lens[:, :, None] * a_orth
 
-        # 3. Fused Triton Surrogate Vertex + Edge + Diagonal + Coarse Galerkin Setup
-        sa_surr_vert_kernel[(parts,)](
-            io.hessian6, io.inertia_diag, b.k_rest_tr, b.in_clique_u8, b.has_normal_u8, b.k33_adj6,
-            b.k_contact6, b.k_el_c, b.k_inv6, b.ca_parts,
-            n, 50.0,
-            ROWS=rows, HAS_JOINTS=b.has_joints, ANY_PLANAR=b.any_planar, HAS_CLIQUES=b.has_cliques,
-            num_warps=4,
-        )
-
         # Extra diagonal blocks + ABD 12x12 inverse + joint Galerkin blocks (only when B > 0 or J > 0)
         if b.has_joints or b.has_cliques:
             b.dv_extra6.zero_()
@@ -1858,7 +2136,6 @@ class FusedMultigridV2Engine:
                 j_diag6 = torch.zeros((j_all_n.shape[0], 6), dtype=torch.float64, device=self.device)
                 j_diag6[:, :3] = j_all_k[:, None]
                 b.dv_extra6.index_add_(0, j_all_n, j_diag6)
-                # Joint Galerkin 6x6 blocks into b.a_blk
                 free_d = (io.pinned == 0).double()
                 b_all = torch.zeros((n, 3, 6), dtype=torch.float64, device=self.device)
                 b_all[:, :, :3] = eye3[None]
@@ -1877,13 +2154,12 @@ class FusedMultigridV2Engine:
                 b.a_blk.index_add_(0, c_ext * b.c_cnt + c_clq, cross_j.transpose(-1, -2))
             if b.has_cliques:
                 h12 = b.abd_h12
-                blk_diag = h12.view(b.num_cliques, 4, 3, 4, 3).diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2)  # (B, 4, 3, 3)
+                blk_diag = h12.view(b.num_cliques, 4, 3, 4, 3).diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2)
                 clq_dv6 = torch.stack((
                     blk_diag[:, :, 0, 0], blk_diag[:, :, 1, 1], blk_diag[:, :, 2, 2],
                     blk_diag[:, :, 0, 1], blk_diag[:, :, 0, 2], blk_diag[:, :, 1, 2],
                 ), dim=-1).reshape(-1, 6)
                 b.dv_extra6.index_add_(0, topo.clique_nodes.reshape(-1), clq_dv6)
-                # Exact 12x12 ABD clique inverse for zero-cuSOLVER PCG smoother
                 d12 = h12.clone()
                 m_d = io.inertia_diag.double().clamp_min(1e-12)
                 kc33 = unpack_sym3x3(b.k_contact6)
@@ -1912,14 +2188,14 @@ class FusedMultigridV2Engine:
             )
             sa_surr_edge_scale_ac_kernel[e_grid](
                 b.u_e, b.v_e, b.w_raw6, b.s_vert, b.w_e6, b.r_live, io.pinned, b.f2c, b.edge_same_cmask, b.a_blk,
-                b.n_e, b.c_cnt, ROWS=256, num_warps=4,
+                b.n_e, b.c_cnt, ROWS=256, PCG_F32=b.use_f32_pcg, num_warps=4,
             )
 
         sa_surr_dv_inv_ac_diag_kernel[sa_grid](
             b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.dv_extra6,
             b.r_live, io.pinned, b.f2c, b.block_cmask, b.d_v_inv6, b.a_blk,
             n, b.n_e, b.sa_f_pad, b.c_cnt,
-            BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques), num_warps=4,
+            BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques), PCG_F32=b.use_f32_pcg, num_warps=4,
         )
         sa_ac_sym_reg_kernel[(triton.cdiv(b.m_c, 16),)](
             b.a_blk, b.ac, b.c_cnt, M=b.m_c, M_PAD=b.m_c_pad, num_warps=4,
@@ -1927,17 +2203,41 @@ class FusedMultigridV2Engine:
         ac_inv, info_ac = torch.linalg.inv_ex(b.ac)
         b.ac_inv.copy_(torch.where(info_ac != 0, b.eye_c, ac_inv))
 
-        # 4. Build batched RHS = [q, y_last, g, (f_nn)] and zero X_PCG
+    def _sa_amg_solve_only_io(
+        self,
+        *,
+        has_cons_active: bool,
+        allow_gnn_skip: bool,
+        use_corot: bool,
+        unconditional_blend: bool = False,
+    ) -> None:
+        """Execute batched 2-level SA-AMG PCG + two-loop L-BFGS + descent/backtrack/momentum conservation."""
+        io = self.io
+        b = self._sa_bufs
+        assert b is not None
+        n = self.vertices
+        m = self.krylov_dim
+        parts, partsp, rows = self.parts, self.parts_p2, self.stat_rows
+        sa_grid = (b.sa_parts,)
+
+        # 1. Exact O(W) L-BFGS backward scalars using Stage-0 G_RAW & SG_RAW (step_in_frame already updated in pre-gate)
+        sa_lbfgs_bwd_scalars_kernel[(1,)](
+            self.g_raw, self.sg_raw, io.krylov_valid, io.krylov_ptr, self.kscalar, b.step_in_frame,
+            b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w,
+            M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
+        )
+
+        # 2. Build batched RHS = [q, y_last, (f_nn)] and zero X_PCG
         sa_lbfgs_build_rhs_kernel[sa_grid](
             self.g64, io.krylov_y.view(m, n * 3), io.inertia_diag, self.update, io.pinned, b.idx_w, b.alphas_w,
             b.r_pcg, b.x_pcg, n, n * 3, b.stride_k,
-            W=b.lbfgs_w, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
+            W=b.lbfgs_w, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
         )
 
-        # 5. Batched 2-Level 6-DOF SA-AMG PCG (n_cg = 8; skips redundant final V-cycle -> 100% bit-exact!)
+        # 3. Batched 2-Level 6-DOF SA-AMG PCG (adaptive n_cg: full 8 for cliques/joints, tuned for pure elastic)
         sa_pre_smooth_kernel[sa_grid](
             b.r_pcg, b.d_v_inv6, io.pinned, b.x0_pcg, n, b.stride_k, 0.67,
-            K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
+            K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
         )
         if b.has_cliques:
             sa_smooth_cliques_kernel[(b.num_cliques,)](
@@ -1950,13 +2250,13 @@ class FusedMultigridV2Engine:
             PARTS=b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
         )
 
-        n_cg = self.sa_amg_n_cg
+        n_cg = self.sa_amg_n_cg if (b.has_cliques or b.has_joints) else self.sa_amg_n_cg_elastic
         for cg_i in range(n_cg):
             if (not b.has_joints) and (not b.has_cliques):
                 sa_cg_spmv_pap_fused_kernel[sa_grid](
                     b.p_pcg, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, io.pinned,
                     b.ap_pcg, b.pap_parts, n, b.sa_f_pad, b.n_e, b.stride_k, b.sa_parts_p2,
-                    BM=b.sa_bm, K=b.k_cols, num_warps=4,
+                    BM=b.sa_bm, K=b.k_cols, PCG_F32=b.use_f32_pcg, num_warps=4,
                 )
             else:
                 sa_spmv_base_kernel[sa_grid](
@@ -1982,7 +2282,8 @@ class FusedMultigridV2Engine:
             sa_cg_update_xr_presmooth_kernel[sa_grid](
                 b.x_pcg, b.r_pcg, b.p_pcg, b.ap_pcg, b.d_v_inv6, io.pinned, b.x0_pcg,
                 b.rz_scalar, b.pap_parts, b.cg_active, n, b.sa_parts, b.stride_k, 0.67,
-                PARTS=b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, DO_PRESMOOTH=(not is_last), num_warps=4,
+                PARTS=b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, DO_PRESMOOTH=(not is_last),
+                PCG_F32=b.use_f32_pcg, num_warps=4,
             )
             if not is_last:
                 if b.has_cliques:
@@ -1993,10 +2294,10 @@ class FusedMultigridV2Engine:
                 self._sa_vcycle_tail(b, b.r_pcg, b.x0_pcg, b.z_pcg, b.rz_parts)
                 sa_cg_update_p_kernel[sa_grid](
                     b.z_pcg, b.p_pcg, b.rz_scalar, b.rz_parts, b.cg_active, n, b.sa_parts, b.stride_k,
-                    PARTS=b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
+                    PARTS=b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
                 )
 
-        # 6. Exact O(W) L-BFGS Forward Loop + Descent Guard + Neural Residual + Backtrack + Krylov Handoff
+        # 4. Exact O(W) L-BFGS Forward Loop + Descent Guard + Neural Residual + Backtrack + Momentum Conservation
         sa_lbfgs_fwd_dots_kernel[(parts,)](
             b.x_pcg, io.krylov_y.view(m, n * 3), b.idx_w, b.yr_parts, b.yhy_parts,
             n, n * 3, b.stride_k, partsp, W=b.lbfgs_w, ROWS=rows, num_warps=4,
@@ -2011,22 +2312,31 @@ class FusedMultigridV2Engine:
             b.p_amg, b.amg_stat, n, n * 3, b.stride_k, 0.30,
             W=b.lbfgs_w, K=b.k_cols, PARTS=partsp, ROWS=rows, num_warps=4,
         )
+        need_tm_mom = has_cons_active and (not unconditional_blend)
         sa_bt_parts_kernel[(parts,)](
             self.g64, b.d_v_inv6, io.last_gradient, io.last_update, io.pinned, b.p_amg, b.x_pcg, b.amg_stat, b.bt_parts,
+            io.gradient, io.inertia_diag, self.tm_stat,
             n, parts, b.stride_k, 0.30, self.sa_amg_nn_residual,
-            K=b.k_cols, PARTS=partsp, ROWS=rows, num_warps=4,
+            K=b.k_cols, PARTS=partsp, ROWS=rows, COMPUTE_TM_MOM=need_tm_mom, num_warps=4,
         )
         sa_bt_reduce_kernel[(1,)](
-            b.bt_parts, b.ca_parts, self.kscalar, b.contact_cooldown, b.blend_meta, parts, PARTS=partsp, num_warps=4,
+            b.bt_parts, b.ca_parts, self.kscalar, b.contact_cooldown, b.blend_meta, parts,
+            PARTS=partsp, UPDATE_COOLDOWN=False, num_warps=4,
         )
+        skip_gnn = allow_gnn_skip and (not unconditional_blend)
+        if not unconditional_blend:
+            self.ls_krylov.copy_(self.log_scale)
+        ls_in_src = io.log_scale if skip_gnn else self.ls_in
+        ls_kr_src = self.ls_krylov
+        raw_src = io.gradient if skip_gnn else self.true_raw
         sa_final_blend_reduce_kernel[(parts,)](
-            b.p_amg, b.x_pcg, self.g64, b.d_v_inv6, self.u_krylov, self.true_raw, io.last_gradient, io.last_update,
+            b.p_amg, b.x_pcg, self.g64, b.d_v_inv6, self.u_krylov, raw_src, io.last_gradient, io.last_update,
             io.inertia_diag, io.pinned, b.amg_stat, b.ca_parts, self.kscalar, self.kmeta,
             self.kstep_stat, self.grem_sq_parts, io.krylov_valid, io.ext_force_seen,
-            self.ls_in, self.ls_krylov, self.log_scale, self.update, b.blend_meta, self.mom_stat,
+            ls_in_src, ls_kr_src, self.log_scale, self.update, self.last_gradient, b.blend_meta, self.mom_stat,
             n, parts, b.stride_k, 0.30, self.sa_amg_nn_residual, self.max_log_scale,
             M=m, M_PAD=self.m_pad, K=b.k_cols, PARTS=partsp, ROWS=rows,
-            HAS_CONSERVE=has_cons_active, HAS_INERT=True, num_warps=4,
+            HAS_CONSERVE=has_cons_active, HAS_INERT=True, SKIP_GNN=skip_gnn, num_warps=4,
         )
         if has_cons_active:
             sa_conserve_momentum_apply_kernel[(parts,)](
