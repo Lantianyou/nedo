@@ -2347,7 +2347,9 @@ class FusedMultigridV2Engine:
         )
         skip_gnn = allow_gnn_skip and (not unconditional_blend)
         if not unconditional_blend:
-            self.ls_krylov.copy_(self.log_scale)
+            # Stage-3 Krylov trust-clamp is skipped while SA-AMG drives the step; prevent raw
+            # GNN log_scale from drifting upward unguarded before a sudden contact handoff.
+            torch.minimum(self.log_scale, io.log_scale, out=self.ls_krylov)
         ls_in_src = io.log_scale if skip_gnn else self.ls_in
         ls_kr_src = self.ls_krylov
         raw_src = io.gradient if skip_gnn else self.true_raw
