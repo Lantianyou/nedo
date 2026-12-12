@@ -63,7 +63,7 @@ def _make_spd_hess6(n: int, seed: int, log10_stiff_lo: float, log10_stiff_hi: fl
 @given(
     n=st.integers(min_value=4, max_value=24),
     seed=st.integers(min_value=0, max_value=10_000),
-    log10_scale=st.floats(min_value=-3.0, max_value=5.0, allow_nan=False, allow_infinity=False),
+    pow2_scale=st.integers(min_value=-10, max_value=17),
     log10_span=st.floats(min_value=0.0, max_value=6.0, allow_nan=False, allow_infinity=False),
     pin_count=st.integers(min_value=0, max_value=3),
     qw=st.floats(min_value=-1.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -74,7 +74,7 @@ def _make_spd_hess6(n: int, seed: int, log10_stiff_lo: float, log10_stiff_hi: fl
 def test_secant_channels_scale_and_so3_invariance(
     n: int,
     seed: int,
-    log10_scale: float,
+    pow2_scale: int,
     log10_span: float,
     pin_count: int,
     qw: float,
@@ -99,7 +99,8 @@ def test_secant_channels_scale_and_so3_invariance(
         assert bool((f0[: min(pin_count, n)] == 0.0).all())
 
     # Exact positive scale invariance: (c*g, c*g_prev, s, c*H) -> identical channels.
-    c = 10.0**log10_scale
+    # Power-of-2 c scales only IEEE-754 exponents, avoiding FP32 mantissa cancellation when s.y ~ 0.
+    c = 2.0**pow2_scale
     f_scaled = _secant_channels(c * grad, c * prev_grad, prev_upd, c * h6, pinned)
     assert bool(torch.isfinite(f_scaled).all())
     assert float((f0 - f_scaled).abs().max().item()) < 5e-4
