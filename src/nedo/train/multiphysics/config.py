@@ -18,7 +18,7 @@ from pydantic import TypeAdapter
 
 from nedo.config import NetworkConfig
 
-ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled", "contact_manip")
+ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled", "contact_manip", "hoi_manip")
 
 DEFAULT_BATCH_SPEC: dict[str, int] = {
     "cloth": 4,
@@ -28,6 +28,7 @@ DEFAULT_BATCH_SPEC: dict[str, int] = {
     "abd": 2,
     "coupled": 2,
     "contact_manip": 8,
+    "hoi_manip": 4,
 }
 DEFAULT_POOL_SPEC: dict[str, int] = {
     "cloth": 16,
@@ -37,6 +38,7 @@ DEFAULT_POOL_SPEC: dict[str, int] = {
     "abd": 16,
     "coupled": 10,
     "contact_manip": 32,
+    "hoi_manip": 16,
 }
 DEFAULT_WEIGHT_SPEC: dict[str, float] = {
     "cloth": 1.0,
@@ -46,6 +48,7 @@ DEFAULT_WEIGHT_SPEC: dict[str, float] = {
     "abd": 1.0,
     "coupled": 1.0,
     "contact_manip": 1.0,
+    "hoi_manip": 1.0,
 }
 
 
@@ -181,6 +184,24 @@ class GeneralistConfig:
     """Enable in-loop differentiable Galerkin Neural Krylov co-training in ContactManipFamilyAdapter."""
     contact_manip_bptt_unroll: bool = True
     """Enable balanced local + terminal telescoping BPTT in ContactManipFamilyAdapter."""
+
+    # Procedural HOI dynamic rigid-deformable contact + joint-limit/PD servo curriculum
+    hoi_manip_loss_mode: Literal[
+        "global", "precond_h025", "precond_h050", "precond_3x3_h025", "precond_3x3_h050"
+    ] = "precond_3x3_h025"
+    """Anisotropic 3x3 Hessian loss preconditioning mode for HOIManipFamilyAdapter."""
+    hoi_manip_unproj_weight: float = 0.15
+    """Unprojected pre-DAT energy loss weight in HOIManipFamilyAdapter."""
+    hoi_manip_waste_weight: float = 0.08
+    """Normalized DAT clipping waste penalty weight in HOIManipFamilyAdapter."""
+    hoi_manip_dat_gamma: float = 0.85
+    """Rigid-consistent DAT clearance truncation factor in HOIManipFamilyAdapter."""
+    hoi_manip_rigid_dat: bool = True
+    """Enable anti-rotational-lock RigidConsistentDAT projection in HOIManipFamilyAdapter."""
+    hoi_manip_krylov_cotrain: bool = False
+    """Enable in-loop differentiable Galerkin Neural Krylov co-training in HOIManipFamilyAdapter."""
+    hoi_manip_bptt_unroll: bool = True
+    """Enable balanced local + terminal telescoping BPTT in HOIManipFamilyAdapter."""
 
     # Tet & DDP sync
     tet_max_hetero_ratio: float = 10000.0
