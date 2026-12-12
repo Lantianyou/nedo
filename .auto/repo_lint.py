@@ -15,7 +15,9 @@ import ast
 import hashlib
 import json
 import math
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -199,16 +201,129 @@ def check_agents_budget(repo_root: Path = REPO_ROOT, max_bytes: int = AGENTS_MAX
     return []
 
 
+def _git(repo_root: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _resolve_commit(repo_root: Path, ref: str) -> str | None:
+    proc = _git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def check_main_ancestry(
+    repo_root: Path = REPO_ROOT,
+    *,
+    base: str = "main",
+    head: str = "HEAD",
+    check_origin: bool | None = None,
+) -> list[str]:
+    """Fail when ``head`` is missing commits from ``base`` (and ``origin/main`` when ``base == 'main'``)."""
+    head_sha = _resolve_commit(repo_root, head)
+    if head_sha is None:
+        return []
+
+    targets: list[tuple[str, str]] = []
+    seen_shas: set[str] = set()
+    base_sha = _resolve_commit(repo_root, base)
+    if base_sha is not None:
+        targets.append((base, base_sha))
+        seen_shas.add(base_sha)
+
+    should_check_origin = (base == "main") if check_origin is None else check_origin
+    if should_check_origin:
+        origin_sha = _resolve_commit(repo_root, "refs/remotes/origin/main")
+        if origin_sha is not None and origin_sha not in seen_shas:
+            targets.append(("origin/main", origin_sha))
+
+    errors: list[str] = []
+    for ref_name, ref_sha in targets:
+        anc = _git(repo_root, "merge-base", "--is-ancestor", ref_sha, head_sha)
+        if anc.returncode == 0:
+            continue
+        counts = _git(repo_root, "rev-list", "--left-right", "--count", f"{ref_sha}...{head_sha}")
+        behind, ahead = "?", "?"
+        if counts.returncode == 0:
+            parts = counts.stdout.strip().split()
+            if len(parts) == 2:
+                behind, ahead = parts[0], parts[1]
+        latest = _git(repo_root, "log", "-1", "--format=%h %s", ref_sha).stdout.strip()
+        errors.append(
+            f"{head} ({head_sha[:7]}) is behind {ref_name} ({ref_sha[:7]}) by {behind} commit(s) "
+            f"(ahead {ahead}; latest on {ref_name}: {latest}); rebase onto or merge {ref_name} "
+            f"(override for historical repro: NEDO_ALLOW_STALE_MAIN=1)"
+        )
+    return errors
+
+
+def count_commits_ahead(repo_root: Path = REPO_ROOT, *, base: str = "main", head: str = "HEAD") -> int:
+    """Count commits reachable from ``head`` that are not yet in ``base``."""
+    if _resolve_commit(repo_root, base) is None or _resolve_commit(repo_root, head) is None:
+        return 0
+    proc = _git(repo_root, "rev-list", "--count", f"{base}..{head}")
+    if proc.returncode != 0:
+        return 0
+    try:
+        return int(proc.stdout.strip())
+    except ValueError:
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NeDO executable repository invariant linter")
     ap.add_argument("--update-bench-lock", action="store_true", help="Regenerate .auto/bench_v2_lock.sha256")
     ap.add_argument("--check-docs", action="store_true", help="Also verify relative links and CLI commands in all .md files")
+    ap.add_argument(
+        "--check-main-sync",
+        action="store_true",
+        help="Verify HEAD is not behind base/origin/main (exits standalone with promotion reminder when ahead)",
+    )
+    ap.add_argument("--fetch", action="store_true", help="With --check-main-sync, fetch origin/main (best-effort, 5s timeout)")
+    ap.add_argument("--base", default="main", help="Base ref for --check-main-sync (default: main)")
+    ap.add_argument("--head", default="HEAD", help="Head ref for --check-main-sync (default: HEAD)")
     args = ap.parse_args(argv)
 
     if args.update_bench_lock:
         manifest = compute_bench_v2_manifest()
         BENCH_V2_LOCK.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"[repo_lint] updated {BENCH_V2_LOCK} ({len(manifest)} bench_v2 files locked)")
+        return 0
+
+    if args.check_main_sync:
+        if args.fetch:
+            try:
+                fetch_proc = _git(REPO_ROOT, "fetch", "--quiet", "origin", "main", timeout=5.0)
+                if fetch_proc.returncode != 0:
+                    print("[main-sync] WARN: could not fetch origin/main; checking local refs", file=sys.stderr)
+            except subprocess.TimeoutExpired:
+                print("[main-sync] WARN: git fetch origin main timed out; checking local refs", file=sys.stderr)
+        sync_errors = check_main_ancestry(REPO_ROOT, base=args.base, head=args.head)
+        if sync_errors:
+            if os.environ.get("NEDO_ALLOW_STALE_MAIN") == "1":
+                for err in sync_errors:
+                    print(f"[main-sync] WARN (NEDO_ALLOW_STALE_MAIN=1): {err}", file=sys.stderr)
+                return 0
+            print("[main-sync] FAIL:", file=sys.stderr)
+            for err in sync_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+        ahead = count_commits_ahead(REPO_ROOT, base=args.base, head=args.head)
+        if ahead > 0:
+            print(
+                f"[main-sync] PASS: {args.head} includes {args.base} and is ahead by {ahead} commit(s) — "
+                "promote verified KEEP wins to Lantianyou/nedo main via PR "
+                '(T3 pull_request_create base="main" or gh pr create --repo Lantianyou/nedo --base main).'
+            )
+        else:
+            print(f"[main-sync] PASS: {args.head} is up to date with {args.base} (0 commits ahead)")
         return 0
 
     errors: list[str] = []

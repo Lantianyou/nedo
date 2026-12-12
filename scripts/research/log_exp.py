@@ -371,6 +371,12 @@ def main(argv: list[str] | None = None) -> int:
     with LEDGER.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row.to_ledger_dict(), ensure_ascii=False) + "\n")
     print(f"[log_exp] appended {args.exp_id} ({args.decision}) -> {LEDGER}")
+    if args.decision == "KEEP":
+        print(
+            "[log_exp] KEEP recorded — verify sync with main ('just verify-diff') and promote to "
+            'Lantianyou/nedo main via PR (T3 pull_request_create base="main" or '
+            "'gh pr create --repo Lantianyou/nedo --base main')."
+        )
     return 0
 
 

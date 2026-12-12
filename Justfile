@@ -38,8 +38,13 @@ test-fast:
 check:
     bash .auto/checks.sh
 
-# Pre-merge audit: confirm zero diff in locked exam paths vs base (jj or git), no wip/* branches + check-fast
+# Check that HEAD is not behind main/origin/main (fetches origin/main best-effort) and surface PR promotion reminder
+check-main-sync base="main":
+    {{py}} .auto/repo_lint.py --check-main-sync --fetch --base {{base}}
+
+# Pre-merge audit: confirm HEAD includes base/main, zero diff in locked exam paths vs base, no wip/* branches + check-fast
 verify-diff base="main":
+    {{py}} .auto/repo_lint.py --check-main-sync --base {{base}}
     @if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then \
         TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --name-only src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256 || true)"; \
     else \

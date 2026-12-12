@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -129,3 +131,68 @@ def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> N
 def test_live_markdown_docs_and_agents_budget() -> None:
     assert repo_lint.check_markdown_docs(REPO_ROOT) == []
     assert repo_lint.check_agents_budget(REPO_ROOT) == []
+
+
+def _git_run(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+@pytest.mark.cpu
+def test_main_ancestry_and_sync_sha_block_stale_research_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_run(repo, "init", "-b", "main")
+    _git_run(repo, "config", "user.email", "test@example.com")
+    _git_run(repo, "config", "user.name", "Test User")
+
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    _git_run(repo, "add", "a.txt")
+    _git_run(repo, "commit", "-m", "initial main")
+
+    # Branch off main and make a research commit -> strictly ahead of main (passes).
+    _git_run(repo, "checkout", "-b", "research")
+    (repo / "exp.txt").write_text("win\n", encoding="utf-8")
+    _git_run(repo, "add", "exp.txt")
+    _git_run(repo, "commit", "-m", "research win")
+    assert repo_lint.check_main_ancestry(repo, base="main") == []
+    assert repo_lint.count_commits_ahead(repo, base="main") == 1
+
+    # Orthogonal commit lands on main -> research branch is now behind main (fails).
+    _git_run(repo, "checkout", "main")
+    (repo / "ortho.txt").write_text("opt\n", encoding="utf-8")
+    _git_run(repo, "add", "ortho.txt")
+    _git_run(repo, "commit", "-m", "orthogonal optimization on main")
+    _git_run(repo, "checkout", "research")
+
+    errs = repo_lint.check_main_ancestry(repo, base="main")
+    assert len(errs) == 1
+    assert "behind main" in errs[0]
+    assert "orthogonal optimization on main" in errs[0]
+
+    # sync_sha.sh refuses to sync a stale HEAD without NEDO_ALLOW_STALE_MAIN=1 (before any SSH).
+    sync_dst = repo / "scripts" / "cluster" / "sync_sha.sh"
+    sync_dst.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "scripts" / "cluster" / "sync_sha.sh", sync_dst)
+    stale_proc = subprocess.run(["bash", str(sync_dst), "HEAD"], cwd=repo, capture_output=True, text=True)
+    assert stale_proc.returncode != 0
+    assert "behind main" in stale_proc.stderr
+
+    # Rebase research onto main -> passes again and remains ahead by 1 commit.
+    _git_run(repo, "rebase", "main")
+    assert repo_lint.check_main_ancestry(repo, base="main") == []
+    assert repo_lint.count_commits_ahead(repo, base="main") == 1
+
+    # Also detect when origin/main moves ahead of local main.
+    main_sha = _git_run(repo, "rev-parse", "main")
+    _git_run(repo, "checkout", "main")
+    (repo / "remote_only.txt").write_text("remote\n", encoding="utf-8")
+    _git_run(repo, "add", "remote_only.txt")
+    _git_run(repo, "commit", "-m", "remote main advance")
+    remote_sha = _git_run(repo, "rev-parse", "HEAD")
+    _git_run(repo, "update-ref", "refs/remotes/origin/main", remote_sha)
+    _git_run(repo, "reset", "--hard", main_sha)
+    _git_run(repo, "checkout", "research")
+
+    origin_errs = repo_lint.check_main_ancestry(repo, base="main")
+    assert any("behind origin/main" in e for e in origin_errs)
