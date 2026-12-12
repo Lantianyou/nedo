@@ -74,6 +74,7 @@ class HOISceneManifest:
         if self.dt <= 0.0 or self.num_frames < 1:
             raise ValueError(f"Invalid dt/num_frames for {self.scene_id}")
 from ..energy.tet_hessian import HeterogeneousTetSystem, _snh_energy_grad_f64, tet_deformation_det
+from ..numerics.barrier import ipc_barrier_derivatives
 from ..physics.abd import ABDSystem, BallJoint, RevoluteJoint, abd_graph_edges, affine_matrices
 from ..physics.abd.math import (
     body_nodes,
@@ -204,17 +205,12 @@ def obb_signed_distance_f64(
 def ipc_normal_stiffness_f64(
     distance: torch.Tensor, radius: float, stiffness: float, barrier_eps: float
 ) -> torch.Tensor:
-    """Exact second derivative d^2 V_ipc / d d^2 >= 0 for active contacts (`distance < radius`)."""
-    if stiffness <= 0.0 or radius <= 0.0:
-        return torch.zeros_like(distance)
-    d_min = barrier_eps * radius
-    coeff = stiffness / 3.0
-    active = distance < radius
-    d_eff = distance.clamp_min(d_min)
-    pen = (radius - d_eff).clamp_min(0.0)
-    neg_log = -torch.log((d_eff / radius).clamp_min(1e-12))
-    k_eff = coeff * (2.0 * neg_log + 4.0 * pen / d_eff + (pen * pen) / (d_eff * d_eff))
-    return torch.where(active, k_eff, torch.zeros_like(distance))
+    """Exact second derivative d^2 V_ipc / d d^2 >= 0 for active contacts (`distance < radius`).
+
+    Delegates to the canonical C^2 barrier :func:`nedo.numerics.barrier.ipc_barrier_derivatives`
+    (constant ``k0`` below ``barrier_eps * radius``; zero when ``radius <= 0`` or ``stiffness <= 0``).
+    """
+    return ipc_barrier_derivatives(distance, radius, stiffness, barrier_eps)[2]
 
 
 def friction_tangent_hessian6_spd_f64(
