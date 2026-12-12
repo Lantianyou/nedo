@@ -1010,7 +1010,16 @@ def build_exact_coupled_surrogate(
         rank1_spike = (frob2_k > 0.58 * (tr_k * tr_k)) & (tr_k > 15.0 * m_d)
         trace_spike = k_el_tr > 1.10 * k_rest_tr
         planar_barrier = topo.has_normal_space & (trace_spike | rank1_spike)
-        contact_active = contact_active | planar_barrier.any()
+        # Under extreme Hessian contrast (kappa_tr > 1e7, e.g. 1e8:1 coupled ABD+cloth),
+        # suppress the 1.10x membrane trace detector so stretching an attached banner cannot
+        # false-trigger contact handoff into unpreconditioned Neural-Krylov.
+        h_tr_pb = ((h33[:, 0, 0].abs() + h33[:, 1, 1].abs() + h33[:, 2, 2].abs()) / 3.0).clamp_min(1e-12)
+        pb_pin = pinned if pinned is not None else torch.zeros(n, dtype=torch.bool, device=dev)
+        sec_lim_pb = (
+            h_tr_pb.masked_fill(pb_pin, 0.0).amax()
+            / h_tr_pb.masked_fill(pb_pin, 1e30).amin().clamp_min(1e-12)
+        ) > 1e7
+        contact_active = contact_active | (planar_barrier.any() & (~sec_lim_pb))
     if topo.num_cliques > 0:
         clq_contact = (k_tr > k_cap) & topo.in_clique
         cap_clq = torch.where(clq_contact, k_cap / k_tr.clamp_min(1e-12), torch.ones_like(k_tr))
@@ -1448,29 +1457,41 @@ def sa_amg_lbfgs_step(
         inertia_diag, pinned, topo, w_e, k_contact, joint_k, abd_h12, a_orth, live_positions=live_positions,
     )
 
-    # Extract chronological window of most recent W valid secants from (S_m, Y_m)
+    # Extract chronological window of most recent valid secants from (S_m, Y_m).
+    # Under extreme Hessian dynamic range (kappa_tr > 1e7, e.g. 1e8:1 coupled systems),
+    # expand the L-BFGS window to min(20, m) with zero host syncs (gating older slots on
+    # secant_f32_limited so moderate-contrast systems stay bit-for-bit identical to lbfgs_window).
     m = int(S_m.shape[0])
-    w = min(lbfgs_window, m)
+    base_w = min(lbfgs_window, m)
+    w = min(max(lbfgs_window, 20), m)
     offs = torch.arange(w, dtype=torch.long, device=dev)
     idx_w = (ptr.squeeze() - w + offs) % m  # oldest -> newest in window
     # Drop slot 0 (it=0->1 nonlinear shear transient) while ring buffer hasn't wrapped yet
     skip_slot0 = (idx_w == 0) & (state.step_in_frame <= m)
-    # IEEE-754 float32 secant precision guard (O(3)-invariant, zero host syncs):
-    # When free-vertex diagonal Hessian dynamic range exceeds float32 mantissa precision
-    # (1 / eps_f32 ~ 8.4e6, threshold 1e7), global finite-difference inner products s^T y / s^T q
-    # lose all significant digits on soft DOFs and inject stiff-band roundoff into soft subdomains.
-    # Fall back cleanly to local float64 2-level SA-AMG on such extreme-contrast systems.
+    # IEEE-754 float32 dynamic-range regime detector (O(3)-invariant, zero host syncs):
+    # When free-vertex diagonal Hessian contrast exceeds 1e7, disable global Galerkin/polish
+    # subspace projections (which can inject stiff-band roundoff into soft subdomains) while
+    # retaining valley-crossing-filtered two-loop L-BFGS with damped cold init_step=0.20.
     h6_d = hessian6.detach().double()
     h_tr_diag = ((h6_d[:, 0].abs() + h6_d[:, 1].abs() + h6_d[:, 2].abs()) / 3.0).clamp_min(1e-12)
     h_tr_max = h_tr_diag.masked_fill(pinned, 0.0).amax()
     h_tr_min = h_tr_diag.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
     secant_f32_limited = (h_tr_max / h_tr_min) > 1e7
-    v_w = valid[idx_w] & (~skip_slot0) & (~secant_f32_limited)  # (W,) bool
+    in_base_w = offs >= (w - base_w)
+    cand_w = valid[idx_w] & (~skip_slot0)  # (W,) bool
+    # Under extreme contrast (kappa_tr > 1e7), engage expanded W=20 L-BFGS ONLY once the
+    # active secant window is verified tightly symmetric (>= 4 clean secants, asym < 0.05),
+    # keeping nonlinear shock iterations on pure float64 SA-AMG while crushing locking modes.
+    s_w = S_m[idx_w]  # (W, N, 3)
+    y_w = Y_m[idx_w]  # (W, N, 3)
+    cand_f = cand_w.to(torch.float64)[:, None]
+    g_w_mat = (s_w.reshape(w, -1) * cand_f) @ (y_w.reshape(w, -1) * cand_f).T
+    asym_w = (g_w_mat - g_w_mat.T).norm() / g_w_mat.norm().clamp_min(1e-18)
+    ext_sym_ok = (cand_w.sum() >= 4) & (asym_w < 0.03)
+    v_w = cand_w & torch.where(secant_f32_limited, ext_sym_ok.expand(w), in_base_w)  # (W,) bool
 
     # Two-loop Nocedal-Wright L-BFGS in exact O(W * N) (zero host syncs!)
     # Note: S_m, Y_m are already H-energy normalized (s_i^T y_i == 1), still compute exact sy for safety.
-    s_w = S_m[idx_w]  # (W, N, 3)
-    y_w = Y_m[idx_w]  # (W, N, 3)
     sy_w = (s_w * y_w).sum(dim=(1, 2))  # (W,)
     ok_w = v_w & (sy_w > 1e-24)
     rho_w = torch.where(ok_w, 1.0 / sy_w.clamp_min(1e-24), torch.zeros_like(sy_w))
@@ -1523,10 +1544,11 @@ def sa_amg_lbfgs_step(
     yhy = (y_last * hy_last).sum()
     sy_last = sy_w[-1]
     bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
+    eff_init = torch.where(secant_f32_limited, yhy.new_full((), 0.20), yhy.new_full((), init_step))
     fallback_gamma = (
-        torch.where(use_galerkin, yhy.new_full((), 0.50), yhy.new_full((), init_step))
+        torch.where(use_galerkin, yhy.new_full((), 0.50), eff_init)
         if has_galerkin_inputs
-        else yhy.new_full((), init_step)
+        else eff_init
     )
     gamma = torch.where(
         bb2_ok,
