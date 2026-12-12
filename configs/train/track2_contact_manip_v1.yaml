@@ -1,10 +1,11 @@
 # Track 2 Experiment 2: Procedural Bilateral Contact-Friction & Cloth Manipulation Curriculum
-# (contact_manip) + Krylov-co-trained, Anisotropic 3x3 Preconditioned ClothFamilyAdapter.
+# (contact_manip) with Anisotropic 3x3 Hessian Preconditioning + Balanced BPTT + DAT Waste Guard,
+# paired with stable high-monotone ClothFamilyAdapter (anisotropic 3x3 preconditioning, no Krylov overshoot).
 
 families: cloth,proc_cloth,tet,rod,abd,coupled,contact_manip
 batch_spec: cloth=10,proc_cloth=6,tet=14,rod=10,abd=10,coupled=14,contact_manip=12
 pool_spec: cloth=32,proc_cloth=32,tet=48,rod=32,abd=40,coupled=48,contact_manip=48
-weight_spec: cloth=6.0,proc_cloth=4.5,tet=2.0,rod=2.0,abd=1.0,coupled=4.0,contact_manip=8.0
+weight_spec: cloth=6.0,proc_cloth=4.5,tet=2.0,rod=2.0,abd=1.0,coupled=4.0,contact_manip=9.0
 family_grad_norm_spec: cloth=asinh,proc_cloth=l2,tet=l2,rod=l2,abd=l2,coupled=l2,contact_manip=asinh
 proc_cloth_min_verts: 150
 proc_cloth_max_verts: 2000
@@ -12,26 +13,26 @@ data_root: /data/shared/datasets
 wide_cloth_material: true
 multi_dt_cloth: true
 
-# Cloth IPC + DAT + Track 2 Krylov & Anisotropic 3x3 Preconditioning
+# Cloth IPC + DAT: keep stable high-monotone regime (t000) + anisotropic 3x3 preconditioning
 dat_ipc: true
 cloth_contact_model: ipc
 cloth_dat: "true"
 cloth_dat_ste: tangent
 cloth_dat_unproj_weight: 0.25
-cloth_dat_waste_weight: 0.15
-cloth_dat_gamma: 0.85
+cloth_dat_waste_weight: 0.05
+cloth_dat_gamma: -1.0
 cloth_loss_mode: precond_3x3_h025
-cloth_krylov_cotrain: true
-cloth_bptt_unroll: true
+cloth_krylov_cotrain: false
+cloth_bptt_unroll: false
 clean_cloth_init: true
 contact_ramp_steps: 10000
 
-# Procedural Bilateral Contact-Friction & Cloth Manipulation Curriculum
+# Procedural Bilateral Contact-Friction & Cloth Manipulation Curriculum (direct multi-step BPTT + 3x3 precond)
 contact_manip_loss_mode: precond_3x3_h025
-contact_manip_unproj_weight: 0.20
-contact_manip_waste_weight: 0.15
+contact_manip_unproj_weight: 0.25
+contact_manip_waste_weight: 0.08
 contact_manip_dat_gamma: 0.85
-contact_manip_krylov_cotrain: true
+contact_manip_krylov_cotrain: false
 contact_manip_bptt_unroll: true
 
 # Tet & Coupled
@@ -74,7 +75,7 @@ sa_amg_nn_residual: 0.55
 sa_amg_cotrain: true
 compile: true
 
-# Optimization (500-step 4-GPU DDP fast turnaround; warm-start updated to best verified champion)
+# Optimization (500-step 4-GPU DDP fast turnaround, warm-start from balanced champion t000)
 init_weights: /data/shared/runs/unified/ar_newton_parity_wave1_t000/weights_ema_latest.pt
 steps: 500
 unroll_steps: 8
