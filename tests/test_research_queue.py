@@ -226,3 +226,29 @@ def test_dispatch_pending_job_only_once(monkeypatch):
     monkeypatch.setattr(submit, "_launch_on_claimed_lane", lambda **kw: launches.append(kw))
     submit.kick_queue()
     assert len(launches) == 1 and launches[0]["watcher_attached"] and launches[0]["lane"] == "lane1"
+
+
+@pytest.mark.parametrize("command", [["train"], ["queue", "add"]])
+def test_incompatible_training_never_syncs_or_claims(command, monkeypatch):
+    monkeypatch.delenv("NEDO_ALLOW_EAGER", raising=False)
+    monkeypatch.setattr(submit.subprocess, "check_output", lambda *a, **kw: pytest.fail("synced before check"))
+    with pytest.raises(ValueError, match="Fused"):
+        submit.main([*command, "--name", "bad", "--", "--", "--depth", "2"])
+
+
+def test_launch_requires_reservation(monkeypatch):
+    commands = []
+    monkeypatch.setattr(submit.subprocess, "check_output", lambda *a, **kw: "/snapshot")
+    monkeypatch.setattr(submit, "_try_claim_lane", lambda *a: True)
+    monkeypatch.setattr(submit, "_release_lane_lock", lambda lane: commands.append(lane))
+
+    def reject(host, command, **kw):
+        assert "reserve_training" in command
+        assert "world_size" in command
+        return SimpleNamespace(returncode=1, stderr="duplicate")
+
+    monkeypatch.setattr(submit, "_ssh", reject)
+    monkeypatch.setattr(submit, "_launch_on_claimed_lane", lambda **kw: pytest.fail("unreserved launch"))
+    with pytest.raises(RuntimeError, match="duplicate"):
+        submit.main(["train", "--name", "duplicate", "--", "--steps", "1"])
+    assert commands == ["lane0"]

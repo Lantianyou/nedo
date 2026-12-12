@@ -576,9 +576,21 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_training(args: argparse.Namespace) -> None:
+    if __name__ == "__main__":
+        from preflight import check, valid_name
+    else:
+        from scripts.cluster.preflight import check, valid_name
+
+    valid_name(args.name)
+    while args.train_args[:1] == ["--"]:
+        args.train_args = args.train_args[1:]
+    if "--config" in args.train_args:
+        raise ValueError("Use --config only with just preflight")
+    args.preflight = check(args.train_args, args.auto_bench, allow_eager=os.environ.get("NEDO_ALLOW_EAGER") == "1")
+
+
 def _reserve_training(args, checkout: str) -> None:
-    if not hasattr(args, "preflight"):
-        return
     pool = getattr(args, "lane", None) or args.target
     size = len(ALL_LANES[pool][1].split(",")) if pool in ALL_LANES else (4 if pool in ("auto", "any-4gpu") else pool)
     req = dict(args.preflight, world_size=size, replicate=os.environ.get("NEDO_REPLICATE", ""))
@@ -597,6 +609,7 @@ def _reserve_training(args, checkout: str) -> None:
 
 
 def cmd_train(args: argparse.Namespace) -> int:
+    _check_training(args)
     checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
     candidates = _candidate_lanes(args.lane)
     chosen: str | None = None
@@ -657,10 +670,9 @@ done"""
 
 def cmd_queue(args: argparse.Namespace) -> int:
     if args.queue_cmd == "add":
+        _check_training(args)
         checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
         extra = list(args.train_args)
-        while extra and extra[0] == "--":
-            extra = extra[1:]
 
         _reserve_training(args, checkout)
         # Optional immediate dispatch if a matching lane is already free
