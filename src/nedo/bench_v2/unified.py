@@ -31,10 +31,22 @@ from .protocols import ProtocolAResult, ProtocolBResult, eval_protocol_a, eval_p
 from .reference import load_or_build_reference
 from .runner import _git_sha, _gpu_name, _set_deterministic
 from .scenes_batch1 import build_scene
+from .scenes_tier1_extra import EXTENDED_STRESS_SCENE_IDS, TIER1_EXTRA_SCENE_IDS
+from .scenes_tier2_manip import TIER2_MANIP_WAVE1_SCENE_IDS
+from .scorecard import (
+    EXTENDED_GROUPS,
+    EXTENDED_WAVE1_SCENE_IDS,
+    ORIGINAL_NEDO_DEFAULT_CKPT,
+    ORIGINAL_NEDO_NAME,
+    build_ratchet_scorecard,
+    render_scorecard_markdown,
+)
 from .solvers import BenchSolver, BlockJacobiPCGSolver, DampedNewtonCCDSolver, LearnedNeDOSolver
 
 DEFAULT_REF_CACHE = Path("/data/shared/ref_caches/bench_unified")
+DEFAULT_EXTENDED_REF_CACHE = Path("/data/shared/ref_caches/bench_v2_extended")
 DEFAULT_BASELINES_CACHE = DEFAULT_REF_CACHE / "baselines_rtx4090.json"
+DEFAULT_EXTENDED_BASELINES_CACHE = DEFAULT_EXTENDED_REF_CACHE / "baselines_rtx4090.json"
 DEFAULT_LEDGER = Path("/data/shared/runs/unified/experiments.jsonl")
 DEFAULT_EVAL_POOL: tuple[str, ...] = (
     "gpu-131:1",
@@ -50,6 +62,36 @@ PROFILES: dict[str, dict[str, Any]] = {
     "fast": {"stage": 1, "ks": [30], "scenes": list(UNIFIED_CORE_SCENE_IDS)},
     "standard": {"stage": 2, "ks": [15, 30], "scenes": list(UNIFIED_CORE_SCENE_IDS)},
     "full": {"stage": 2, "ks": [15, 30], "scenes": list(UNIFIED_CORE_SCENE_IDS), "e2e": True},
+    "extended": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": list(EXTENDED_WAVE1_SCENE_IDS),
+        "extended": True,
+    },
+    "tier1_extra": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": list(TIER1_EXTRA_SCENE_IDS),
+        "extended": True,
+    },
+    "manip": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": list(TIER2_MANIP_WAVE1_SCENE_IDS),
+        "extended": True,
+    },
+    "scale": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": list(EXTENDED_STRESS_SCENE_IDS),
+        "extended": True,
+    },
+    "all": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": [*UNIFIED_CORE_SCENE_IDS, *EXTENDED_WAVE1_SCENE_IDS],
+        "extended": True,
+    },
 }
 
 
@@ -70,7 +112,10 @@ def _run_shard_local(
     device: torch.device,
     ckpt: str | None,
     name: str,
+    anchor_ckpt: str | None = None,
+    anchor_name: str = ORIGINAL_NEDO_NAME,
     include_classical: bool,
+    newton_proto_a_only: bool = False,
     rollout_frames: int | None,
     force_rebuild_ref: bool,
     use_fused: bool,
@@ -82,6 +127,8 @@ def _run_shard_local(
     if include_classical:
         solvers.append(BlockJacobiPCGSolver())
         solvers.append(DampedNewtonCCDSolver())
+    if anchor_ckpt is not None:
+        solvers.append(LearnedNeDOSolver.from_checkpoint(anchor_ckpt, device=device, name=anchor_name, use_fused=use_fused))
     if ckpt is not None:
         solvers.append(LearnedNeDOSolver.from_checkpoint(ckpt, device=device, name=name, use_fused=use_fused))
 
@@ -107,7 +154,8 @@ def _run_shard_local(
             for solver in solvers:
                 ra = eval_protocol_a(prob, solver, ref, K=k)
                 by_k[k_key]["protocol_a"][solver.name][sid] = ra.to_dict()
-                run_b = (stage >= 2) or (prob.manifest.tier == 0)
+                skip_newton_b = newton_proto_a_only and isinstance(solver, DampedNewtonCCDSolver)
+                run_b = ((stage >= 2) or (prob.manifest.tier == 0)) and not skip_newton_b
                 if run_b:
                     rb = eval_protocol_b(prob, solver, ref, num_frames=rollout_frames, K=k)
                     by_k[k_key]["protocol_b"][solver.name][sid] = rb.to_dict()
@@ -244,7 +292,7 @@ def _merge_and_score(
             g_lo = merged_by_k[k_lo]["reports"][sname]["group_gm_rel_energy_gap"]
             g_hi = merged_by_k[k_hi]["reports"][sname]["group_gm_rel_energy_gap"]
             ratios: dict[str, float] = {}
-            for grp in TIER1_GROUPS:
+            for grp in EXTENDED_GROUPS:
                 if grp in g_lo and grp in g_hi and math.isfinite(g_lo[grp]) and math.isfinite(g_hi[grp]):
                     ratios[grp] = round(float(g_hi[grp] / max(g_lo[grp], GM_FLOOR)), 4)
             k_scaling[sname] = ratios
@@ -393,7 +441,10 @@ def _run_remote_shard(
     shard_out: Path,
     ckpt: str | None,
     name: str,
+    anchor_ckpt: str | None = None,
+    anchor_name: str = ORIGINAL_NEDO_NAME,
     include_classical: bool,
+    newton_proto_a_only: bool = False,
     rollout_frames: int | None,
     force_rebuild_ref: bool,
     use_fused: bool,
@@ -411,10 +462,15 @@ def _run_remote_shard(
         f"--out-json '{shard_out}'",
         f"--name '{name}'",
     ]
+    if anchor_ckpt is not None:
+        cmd_parts.append(f"--anchor-ckpt '{anchor_ckpt}'")
+        cmd_parts.append(f"--anchor-name '{anchor_name}'")
     if ckpt is not None:
         cmd_parts.append(f"--ckpt '{ckpt}'")
     if include_classical:
         cmd_parts.append("--include-classical")
+    if newton_proto_a_only:
+        cmd_parts.append("--newton-proto-a-only")
     if rollout_frames is not None:
         cmd_parts.append(f"--rollout-frames {rollout_frames}")
     if force_rebuild_ref:
@@ -501,16 +557,24 @@ def _append_remote_or_local_line(path: Path, line: str, ssh_host: str | None) ->
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NeDO Unified First-Principles Parallel Benchmark")
     ap.add_argument("--worker", action="store_true", help="Internal worker mode for a single GPU shard")
-    ap.add_argument("--profile", choices=tuple(PROFILES.keys()), default="standard")
+    ap.add_argument("--profile", "--suite", dest="profile", choices=tuple(PROFILES.keys()), default="standard")
     ap.add_argument("--stage", type=int, choices=(1, 2), default=None)
     ap.add_argument("--K", type=str, default=None, help="Comma-separated K budgets (e.g. 15,30)")
     ap.add_argument("--scenes", type=str, default=None, help="Comma-separated scene IDs")
     ap.add_argument("--ckpt", type=str, default=None, help="Learned checkpoint path")
     ap.add_argument("--name", type=str, default="learned_model")
+    ap.add_argument("--anchor-ckpt", type=str, default=None, help="Optional anchor checkpoint (e.g. Original NeDO checkpoints/2026-12-05.pt)")
+    ap.add_argument("--anchor-name", type=str, default=ORIGINAL_NEDO_NAME, help="Solver label for --anchor-ckpt")
+    ap.add_argument("--include-original-nedo", action="store_true", help="Include Original NeDO (checkpoints/2026-12-05.pt) as baseline anchor")
     ap.add_argument("--include-classical", action="store_true", help="Run PCG & Damped Newton-CCD baselines")
+    ap.add_argument(
+        "--newton-proto-a-only",
+        action="store_true",
+        help="Run DampedNewtonCCD on Protocol A keyframes only (avoids redundant 120f Newton rollouts when f64 ref is already certified)",
+    )
     ap.add_argument("--build-baselines", action="store_true", help="Certify refs + compute & cache classical baselines")
-    ap.add_argument("--ref-cache", type=Path, default=DEFAULT_REF_CACHE)
-    ap.add_argument("--baselines-cache", type=Path, default=DEFAULT_BASELINES_CACHE)
+    ap.add_argument("--ref-cache", type=Path, default=None)
+    ap.add_argument("--baselines-cache", type=Path, default=None)
     ap.add_argument("--out", type=Path, required=False, default=None)
     ap.add_argument("--out-json", type=Path, default=None, help="Worker output JSON path")
     ap.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
@@ -526,9 +590,19 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     prof = PROFILES[args.profile]
+    is_extended = bool(prof.get("extended", False))
     stage = int(args.stage if args.stage is not None else prof["stage"])
     ks = [int(x) for x in args.K.split(",")] if args.K else list(prof["ks"])
     scene_ids = [s.strip() for s in args.scenes.split(",") if s.strip()] if args.scenes else list(prof["scenes"])
+    ref_cache = args.ref_cache if args.ref_cache is not None else (DEFAULT_EXTENDED_REF_CACHE if is_extended else DEFAULT_REF_CACHE)
+    baselines_cache_path = (
+        args.baselines_cache
+        if args.baselines_cache is not None
+        else (DEFAULT_EXTENDED_BASELINES_CACHE if is_extended else DEFAULT_BASELINES_CACHE)
+    )
+    anchor_ckpt = args.anchor_ckpt
+    if anchor_ckpt is None and args.include_original_nedo:
+        anchor_ckpt = ORIGINAL_NEDO_DEFAULT_CKPT
 
     if args.worker:
         assert args.out_json is not None, "--worker requires --out-json"
@@ -537,11 +611,14 @@ def main(argv: list[str] | None = None) -> int:
             scene_ids=scene_ids,
             ks=ks,
             stage=stage,
-            ref_cache_dir=args.ref_cache,
+            ref_cache_dir=ref_cache,
             device=dev,
             ckpt=args.ckpt,
             name=args.name,
+            anchor_ckpt=anchor_ckpt,
+            anchor_name=args.anchor_name,
             include_classical=args.include_classical,
+            newton_proto_a_only=args.newton_proto_a_only,
             rollout_frames=args.rollout_frames,
             force_rebuild_ref=args.force_rebuild_ref,
             use_fused=not args.no_fused,
@@ -551,8 +628,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     include_classical = bool(args.include_classical or args.build_baselines)
-    if args.ckpt is None and not include_classical:
-        ap.error("Provide --ckpt or --include-classical / --build-baselines")
+    if args.ckpt is None and anchor_ckpt is None and not include_classical:
+        ap.error("Provide --ckpt, --anchor-ckpt / --include-original-nedo, or --include-classical / --build-baselines")
 
     out_dir = args.out or Path(f"/data/shared/runs/unified/bench/{args.name}_{args.profile}")
     t0 = time.perf_counter()
@@ -594,11 +671,14 @@ def main(argv: list[str] | None = None) -> int:
                     scene_ids=buckets[i],
                     ks=ks,
                     stage=stage,
-                    ref_cache_dir=args.ref_cache,
+                    ref_cache_dir=ref_cache,
                     shard_out=out_dir / "shards" / f"shard_{i}.json",
                     ckpt=args.ckpt,
                     name=args.name,
+                    anchor_ckpt=anchor_ckpt,
+                    anchor_name=args.anchor_name,
                     include_classical=include_classical,
+                    newton_proto_a_only=args.newton_proto_a_only,
                     rollout_frames=args.rollout_frames,
                     force_rebuild_ref=args.force_rebuild_ref,
                     use_fused=not args.no_fused,
@@ -614,11 +694,14 @@ def main(argv: list[str] | None = None) -> int:
                 scene_ids=scene_ids,
                 ks=ks,
                 stage=stage,
-                ref_cache_dir=args.ref_cache,
+                ref_cache_dir=ref_cache,
                 device=dev,
                 ckpt=args.ckpt,
                 name=args.name,
+                anchor_ckpt=anchor_ckpt,
+                anchor_name=args.anchor_name,
                 include_classical=include_classical,
+                newton_proto_a_only=args.newton_proto_a_only,
                 rollout_frames=args.rollout_frames,
                 force_rebuild_ref=args.force_rebuild_ref,
                 use_fused=not args.no_fused,
@@ -626,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     wall_s = time.perf_counter() - t0
-    baselines_cache = None if args.build_baselines else _read_remote_or_local_json(args.baselines_cache, ssh_host)
+    baselines_cache = None if args.build_baselines else _read_remote_or_local_json(baselines_cache_path, ssh_host)
     summary = _merge_and_score(
         shards=shards,
         scene_ids=scene_ids,
@@ -634,18 +717,32 @@ def main(argv: list[str] | None = None) -> int:
         stage=stage,
         profile=args.profile,
         ckpt=args.ckpt,
-        name=args.name if args.ckpt else "classical_baselines",
+        name=args.name if args.ckpt else (args.anchor_name if anchor_ckpt else "classical_baselines"),
         baselines_cache=baselines_cache,
         wall_s=wall_s,
     )
 
     summary_text = json.dumps(summary, indent=2) + "\n"
     report_md = render_unified_markdown(summary)
+    if is_extended or any(sid in EXTENDED_WAVE1_SCENE_IDS for sid in scene_ids):
+        cand_label = args.name if args.ckpt else (args.anchor_name if anchor_ckpt else "baseline_block_jacobi_pcg")
+        for k in ks:
+            sc = build_ratchet_scorecard(
+                summary,
+                candidate_name=cand_label,
+                K=k,
+                orig_nedo_name=args.anchor_name,
+                baselines_summary=baselines_cache,
+            )
+            sc_md = render_scorecard_markdown(sc)
+            _write_remote_or_local_text(out_dir / f"scorecard_K{k}.json", json.dumps(sc.to_dict(), indent=2) + "\n", ssh_host)
+            _write_remote_or_local_text(out_dir / f"scorecard_K{k}.md", sc_md, ssh_host)
+            report_md = report_md + "\n" + sc_md
     _write_remote_or_local_text(out_dir / "bench_summary.json", summary_text, ssh_host)
     _write_remote_or_local_text(out_dir / "bench_report.md", report_md, ssh_host)
     if args.build_baselines:
-        _write_remote_or_local_text(args.baselines_cache, summary_text, ssh_host)
-        print(f"[baselines] cached classical baselines to {args.baselines_cache}", flush=True)
+        _write_remote_or_local_text(baselines_cache_path, summary_text, ssh_host)
+        print(f"[baselines] cached classical baselines to {baselines_cache_path}", flush=True)
     if not args.no_ledger and not args.build_baselines:
         primary_k = str(max(summary["ks"]))
         sname = summary["name"]

@@ -83,10 +83,11 @@ def _eval_energy_and_grad_f64_with_graph(
     x_lag: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable energy + first-order grad tensor (with create_graph=True for exact HVP)."""
+    diff_fn: Any = getattr(problem, "_eval_energy_f64_differentiable", None)
     if isinstance(problem, CoupledSmoothProblem):
         e = problem.system.energy_f64(x64, i64, c64)
-    elif isinstance(problem, ClothIPCProblem):
-        e = problem._eval_energy_f64_differentiable(x64, i64, c64, ctx, x_lag=x_lag)
+    elif callable(diff_fn):
+        e = diff_fn(x64, i64, c64, ctx, x_lag=x_lag)
     elif isinstance(problem, RodEEIPCProblem):
         from ..physics.coupled import _rod_energy_f64
         from .problem import _friction_work_f64, _ipc_potential_f64, _segment_closest_params_f64
@@ -234,7 +235,7 @@ def solve_frame_f64_newton_ccd(
 
     # Outer rounds advance moving rigid bodies AND converge lagged-load IPC friction fixed-point g(x; x)=0
     has_moving_body = b_cur is not None and b_tgt is not None and float((b_tgt - b_cur).abs().max().item()) > 1e-6
-    outer_rounds = 8 if (has_moving_body or isinstance(problem, ClothIPCProblem)) else 2
+    outer_rounds = 16 if (has_moving_body or hasattr(problem, "_eval_energy_f64_differentiable")) else 2
     info: dict[str, float] = {}
     e_polish_start = e0
     for outer in range(outer_rounds):
@@ -262,10 +263,12 @@ def solve_frame_f64_newton_ccd(
 
         if not body_moved:
             # Check true self-consistent gradient g(x; x) (unlagged) before exiting outer loop
-            _, g_chk, _ = problem.eval_f64(x_cur, i64, c64, ctx, need_grad=True, need_hess_diag=False)
-            assert g_chk is not None
+            _, g_chk, h_chk = problem.eval_f64(x_cur, i64, c64, ctx, need_grad=True, need_hess_diag=True)
+            assert g_chk is not None and h_chk is not None
             g_true_inf = float(g_chk.masked_fill(pinned[:, None], 0.0).abs().max().item()) if bool(free.any()) else 0.0
-            if g_true_inf <= grad_inf_tol:
+            hd_chk = ((h_chk[free, 0] + h_chk[free, 1] + h_chk[free, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
+            pre_g_true = float((g_chk[free] * hd_chk.rsqrt()).square().mean().sqrt().item()) if bool(free.any()) else 0.0
+            if g_true_inf <= grad_inf_tol or pre_g_true <= 1e-8:
                 break
 
     # Final evaluation at frozen converged active set
@@ -292,27 +295,52 @@ def compute_dense_hessian_f64(
     x_req: torch.Tensor,
     g_graph: torch.Tensor,
     free_idx: torch.Tensor,
+    *,
+    batch_chunk: int = 256,
 ) -> torch.Tensor:
-    """Compute exact float64 dense Hessian `(3*n_free, 3*n_free)` in one batched autograd pass."""
+    """Compute exact float64 dense Hessian `(3*n_free, 3*n_free)` via batched autograd (chunked for large m)."""
     del problem
     with torch.enable_grad():
         g_flat = g_graph[free_idx].reshape(-1)
         m = int(g_flat.numel())
         eye = torch.eye(m, dtype=torch.float64, device=x_req.device)
-        h_full = torch.autograd.grad(
-            g_flat, x_req, grad_outputs=eye, is_grads_batched=True, retain_graph=False, allow_unused=False
-        )[0]
-    h_mat = h_full[:, free_idx, :].reshape(m, m)
+        if m <= batch_chunk:
+            h_full = torch.autograd.grad(
+                g_flat, x_req, grad_outputs=eye, is_grads_batched=True, retain_graph=False, allow_unused=False
+            )[0]
+            h_mat = h_full[:, free_idx, :].reshape(m, m)
+        else:
+            chunks: list[torch.Tensor] = []
+            for start in range(0, m, batch_chunk):
+                end = min(start + batch_chunk, m)
+                h_c = torch.autograd.grad(
+                    g_flat,
+                    x_req,
+                    grad_outputs=eye[start:end],
+                    is_grads_batched=True,
+                    retain_graph=(end < m),
+                    allow_unused=False,
+                )[0]
+                chunks.append(h_c[:, free_idx, :].reshape(end - start, m))
+            h_mat = torch.cat(chunks, dim=0)
     return 0.5 * (h_mat + h_mat.T)
 
 
 def _solve_spd_dense_step(h_mat: torch.Tensor, g_flat: torch.Tensor, lam: float) -> torch.Tensor:
-    """Exact SPD-projected dense Newton step via symmetric eigendecomposition."""
+    """Exact SPD-projected dense Newton step (fast Cholesky when SPD, exact eigh fallback)."""
     h_sym = 0.5 * (h_mat + h_mat.T)
-    evals, evecs = torch.linalg.eigh(h_sym)
-    scale = max(float(evals.abs().max().item()), 1.0)
+    diag_abs = h_sym.diagonal().abs()
+    scale = max(float(diag_abs.max().item()), 1.0)
     floor = max(lam * scale, 1e-10 * scale, 1e-12)
-    evals_spd = evals.clamp_min(floor)
+    h_reg = h_sym.clone()
+    h_reg.diagonal().add_(floor)
+    chol, info = torch.linalg.cholesky_ex(h_reg)
+    if int(info.item()) == 0:
+        return -torch.cholesky_solve(g_flat[:, None], chol).squeeze(-1)
+    evals, evecs = torch.linalg.eigh(h_sym)
+    scale_e = max(float(evals.abs().max().item()), 1.0)
+    floor_e = max(lam * scale_e, 1e-10 * scale_e, 1e-12)
+    evals_spd = evals.abs().clamp_min(floor_e)
     return -(evecs @ ((evecs.T @ g_flat) / evals_spd))
 
 
@@ -329,7 +357,7 @@ def _newton_cg_ccd_loop(
     cg_max_iters: int,
     grad_inf_tol: float,
     body_target: torch.Tensor | None = None,
-    dense_dof_limit: int = 600,
+    dense_dof_limit: int = 1600,
 ) -> tuple[torch.Tensor, torch.Tensor | None, dict[str, float]]:
     """Core float64 Damped Newton loop (exact dense SPD solve for m <= 600, Newton-CG fallback)."""
     del body_target
@@ -422,9 +450,10 @@ def _newton_cg_ccd_loop(
                 if rep.total_violations > 0:
                     alpha *= 0.5
                     continue
-            if isinstance(problem, ClothIPCProblem):
+            diff_fn_ls: Any = getattr(problem, "_eval_energy_f64_differentiable", None)
+            if callable(diff_fn_ls):
                 with torch.no_grad():
-                    e_try = float(problem._eval_energy_f64_differentiable(x_try, i64, c64, ctx, x_lag=x_lag).item())
+                    e_try = float(diff_fn_ls(x_try, i64, c64, ctx, x_lag=x_lag).item())
             else:
                 e_try_t, _, _ = problem.eval_f64(x_try, i64, c64, ctx, need_grad=False, need_hess_diag=False)
                 e_try = float(e_try_t.item())
@@ -434,7 +463,7 @@ def _newton_cg_ccd_loop(
                 e_cur = e_try
                 lam = max(1e-10, lam * 0.25)
                 accepted = True
-                if dx_max <= 1e-14:
+                if dx_max <= 1e-12:
                     return x, b_cur, {"e_star": e_cur, "grad_inf": g_inf}
                 break
             alpha *= 0.5
