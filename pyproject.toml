@@ -79,7 +79,7 @@ python-version = "3.12"
 root = ["src", "."]
 
 [tool.ty.src]
-include = ["src", "tests", "examples", "scripts/research/log_exp.py", "scripts/research/aim_sync.py", "scripts/research/optuna_sweep.py"]
+include = ["src", "tests", "examples", "scripts/cluster/submit.py", "scripts/research/log_exp.py", "scripts/research/aim_sync.py", "scripts/research/optuna_sweep.py"]
 exclude = [
     "**/.venv",
     "**/__pycache__",
