@@ -3,7 +3,6 @@
 Experimental research fork of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) targeting a 100× better general neural dynamics solver across Cloth (cubic + IPC + DAT), 3D Volumetric Tets, Articulated Rigid/ABD Bodies, 1D Rods/Cables, and Multi-Physics Contact.
 
 - Research ledger: `just leaderboard` (`research/EXPERIMENTS.jsonl`)
-- Active hypotheses & falsified blacklist: [`research/HYPOTHESES.md`](research/HYPOTHESES.md)
 - Developer/agent commands: `just --list` ([`Justfile`](Justfile)) and [`AGENTS.md`](AGENTS.md)
 
 ---
