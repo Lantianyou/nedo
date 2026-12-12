@@ -134,8 +134,18 @@ def test_lane_selection_respects_preferred_and_peer_coexistence() -> None:
         "lane3",
         "lane0",
     ]
-    # Explicit no-overflow -> never uses lane0 even when idle.
-    assert ar.select_dispatch_lanes(spec, {"lane0", "lane1", "lane2", "lane3"}, allow_overflow=False) == [
+    # Peer session idle on lane0 + scout0 -> preferred first, then lane0 + scout0 overflow (19 train GPUs).
+    assert ar.select_dispatch_lanes(spec, {"lane0", "lane1", "lane2", "lane3", "scout0"}) == [
+        "lane1",
+        "lane2",
+        "lane3",
+        "lane0",
+        "scout0",
+    ]
+    assert ar._lane_gpu_count("lane0") == 4
+    assert ar._lane_gpu_count("scout0") == 3
+    # Explicit no-overflow -> never uses lane0/scout0 even when idle.
+    assert ar.select_dispatch_lanes(spec, {"lane0", "lane1", "lane2", "lane3", "scout0"}, allow_overflow=False) == [
         "lane1",
         "lane2",
         "lane3",
@@ -247,3 +257,80 @@ def test_dry_run_end_to_end_campaign_and_worktree_patch_apply(tmp_path: Path) ->
     assert not mut.worktree_path.exists()
     branches = subprocess.check_output(["git", "branch", "--list", "ar/unit/t001"], cwd=scratch_repo, text=True).strip()
     assert branches == ""
+
+
+@pytest.mark.cpu
+def test_submit_bench_accepts_extended_profile_and_retry_eval_rescues_ckpt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify submit.py bench CLI accepts --profile extended (fixes autoresearch eval bug).
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "cluster" / "submit.py"), "bench", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "extended" in proc.stdout
+
+    # Verify Core 13 fail-fast skips extended profile to avoid wasting eval GPU-hours.
+    spec_path = REPO_ROOT / "research" / "autoresearch" / "newton_parity_wave1.yaml"
+    state_dir = tmp_path / "ar_rescue"
+    assert ar.main(["run", "--spec", str(spec_path), "--state-dir", str(state_dir), "--max-trials", "2", "--dry-run"]) == 0
+    store = ar.StateStore(state_dir)
+
+    def _corrupt(st: ar.CampaignState) -> None:
+        st.trials[0].status = "failed"
+        st.trials[0].decision = "ERROR"
+        st.trials[0].score = None
+        st.trials[1].status = "failed"
+        st.trials[1].decision = "ERROR"
+        st.trials[1].ckpt_path = ""
+        st.trials[1].score = None
+
+    store.mutate(_corrupt)
+    assert (
+        ar.main(
+            [
+                "retry-eval",
+                "--spec",
+                str(spec_path),
+                "--state-dir",
+                str(state_dir),
+                "--requeue-untrained",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    rescued = store.load()
+    assert rescued.trials[0].status == "completed"
+    assert rescued.trials[0].decision != "ERROR"
+    queued = list((state_dir / "proposals").glob("*.json"))
+    assert len(queued) == 1
+
+    # Verify fail-fast Core 13 guard skips extended bench when standard fails.
+    engine = ar.AutoresearchEngine(
+        ar.load_campaign_spec(spec_path),
+        spec_path,
+        state_dir,
+        dry_run=False,
+        log_to_ledger=False,
+        sync_board=False,
+    )
+    bench_profiles_called: list[str] = []
+
+    def _fake_bench(record: ar.TrialRecord, profile: str, out_dir: str, ref: str) -> None:
+        bench_profiles_called.append(profile)
+
+    monkeypatch.setattr(engine, "_run_bench_profile", _fake_bench)
+    monkeypatch.setattr(
+        ar,
+        "_load_json_local_or_remote",
+        lambda _p: _make_summary(name="fail_core", k15_pass=False, k30_pass=True, k15_viols=1),
+    )
+    rec = rescued.trials[0].model_copy(deep=True)
+    rec.trial_id = "fail_core"
+    out = engine._evaluate_and_ratchet(rec, None, override_ref="deadbeef" * 5)
+    assert bench_profiles_called == ["standard"]
+    assert out.decision == "DISCARD"
+    assert "core13_guard_regression" in out.decision_reason

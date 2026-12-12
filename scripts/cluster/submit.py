@@ -910,7 +910,11 @@ def main(argv: list[str] | None = None) -> int:
     p_be = sub.add_parser("bench", help="Run unified parallel benchmark on free unlocked cluster GPUs")
     p_be.add_argument("--name", required=True)
     p_be.add_argument("--ckpt", default=None)
-    p_be.add_argument("--profile", choices=("fast", "standard", "full"), default="standard")
+    p_be.add_argument(
+        "--profile",
+        choices=("fast", "standard", "full", "extended", "tier1_extra", "manip", "scale", "all"),
+        default="standard",
+    )
     p_be.add_argument("--build-baselines", action="store_true")
     p_be.add_argument("--out", default=None)
     p_be.add_argument("--ref", default="HEAD")
