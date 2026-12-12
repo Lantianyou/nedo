@@ -24,7 +24,7 @@ check-fast:
     {{py}} .auto/eval_lock.py --verify
     {{py}} .auto/repo_lint.py --check-docs
     {{pytest}} -q tests/test_sa_amg_krylov.py
-    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_autobench.py tests/test_training_health.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py tests/test_aim_sync.py tests/test_optuna_sweep.py
+    {{pytest}} -q -m cpu tests/test_cluster_submit.py tests/test_research_queue.py tests/test_autobench.py tests/test_training_health.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py tests/test_aim_sync.py tests/test_optuna_sweep.py
 
 # Run CPU-only unit tests (no CUDA GPU required)
 test-cpu:
@@ -218,3 +218,42 @@ worktree-rm name:
 # Alias for clean-vcs (backwards compatible)
 clean-git:
     just clean-vcs
+
+# CPU validation with the same parser and network factory as training
+[positional-arguments]
+preflight *args:
+    {{py}} scripts/cluster/preflight.py "$@"
+
+# Submit a research sweep to T3 or preview with --plan
+[positional-arguments]
+sweep +args:
+    {{py}} scripts/cluster/sweep.py "$@"
+
+sweep-status job:
+    {{py}} scripts/cluster/sweep.py stage status {{quote(job)}}
+
+# Stop unstarted work and allow in-flight points to finish
+sweep-cancel job:
+    {{py}} scripts/cluster/sweep.py stage cancel {{quote(job)}}
+
+# Official Vercel Board CLI wrapper (`vb`) for research tasks, claims, and threads
+[positional-arguments]
+board *args:
+    {{py}} scripts/cluster/board.py "$@"
+
+# Resume pending queued training after a non-training slot release
+queue-dispatch:
+    {{py}} scripts/cluster/submit.py queue dispatch
+
+# Install or upgrade T3 durable workflows and runtime drivers
+install-workflow:
+    {{py}} scripts/cluster/install_workflow.py
+
+# Reconnect T3 to a submitted training run without relaunching it
+follow-training name:
+    {{py}} scripts/cluster/follow.py start {{quote(name)}}
+
+# Compare complete, uncached sweep runs with matching inputs and GPU models
+[positional-arguments]
+compare-sweeps +jobs:
+    {{py}} scripts/cluster/compare_sweeps.py "$@"

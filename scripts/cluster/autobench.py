@@ -216,6 +216,37 @@ def watch(args):
             Event().wait(1.0)
 
 
+def outcome(out: Path) -> dict:
+    """Summarize the complete evidence after all promotion workers have drained."""
+    events = out / "auto_bench"
+    records = []
+    errors = []
+    for notice in sorted(events.glob("*.ready")):
+        step = int(notice.stem)
+        dest = out / f"bench_{step:06d}"
+        decision = dest / "decision.json"
+        if not decision.exists() or notice.with_suffix(".error.json").exists():
+            errors.append(step)
+            continue
+        d = json.loads(decision.read_text())
+        row = dict(step=step, action=d["action"], engine=d["git_sha"], ckpt=d["ckpt_sha256"])
+        if d["action"] == "promote":
+            full = dest / "full.json"
+            data = json.loads(full.read_text()) if full.exists() else {}
+            if data.get("status") != "complete" or data.get("ckpt_sha256") != row["ckpt"]:
+                errors.append(step)
+                continue
+            row["gates"] = data["gates"]
+        records.append(row)
+    return dict(
+        name=out.name,
+        status="complete" if records and not errors else "error",
+        decisions=records,
+        errors=errors,
+        early_stop=(out / "early_stop.json").exists(),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, required=True)
@@ -238,6 +269,7 @@ def main():
     with (args.out / "auto_bench/worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         watch(args)
+        publish(args.out / "auto_bench/outcome.json", outcome(args.out))
 
 
 if __name__ == "__main__":

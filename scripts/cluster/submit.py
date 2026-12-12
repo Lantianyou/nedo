@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -194,7 +195,8 @@ def _try_claim_lane(lane: str, run_name: str, checkout: str) -> bool:
             age = time.time() - claimed_at
             lease_host = str(lease.get("host", host) or host)
             lease_pid = int(lease.get("pid", 0) or 0)
-            if age > STALE_LOCK_GRACE_SEC and not _is_remote_pid_alive(lease_host, lease_pid):
+            # Another submitter can still be writing lease.json after mkdir.
+            if claimed_at > 0 and age > STALE_LOCK_GRACE_SEC and not _is_remote_pid_alive(lease_host, lease_pid):
                 if dev_set.isdisjoint(_busy_gpu_indices(host)):
                     _release_lane_lock(lane)
                     claimed = _atomic_mkdir()
@@ -407,11 +409,13 @@ def _attach_auto_bench(out_dir: str, checkout: str, mode: str, *, exclude: str =
     lane = _evaluation_lane(exclude)
     host, devs, _ = FLEX_LANES[lane]
     events = out_dir + "/auto_bench"
-    request = json.dumps({"checkout": checkout, "mode": mode})
+    request = json.dumps({"checkout": checkout, "mode": mode, "host": host})
     setup = "" if retry else (
         f"mkdir -p {shlex.quote(str(Path(out_dir).parent))}; mkdir {shlex.quote(out_dir)}; "
-        f"mkdir {shlex.quote(events)}; echo {shlex.quote(request)} > {shlex.quote(events + '/request.json')}; "
+        f"mkdir {shlex.quote(events)}; "
     )
+    setup += (f"echo {shlex.quote(request)} > {shlex.quote(events + '/request.tmp')}; "
+              f"mv {shlex.quote(events + '/request.tmp')} {shlex.quote(events + '/request.json')}; ")
     cmd = shlex.join([REMOTE_PYTHON, "-u", "scripts/cluster/autobench.py", "--mode", mode, "--out", out_dir,
                       "--devices", devs, "--lane-lock", _lane_lock_dir(lane)])
     _ssh(host, f"set -e; cd {shlex.quote(checkout)}; test -f scripts/cluster/autobench.py; "
@@ -433,6 +437,7 @@ def _launch_on_claimed_lane(
     checkout: str,
     train_args: list[str],
     auto_bench: str | None = None,
+    watcher_attached: bool = False,
 ) -> int:
     host, devs, port = ALL_LANES[lane]
     out_dir = f"/data/shared/runs/unified/{run_name}"
@@ -455,7 +460,7 @@ def _launch_on_claimed_lane(
         f"PID=$!; echo $PID > {shlex.quote(out_dir + '/train.pid')}; echo $PID"
     )
     try:
-        if auto_bench:
+        if auto_bench and not watcher_attached:
             _attach_auto_bench(out_dir, checkout, auto_bench, exclude=lane)
         pid = int(_ssh(host, setup_cmd, check=True).stdout.strip())
         _update_lane_lease_pid(lane, run_name, host, devs, pid, checkout, out_dir)
@@ -465,7 +470,7 @@ def _launch_on_claimed_lane(
     n_gpus = len(devs.split(","))
     print(
         f"[train] launched {run_name} on {lane} ({host}:{devs}, {n_gpus} GPU) "
-        f"| pgid={pid} | sha_dir={checkout} | out={out_dir}"
+        f"| pgid={pid} | sha_dir={checkout} | out={out_dir}", file=sys.stderr
     )
 
     return 0
@@ -479,7 +484,7 @@ def _count_queue_jobs() -> dict[str, int]:
         f"    [ -d \"$d\" ] || continue; b=$(basename \"$d\"); "
         f"    [ \"$b\" = \".claimed\" ] && continue; "
         f"    c=$(find \"$d\" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l); "
-        f"    [ \"$c\" -gt 0 ] && echo \"$b $c\"; "
+        f"    if [ \"$c\" -gt 0 ]; then echo \"$b $c\"; fi; "
         f"  done; "
         f"fi",
         check=False,
@@ -581,7 +586,40 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_training(args: argparse.Namespace) -> None:
+    if __name__ == "__main__":
+        from preflight import check, valid_name
+    else:
+        from scripts.cluster.preflight import check, valid_name
+
+    valid_name(args.name)
+    while args.train_args[:1] == ["--"]:
+        args.train_args = args.train_args[1:]
+    if "--network-config" in args.train_args:
+        raise ValueError("Use --network-config only with just preflight")
+    args.preflight = check(args.train_args, args.auto_bench, allow_eager=os.environ.get("NEDO_ALLOW_EAGER") == "1")
+
+
+def _reserve_training(args, checkout: str) -> None:
+    pool = getattr(args, "lane", None) or args.target
+    size = len(ALL_LANES[pool][1].split(",")) if pool in ALL_LANES else (4 if pool in ("auto", "any-4gpu") else pool)
+    req = dict(args.preflight, world_size=size, replicate=os.environ.get("NEDO_REPLICATE", ""))
+    # Run the transaction at one host on shared storage. Never re-use a
+    # reservation after an ambiguous SSH failure.
+    program = (
+        "from pathlib import Path; import json,sys; from preflight import reserve_training; "
+        "req=json.loads(sys.argv[2]); req['sha']=Path('../../.nedo_sha').read_text().strip(); "
+        "print(reserve_training(Path('/data/shared/runs/unified'),sys.argv[1],req))"
+    )
+    cmd = shlex.join([REMOTE_PYTHON, "-c", program, args.name, json.dumps(req)])
+    proc = _ssh(LOCK_HOST, f"cd {shlex.quote(checkout)}/scripts/cluster && {cmd}", check=False)
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or "training reservation failed")
+    print(f"[preflight] {args.preflight['engine']} key={proc.stdout.strip()}")
+
+
 def cmd_train(args: argparse.Namespace) -> int:
+    _check_training(args)
     checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
     candidates = _candidate_lanes(args.lane)
     chosen: str | None = None
@@ -596,6 +634,11 @@ def cmd_train(args: argparse.Namespace) -> int:
             print(f"ERROR: {args.lane} is busy or locked by another run", file=sys.stderr)
         return 1
 
+    try:
+        _reserve_training(args, checkout)
+    except Exception:
+        _release_lane_lock(chosen)
+        raise
     return _launch_on_claimed_lane(
         lane=chosen,
         run_name=args.name,
@@ -605,13 +648,45 @@ def cmd_train(args: argparse.Namespace) -> int:
     )
 
 
+def kick_queue() -> None:
+    """A lane can become free without a training EXIT (e.g. a sweep finished)."""
+    counts = _count_queue_jobs()
+    for lane in (*DDP_LANES, "scout0", "scout1"):
+        buckets = [b for b in _queue_search_buckets_for_lane(lane) if counts.get(b, 0)]
+        if not buckets or not _try_claim_lane(lane, "queue-handoff", ""):
+            continue
+        # Same atomic move as the training EXIT handler. One winner even when
+        # multiple sweep completions try to wake the same job.
+        queued = " ".join(f"{QUEUE_BASE}/{b}/*.json" for b in buckets)
+        fetch = f"""set -e
+mkdir -p {QUEUE_BASE}/.claimed
+for src in {queued}; do
+  [ -f "$src" ] || continue
+  dest="{QUEUE_BASE}/.claimed/${{src##*/}}"
+  if mv "$src" "$dest" 2>/dev/null; then cat "$dest"; break; fi
+done"""
+        try:
+            body = _ssh(LOCK_HOST,fetch).stdout.strip()
+            if not body:
+                _release_lane_lock(lane)
+                continue
+            job = json.loads(body)
+            if job.get("target") in counts:
+                counts[job["target"]] -= 1
+        except Exception:
+            _release_lane_lock(lane)
+            raise
+        _launch_on_claimed_lane(lane=lane,run_name=job["name"],checkout=job["checkout"],
+                                train_args=job["train_args"],auto_bench=job.get("auto_bench"),watcher_attached=True)
+
+
 def cmd_queue(args: argparse.Namespace) -> int:
     if args.queue_cmd == "add":
+        _check_training(args)
         checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
         extra = list(args.train_args)
-        while extra and extra[0] == "--":
-            extra = extra[1:]
 
+        _reserve_training(args, checkout)
         # Optional immediate dispatch if a matching lane is already free
         if not args.enqueue_only:
             if args.target == "any-4gpu":
@@ -656,7 +731,13 @@ def cmd_queue(args: argparse.Namespace) -> int:
             f"mv {shlex.quote(entry_path + '.tmp')} {shlex.quote(entry_path)}",
             check=True,
         )
+        if not args.enqueue_only:
+            kick_queue()
         print(f"[queue] enqueued {args.name} -> {entry_path} (sha_dir={checkout})")
+        return 0
+
+    if args.queue_cmd == "dispatch":
+        kick_queue()
         return 0
 
     if args.queue_cmd == "list":
@@ -813,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
     p_qa.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), default=None)
     p_qa.add_argument("--enqueue-only", action="store_true", help="Always enqueue instead of dispatching immediately")
     p_qa.add_argument("train_args", nargs=argparse.REMAINDER)
+    q_sub.add_parser("dispatch", help="Resume pending training after a non-training slot release")
     q_sub.add_parser("list", help="List pending queued jobs")
     p_qc = q_sub.add_parser("clear", help="Clear pending queued jobs")
     p_qc.add_argument("--target", choices=QUEUE_BUCKETS, default=None)
@@ -837,7 +919,19 @@ def main(argv: list[str] | None = None) -> int:
     p_be.set_defaults(func=cmd_bench)
 
     args = ap.parse_args(argv)
-    return int(args.func(args))
+    try:
+        rc = int(args.func(args))
+    finally:
+        if args.cmd in ("bench", "screen"):
+            kick_queue()
+    if (not rc and getattr(args,"auto_bench",None) and not getattr(args, "enqueue_only", False)
+            and (Path.home()/".local/share/nedo/runtime/follow.py").exists()):
+        # Submission is already durable. A bridge outage must never re-submit training.
+        try:
+            subprocess.run([sys.executable, str(Path(__file__).with_name('follow.py')), 'start', args.name],check=True)
+        except Exception as exc:
+            print(f"[workflow] job accepted, retry only 'just follow-training {args.name}': {exc}", file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":
