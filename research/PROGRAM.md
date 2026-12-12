@@ -43,4 +43,4 @@ Otherwise the experiment is `DISCARD`:
 Humans retain exclusive control over:
 1. Changing research objectives or benchmark/gate definitions (commits with `NEDO_ALLOW_EXAM_EDIT=1`).
 2. Approving new external dependencies or cluster infrastructure changes (in T3 project `cluster-ops`).
-3. Pushing milestones to `fork` / opening upstream PRs.
+3. Pushing milestones to `origin` (`Lantianyou/nedo`) / opening upstream PRs.

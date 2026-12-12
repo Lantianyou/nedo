@@ -3,9 +3,9 @@
 ## 1. Repository & Version Control (Colocated `jj` + Git)
 - **Single local clone (colocated `jj`)**: `/home/lantianyou/nedo` is the only local clone, initialized with **`jj git init --colocate`** (`.jj/` + `.git/` coexist). Never clone extra `~/nedo-*` directories.
 - **Primary VCS**: Use **`jj`** for daily version control (`jj status`, `jj diff`, `jj log`, `jj describe`, `jj commit`, `jj new`, `jj rebase`, `jj abandon`, `jj op undo`, `jj git fetch`, `jj git push`).
-- **Active integration bookmark**: `main` (tracks `main@fork`; upstream `zhojyu/nedo` lives at `main@origin`, and the sealed V3 baseline is preserved at tag `v3-final-baseline`).
+- **Active integration bookmark**: `main` (tracks `main@origin` at `Lantianyou/nedo`; upstream `zhojyu/nedo` lives at `main@upstream`, and the sealed V3 baseline is preserved at tag `v3-final-baseline`).
   - Advance mainline cleanly after passing `just verify-diff` + `just check`: `jj bookmark set main -r @-`.
-  - Push to fork when approved: `jj git push --remote fork --bookmark main`.
+  - Push to `origin` (`Lantianyou/nedo`) when approved: `jj git push --remote origin --bookmark main`.
 - **Parallel isolation (T3 worktrees + `jj` workspaces)**: Never let multiple editing agents mutate `/home/lantianyou/nedo` concurrently.
   - Default T3 workflow: top-level Coordinator thread (Gemini 4 Neon) delegates 2–4 parallel Neon children via **`delegate_task(isolation="worktree", mode="async")`** (1:1 aligned with `lane0..lane3`). T3 creates Git worktrees under `~/.t3/worktrees/nedo/`; colocated `jj` automatically imports their commits on the next `jj` command in `/home/lantianyou/nedo`, and `just verify-diff` / `just sync` / `just train` / `just bench` / `just log-exp` work identically in both `jj` workspaces and T3 Git worktrees.
   - T3 project setup (`worktree-setup`) automatically symlinks `/home/lantianyou/nedo/.venv` into every new worktree (`.venv` is gitignored so `jj` never auto-snapshots the symlink).
