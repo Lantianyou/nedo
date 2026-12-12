@@ -55,31 +55,7 @@ coupled_k_max: 100000000.0
 coupled_mag_weight: true
 
 # Architecture (exact match to verified champion checkpoint)
-width: 128
-depth: 1
-coarse_depth: 6
-coarse_levels: 2
-latent_dim: 16
-hessian_features: diag3x3
-coarsen_mode: stiffness_twin_amg
-target_coarsen_ratio: 10.0
-amg_ratio_threshold: 10.0
-offset_min: -9.0
-offset_max: 2.0
-coarse_skip: true
-interface_features: true
-spectral_film: true
-secant_momentum: true
-hessian_frame: true
-stiff_msg: true
-rodrigues_coarse: true
-conserve_momentum: true
-geom_features: true
-zero_dir_bias: true
-krylov_dim: 28
-krylov_pre_residual: true
-krylov_res_encoder: true
-sa_amg_nn_residual: 0.55
+arch: frontier_v3  # nedo.arch.ARCH_PRESETS; only deviations from the preset follow
 sa_amg_cotrain: true
 compile: true
 

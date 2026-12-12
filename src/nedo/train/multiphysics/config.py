@@ -17,6 +17,7 @@ import yaml
 from pydantic import TypeAdapter
 
 from nedo.config import NetworkConfig
+from nedo.knobs import pydantic_fields
 
 ALL_FAMILIES: tuple[str, ...] = ("cloth", "proc_cloth", "tet", "rod", "abd", "coupled", "contact_manip", "hoi_manip")
 
@@ -449,7 +450,7 @@ class GeneralistConfig:
 
 _VALID_FIELD_NAMES: frozenset[str] = frozenset(f.name for f in fields(GeneralistConfig))
 _ARCH_FIELD_IS_BOOL: dict[str, bool] = {
-    name: NetworkConfig.__pydantic_fields__[name].annotation is bool for name in ARCH_FIELDS
+    name: pydantic_fields(NetworkConfig)[name].annotation is bool for name in ARCH_FIELDS
 }
 _GENERALIST_ADAPTER: TypeAdapter[GeneralistConfig] = TypeAdapter(GeneralistConfig)
 

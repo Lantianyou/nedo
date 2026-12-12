@@ -74,13 +74,18 @@ def knob_of(field_info: Any) -> Knob | None:
     return None
 
 
-def knobs(config_cls: type) -> dict[str, Knob]:
-    """Return ``{field_name: Knob}`` for a pydantic dataclass whose fields carry ``Knob`` metadata."""
+def pydantic_fields(config_cls: type) -> dict[str, Any]:
+    """Return the runtime ``__pydantic_fields__`` mapping of a pydantic dataclass."""
     fields = getattr(config_cls, "__pydantic_fields__", None)
     if fields is None:
         raise TypeError(f"{config_cls!r} is not a pydantic dataclass")
+    return fields
+
+
+def knobs(config_cls: type) -> dict[str, Knob]:
+    """Return ``{field_name: Knob}`` for a pydantic dataclass whose fields carry ``Knob`` metadata."""
     out: dict[str, Knob] = {}
-    for name, info in fields.items():
+    for name, info in pydantic_fields(config_cls).items():
         knob = knob_of(info)
         if knob is None:
             raise TypeError(f"{config_cls.__name__}.{name} has no Knob metadata")
@@ -88,4 +93,14 @@ def knobs(config_cls: type) -> dict[str, Knob]:
     return out
 
 
-__all__ = ["Knob", "KnobKind", "KnobStability", "PackedSupport", "Requirement", "is_active", "knob_of", "knobs"]
+__all__ = [
+    "Knob",
+    "KnobKind",
+    "KnobStability",
+    "PackedSupport",
+    "Requirement",
+    "is_active",
+    "knob_of",
+    "knobs",
+    "pydantic_fields",
+]

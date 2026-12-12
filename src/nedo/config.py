@@ -8,7 +8,7 @@ import yaml
 from pydantic import ConfigDict, Field, StrictInt, model_validator
 from pydantic.dataclasses import dataclass
 
-from .knobs import Knob, Requirement, is_active, knobs
+from .knobs import Knob, Requirement, is_active, knobs, pydantic_fields
 
 _STRICT_CONFIG = ConfigDict(extra="forbid")
 
@@ -143,7 +143,7 @@ class NetworkConfig:
 
     def canonical(self) -> dict[str, Any]:
         """Fully explicit dict (every field, auto values resolved) as stored in schema >= 4 checkpoints."""
-        return {name: self.effective(name) for name in self.__pydantic_fields__}
+        return {name: self.effective(name) for name in pydantic_fields(type(self))}
 
 
 def config_violations(cfg: NetworkConfig) -> tuple[list[str], list[str]]:
@@ -182,7 +182,7 @@ def _network_defaults() -> dict[str, Any]:
     global _NETWORK_DEFAULTS
     if _NETWORK_DEFAULTS is None:
         _NETWORK_DEFAULTS = {
-            name: info.default for name, info in NetworkConfig.__pydantic_fields__.items()
+            name: info.default for name, info in pydantic_fields(NetworkConfig).items()
         }
     return _NETWORK_DEFAULTS
 

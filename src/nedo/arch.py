@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .config import NetworkConfig
-from .knobs import knobs
+from .knobs import knobs, pydantic_fields
 
 _FOUNDATION_V2: dict[str, Any] = {
     "multigrid": True,
@@ -112,7 +112,7 @@ def with_solver_overrides(cfg: NetworkConfig, **overrides: Any) -> NetworkConfig
         raise ValueError(f"Only solver knobs can be overridden on a trained network, got {bad}")
     values = cfg.canonical()
     values.update(overrides)
-    defaults = {n: f.default for n, f in NetworkConfig.__pydantic_fields__.items()}
+    defaults = {n: f.default for n, f in pydantic_fields(NetworkConfig).items()}
     changed = True
     while changed:  # cascade until fixed point
         changed = False
@@ -174,12 +174,12 @@ def migrate_network_config(raw: Mapping[str, Any], schema_version: int | None) -
         if key in REMOVED_KEYS:
             warnings.warn(f"checkpoint network key {key!r} dropped: {REMOVED_KEYS[key]}", stacklevel=2)
             data.pop(key)
-    unknown = sorted(set(data) - set(LEGACY_V3_DEFAULTS) - set(NetworkConfig.__pydantic_fields__))
+    unknown = sorted(set(data) - set(LEGACY_V3_DEFAULTS) - set(pydantic_fields(NetworkConfig)))
     if unknown:
         raise ValueError(f"Unknown network config key(s) {unknown} (schema_version={schema_version})")
     version = 0 if schema_version is None else int(schema_version)
     if version >= NETWORK_SCHEMA_VERSION:
-        missing = sorted(set(NetworkConfig.__pydantic_fields__) - set(data))
+        missing = sorted(set(pydantic_fields(NetworkConfig)) - set(data))
         if missing:
             raise ValueError(f"schema {version} network config is missing {missing}")
         return NetworkConfig(**data)
@@ -200,7 +200,7 @@ def _validate_field(name: str, value: Any) -> None:
 
     from pydantic import TypeAdapter
 
-    info = NetworkConfig.__pydantic_fields__[name]
+    info = pydantic_fields(NetworkConfig)[name]
     annotation = Annotated[(info.annotation, *info.metadata)] if info.metadata else info.annotation
     TypeAdapter(annotation).validate_python(value)
 

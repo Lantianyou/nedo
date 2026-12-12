@@ -56,44 +56,6 @@ class KrylovState(NamedTuple):
     use_galerkin: torch.Tensor
 
 
-def _solve_sym3x3_f64(h6: torch.Tensor, rhs: torch.Tensor, eps: float = 1e-9, reg_rel: float = 1e-4) -> torch.Tensor:
-    """Solve batched symmetric 3x3 linear systems ``H x = rhs`` in float64 (zero-sync, CUDA-graph safe)."""
-    h00 = h6[:, 0]
-    h11 = h6[:, 1]
-    h22 = h6[:, 2]
-    h01 = h6[:, 3]
-    h02 = h6[:, 4]
-    h12 = h6[:, 5]
-    tr = (h00.abs() + h11.abs() + h22.abs()) / 3.0
-    reg = (reg_rel * tr).clamp_min(eps)
-    a00 = h00 + reg
-    a11 = h11 + reg
-    a22 = h22 + reg
-    c00 = a11 * a22 - h12 * h12
-    c01 = h02 * h12 - h01 * a22
-    c02 = h01 * h12 - h02 * a11
-    c11 = a00 * a22 - h02 * h02
-    c12 = h01 * h02 - a00 * h12
-    c22 = a00 * a11 - h01 * h01
-    det = a00 * c00 + h01 * c01 + h02 * c02
-    det_scale = (a00 * a11 * a22).abs().clamp_min(1e-30)
-    safe = det > 1e-12 * det_scale
-    inv_det = torch.where(safe, 1.0 / torch.where(safe, det, torch.ones_like(det)), torch.zeros_like(det))
-    # Fallback to diagonal solve when 3x3 block is nearly singular/indefinite.
-    r0, r1, r2 = rhs[:, 0], rhs[:, 1], rhs[:, 2]
-    x0 = (c00 * r0 + c01 * r1 + c02 * r2) * inv_det
-    x1 = (c01 * r0 + c11 * r1 + c12 * r2) * inv_det
-    x2 = (c02 * r0 + c12 * r1 + c22 * r2) * inv_det
-    fb0 = r0 / a00.abs().clamp_min(eps)
-    fb1 = r1 / a11.abs().clamp_min(eps)
-    fb2 = r2 / a22.abs().clamp_min(eps)
-    return torch.stack((
-        torch.where(safe, x0, fb0),
-        torch.where(safe, x1, fb1),
-        torch.where(safe, x2, fb2),
-    ), dim=-1)
-
-
 def _round_robin_pairs(m: int) -> tuple[list[list[int]], list[list[int]]]:
     M = m + (m % 2)
     half = M // 2
@@ -248,7 +210,8 @@ class MultigridOptimizer(nn.Module):
         """
         super().__init__()
         if config is None:
-            config = NetworkConfig(**{"multigrid": True, **overrides})
+            merged: dict[str, Any] = {"multigrid": True, **overrides}
+            config = NetworkConfig(**merged)
         elif overrides:
             raise TypeError("pass either a NetworkConfig or keyword overrides, not both")
         if not config.multigrid:

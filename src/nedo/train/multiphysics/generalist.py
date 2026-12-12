@@ -296,7 +296,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
                 sa_amg_cotrain=args.sa_amg_cotrain,
-                sa_amg_nn_residual=args.sa_amg_nn_residual,
+                sa_amg_nn_residual=net_cfg.sa_amg_nn_residual,
                 sync_k_steps=args.sync_k_steps,
                 buckling_prob=args.proc_cloth_buckling_prob,
                 prebuckled_prob=args.proc_cloth_prebuckled_prob,
@@ -414,7 +414,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "fam_weights": fam_weights,
             "auto_bench": args.auto_bench,
             "residual_families": [f for f in families if getattr(adapters[f], "sa_amg_cotrain", False)
-                                  and args.sa_amg_nn_residual > 0 and args.krylov_dim > 0],
+                                  and net_cfg.sa_amg_nn_residual > 0 and net_cfg.krylov_dim > 0],
         }
         (out_dir / "config.json").write_text(json.dumps(cfg_meta, indent=2) + "\n")
         dump_generalist_yaml(args, out_dir / "config.yaml")
