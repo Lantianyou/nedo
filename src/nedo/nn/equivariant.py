@@ -837,7 +837,7 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
         krylov_state = None
         krylov_g_rem: torch.Tensor | None = None
         if self.krylov_dim > 0:
-            krylov_state = self._krylov_prepare_single(
+            krylov_state = self._krylov_prepare_single_with_flag(
                 true_raw_gradient, pinned, history, positions=positions, hessian6=hessian6,
             )
             has_v = krylov_state[2].any()
@@ -928,10 +928,27 @@ class EquivariantMultigridOptimizer(MultigridOptimizer):
 
         next_ks, next_ky, next_kv, next_kp = history.krylov_s, history.krylov_y, history.krylov_valid, history.krylov_ptr
         if krylov_state is not None:
-            next_ks, next_ky, next_kv, next_kp, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt = krylov_state
-            update = self._krylov_combine_single(
-                update, true_raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_kv,
-            )
+            next_ks, next_ky, next_kv, next_kp, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
+            if self.sa_amg_precond and hessian6 is not None and inertia_diag is not None:
+                update, _ = self._sa_amg_combine_single(
+                    update,
+                    true_raw_gradient,
+                    hessian6,
+                    inertia_diag,
+                    pinned,
+                    graph,
+                    history,
+                    next_ks,
+                    next_ky,
+                    next_kv,
+                    next_kp,
+                    is_frame_boundary,
+                    positions=positions,
+                )
+            else:
+                update = self._krylov_combine_single(
+                    update, true_raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_kv,
+                )
 
         next_ext = history.ext_force_seen
         if self.conserve_momentum:

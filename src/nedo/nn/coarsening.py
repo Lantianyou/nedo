@@ -128,6 +128,7 @@ class MultigridMeshGraph(MeshGraph):
     fine_to_coarse: torch.Tensor | None = None
     restrict_members: torch.Tensor | None = None
     restrict_row_ptr: torch.Tensor | None = None
+    vertex_stiffness: torch.Tensor | None = None
 
     @classmethod
     def build(
@@ -313,6 +314,7 @@ class MultigridMeshGraph(MeshGraph):
             fine_to_coarse=f2c,
             restrict_members=restrict_members,
             restrict_row_ptr=restrict_row_ptr,
+            vertex_stiffness=None if vertex_stiffness is None else vertex_stiffness.detach().float(),
         )
 
     def restrict(self, values: torch.Tensor) -> torch.Tensor:

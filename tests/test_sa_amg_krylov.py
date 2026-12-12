@@ -1,0 +1,293 @@
+"""Unit tests for strictly O(N+E) 2-level 6-DOF SA-AMG preconditioner and Neural Krylov integration."""
+from __future__ import annotations
+
+import pytest
+import torch
+
+from nedo.nn import MultigridOptimizer, build_graph
+from nedo.nn.sa_amg import (
+    ExactCliqueTopology,
+    SAAMGSolver,
+    _align_axes_so3,
+    _eigh3x3_jacobi,
+    _polar_orthonormalize_3x3,
+    _spd_safeguard3x3,
+    build_exact_coupled_surrogate,
+)
+
+
+def _make_coupled_toy(device: torch.device):
+    """Build a synthetic 4-clique ABD + ball-joint + rod + tet graph with exact analytic Hessian blocks."""
+    # Vertices 0..3: ABD clique (origin q0=[0,0,0], axes L=0.2 along x,y,z)
+    # Vertices 4..7: 1D rod attached to ABD at [0, 0.2, 0] via vertex 4
+    # Vertices 8..11: 3D tetrahedron attached to ABD at [0, -0.2, 0] via vertex 8
+    x_rest = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [0.0, 0.2, 0.0],
+            [0.0, 0.0, 0.2],
+            [0.0, 0.25, 0.0],
+            [0.0, 0.45, 0.0],
+            [0.0, 0.65, 0.0],
+            [0.0, 0.85, 0.0],
+            [0.0, -0.25, 0.0],
+            [0.15, -0.40, 0.0],
+            [0.0, -0.40, 0.15],
+            [-0.15, -0.40, -0.10],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    edges_u: list[int] = []
+    edges_v: list[int] = []
+
+    def add_undir(u: int, v: int) -> None:
+        edges_u.extend((u, v))
+        edges_v.extend((v, u))
+
+    # ABD true-twin 4-clique
+    for a in range(4):
+        for b in range(a + 1, 4):
+            add_undir(a, b)
+    # Ball joints from vertex 4 (rod tip) and vertex 8 (tet top) to all 4 clique vertices
+    for q in range(4):
+        add_undir(q, 4)
+        add_undir(q, 8)
+    # Rod chain 4-5-6-7
+    for r in (4, 5, 6):
+        add_undir(r, r + 1)
+    # Tet 8-9-10-11
+    for a in range(8, 12):
+        for b in range(a + 1, 12):
+            add_undir(a, b)
+
+    edges = torch.tensor([edges_u, edges_v], dtype=torch.long, device=device)
+    n = len(x_rest)
+    m_diag = torch.full((n,), 10.0, dtype=torch.float32, device=device)
+
+    # Analytic diagonal 3x3 blocks (stored as symmetric 6-vectors [xx, yy, zz, xy, xz, yz])
+    c_ortho = 2.0e6
+    k_joint = 5.0e5
+    k_rod = 5.0e5
+    k_tet = 2.0e4
+    h33 = torch.zeros((n, 3, 3), dtype=torch.float64, device=device)
+    eye3 = torch.eye(3, dtype=torch.float64, device=device)
+    for i in range(n):
+        h33[i] = m_diag[i].double() * eye3
+    # ABD ortho diagonals: q_k gets c_ortho * (I + e_k e_k^T), q_0 gets sum
+    for k in range(3):
+        ek = eye3[k]
+        blk = c_ortho * (eye3 + ek[:, None] * ek[None, :])
+        h33[k + 1] += blk
+        h33[0] += blk
+    # Ball joints at v=4 and v=8
+    for v_j in (4, 8):
+        b_mat = torch.stack([x_rest[k + 1].double() - x_rest[0].double() for k in range(3)], dim=1)
+        w123 = torch.linalg.solve(b_mat, x_rest[v_j].double() - x_rest[0].double())
+        w4 = torch.cat(((1.0 - w123.sum())[None], w123))
+        h33[v_j] += k_joint * eye3
+        for s in range(4):
+            h33[s] += k_joint * (w4[s] ** 2) * eye3
+    # Rod stretch along y
+    ty = eye3[1]
+    rod_blk = k_rod * (ty[:, None] * ty[None, :])
+    for r in (4, 5, 6):
+        h33[r] += rod_blk
+        h33[r + 1] += rod_blk
+    # Tet isotropic stiffness
+    for a in range(8, 12):
+        h33[a] += k_tet * eye3
+
+    h6 = torch.stack(
+        (h33[:, 0, 0], h33[:, 1, 1], h33[:, 2, 2], h33[:, 0, 1], h33[:, 0, 2], h33[:, 1, 2]),
+        dim=-1,
+    ).float()
+    v_stiff = ((h6[:, 0] + h6[:, 1] + h6[:, 2]) / 3.0).clamp_min(1e-6)
+    graph = build_graph(edges, n, multigrid=True, coarsen_mode="stiffness_twin_amg", vertex_stiffness=v_stiff)
+    pinned = torch.zeros(n, dtype=torch.bool, device=device)
+    pinned[7] = True  # pin top of rod
+    return graph, x_rest, h6, m_diag, pinned
+
+
+def test_jacobi_eigh3x3_and_so3_polar():
+    torch.manual_seed(0)
+    a = torch.randn(32, 3, 3, dtype=torch.float64)
+    sym = a @ a.transpose(-1, -2) + 0.1 * torch.eye(3, dtype=torch.float64)[None]
+    ev_j, vec_j = _eigh3x3_jacobi(sym, sweeps=6)
+    ev_ref, _ = torch.linalg.eigh(sym)
+    assert torch.allclose(ev_j, ev_ref, rtol=1e-10, atol=1e-10)
+    recon = (vec_j * ev_j[:, None, :]) @ vec_j.transpose(-1, -2)
+    assert torch.allclose(recon, sym, rtol=1e-10, atol=1e-10)
+
+    # SO(3) polar projection & alignment
+    theta = torch.tensor(0.4, dtype=torch.float64)
+    r_true = torch.tensor(
+        [[torch.cos(theta), -torch.sin(theta), 0.0], [torch.sin(theta), torch.cos(theta), 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float64,
+    )[None]
+    v_flipped = r_true.clone()
+    v_flipped[:, 0, :] *= -1.0
+    v_flipped[:, 2, :] *= -1.0
+    prev = torch.eye(3, dtype=torch.float64)[None]
+    aligned = _align_axes_so3(v_flipped, prev)
+    orth = _polar_orthonormalize_3x3(aligned)
+    assert torch.allclose(orth @ orth.transpose(-1, -2), torch.eye(3, dtype=torch.float64)[None], atol=1e-12)
+    assert float(torch.linalg.det(orth[0])) > 0.999999
+    assert torch.allclose(orth, r_true, atol=1e-10)
+
+
+def test_spd_safeguard3x3():
+    k = torch.tensor(
+        [
+            [[2.0, 0.5, 0.0], [0.5, 2.0, 0.0], [0.0, 0.0, 2.0]],      # SPD
+            [[1.0, 5.0, 0.0], [5.0, 1.0, 0.0], [0.0, 0.0, 1.0]],      # indefinite -> diag fallback
+            [[-1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],     # negative diag -> clamped diag
+        ],
+        dtype=torch.float64,
+    )
+    out = _spd_safeguard3x3(k)
+    ev = torch.linalg.eigvalsh(out)
+    assert float(ev.min()) >= -1e-12
+    assert torch.allclose(out[0], k[0])
+
+
+def test_exact_clique_topology_and_coupled_sa_amg_solve():
+    dev = torch.device("cpu")
+    graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
+    topo = ExactCliqueTopology(graph, x_rest, max_coarse=16)
+    assert topo.num_cliques == 1
+    assert topo.joint_v.numel() == 2
+    assert topo.C_top <= 16
+
+    # Check exact barycentric weights: sum_{s=0..3} w_s x_rest[q_s] == x_rest[joint_v]
+    for j in range(topo.joint_v.numel()):
+        pts = x_rest[topo.joint_nodes5[j]].double()
+        err = (topo.joint_w5[j, :, None] * pts).sum(dim=0).norm()
+        assert float(err) < 1e-12
+
+    k_rest_tr = (graph.vertex_stiffness.double() - m_diag.double()).clamp_min(1e-6)
+    w_e, k_contact, joint_k, abd_h12, a_orth, _, contact_active = build_exact_coupled_surrogate(
+        h6, k_rest_tr, m_diag, topo, topo.clique_r0_axes,
+    )
+    assert not bool(contact_active)
+    assert abd_h12 is not None and a_orth is not None
+    # Recovered joint_k must match true 5e5 within 2% without disconnecting the Tet block!
+    assert torch.allclose(joint_k, torch.full_like(joint_k, 5.0e5), rtol=0.02)
+
+    solver = SAAMGSolver(m_diag, pinned, topo, w_e, k_contact, joint_k, abd_h12, a_orth)
+    # Verify exact 6-DOF rigid nullspace of ABD ortho: abd_H12 @ B_clique == 0
+    b_clq = solver.b_i[topo.clique_nodes[0]].reshape(12, 6)
+    assert float((abd_h12[0] @ b_clq).abs().max()) < 1e-8
+
+    # Verify SA-AMG PCG drives residual down > 3 orders of magnitude on cond ~ 1e8 system
+    torch.manual_seed(7)
+    rhs = torch.randn(len(x_rest), 3, 2, dtype=torch.float64)
+    rhs[pinned] = 0.0
+    sol = solver.solve_batched(rhs, n_cg=12)
+    rel_res = (rhs - solver.spmv_batched(sol)).norm(dim=(0, 1)) / rhs.norm(dim=(0, 1))
+    assert float(rel_res.max()) < 1e-3
+
+
+def test_bounded_coarse_dim_large_grid_scaling():
+    """Verify C_top <= 16 (n_c <= 96) strictly holds on a 2,500-vertex 2D grid (O(N+E) scaling)."""
+    side = 50
+    n = side * side
+    u, v = [], []
+    for r in range(side):
+        for c in range(side):
+            i = r * side + c
+            if c + 1 < side:
+                u.extend((i, i + 1))
+                v.extend((i + 1, i))
+            if r + 1 < side:
+                u.extend((i, i + side))
+                v.extend((i + side, i))
+    edges = torch.tensor([u, v], dtype=torch.long)
+    gx = torch.arange(side, dtype=torch.float32)
+    yy, xx = torch.meshgrid(gx, gx, indexing="ij")
+    x_rest = torch.stack((xx.reshape(-1) * 0.02, torch.zeros(n), yy.reshape(-1) * 0.02), dim=-1)
+    v_stiff = torch.full((n,), 100.0)
+    graph = build_graph(edges, n, multigrid=True, coarsen_mode="stiffness_twin_amg", vertex_stiffness=v_stiff)
+    topo = ExactCliqueTopology(graph, x_rest, max_coarse=16)
+    assert topo.C_top <= 16
+    assert 6 * topo.C_top <= 96
+
+    # Verify planar normal barrier detector: smooth cloth -> False; normal barrier -> True
+    m_diag = torch.ones(n)
+    k_rest_tr = torch.full((n,), 99.0, dtype=torch.float64)
+    h6_smooth = torch.tensor([[100.0, 2.0, 100.0, 0.0, 0.0, 0.0]]).expand(n, 6).clone()
+    _, _, _, _, _, _, ca_smooth = build_exact_coupled_surrogate(h6_smooth, k_rest_tr, m_diag, topo, topo.clique_r0_axes)
+    assert not bool(ca_smooth)
+
+    h6_pinch = h6_smooth.clone()
+    h6_pinch[100:120, 1] = 1.0e5  # strong normal y-axis plate contact barrier
+    _, _, _, _, _, _, ca_pinch = build_exact_coupled_surrogate(h6_pinch, k_rest_tr, m_diag, topo, topo.clique_r0_axes)
+    assert bool(ca_pinch)
+
+
+def test_multigrid_optimizer_zero_retrain_and_autograd():
+    dev = torch.device("cpu")
+    graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
+    # Build two identical MultigridOptimizer models: one with sa_amg_precond=False (legacy), one True
+    net_old = MultigridOptimizer(
+        width=32, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=False,
+    )
+    net_new = MultigridOptimizer(
+        width=32, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8,
+        sa_amg_precond=True, sa_amg_nn_residual=0.15,
+    )
+    # Must load strict=True with zero missing/unexpected keys!
+    net_new.load_state_dict(net_old.state_dict(), strict=True)
+
+    # Zero-gradient equilibrium fixed point check
+    hist = net_new.initial_history(x_rest[None])
+    g_zero = torch.zeros_like(x_rest)[None]
+    u0, _ = net_new(gradient=g_zero, history=hist, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=m_diag)
+    assert float(u0.detach().abs().max()) < 1e-12
+
+    # Training differentiability check: gradients flow through neural parameters
+    g_rand = torch.randn_like(x_rest)[None]
+    g_rand[:, pinned] = 0.0
+    net_new.train()
+    u1, hist1 = net_new(gradient=g_rand, history=hist, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=m_diag)
+    assert torch.isfinite(u1).all()
+    assert float(u1[0, pinned].detach().abs().max()) == 0.0
+    # Step must be a descent direction
+    assert float((u1[0].detach().double() * g_rand[0].double()).sum()) < 0.0
+    # Second step with valid secant in ring buffer + backward pass
+    g_next = (g_rand[0] + 0.1 * torch.randn_like(x_rest))[None]
+    g_next[:, pinned] = 0.0
+    u2, _ = net_new(gradient=g_next, history=hist1, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=m_diag)
+    loss = u2.square().sum()
+    loss.backward()
+    has_grad = any(p.grad is not None and torch.isfinite(p.grad).all() for p in net_new.parameters())
+    assert has_grad
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA graph capture test")
+def test_sa_amg_cuda_graph_capture():
+    dev = torch.device("cuda")
+    graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
+    net = MultigridOptimizer(
+        width=32, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+    ).to(dev).eval()
+    hist = net.initial_history(x_rest[None])
+    grad = torch.randn_like(x_rest)[None]
+    grad[:, pinned] = 0.0
+
+    # Warmup outside capture so ExactCliqueTopology & SAAMGSceneState are cached
+    with torch.no_grad():
+        for _ in range(3):
+            _, hist = net(gradient=grad, history=hist, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=m_diag)
+    torch.cuda.synchronize()
+
+    # Capture inside CUDAGraph (proves zero host syncs & zero cuSOLVER capture hazards!)
+    cg = torch.cuda.CUDAGraph()
+    with torch.no_grad(), torch.cuda.graph(cg):
+        u_cap, hist_cap = net(gradient=grad, history=hist, pinned=pinned, graph=graph, hessian6=h6, inertia_diag=m_diag)
+    cg.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(u_cap).all()
+    assert torch.isfinite(hist_cap.last_update).all()
+    assert float(u_cap[0, pinned].abs().max()) == 0.0

@@ -26,6 +26,7 @@ from .network import (
     NormalizeBackward,
     NormalizePackedBackward,
 )
+from .sa_amg import SAAMGStateCache, sa_amg_lbfgs_step
 
 COARSE_DEPTH = 2
 MAX_LOG_SCALE = 0.0
@@ -252,6 +253,8 @@ class MultigridOptimizer(nn.Module):
         krylov_dim: int = 0,
         krylov_pre_residual: bool = False,
         krylov_res_encoder: bool = False,
+        sa_amg_precond: bool | None = None,
+        sa_amg_nn_residual: float = 0.0,
     ):
         super().__init__()
         self.width = width
@@ -296,6 +299,9 @@ class MultigridOptimizer(nn.Module):
         self.krylov_dim = int(krylov_dim)
         self.krylov_pre_residual = bool(krylov_pre_residual)
         self.krylov_res_encoder = bool(krylov_res_encoder)
+        self.sa_amg_precond = (self.krylov_dim > 0) if sa_amg_precond is None else bool(sa_amg_precond)
+        self.sa_amg_nn_residual = float(sa_amg_nn_residual)
+        self._sa_amg_cache = SAAMGStateCache(max_entries=16)
         if self.krylov_dim < 0 or self.krylov_dim == 1:
             raise ValueError(f"krylov_dim must be 0 or >= 2, got {self.krylov_dim}")
         if self.interface_features and self.hessian_features == "none":
@@ -1012,8 +1018,26 @@ class MultigridOptimizer(nn.Module):
             ratio_reset = (sn_d > 1e-12) & (ratio > 2.2)
             orth_reset = has_prev & (cos < 0.015) & ((s3_err > 0.65) | g_jump)
             sym_reset = (valid.sum() >= 2) & (s3_err > 0.80)
-            is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
-            is_new_frame = is_frame_boundary | g_jump
+            if self.sa_amg_precond:
+                # True frame boundaries trigger ratio > 2.2, orth break, or large g_jump;
+                # omit sym_reset (nonlinear mid-frame rotation can push s3_err > 0.8 at K=20..30)
+                # and protect modest mid-frame directional overshoots from suppressing backtracking.
+                gp_s_fb = (g_prev * s_prev).sum()
+                gc_s_fb = (g * s_prev).sum()
+                g_sq_cur = g.square().sum()
+                g_sq_prev = g_prev.square().sum().clamp_min(1e-24)
+                same_frame_overshoot = (
+                    (gp_s_fb < 0.0)
+                    & (gc_s_fb > 0.0)
+                    & (0.5 * (gp_s_fb + gc_s_fb) > 0.0)
+                    & (g_sq_cur < 64.0 * g_sq_prev)
+                    & (ratio < 8.0)
+                )
+                is_frame_boundary = (u_prev_max < 1e-14) | ((ratio_reset | orth_reset | sym_reset | g_jump) & (~same_frame_overshoot))
+                is_new_frame = is_frame_boundary
+            else:
+                is_frame_boundary = (u_prev_max < 1e-14) | ratio_reset | orth_reset | sym_reset
+                is_new_frame = is_frame_boundary | g_jump
 
         # Reset ring buffer cleanly on frame boundary (zero host syncs).
         valid = torch.where(is_new_frame, torch.zeros_like(valid), valid)
@@ -1135,6 +1159,55 @@ class MultigridOptimizer(nn.Module):
         scale_p = torch.where(p_max > 0.08, 0.08 / p_max.clamp_min(1e-18), torch.ones_like(p_max))
         p = (p * scale_p).masked_fill(pin_m, 0.0)
         return p[None].to(u_total.dtype)
+
+    def _sa_amg_combine_single(
+        self,
+        u_nn: torch.Tensor,
+        raw_gradient: torch.Tensor,
+        hessian6: torch.Tensor,
+        inertia_diag: torch.Tensor,
+        pinned: torch.Tensor,
+        graph: MeshGraph,
+        history: History,
+        S_m: torch.Tensor,
+        Y_m: torch.Tensor,
+        valid: torch.Tensor,
+        ptr: torch.Tensor,
+        is_frame_boundary: torch.Tensor,
+        positions: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Combine strictly O(N+E) 6-DOF SA-AMG Preconditioned L-BFGS with stiff-mode-filtered neural residual."""
+        pin_m = pinned[:, None]
+        live_pos_2d = None if positions is None else (positions[0] if positions.ndim == 3 else positions)
+        x_rest = None if history.positions is None else history.positions[0]
+        is_capturing = raw_gradient.is_cuda and torch.cuda.is_current_stream_capturing()
+        is_cold_start = (not is_capturing) and (
+            history.krylov_valid is None
+            or ((not bool(history.krylov_valid.any())) and float(history.last_update.detach().abs().amax()) < 1e-14)
+        )
+        p_amg, contact_active = sa_amg_lbfgs_step(
+            raw_gradient=raw_gradient[0],
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            pinned=pinned,
+            graph=graph,
+            x_rest=x_rest,
+            S_m=S_m,
+            Y_m=Y_m,
+            valid=valid,
+            ptr=ptr,
+            is_frame_boundary=is_frame_boundary,
+            cache=self._sa_amg_cache,
+            live_positions=live_pos_2d,
+            u_nn=u_nn[0],
+            nn_residual_scale=self.sa_amg_nn_residual,
+            is_cold_start=is_cold_start,
+        )
+        p_max = p_amg.detach().norm(dim=-1).amax()
+        amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
+        p_scale = torch.where((p_max > amg_cap) & (p_max > 1e-18), amg_cap / p_max.clamp_min(1e-18), torch.ones_like(p_max))
+        p_out = (p_amg * p_scale).masked_fill(pin_m, 0.0)
+        return p_out[None].to(u_nn.dtype), contact_active
 
     def forward(
         self,
@@ -1283,14 +1356,14 @@ class MultigridOptimizer(nn.Module):
         next_krylov_ptr = history.krylov_ptr
         if krylov_state is not None:
             next_krylov_s, next_krylov_y, next_krylov_valid, next_krylov_ptr, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, is_frame_boundary = krylov_state
-            update = self._krylov_combine_single(
+            u_krylov = self._krylov_combine_single(
                 update, raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
             )
             p_trust = p_newton
             if self.krylov_pre_residual and hessian6 is not None:
                 p_trust = solve_sym3x3_blocks(hessian6.detach().float(), raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4)
-            update, log_scale = self._apply_krylov_trust_and_backtrack_single(
-                update,
+            u_krylov, ls_krylov = self._apply_krylov_trust_and_backtrack_single(
+                u_krylov,
                 log_scale,
                 raw_gradient,
                 history,
@@ -1299,6 +1372,63 @@ class MultigridOptimizer(nn.Module):
                 next_krylov_valid.any(),
                 is_frame_boundary=is_frame_boundary,
             )
+            if self.sa_amg_precond and hessian6 is not None and inertia_diag is not None:
+                u_amg, contact_active = self._sa_amg_combine_single(
+                    update,
+                    raw_gradient,
+                    hessian6,
+                    inertia_diag,
+                    pinned,
+                    graph,
+                    history,
+                    next_krylov_s,
+                    next_krylov_y,
+                    next_krylov_valid,
+                    next_krylov_ptr,
+                    is_frame_boundary,
+                    positions=positions,
+                )
+                # Posterior directional secant monotone backtrack (CUDA-graph safe, zero host syncs)
+                pin_m = pinned[:, None]
+                g_bt = raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+                s_prev_bt = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
+                g_prev_bt = history.last_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+                s_n2_bt = (s_prev_bt * s_prev_bt).sum()
+                gp_s_bt = (g_prev_bt * s_prev_bt).sum()
+                gc_s_bt = (g_bt * s_prev_bt).sum()
+                de_trap_bt = 0.5 * (gp_s_bt + gc_s_bt)
+                sy_bt = gc_s_bt - gp_s_bt
+                did_bt = (s_n2_bt > 1e-20) & (de_trap_bt > 0.0) & (gc_s_bt > 0.0) & (~is_frame_boundary)
+                alpha_bt = torch.where(
+                    (gp_s_bt < 0.0) & (sy_bt > 1e-18),
+                    (-gp_s_bt / sy_bt.clamp_min(1e-18)).clamp(0.05, 0.5),
+                    gp_s_bt.new_full((), 0.25),
+                )
+                u_bt = ((alpha_bt - 1.0) * s_prev_bt).masked_fill(pin_m, 0.0)[None].to(u_amg.dtype)
+                damped_ls = self._clamp_scale(history.log_scale - math.log(2.0))
+                u_amg = torch.where(did_bt, u_bt, u_amg)
+                ls_amg = torch.where(did_bt, damped_ls, log_scale)
+                # Seamless zero-sync handoff to Neural Krylov + DAT when IPC contact barrier spikes engage,
+                # or exact Galerkin polish ONLY when H_sub is strictly symmetric quadratic and spans >99.99% of residual.
+                if history.ext_force_seen is not None:
+                    ext_unpinned = (~pinned.any()) & history.ext_force_seen.any()
+                    contact_active = contact_active | ext_unpinned
+                g_sq_d = (d_inv_sqrt * g_bt).square().sum()
+                g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
+                G_sy_chk = S_v @ Y_v.T
+                g_sy_asym_chk = (G_sy_chk - G_sy_chk.T).norm() / G_sy_chk.norm().clamp_min(1e-18)
+                exact_polish = (
+                    (next_krylov_valid.sum() >= 2)
+                    & (g_sy_asym_chk < 1e-2)
+                    & (g_rem_sq_d < 1e-4 * g_sq_d)
+                    & (g_sq_d > 1e-24)
+                )
+                use_krylov = contact_active | exact_polish
+                update = torch.where(use_krylov, u_krylov, u_amg)
+                log_scale = torch.where(use_krylov, ls_krylov, ls_amg)
+            else:
+                update = u_krylov
+                log_scale = ls_krylov
         next_ext_force_seen = history.ext_force_seen
         if self.conserve_momentum:
             fb_flag = None if krylov_state is None else krylov_state[10]
