@@ -397,7 +397,7 @@ class FusedMultigridV2Engine:
         self._exact_parity_mode = dtype == torch.float32
         self.sa_amg_n_cg = 8
         self.sa_amg_n_cg_elastic = 8 if self._exact_parity_mode else 6
-        self.sa_amg_surr_interval = 1 if self._exact_parity_mode else 4
+        self.sa_amg_surr_interval = 1 if self._exact_parity_mode else 2
         self.sa_amg_max_coarse = 16
         self.sa_amg_lbfgs_w = min(8, self.krylov_dim) if self.has_krylov else 0
         self.sa_amg_k_cols = 3 if (self.has_sa_amg and self.sa_amg_nn_residual > 0.0) else 2
@@ -696,9 +696,13 @@ class FusedMultigridV2Engine:
             self.y64 = torch.zeros(n, 3, dtype=torch.float64, device=device)
             self.d_sqrt = torch.ones(n, dtype=torch.float64, device=device)
             self.d_inv_sqrt = torch.ones(n, dtype=torch.float64, device=device)
-            self.kstat = torch.zeros(15 * self.parts_p2, dtype=torch.float64, device=device)
+            self.kstat = torch.zeros(17 * self.parts_p2, dtype=torch.float64, device=device)
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
-            self.kmeta = torch.zeros(5, dtype=torch.float64, device=device)
+            self.kmeta = torch.zeros(6, dtype=torch.float64, device=device)
+            self.g_parts = triton.cdiv(n * 3, 512)
+            self.g_row_parts = torch.zeros(m, self.g_parts, dtype=torch.float64, device=device)
+            self.g_col_parts = torch.zeros(m, self.g_parts, dtype=torch.float64, device=device)
+            self.sg_parts = torch.zeros(m, self.g_parts, dtype=torch.float64, device=device)
             self.g_raw = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.h_sub = torch.zeros(m, m, dtype=torch.float64, device=device)
             self.eigh_evals = torch.zeros(m, dtype=torch.float64, device=device)
@@ -715,7 +719,7 @@ class FusedMultigridV2Engine:
             self.g_rem_zeroed_f32 = torch.zeros(n, 3, dtype=torch.float32, device=device)
             self.grem_sq_parts = torch.zeros(self.parts_p2, dtype=torch.float64, device=device)
             self.z64 = torch.zeros(n, 3, dtype=torch.float64, device=device)
-            self.yz_raw = torch.zeros(m, dtype=torch.float64, device=device)
+            self.yz_parts = torch.zeros(m, self.parts, dtype=torch.float64, device=device)
             self.c_z = torch.zeros(m, dtype=torch.float64, device=device)
             self.z_proj = torch.zeros(n * 3, dtype=torch.float64, device=device)
             self.kcomb_stat = torch.zeros(4 * self.parts_p2, dtype=torch.float64, device=device)
@@ -733,7 +737,7 @@ class FusedMultigridV2Engine:
             self.m_pad = 16
             self.win_w = 0
             self.kscalar = torch.zeros(8, dtype=torch.float64, device=device)
-            self.kmeta = torch.zeros(5, dtype=torch.float64, device=device)
+            self.kmeta = torch.zeros(6, dtype=torch.float64, device=device)
             self.g_rem_zeroed_f32 = self._dummy
             self.p_raw = self._dummy
             self.pmax_parts = self._dummy
@@ -748,20 +752,19 @@ class FusedMultigridV2Engine:
         self._latent_is_zero = True
 
     def _sync_krylov_gram_from_io(self) -> None:
-        """Rebuild incremental ``self.g_raw`` from ``self.io.krylov_{s,y,valid}`` (zero cuBLAS, graph-safe)."""
+        """Rebuild incremental ``self.g_raw`` from ``self.io.krylov_{s,y,valid}`` (deterministic, zero cuBLAS, graph-safe)."""
         if not self.has_krylov:
             return
-        self.g_raw.zero_()
         n3 = self.vertices * 3
         m = self.krylov_dim
-        v2_krylov_gram_full_kernel[(triton.cdiv(n3, 512),)](
+        v2_krylov_gram_full_kernel[(m, m)](
             self.io.krylov_s.view(m, n3),
             self.io.krylov_y.view(m, n3),
             self.io.krylov_valid,
             self.g_raw,
             n3,
             M=m,
-            ROWS=512,
+            BLOCK_K=512,
             num_warps=4,
         )
 
@@ -936,7 +939,8 @@ class FusedMultigridV2Engine:
         m_c = 6 * c_cnt
         m_c_pad = max(16, triton.next_power_of_2(m_c))
         k_cols = self.sa_amg_k_cols
-        lbfgs_w = self.sa_amg_lbfgs_w
+        lbfgs_base_w = self.sa_amg_lbfgs_w
+        lbfgs_w = min(max(self.sa_amg_lbfgs_w, 20), self.krylov_dim) if self.has_krylov else 0
         stride_k = (sa_f_pad + 1) * 3
         b_cnt = int(topo.num_cliques)
         j_cnt = int(topo.joint_v.numel())
@@ -945,7 +949,15 @@ class FusedMultigridV2Engine:
         flag_run_krylov = torch.zeros(1, dtype=torch.int32, device=device)
         flag_run_sa = torch.ones(1, dtype=torch.int32, device=device)
         flag_rebuild_surr = torch.ones(1, dtype=torch.int32, device=device)
-        use_f32_pcg = (b_cnt == 0) and (j_cnt == 0) and (not self._exact_parity_mode)
+        # Small/medium planar thin shells (N <= 512) use exact float64 PCG so 50x edge-aligned
+        # de-locking never loses conditioning digits in float32; large shells (N > 512) and
+        # full-rank non-planar meshes keep fast float32 PCG.
+        use_f32_pcg = (
+            (b_cnt == 0)
+            and (j_cnt == 0)
+            and ((not topo.any_planar) or (n > 512))
+            and (not self._exact_parity_mode)
+        )
         pcg_dtype = torch.float32 if use_f32_pcg else torch.float64
         rc_stripes = 8 if sa_parts >= 32 else 1
 
@@ -960,6 +972,7 @@ class FusedMultigridV2Engine:
             m_c_pad=m_c_pad,
             k_cols=k_cols,
             lbfgs_w=lbfgs_w,
+            lbfgs_base_w=lbfgs_base_w,
             sa_bm=sa_bm,
             sa_parts=sa_parts,
             sa_parts_p2=sa_parts_p2,
@@ -983,6 +996,9 @@ class FusedMultigridV2Engine:
             edge_same_cmask=edge_same_cmask_t,
             in_clique_u8=topo.in_clique.to(torch.uint8).contiguous(),
             has_normal_u8=topo.has_normal_space.to(torch.uint8).contiguous(),
+            n_rest=topo.n_rest.clone().contiguous(),
+            n_live=torch.zeros(n, 3, dtype=torch.float64, device=device),
+            v_shell_u8=torch.zeros(n, dtype=torch.uint8, device=device),
             is_joint_u8=topo.is_joint_v.to(torch.uint8).contiguous(),
             clique_nodes_i32=topo.clique_nodes.to(torch.int32).contiguous(),
             joint_nodes5_i32=topo.joint_nodes5.to(torch.int32).contiguous(),
@@ -992,7 +1008,7 @@ class FusedMultigridV2Engine:
             step_in_frame=torch.zeros((), dtype=torch.int64, device=device),
             contact_cooldown=torch.zeros((), dtype=torch.int64, device=device),
             contact_cooldown_prev=torch.zeros((), dtype=torch.int64, device=device),
-            gal_yz_raw=torch.zeros(self.krylov_dim, dtype=torch.float64, device=device),
+            gal_yz_parts=torch.zeros(self.krylov_dim, self.parts, dtype=torch.float64, device=device),
             gal_stat=torch.zeros(3 * self.parts_p2, dtype=torch.float64, device=device),
             surr_valid=torch.zeros(1, dtype=torch.int32, device=device),
             flag_run_gnn=flag_run_gnn,
@@ -1048,9 +1064,9 @@ class FusedMultigridV2Engine:
             res2_pcg=torch.zeros(k_cols, sa_f_pad + 1, 3, dtype=torch.float64, device=device),
             rc_buf=torch.zeros(rc_stripes, m_c, k_cols, dtype=torch.float64, device=device),
             ec_buf=torch.zeros(m_c, k_cols, dtype=torch.float64, device=device),
-            rz_buf_a=torch.zeros(k_cols, dtype=torch.float64, device=device),
-            rz_buf_b=torch.zeros(k_cols, dtype=torch.float64, device=device),
-            pap_scalar=torch.zeros(k_cols, dtype=torch.float64, device=device),
+            rz_buf_a=torch.zeros(k_cols, sa_parts, dtype=torch.float64, device=device),
+            rz_buf_b=torch.zeros(k_cols, sa_parts, dtype=torch.float64, device=device),
+            pap_parts=torch.zeros(k_cols, sa_parts, dtype=torch.float64, device=device),
             cg_active=torch.zeros(k_cols, dtype=torch.uint8, device=device),
             # L-BFGS + blend buffers
             idx_w=torch.zeros(lbfgs_w, dtype=torch.int64, device=device),
@@ -1067,7 +1083,7 @@ class FusedMultigridV2Engine:
             bt_parts=torch.zeros(5 * self.parts_p2, dtype=torch.float64, device=device),
             h_tr_max_parts=torch.zeros(self.parts_p2, dtype=torch.float64, device=device),
             h_tr_min_parts=torch.full((self.parts_p2,), 1e30, dtype=torch.float64, device=device),
-            blend_meta=torch.zeros(8, dtype=torch.float64, device=device),
+            blend_meta=torch.zeros(9, dtype=torch.float64, device=device),
         )
         self._auto_graphs.clear()
         self.cuda_graph = None
@@ -1075,10 +1091,11 @@ class FusedMultigridV2Engine:
         if (b_cnt == 0) and (e_cnt > 0) and topo.has_surface_deg:
             b = self._sa_bufs
             sa_planar_normal_kernel[(b.sa_parts,)](
-                b.r_live, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
+                b.r_live, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8, b.n_rest,
                 n, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
             )
             b.has_normal_u8.copy_(topo.has_normal_space.to(torch.uint8))
+            b.n_rest.copy_(topo.n_rest)
 
     def _update_sa_geometry_inplace(
         self,
@@ -1104,16 +1121,18 @@ class FusedMultigridV2Engine:
                 )
                 if b.n_e > 0 and topo.has_surface_deg:
                     sa_planar_normal_kernel[(b.sa_parts,)](
-                        x_c, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8,
+                        x_c, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.in_clique_u8, b.has_normal_u8, b.n_rest,
                         self.vertices, b.sa_f_pad, b.n_e, BM=b.sa_bm, num_warps=4,
                     )
                 else:
                     b.has_normal_u8.zero_()
+                    b.n_rest.zero_()
             else:
                 if not topo.update_geometry_inplace(x_rest):
                     return False
                 b.r_live.copy_(topo.r_rest)
                 b.has_normal_u8.copy_(topo.has_normal_space.to(torch.uint8))
+                b.n_rest.copy_(topo.n_rest)
                 b.clique_nodes_i32.copy_(topo.clique_nodes.to(torch.int32))
                 b.prev_axes.copy_(topo.clique_r0_axes)
                 if b.has_joints:
@@ -1735,13 +1754,15 @@ class FusedMultigridV2Engine:
                 HAS_SA_AMG=self.has_sa_amg, HAS_CONTACT_CD=sa_amg_active,
                 num_warps=4,
             )
-            v2_krylov_ring_gram_sg_kernel[(triton.cdiv(n * 3, 512),)](
-                self.s64, self.y64, self.g64, s_flat, y_flat, io.krylov_valid, self.kscalar, self.g_raw, self.sg_raw,
-                n * 3, M=m, ROWS=512, num_warps=4,
+            v2_krylov_ring_gram_sg_kernel[(self.g_parts,)](
+                self.s64, self.y64, self.g64, s_flat, y_flat, io.krylov_valid, self.kscalar,
+                self.g_row_parts, self.g_col_parts, self.sg_parts,
+                n * 3, self.g_parts, M=m, ROWS=512, num_warps=4,
             )
             v2_krylov_trim_hsub_kernel[(1,)](
-                self.g_raw, io.krylov_valid, io.krylov_ptr, self.h_sub, self.kmeta,
-                M=m, M_PAD=m_pad, WIN_W=self.win_w, num_warps=4,
+                self.g_raw, self.sg_raw, self.g_row_parts, self.g_col_parts, self.sg_parts,
+                self.kscalar, io.krylov_valid, io.krylov_ptr, self.h_sub, self.kmeta,
+                self.g_parts, M=m, M_PAD=m_pad, WIN_W=self.win_w, num_warps=4,
             )
             eigh_out = jacobi_eigh_triton(
                 self.h_sub,
@@ -1755,7 +1776,7 @@ class FusedMultigridV2Engine:
             assert eigh_out is not None
             evals, evecs = eigh_out
             v2_krylov_hinv_cnewt_kernel[(1,)](
-                evals, evecs, self.sg_raw, io.krylov_valid, self.kmeta, self.h_inv, self.c_newt, self.yz_raw,
+                evals, evecs, self.sg_raw, io.krylov_valid, self.kmeta, self.h_inv, self.c_newt,
                 M=m, M_PAD=m_pad, num_warps=4,
             )
             v2_krylov_mv_step_reduce_kernel[(parts,)](
@@ -1923,11 +1944,11 @@ class FusedMultigridV2Engine:
                 s_flat = io.krylov_s.view(m, n * 3)
                 y_flat = io.krylov_y.view(m, n * 3)
                 v2_krylov_prep_z_yz_kernel[(parts,)](
-                    self.update, io.pinned, y_flat, io.krylov_valid, self.kmeta, self.z64, self.yz_raw,
-                    n, n * 3, M=m, ROWS=rows, num_warps=4,
+                    self.update, io.pinned, y_flat, io.krylov_valid, self.kmeta, self.z64, self.yz_parts,
+                    n, n * 3, parts, M=m, ROWS=rows, num_warps=4,
                 )
                 v2_krylov_cz_kernel[(1,)](
-                    self.h_inv, self.yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=m_pad, num_warps=4,
+                    self.h_inv, self.yz_parts, io.krylov_valid, self.c_z, parts, M=m, M_PAD=m_pad, num_warps=4,
                 )
                 v2_krylov_zproj_combine_reduce_kernel[(parts,)](
                     self.z64, s_flat, self.c_z, io.krylov_valid, self.kmeta, self.g_rem, self.d_sqrt,
@@ -2002,7 +2023,11 @@ class FusedMultigridV2Engine:
             wp.capture_if(
                 b.flag_run_krylov_wp, lambda: _run_stage3_krylov(direct_out=True, contact_guard=True), stream=ws,
             )
-            wp.capture_if(b.flag_rebuild_surr_wp, lambda: self._sa_amg_build_surrogate_io(has_pos=has_pos), stream=ws)
+            wp.capture_if(
+                b.flag_rebuild_surr_wp,
+                lambda: self._sa_amg_build_surrogate_io(has_pos=has_pos, has_hist_pos=has_hist_pos),
+                stream=ws,
+            )
             wp.capture_if(
                 b.flag_run_sa_wp,
                 lambda: self._sa_amg_solve_only_io(
@@ -2022,7 +2047,7 @@ class FusedMultigridV2Engine:
                 allow_gnn_skip=allow_gnn_skip,
                 surr_interval=surr_interval,
             )
-            self._sa_amg_build_surrogate_io(has_pos=has_pos)
+            self._sa_amg_build_surrogate_io(has_pos=has_pos, has_hist_pos=has_hist_pos)
             self._sa_amg_solve_only_io(
                 has_cons_active=has_cons_active,
                 allow_gnn_skip=allow_gnn_skip,
@@ -2039,7 +2064,7 @@ class FusedMultigridV2Engine:
                 allow_gnn_skip=allow_gnn_skip,
                 surr_interval=surr_interval,
             )
-            self._sa_amg_build_surrogate_io(has_pos=has_pos)
+            self._sa_amg_build_surrogate_io(has_pos=has_pos, has_hist_pos=has_hist_pos)
             self._sa_amg_solve_only_io(
                 has_cons_active=has_cons_active,
                 allow_gnn_skip=False,
@@ -2087,14 +2112,14 @@ class FusedMultigridV2Engine:
             M=b.m_c, K=b.k_cols, M_PAD=b.m_c_pad, RC_STRIPES=b.rc_stripes, num_warps=4,
         )
         sa_prolong_add_kernel[sa_grid](
-            x0_buf, b.ec_buf, b.r_live, io.pinned, b.f2c, b.x1_pcg, rz_out, b.pap_scalar,
+            x0_buf, b.ec_buf, b.r_live, io.pinned, b.f2c, b.x1_pcg,
             n, b.stride_k, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
         )
 
         if (not b.has_joints) and (not b.has_cliques):
             sa_spmv_postsmooth_rz_fused_kernel[sa_grid](
                 r_buf, b.x1_pcg, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.d_v_inv6,
-                io.pinned, z_out, rz_out, n, b.sa_f_pad, b.n_e, b.stride_k, 0.67, b.sa_parts_p2,
+                io.pinned, z_out, rz_out, n, b.sa_f_pad, b.n_e, b.stride_k, 0.67, b.sa_parts,
                 BM=b.sa_bm, K=b.k_cols, PCG_F32=b.use_f32_pcg, num_warps=4,
             )
         else:
@@ -2123,7 +2148,7 @@ class FusedMultigridV2Engine:
                     b.num_cliques, b.stride_k, 0.67, K=b.k_cols, ADD_TO_OUT=True, num_warps=1,
                 )
             sa_dot_parts_kernel[sa_grid](
-                r_buf, z_out, rz_out, n, b.stride_k, b.sa_parts_p2, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
+                r_buf, z_out, rz_out, n, b.stride_k, b.sa_parts, K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
             )
 
     def _triton_eigh3x3(self, mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2196,7 +2221,7 @@ class FusedMultigridV2Engine:
             num_warps=4,
         )
 
-    def _sa_amg_build_surrogate_io(self, *, has_pos: bool) -> None:
+    def _sa_amg_build_surrogate_io(self, *, has_pos: bool, has_hist_pos: bool = False) -> None:
         """Build O(N+E) sparse coupled SPD surrogate H_surr, D_v_inv6, and 6C x 6C coarse Galerkin inverse."""
         io = self.io
         b = self._sa_bufs
@@ -2249,10 +2274,14 @@ class FusedMultigridV2Engine:
             b.r_live.index_fill_(0, topo.clique_nodes[:, 0], 0.0)
             b.r_live[topo.clique_nodes[:, 1:4]] = topo.clique_r0_lens[:, :, None] * a_orth
 
+        has_pos_ref = has_pos or has_hist_pos
+        pos_src = io.positions if has_pos else io.hist_positions
         if b.any_planar and b.n_e > 0:
+            shell_alpha = 1.0 if has_pos_ref else 0.07
             sa_surr_planar_delock_kernel[(parts,)](
-                b.k_el6, io.inertia_diag, b.has_normal_u8, b.is_joint_u8, b.is_contact_u8, b.k_tr_max_parts,
-                b.k_el_c, b.k_inv6, n, parts, 0.07, 1e-3, 1000.0,
+                b.k_el6, io.inertia_diag, b.has_normal_u8, b.is_joint_u8, b.in_clique_u8, b.is_contact_u8,
+                b.k_tr_max_parts, b.blend_meta, b.k_el_c, b.k_inv6, b.n_live, b.v_shell_u8,
+                n, parts, shell_alpha, 1e-3, 1000.0, 1000.0,
                 PARTS=partsp, ROWS=rows, num_warps=4,
             )
         # Extra diagonal blocks + ABD 12x12 inverse + joint Galerkin blocks (only when B > 0 or J > 0)
@@ -2320,7 +2349,9 @@ class FusedMultigridV2Engine:
             )
             sa_surr_edge_scale_ac_kernel[e_grid](
                 b.u_e, b.v_e, b.w_raw6, b.s_vert, b.w_e6, b.r_live, io.pinned, b.f2c, b.edge_same_cmask, b.a_blk,
-                b.n_e, b.c_cnt, ROWS=256, PCG_F32=b.use_f32_pcg, num_warps=4,
+                pos_src, b.n_rest, b.n_live, b.v_shell_u8, b.blend_meta,
+                b.n_e, b.c_cnt, 0.02, 0.02, ROWS=256, PCG_F32=b.use_f32_pcg,
+                EDGE_DELOCK=(b.any_planar and has_pos_ref), num_warps=4,
             )
 
         sa_surr_dv_inv_ac_diag_kernel[sa_grid](
@@ -2358,7 +2389,7 @@ class FusedMultigridV2Engine:
         sa_lbfgs_bwd_scalars_kernel[(1,)](
             self.g_raw, self.sg_raw, io.krylov_valid, io.krylov_ptr, self.kscalar, b.step_in_frame, b.blend_meta,
             b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w,
-            M=m, W=b.lbfgs_w, UPDATE_STEP=False, num_warps=1,
+            M=m, W=b.lbfgs_w, BASE_W=b.lbfgs_base_w, UPDATE_STEP=False, num_warps=1,
         )
 
         allow_gal = not b.has_cliques
@@ -2385,7 +2416,7 @@ class FusedMultigridV2Engine:
         rz_cur, rz_next = b.rz_buf_a, b.rz_buf_b
         self._sa_vcycle_tail(b, b.r_pcg, b.x0_pcg, b.z_pcg, rz_cur)
         sa_cg_init_p_kernel[sa_grid](
-            b.z_pcg, b.p_pcg, b.pap_scalar, n, b.stride_k,
+            b.z_pcg, b.p_pcg, n, b.stride_k,
             K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
         )
 
@@ -2394,7 +2425,7 @@ class FusedMultigridV2Engine:
             if (not b.has_joints) and (not b.has_cliques):
                 sa_cg_spmv_pap_fused_kernel[sa_grid](
                     b.p_pcg, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, io.pinned,
-                    b.ap_pcg, b.pap_scalar, n, b.sa_f_pad, b.n_e, b.stride_k, b.sa_parts_p2,
+                    b.ap_pcg, b.pap_parts, n, b.sa_f_pad, b.n_e, b.stride_k, b.sa_parts,
                     BM=b.sa_bm, K=b.k_cols, PCG_F32=b.use_f32_pcg, num_warps=4,
                 )
             else:
@@ -2413,14 +2444,14 @@ class FusedMultigridV2Engine:
                         b.num_cliques, b.stride_k, K=b.k_cols, num_warps=1,
                     )
                 sa_dot_parts_kernel[sa_grid](
-                    b.p_pcg, b.ap_pcg, b.pap_scalar, n, b.stride_k, b.sa_parts_p2,
+                    b.p_pcg, b.ap_pcg, b.pap_parts, n, b.stride_k, b.sa_parts,
                     K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
                 )
 
             is_last = cg_i == n_cg - 1
             sa_cg_update_xr_presmooth_kernel[sa_grid](
                 b.x_pcg, b.r_pcg, b.p_pcg, b.ap_pcg, b.d_v_inv6, io.pinned, b.x0_pcg,
-                rz_cur, b.pap_scalar, b.cg_active, b.rc_buf, n, b.stride_k, 0.67,
+                rz_cur, b.pap_parts, b.cg_active, b.rc_buf, n, b.stride_k, 0.67, b.sa_parts,
                 M_C=b.m_c, M_C_PAD=b.m_c_pad, K=b.k_cols, ROWS=b.sa_bm, DO_PRESMOOTH=(not is_last),
                 PCG_F32=b.use_f32_pcg, RC_STRIPES=b.rc_stripes, num_warps=4,
             )
@@ -2432,7 +2463,7 @@ class FusedMultigridV2Engine:
                     )
                 self._sa_vcycle_tail(b, b.r_pcg, b.x0_pcg, b.z_pcg, rz_next)
                 sa_cg_update_p_kernel[sa_grid](
-                    b.z_pcg, b.p_pcg, rz_cur, rz_next, b.cg_active, n, b.stride_k,
+                    b.z_pcg, b.p_pcg, rz_cur, rz_next, b.cg_active, n, b.stride_k, b.sa_parts,
                     K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
                 )
                 rz_cur, rz_next = rz_next, rz_cur
@@ -2446,16 +2477,16 @@ class FusedMultigridV2Engine:
         )
         sa_lbfgs_fwd_scalars_kernel[(1,)](
             self.g_raw, b.idx_w, b.rho_w, b.alphas_w, b.sy_w, b.ok_w, b.yr_parts, b.yhy_parts, b.blend_meta,
-            b.cfwd_w, b.gamma_buf, b.gal_yz_raw, parts, 0.15, 0.60, 1.0, 0.30,
+            b.cfwd_w, b.gamma_buf, parts, 0.15, 0.60, 1.0, 0.30,
             M=m, M_PAD=self.m_pad, W=b.lbfgs_w, PARTS=partsp, ALLOW_GALERKIN=allow_gal, num_warps=4,
         )
         if allow_gal:
             sa_gal_prep_yz_kernel[(parts,)](
                 b.x_pcg, io.pinned, b.gamma_buf, y_flat, io.krylov_valid, b.blend_meta,
-                self.z64, b.gal_yz_raw, n, n * 3, b.stride_k, M=m, ROWS=rows, num_warps=4,
+                self.z64, b.gal_yz_parts, n, n * 3, b.stride_k, parts, M=m, ROWS=rows, num_warps=4,
             )
             v2_krylov_cz_kernel[(1,)](
-                self.h_inv, b.gal_yz_raw, io.krylov_valid, self.c_z, M=m, M_PAD=self.m_pad, num_warps=4,
+                self.h_inv, b.gal_yz_parts, io.krylov_valid, self.c_z, parts, M=m, M_PAD=self.m_pad, num_warps=4,
             )
             sa_gal_zproj_dots_kernel[(parts,)](
                 self.z64, s_flat, self.c_z, io.krylov_valid, b.blend_meta, self.g_exact_rem, io.pinned,

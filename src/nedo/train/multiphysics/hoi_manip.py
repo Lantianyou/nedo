@@ -42,7 +42,13 @@ from nedo.nn import MeshGraph
 from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
 from nedo.nn import join_multigrid_graphs as join_graphs
+from nedo.nn.dynamic_contact_amg import (
+    DynamicContactPack,
+    dynamic_contact_amg_train_step,
+    extract_surface_ipc_contact_pack,
+)
 from nedo.nn.network import segment_reduce
+from nedo.nn.sa_amg import SAAMGStateCache
 from nedo.physics.abd import (
     ABDSystem,
     FixedJoint,
@@ -1734,6 +1740,7 @@ class _HOIEpisode:
     iteration: int
     budget: int
     horizon: int
+    amg_cache: SAAMGStateCache | None = None
 
 
 class HOIManipFamilyAdapter:
@@ -1765,6 +1772,7 @@ class HOIManipFamilyAdapter:
         dat_gamma: float = 0.85,
         use_rigid_dat: bool = True,
         krylov_cotrain: bool = False,
+        use_dynamic_contact_amg: bool = False,
         bptt_unroll: bool = True,
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
@@ -1791,6 +1799,7 @@ class HOIManipFamilyAdapter:
         self.dat_gamma = float(dat_gamma)
         self.use_rigid_dat = bool(use_rigid_dat)
         self.krylov_cotrain = bool(krylov_cotrain)
+        self.use_dynamic_contact_amg = bool(use_dynamic_contact_amg)
         self.bptt_unroll = bool(bptt_unroll)
         self.iteration_budgets = tuple(int(b) for b in iteration_budgets)
 
@@ -1859,6 +1868,7 @@ class HOIManipFamilyAdapter:
             iteration=0,
             budget=budget,
             horizon=horizon,
+            amg_cache=SAAMGStateCache() if self.use_dynamic_contact_amg else None,
         )
 
     def _reset(self, slot: int, step: int) -> None:
@@ -1935,8 +1945,10 @@ class HOIManipFamilyAdapter:
         krylov_res_enc = bool(getattr(net, "krylov_res_encoder", False))
         use_krylov = self.krylov_cotrain and krylov_dim > 0
         need_loss_hess = self.loss_mode != "global"
-        need_any_hess = need_hess or need_loss_hess or use_krylov
+        need_any_hess = need_hess or need_loss_hess or use_krylov or self.use_dynamic_contact_amg
 
+        # When use_dynamic_contact_amg=True, keep a per-episode secant ring buffer for L-BFGS parity
+        use_ring_buf = use_krylov or (self.use_dynamic_contact_amg and krylov_dim > 0)
         krylov_ring = (
             KrylovRingBatch(
                 sizes,
@@ -1945,7 +1957,7 @@ class HOIManipFamilyAdapter:
                 histories=[ep.history for ep in group],
                 has_hist_flags=[ep.iteration > 0 for ep in group],
             )
-            if use_krylov
+            if use_ring_buf
             else None
         )
 
@@ -2021,7 +2033,64 @@ class HOIManipFamilyAdapter:
             if self.use_rigid_dat:
                 next_log_scale = next_log_scale.clamp_max(dat_max_ls)
             updates_free = updates.masked_fill(pin_mask, 0.0)
-            if krylov_ring is not None and k_state is not None:
+            if self.use_dynamic_contact_amg and hess6 is not None:
+                nn_res_scale = float(getattr(net, "sa_amg_nn_residual", 0.5))
+                if nn_res_scale <= 0.0:
+                    nn_res_scale = 0.5
+                amg_slices: list[torch.Tensor] = []
+                off_amg = 0
+                for ep_idx, (ep, sz) in enumerate(zip(group, sizes)):
+                    sl_e = slice(off_amg, off_amg + sz)
+                    off_amg += sz
+                    sys_e = ep.sample.system
+                    c_sl = cand.detach()[sl_e]
+                    g_sl = true_raw_grad[sl_e]
+                    h_sl = hess6[sl_e]
+                    m_sl = inertia_diag[sl_e]
+                    p_sl = pinned[sl_e]
+                    u_sl = updates_free[sl_e]
+                    if ep.amg_cache is None:
+                        ep.amg_cache = SAAMGStateCache()
+                    cpack_e: DynamicContactPack | None = None
+                    if sys_e.surface_ipc_engine is not None and sys_e.surface_ipc_config is not None and sys_e.surface_ipc_config.stiffness > 0.0:
+                        cpack_e = extract_surface_ipc_contact_pack(
+                            sys_e.surface_ipc_engine,
+                            c_sl,
+                            ep.positions,
+                            abd_contact_h12=sys_e.last_abd_contact_hess12,
+                            include_abd_h12=True,
+                        )
+                    if krylov_ring is not None:
+                        s_e, y_e, v_e, ptr_e = krylov_ring.extract_episode_state(ep_idx, sz)
+                    else:
+                        m_e = max(krylov_dim, 4)
+                        s_e = torch.zeros((m_e, sz, 3), dtype=torch.float64, device=self.device)
+                        y_e = torch.zeros((m_e, sz, 3), dtype=torch.float64, device=self.device)
+                        v_e = torch.zeros((m_e,), dtype=torch.bool, device=self.device)
+                        ptr_e = torch.zeros((1,), dtype=torch.long, device=self.device)
+                    is_fb_e = torch.tensor(ep.iteration + k == 0, dtype=torch.bool, device=self.device)
+                    u_comb_e = dynamic_contact_amg_train_step(
+                        u_nn=u_sl,
+                        raw_gradient=g_sl,
+                        hessian6=h_sl,
+                        inertia_diag=m_sl,
+                        pinned=p_sl,
+                        graph=ep.graph,
+                        x_rest=sys_e.initial_positions,
+                        S_m=s_e,
+                        Y_m=y_e,
+                        valid=v_e,
+                        ptr=ptr_e,
+                        is_frame_boundary=is_fb_e,
+                        cache=ep.amg_cache,
+                        contact_pack=cpack_e,
+                        live_positions=c_sl,
+                        nn_residual_scale=nn_res_scale,
+                        is_cold_start=(ep.iteration + k == 0),
+                    )
+                    amg_slices.append(u_comb_e)
+                updates_free = torch.cat(amg_slices, dim=0).masked_fill(pin_mask, 0.0)
+            elif use_krylov and krylov_ring is not None and k_state is not None:
                 updates_free = krylov_ring.combine_step(
                     updates_free,
                     true_raw_grad,

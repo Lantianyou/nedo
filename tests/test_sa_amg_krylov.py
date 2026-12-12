@@ -1,6 +1,8 @@
 """Unit tests for strictly O(N+E) 2-level 6-DOF SA-AMG preconditioner and Neural Krylov integration."""
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -482,60 +484,97 @@ def test_sa_amg_nonplanar_bypass(monkeypatch):
 
 
 def test_sa_amg_f32_secant_precision_guard():
-    """Verify IEEE-754 float32 dynamic-range secant guard (kappa_tr > 1e7) matches pure SA-AMG."""
+    """Verify extreme-contrast (kappa_tr > 1e7) symmetry-gated L-BFGS (W=20, min_v>=4, asym<0.03)."""
     from nedo.nn.sa_amg import SAAMGStateCache, sa_amg_lbfgs_step
 
     dev = torch.device("cpu")
+    torch.manual_seed(7)
     graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
     n = x_rest.shape[0]
     g = torch.randn(n, 3, dtype=torch.float32, device=dev)
     g[pinned] = 0.0
 
-    # Construct a valid secant pair in slot 1 (skip_slot0 ignores slot 0 on cold steps)
-    S_m = torch.zeros(4, n, 3, dtype=torch.float64, device=dev)
-    Y_m = torch.zeros(4, n, 3, dtype=torch.float64, device=dev)
-    s1 = torch.randn(n, 3, dtype=torch.float64, device=dev).masked_fill(pinned[:, None], 0.0)
-    y1 = s1.clone()  # sy == ||s1||^2 > 0
-    norm = float((s1 * y1).sum().sqrt().item())
-    S_m[1] = s1 / norm
-    Y_m[1] = y1 / norm
-    valid = torch.tensor([False, True, False, False], dtype=torch.bool, device=dev)
-    ptr = torch.tensor([2], dtype=torch.long, device=dev)
+    # Ring buffer of size M=24 with 4 strictly symmetric (orthogonal) secants in slots [2, 3, 4, 5],
+    # where slot 2 is 10 steps old (outside base lbfgs_window=8, inside expanded W=20).
+    m = 24
+    S_m = torch.zeros(m, n, 3, dtype=torch.float64, device=dev)
+    Y_m = torch.zeros(m, n, 3, dtype=torch.float64, device=dev)
+    basis_vecs: list[torch.Tensor] = []
+    for k in range(4):
+        v = torch.randn(n, 3, dtype=torch.float64, device=dev).masked_fill(pinned[:, None], 0.0)
+        for prev in basis_vecs:
+            v = v - (v * prev).sum() * prev
+        v = v / v.norm().clamp_min(1e-12)
+        basis_vecs.append(v)
+        S_m[2 + k] = v
+        Y_m[2 + k] = v
+    valid_old1 = torch.zeros(m, dtype=torch.bool, device=dev)
+    valid_old1[2] = True
+    valid_sym4 = torch.zeros(m, dtype=torch.bool, device=dev)
+    valid_sym4[2:6] = True
+    ptr = torch.tensor([13], dtype=torch.long, device=dev)
     fb_false = torch.tensor(False, device=dev)
 
-    # 1. Moderate contrast (kappa_tr < 1e7): L-BFGS secant must actively modify the step vs valid=0.
-    p_mod_lb, _ = sa_amg_lbfgs_step(
+    # 1. Moderate contrast (kappa_tr <= 1e7): slot 2 outside base lbfgs_window=8 must be ignored identically.
+    p_mod_old, _ = sa_amg_lbfgs_step(
         raw_gradient=g, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
-        S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=fb_false,
+        S_m=S_m, Y_m=Y_m, valid=valid_old1, ptr=ptr, is_frame_boundary=fb_false,
         cache=SAAMGStateCache(), is_cold_start=True,
     )
     p_mod_w0, _ = sa_amg_lbfgs_step(
         raw_gradient=g, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
-        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid), ptr=ptr, is_frame_boundary=fb_false,
+        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid_old1), ptr=ptr, is_frame_boundary=fb_false,
         cache=SAAMGStateCache(), is_cold_start=True,
     )
-    assert float((p_mod_lb - p_mod_w0).abs().max().item()) > 1e-6
+    assert torch.allclose(p_mod_old, p_mod_w0, atol=1e-12, rtol=1e-12)
 
-    # 2. Extreme contrast (kappa_tr > 1e7, exceeding IEEE-754 float32 mantissa precision):
-    # global L-BFGS secants must be bypassed so output equals pure float64 SA-AMG identically.
+    # 2. Extreme contrast (kappa_tr > 1e7):
+    # (a) Cold step damps init_step from 0.30 -> 0.20,
+    # (b) < 4 secants (valid_old1) stays on pure float64 SA-AMG,
+    # (c) >= 4 strictly symmetric secants (asym < 0.05) actively engage expanded W=20 L-BFGS,
+    # (d) Asymmetric secants (asym >= 0.05) are bypassed back to pure float64 SA-AMG.
     h6_ext = h6.clone()
-    h6_ext[0:4, :3] *= 1e5  # push free-vertex kappa_tr well past 1e7
-    p_ext_lb, _ = sa_amg_lbfgs_step(
-        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
-        S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=fb_false,
-        cache=SAAMGStateCache(), is_cold_start=True,
-    )
+    h6_ext[0:4, :3] *= 1e5
     p_ext_w0, _ = sa_amg_lbfgs_step(
         raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
-        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid), ptr=ptr, is_frame_boundary=fb_false,
+        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid_old1), ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True, init_step=0.30,
+    )
+    p_ext_w0_ref, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=torch.zeros_like(valid_old1), ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True, init_step=0.20,
+    )
+    assert torch.allclose(p_ext_w0, p_ext_w0_ref, atol=1e-12, rtol=1e-12)
+
+    p_ext_few, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=valid_old1, ptr=ptr, is_frame_boundary=fb_false,
         cache=SAAMGStateCache(), is_cold_start=True,
     )
-    assert torch.allclose(p_ext_lb, p_ext_w0, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(p_ext_few, p_ext_w0, atol=1e-12, rtol=1e-12)
+
+    p_ext_sym4, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_m, valid=valid_sym4, ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True,
+    )
+    assert float((p_ext_sym4 - p_ext_w0).abs().max().item()) > 1e-6
+    assert float((p_ext_sym4 * g.double()).sum().item()) < 0.0
+
+    Y_asym = Y_m.clone()
+    Y_asym[2] = Y_m[2] + 0.5 * S_m[3]  # introduces strong off-diagonal asymmetry G[2,3] != G[3,2]
+    p_ext_asym, _ = sa_amg_lbfgs_step(
+        raw_gradient=g, hessian6=h6_ext, inertia_diag=m_diag, pinned=pinned, graph=graph, x_rest=x_rest,
+        S_m=S_m, Y_m=Y_asym, valid=valid_sym4, ptr=ptr, is_frame_boundary=fb_false,
+        cache=SAAMGStateCache(), is_cold_start=True,
+    )
+    assert torch.allclose(p_ext_asym, p_ext_w0, atol=1e-12, rtol=1e-12)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
 def test_sa_amg_f32_secant_precision_guard_fused_parity():
-    """Verify eager vs FusedMultigridV2Engine parity under kappa_tr > 1e7."""
+    """Verify eager vs FusedMultigridV2Engine parity under kappa_tr > 1e7 (symmetry-gated W=20 & valley filter)."""
     from nedo.nn.fused.v2 import FusedMultigridV2Engine
 
     dev = torch.device("cuda", 0)
@@ -544,24 +583,394 @@ def test_sa_amg_f32_secant_precision_guard_fused_parity():
     h6_ext = h6.clone()
     h6_ext[0:4, :3] *= 1e5
     net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=28, sa_amg_precond=True,
+    ).to(dev).eval()
+    for pass_pos in [True, False]:
+        fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+        hist_e = net.initial_history(x_rest[None])
+        hist_f = net.initial_history(x_rest[None])
+        g0 = torch.randn_like(x_rest)[None]
+        g0[:, pinned] = 0.0
+        with torch.no_grad():
+            for step in range(8):
+                # Step 3 flips gradient sign to trigger valley-crossing backtrack & overshoot secant skip
+                g = (-0.6 * g0) if step == 3 else (g0 * (0.75 ** step))
+                pos_arg = x_rest[None] if pass_pos else None
+                u_e, hist_e = net(
+                    gradient=g, history=hist_e, pinned=pinned, graph=graph,
+                    hessian6=h6_ext, inertia_diag=m_diag, positions=pos_arg,
+                )
+                u_f, hist_f = fused(
+                    gradient=g, history=hist_f, pinned=pinned, graph=graph,
+                    hessian6=h6_ext, inertia_diag=m_diag, positions=pos_arg,
+                )
+                assert torch.isfinite(u_e).all() and torch.isfinite(u_f).all()
+                assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
+                    f"pass_pos={pass_pos} step={step} max diff {(u_e - u_f).abs().max().item()}"
+                )
+
+
+def _make_contact_spd_krylov_case(
+    dev: torch.device, *, asymmetric: bool = False, overshoot: bool = False, nonplanar_3d: bool = False,
+):
+    """Build a contact case where ||u_sub|| >> 4 * ||H_{3x3}^{-1} g||."""
+    torch.manual_seed(17)
+    nx, ny = 4, 4
+    n = nx * ny
+    xs, ys = torch.meshgrid(
+        torch.linspace(0.0, 0.3, nx, device=dev),
+        torch.linspace(0.0, 0.3, ny, device=dev),
+        indexing="ij",
+    )
+    zs = torch.randn(n, device=dev) * 0.15 if nonplanar_3d else torch.zeros(n, device=dev)
+    x_rest = torch.stack((xs.reshape(-1), ys.reshape(-1), zs), dim=-1)
+    edges = []
+    for i in range(nx):
+        for j in range(ny):
+            u = i * ny + j
+            if i + 1 < nx:
+                v = (i + 1) * ny + j
+                edges.append((u, v))
+                edges.append((v, u))
+            if j + 1 < ny:
+                v = i * ny + j + 1
+                edges.append((u, v))
+                edges.append((v, u))
+    if nonplanar_3d:
+        # Ensure every vertex has >=3 non-coplanar 3D neighbors (like a 3D tet mesh, any_planar=False)
+        for u in range(n):
+            for off in (3, 5, 7):
+                v = (u + off) % n
+                edges.append((u, v))
+                edges.append((v, u))
+    e_t = torch.tensor(edges, dtype=torch.long, device=dev).T.contiguous()
+    graph = MultigridOptimizer().build_graph(e_t, n)
+    pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+    pinned[0] = True
+    m_diag = torch.full((n,), 1.0, dtype=torch.float32, device=dev)
+    # Membrane-dominated diagonal Hessian (1e4) with one vertex carrying a >50x contact barrier spike
+    h6_rest = torch.zeros((n, 6), dtype=torch.float32, device=dev)
+    h6_rest[:, :3] = 1e4
+    h6_contact = h6_rest.clone()
+    h6_contact[1, :3] = 2e6  # triggers contact_active (>50x rest)
+
+    # Two mutually orthogonal soft-mode secants with stiffness k_soft = 500 (20x softer than diag 1e4),
+    # so exact subspace Newton step u_sub = -g / 500 has ||u_sub|| = 20 * ||H_{3x3}^{-1} g||!
+    s0 = torch.zeros((n, 3), dtype=torch.float64, device=dev)
+    s0[2:8, 2] = 1.0
+    s1 = torch.zeros((n, 3), dtype=torch.float64, device=dev)
+    s1[8:14, 2] = 1.0
+    k_soft = 500.0
+    y0 = k_soft * s0
+    y1 = k_soft * s1
+    if asymmetric:
+        # Inject strong off-diagonal asymmetry S^T Y != Y^T S (g_sy_asym > 0.20)
+        y1 = y1 + 0.5 * k_soft * s0
+    s0_n = s0 / float((s0 * y0).sum().sqrt())
+    y0_n = y0 / float((s0 * y0).sum().sqrt())
+    s1_n = s1 / float((s1 * y1).sum().sqrt())
+    y1_n = y1 / float((s1 * y1).sum().sqrt())
+
+    g = torch.zeros((1, n, 3), dtype=torch.float32, device=dev)
+    g[0, 2:8, 2] = 1.0  # p_max = 1 / 1e4 = 1e-4; exact u_sub_max = 1 / 500 = 2e-3 (= 20 * p_max)
+    g[0, 8:14, 2] = 0.5
+
+    net = MultigridOptimizer(
         width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
     ).to(dev).eval()
-    fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
-    hist_e = net.initial_history(x_rest[None])
-    hist_f = net.initial_history(x_rest[None])
+    # Prime cache with rest Hessian so h6_contact triggers contact_active
+    hist = net.initial_history(x_rest[None])
     with torch.no_grad():
-        for step in range(4):
-            g = torch.randn_like(x_rest)[None] * (0.5 ** step)
-            g[:, pinned] = 0.0
-            u_e, hist_e = net(
+        net(
+            gradient=torch.zeros_like(g), history=hist, pinned=pinned, graph=graph,
+            hessian6=h6_rest, inertia_diag=m_diag, positions=x_rest[None],
+        )
+
+    # Populate 2 valid Krylov secants and a non-frame-boundary previous step
+    hist = net.initial_history(x_rest[None])
+    assert hist.krylov_s is not None and hist.krylov_y is not None
+    assert hist.krylov_valid is not None and hist.krylov_ptr is not None
+    hist.krylov_s[0] = s0_n
+    hist.krylov_y[0] = y0_n
+    hist.krylov_s[1] = s1_n
+    hist.krylov_y[1] = y1_n
+    hist.krylov_valid[:2] = True
+    hist.krylov_ptr.fill_(2)
+    # Set tiny non-zero last_update so step is same-frame, with controlled sign for overshoot check
+    s_prev = torch.zeros_like(g)
+    s_prev[0, 2, 2] = 1e-6 if overshoot else -1e-6
+    hist.last_update.copy_(s_prev)
+    hist.last_gradient.copy_(g)
+    pos_cur = (x_rest + s_prev[0])[None]
+    return net, graph, x_rest, pos_cur, g, h6_rest, h6_contact, m_diag, pinned, hist
+
+
+def test_contact_krylov_spd_cap_relaxation():
+    """Verified symmetric SPD Krylov (>=2 secants, asym<0.10) relaxes contact trust cap 4x -> 32x,
+    while asymmetric secants stay at 4x and valley-crossing overshoots stay at 1.5x."""
+    dev = torch.device("cpu")
+    with torch.no_grad():
+        # 1. Symmetric SPD secants, no overshoot -> step exceeds 4 * p_max (p_max ~ 1e-4, u_sub ~ 2e-3 = 20 * p_max)
+        net, graph, _, pos_cur, g, _, h6_c, m_diag, pinned, hist = _make_contact_spd_krylov_case(dev)
+        u_spd, _ = net(
+            gradient=g, history=hist, pinned=pinned, graph=graph,
+            hessian6=h6_c, inertia_diag=m_diag, positions=pos_cur,
+        )
+        u_spd_max = float(u_spd[0].norm(dim=-1).amax().item())
+        assert u_spd_max > 1.0e-3, f"expected relaxed SPD contact step > 1e-3, got {u_spd_max}"
+
+        # 2. Asymmetric secants (asym >= 0.10) -> tightly capped at 4.0 * p_max (~4e-4)
+        net_a, graph_a, _, pos_a, g_a, _, h6_ca, m_a, pin_a, hist_a = _make_contact_spd_krylov_case(
+            dev, asymmetric=True,
+        )
+        u_asym, _ = net_a(
+            gradient=g_a, history=hist_a, pinned=pin_a, graph=graph_a,
+            hessian6=h6_ca, inertia_diag=m_a, positions=pos_a,
+        )
+        u_asym_max = float(u_asym[0].norm(dim=-1).amax().item())
+        assert u_asym_max <= 4.1e-4, f"expected asymmetric contact step <= 4*p_max (~4e-4), got {u_asym_max}"
+
+        # 3. Valley-crossing overshoot (g . s_prev > 0) -> tightly capped at 1.5 * p_max (~1.5e-4)
+        net_o, graph_o, _, pos_o, g_o, _, h6_co, m_o, pin_o, hist_o = _make_contact_spd_krylov_case(
+            dev, overshoot=True,
+        )
+        u_ov, _ = net_o(
+            gradient=g_o, history=hist_o, pinned=pin_o, graph=graph_o,
+            hessian6=h6_co, inertia_diag=m_o, positions=pos_o,
+        )
+        u_ov_max = float(u_ov[0].norm(dim=-1).amax().item())
+        assert u_ov_max <= 1.6e-4, f"expected overshoot contact step <= 1.5*p_max (~1.5e-4), got {u_ov_max}"
+
+        # 4. Non-planar 3D solid (any_planar=False) -> stays capped at 4.0 * p_max even with symmetric SPD secants
+        net_3d, graph_3d, _, pos_3d, g_3d, _, h6_3d, m_3d, pin_3d, hist_3d = _make_contact_spd_krylov_case(
+            dev, nonplanar_3d=True,
+        )
+        u_3d, _ = net_3d(
+            gradient=g_3d, history=hist_3d, pinned=pin_3d, graph=graph_3d,
+            hessian6=h6_3d, inertia_diag=m_3d, positions=pos_3d,
+        )
+        u_3d_max = float(u_3d[0].norm(dim=-1).amax().item())
+        assert u_3d_max <= 4.1e-4, f"expected non-planar 3D contact step <= 4*p_max (~4e-4), got {u_3d_max}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+def test_contact_krylov_spd_cap_fused_parity():
+    """Verify exact eager vs FusedMultigridV2Engine parity for relaxed SPD contact Krylov trust cap."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    for asym, ov, np3d in [(False, False, False), (True, False, False), (False, True, False), (False, False, True)]:
+        net, graph, x_rest, pos_cur, g, h6_rest, h6_c, m_diag, pinned, hist_e = _make_contact_spd_krylov_case(
+            dev, asymmetric=asym, overshoot=ov, nonplanar_3d=np3d,
+        )
+        fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+        with torch.no_grad():
+            # Prime fused rest cache identically
+            h0 = net.initial_history(x_rest[None])
+            fused(
+                gradient=torch.zeros_like(g), history=h0, pinned=pinned, graph=graph,
+                hessian6=h6_rest, inertia_diag=m_diag, positions=x_rest[None],
+            )
+            hist_f = net.initial_history(x_rest[None])
+            assert hist_f.krylov_s is not None and hist_e.krylov_s is not None
+            assert hist_f.krylov_y is not None and hist_e.krylov_y is not None
+            assert hist_f.krylov_valid is not None and hist_e.krylov_valid is not None
+            assert hist_f.krylov_ptr is not None and hist_e.krylov_ptr is not None
+            hist_f.krylov_s.copy_(hist_e.krylov_s)
+            hist_f.krylov_y.copy_(hist_e.krylov_y)
+            hist_f.krylov_valid.copy_(hist_e.krylov_valid)
+            hist_f.krylov_ptr.copy_(hist_e.krylov_ptr)
+            hist_f.last_update.copy_(hist_e.last_update)
+            hist_f.last_gradient.copy_(hist_e.last_gradient)
+            u_e, _ = net(
                 gradient=g, history=hist_e, pinned=pinned, graph=graph,
-                hessian6=h6_ext, inertia_diag=m_diag, positions=x_rest[None],
+                hessian6=h6_c, inertia_diag=m_diag, positions=pos_cur,
             )
-            u_f, hist_f = fused(
+            u_f, _ = fused(
                 gradient=g, history=hist_f, pinned=pinned, graph=graph,
-                hessian6=h6_ext, inertia_diag=m_diag, positions=x_rest[None],
+                hessian6=h6_c, inertia_diag=m_diag, positions=pos_cur,
             )
-            assert torch.isfinite(u_e).all() and torch.isfinite(u_f).all()
             assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
-                f"step {step} max diff {(u_e - u_f).abs().max().item()}"
+                f"asym={asym} ov={ov} max diff {(u_e - u_f).abs().max().item()}"
             )
+
+
+def _pack_sym3x3(m: torch.Tensor) -> torch.Tensor:
+    return torch.stack((m[:, 0, 0], m[:, 1, 1], m[:, 2, 2], m[:, 0, 1], m[:, 0, 2], m[:, 1, 2]), dim=-1)
+
+
+def _make_buckled_shell_case(dev: torch.device, tilt_deg: float = 40.0):
+    """Build a 4x4 planar shell with membrane-stiff Hessian rotated by ``tilt_deg`` around Y."""
+    nx, ny = 4, 4
+    n = nx * ny
+    xs, ys = torch.meshgrid(
+        torch.linspace(0.0, 0.3, nx, device=dev),
+        torch.linspace(0.0, 0.3, ny, device=dev),
+        indexing="ij",
+    )
+    x_rest = torch.stack((xs.reshape(-1), ys.reshape(-1), torch.zeros(n, device=dev)), dim=-1)
+    edges = []
+    for i in range(nx):
+        for j in range(ny):
+            u = i * ny + j
+            if i + 1 < nx:
+                v = (i + 1) * ny + j
+                edges.extend([(u, v), (v, u)])
+            if j + 1 < ny:
+                v = i * ny + j + 1
+                edges.extend([(u, v), (v, u)])
+    e_t = torch.tensor(edges, dtype=torch.long, device=dev).T.contiguous()
+    graph = MultigridOptimizer().build_graph(e_t, n)
+    pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+    pinned[0] = True
+    m_diag = torch.ones(n, dtype=torch.float32, device=dev)
+    th = math.radians(tilt_deg)
+    c, s = math.cos(th), math.sin(th)
+    r_y = torch.tensor([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=torch.float64, device=dev)
+    k_loc = torch.diag(torch.tensor([1e4, 1e4, 2e3], dtype=torch.float64, device=dev))
+    k_rot = (r_y @ k_loc @ r_y.T)[None].expand(n, 3, 3) + torch.eye(3, dtype=torch.float64, device=dev)[None]
+    h6 = _pack_sym3x3(k_rot).float()
+    return graph, x_rest, r_y, h6, m_diag, pinned
+
+
+def test_edge_aligned_shell_delocking_so3_equivariant_and_spd():
+    """Co-rotational edge-aligned shell de-locking is strictly SPD, de-locks transverse/normal modes,
+    and is strictly SO(3)-equivariant under arbitrary 3D rotations."""
+    dev = torch.device("cpu")
+    graph, x_rest, r_y, h6, m_diag, _ = _make_buckled_shell_case(dev, tilt_deg=35.0)
+    topo = ExactCliqueTopology(graph, x_rest)
+    k_rest_tr = torch.full((x_rest.shape[0],), (1e4 + 1e4 + 2e3) / 3.0, dtype=torch.float64, device=dev)
+    empty_ax = torch.empty((0, 3, 3), dtype=torch.float64, device=dev)
+
+    w_e, _, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6, k_rest_tr, m_diag, topo, empty_ax, pos_ref=x_rest,
+    )
+    ev_w = torch.linalg.eigvalsh(0.5 * (w_e + w_e.transpose(-1, -2)))
+    assert float(ev_w.min().item()) > 0.0, "de-locked edge blocks must remain strictly SPD"
+    # Axial eigenvalue should dominate transverse/normal eigenvalues by >10x on shell edges
+    assert float((ev_w[:, 2] / ev_w[:, 1].clamp_min(1e-12)).median().item()) > 10.0
+
+    # Verify exact SO(3) equivariance under random 3D rotation Q
+    torch.manual_seed(7)
+    q_mat, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64, device=dev))
+    if float(torch.linalg.det(q_mat)) < 0.0:
+        q_mat[:, 0] = -q_mat[:, 0]
+    x_rot = (x_rest.double() @ q_mat.T).float()
+    topo_q = ExactCliqueTopology(graph, x_rot)
+    h33 = torch.zeros((x_rest.shape[0], 3, 3), dtype=torch.float64, device=dev)
+    h33[:, 0, 0], h33[:, 1, 1], h33[:, 2, 2] = h6[:, 0], h6[:, 1], h6[:, 2]
+    h33[:, 0, 1] = h33[:, 1, 0] = h6[:, 3]
+    h33[:, 0, 2] = h33[:, 2, 0] = h6[:, 4]
+    h33[:, 1, 2] = h33[:, 2, 1] = h6[:, 5]
+    h6_q = _pack_sym3x3(q_mat[None] @ h33 @ q_mat.T[None]).float()
+    w_q, _, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6_q, k_rest_tr, m_diag, topo_q, empty_ax, pos_ref=x_rot,
+    )
+    w_expected = q_mat[None] @ w_e @ q_mat.T[None]
+    assert torch.allclose(w_q, w_expected, atol=1e-7, rtol=1e-6), (
+        f"SO(3) equivariance error {(w_q - w_expected).abs().max().item()}"
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+def test_edge_aligned_shell_delocking_fused_parity():
+    """Verify exact eager vs FusedMultigridV2Engine parity for co-rotational edge-aligned shell de-locking
+    (both stale-rest Rodrigues transport and live positions, pinned and unpinned)."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(11)
+    graph, x_rest, r_y, h6, m_diag, pinned = _make_buckled_shell_case(dev, tilt_deg=40.0)
+    x_live = (x_rest.double() @ r_y.T).float()
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+    ).to(dev).eval()
+    for pass_live in [False, True]:
+        for use_pins in [True, False]:
+            pin_cur = pinned if use_pins else torch.zeros_like(pinned)
+            fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+            assert fused._sa_bufs is not None and (not fused._sa_bufs.use_f32_pcg)
+            fused._exact_parity_mode = True
+            hist_e = net.initial_history(x_rest[None])
+            hist_f = net.initial_history(x_rest[None])
+            with torch.no_grad():
+                for step in range(3):
+                    g = torch.randn_like(x_rest)[None] * 10.0
+                    g[:, pin_cur] = 0.0
+                    pos_arg = x_live[None] if pass_live else None
+                    u_e, hist_e = net(
+                        gradient=g, history=hist_e, pinned=pin_cur, graph=graph,
+                        hessian6=h6, inertia_diag=m_diag, positions=pos_arg,
+                    )
+                    u_f, hist_f = fused(
+                        gradient=g, history=hist_f, pinned=pin_cur, graph=graph,
+                        hessian6=h6, inertia_diag=m_diag, positions=pos_arg,
+                    )
+                    assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
+                        f"pass_live={pass_live} use_pins={use_pins} step={step} max diff {(u_e - u_f).abs().max().item()}"
+                    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused determinism test")
+def test_fused_v2_deterministic_dot_reductions():
+    """Verify bit-for-bit determinism across repeated multi-block GPU runs and sa_amg_surr_interval=2 default."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(17)
+    nx, ny = 25, 25
+    n = nx * ny  # 625 vertices -> parts=3, sa_parts=10, g_parts=4 (all multi-block!)
+    xs, ys = torch.meshgrid(torch.linspace(0.0, 1.0, nx), torch.linspace(0.0, 1.0, ny), indexing="ij")
+    x_rest = torch.stack([xs.reshape(-1), ys.reshape(-1), torch.zeros(n)], dim=-1).to(dev)
+    src: list[int] = []
+    dst: list[int] = []
+    for i in range(nx):
+        for j in range(ny):
+            u = i * ny + j
+            if i + 1 < nx:
+                src.extend((u, u + ny))
+                dst.extend((u + ny, u))
+            if j + 1 < ny:
+                src.extend((u, u + 1))
+                dst.extend((u + 1, u))
+    graph = build_graph(torch.tensor([src, dst], dtype=torch.long, device=dev), n, multigrid=True)
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=16, sa_amg_precond=True,
+    ).to(dev).eval()
+
+    fused_prod = FusedMultigridV2Engine(net, graph, dev, dtype=torch.bfloat16)
+    fused_exact = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+    assert fused_prod.sa_amg_surr_interval == 2
+    assert fused_exact.sa_amg_surr_interval == 1
+    assert fused_prod.parts >= 3 and fused_prod.g_parts >= 4
+
+    inert = torch.full((n,), 1e-2, dtype=torch.float32, device=dev)
+    for mode in ("krylov_only", "sa_amg_elastic", "sa_amg_contact"):
+        pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+        if mode == "sa_amg_elastic":
+            pinned[:ny] = True
+        h6 = torch.zeros((n, 6), dtype=torch.float32, device=dev)
+        k_val = 1e4 if mode == "sa_amg_elastic" else (1e5 if mode == "sa_amg_contact" else 10.0)
+        h6[:, :3] = k_val
+        if mode == "sa_amg_contact":
+            h6[:20, 2] = 1e8
+
+        ref_u: torch.Tensor | None = None
+        for _ in range(4):
+            fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.bfloat16)
+            pos = x_rest.unsqueeze(0).clone()
+            state = net.initial_history(pos)
+            g_gen = torch.Generator(device=dev).manual_seed(123)
+            with torch.no_grad():
+                for _step in range(6):
+                    g = torch.randn((1, n, 3), generator=g_gen, device=dev) * 0.1
+                    g[:, pinned] = 0.0
+                    u, state = fused(
+                        gradient=g, history=state, pinned=pinned, graph=graph,
+                        hessian6=h6, inertia_diag=inert, positions=pos,
+                    )
+                    pos = pos + u * 0.01
+            if ref_u is None:
+                ref_u = u.clone()
+            else:
+                assert torch.equal(u, ref_u), f"{mode}: non-deterministic diff {(u - ref_u).abs().max().item()}"

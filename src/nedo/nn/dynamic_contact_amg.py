@@ -1,0 +1,2205 @@
+"""Dynamic Contact-Coupled SA-AMG Preconditioner & Solver for Two-Way HOI (PROB-002).
+
+Extends the strictly O(N + E) 2-level 6-DOF SA-AMG preconditioner with live dynamic
+cross-body contact connectivity and exact 12x12 ABD rigid-body contact torque condensation:
+
+  1. Fixed-slot, zero-host-sync, 100% CUDA-graph-safe ``DynamicContactPack`` encoding:
+       - Multi-node contact stencils ``H_s = (w_s w_s^T) (x) K_s`` (``S <= 8`` global nodes,
+         ``sum_k w_{s,k} = 0``, ``K_s in R^{3x3}_{SPD}``) covering all VT/EE normal IPC +
+         Coulomb friction couplings across Tet, Cloth, Rod, and ABD rigid bodies with exact
+         Newton's-3rd-law co-motion nullspace (zero fake world-anchoring).
+       - Optional pairwise cross-body contact edges ``(u_c, v_c, K_c)``.
+       - Full ``(B, 12, 12)`` ABD rigid-body contact torque Hessian blocks
+         ``H_abd[b] = sum J_b^T H_s J_b`` condensed into both the exact 12x12 ABD Cholesky
+         block smoother and the 6-DOF coarse Galerkin operator.
+  2. Exact diagonal de-duplication before ABD frame/orthogonality extraction and elastic edge
+     estimation: dynamic contact stiffness is subtracted (with O(3)-equivariant PSD safeguard)
+     from diagonal ``hessian6`` so strong contact spikes neither corrupt ABD orthogonality
+     recovery nor create fake world-anchor springs.
+  3. StiffGIPC-style stiffness-norm strength-of-connection (``s_ij = ||H_ij||_F / sqrt(||H_ii||_F ||H_jj||_F)``)
+     dynamic contact aggregation (O(3)-invariant, zero host syncs, bounded coarse size
+     ``n_c = 6 * C_top <= 96``) coupled with exact live-lever-arm 6-DOF coarse Galerkin
+     projection ``A_c = P_0^T H_surr_dyn P_0``.
+  4. Zero family IDs, zero absolute world coordinates, strictly O(3)-equivariant, and drop-in
+     compatible with frozen Champion ``MultigridOptimizer`` checkpoints.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from ..physics.abd.math import unpack_sym3x3
+from .network import MeshGraph
+from .sa_amg import (
+    ExactCliqueTopology,
+    SAAMGStateCache,
+    _build_sheared_abd_h12,
+    _eigh3x3_fast,
+    _eigh_sym_jacobi,
+    _inv3x3_batch,
+    _skew,
+)
+
+# ----------------------------------------------------------------------------------------------
+# Fixed-slot O(3)-equivariant dynamic contact packet
+# ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DynamicContactPack:
+    """Fixed-slot, zero-host-sync, O(3)-equivariant dynamic contact coupling packet.
+
+    All tensors may be padded to fixed capacity with ``valid = False`` (or zero weights /
+    zero stiffness blocks), guaranteeing zero host-device syncs and 100% CUDA-graph safety.
+    Zero family IDs and zero absolute world coordinates are stored or read.
+    """
+
+    # General multi-node contact stencils: H_s = (w_s w_s^T) (x) K_s, sum_k w_{s,k} == 0
+    stencil_nodes: torch.Tensor | None = None    # (M_st, S) int64 global node indices in [0, N)
+    stencil_weights: torch.Tensor | None = None  # (M_st, S) float signed weights
+    stencil_k33: torch.Tensor | None = None      # (M_st, 3, 3) float SPD 3x3 blocks
+    stencil_valid: torch.Tensor | None = None    # (M_st,) bool mask
+
+    # Optional pairwise contact edges: H_e = (e_u - e_v)(e_u - e_v)^T (x) K_e
+    edge_u: torch.Tensor | None = None           # (M_e,) int64
+    edge_v: torch.Tensor | None = None           # (M_e,) int64
+    edge_k33: torch.Tensor | None = None         # (M_e, 3, 3) float SPD 3x3 blocks
+    edge_valid: torch.Tensor | None = None       # (M_e,) bool mask
+
+    # Full (B, 12, 12) ABD contact torque Hessian blocks (exact J_b^T H_s J_b pullback)
+    abd_contact_h12: torch.Tensor | None = None  # (B, 12, 12) float SPD blocks
+    abd_node_indices: torch.Tensor | None = None # (B, 4) int64 optional node ordering per body
+
+    # Compile-time upper bound on distinct solver blocks per stencil (for provably-SPD smoother omega)
+    max_blocks_per_stencil: int = 4
+
+    def to(self, device: torch.device | str | None = None, dtype: torch.dtype | None = None) -> DynamicContactPack:
+        def _mv(t: torch.Tensor | None, is_float: bool) -> torch.Tensor | None:
+            if t is None:
+                return None
+            if is_float and dtype is not None:
+                return t.to(device=device, dtype=dtype)
+            return t.to(device=device)
+
+        return DynamicContactPack(
+            stencil_nodes=_mv(self.stencil_nodes, False),
+            stencil_weights=_mv(self.stencil_weights, True),
+            stencil_k33=_mv(self.stencil_k33, True),
+            stencil_valid=_mv(self.stencil_valid, False),
+            edge_u=_mv(self.edge_u, False),
+            edge_v=_mv(self.edge_v, False),
+            edge_k33=_mv(self.edge_k33, True),
+            edge_valid=_mv(self.edge_valid, False),
+            abd_contact_h12=_mv(self.abd_contact_h12, True),
+            abd_node_indices=_mv(self.abd_node_indices, False),
+            max_blocks_per_stencil=self.max_blocks_per_stencil,
+        )
+
+
+def empty_contact_pack(
+    device: torch.device,
+    *,
+    max_stencils: int = 0,
+    stencil_width: int = 8,
+    max_edges: int = 0,
+    num_abd_bodies: int = 0,
+    dtype: torch.dtype = torch.float64,
+) -> DynamicContactPack:
+    """Allocate a fixed-capacity zero/inactive DynamicContactPack (CUDA-graph safe)."""
+    return DynamicContactPack(
+        stencil_nodes=torch.zeros((max_stencils, stencil_width), dtype=torch.long, device=device)
+        if max_stencils > 0
+        else None,
+        stencil_weights=torch.zeros((max_stencils, stencil_width), dtype=dtype, device=device)
+        if max_stencils > 0
+        else None,
+        stencil_k33=torch.zeros((max_stencils, 3, 3), dtype=dtype, device=device)
+        if max_stencils > 0
+        else None,
+        stencil_valid=torch.zeros((max_stencils,), dtype=torch.bool, device=device)
+        if max_stencils > 0
+        else None,
+        edge_u=torch.zeros((max_edges,), dtype=torch.long, device=device) if max_edges > 0 else None,
+        edge_v=torch.zeros((max_edges,), dtype=torch.long, device=device) if max_edges > 0 else None,
+        edge_k33=torch.zeros((max_edges, 3, 3), dtype=dtype, device=device) if max_edges > 0 else None,
+        edge_valid=torch.zeros((max_edges,), dtype=torch.bool, device=device) if max_edges > 0 else None,
+        abd_contact_h12=torch.zeros((num_abd_bodies, 12, 12), dtype=dtype, device=device)
+        if num_abd_bodies > 0
+        else None,
+    )
+
+
+# ----------------------------------------------------------------------------------------------
+# O(3)-equivariant SPD projection & permutation helpers (zero host syncs, CUDA-graph safe)
+# ----------------------------------------------------------------------------------------------
+
+
+def _psd_safeguard3x3(k: torch.Tensor) -> torch.Tensor:
+    """Strictly O(3)-equivariant scale-tolerant Descartes PSD safeguard for rank-1/2/3 contact 3x3 blocks.
+
+    Rank-1 normal barriers ``k_n (n n^T)`` and rank-2 tangential friction blocks ``k_t (I - n n^T)``
+    have exact mathematical ``det = 0`` (and ``I2 = 0`` for rank-1). Floating-point rotation roundoff
+    can yield ``det = -1e-13 * s^3``; using scale-invariant tolerance ``-1e-9 * s^k`` prevents false
+    fallback to isotropic ``(I1/3) I_3`` (which would break O(3) equivariance and inject fake
+    tangential stiffness into pure-normal low-friction contacts).
+    """
+    k_sym = 0.5 * (k + k.transpose(-1, -2))
+    a00, a11, a22 = k_sym[:, 0, 0], k_sym[:, 1, 1], k_sym[:, 2, 2]
+    a01, a02, a12 = k_sym[:, 0, 1], k_sym[:, 0, 2], k_sym[:, 1, 2]
+    i1 = a00 + a11 + a22
+    i2 = (a00 * a11 - a01 * a01) + (a00 * a22 - a02 * a02) + (a11 * a22 - a12 * a12)
+    i3 = (
+        a00 * (a11 * a22 - a12 * a12)
+        - a01 * (a01 * a22 - a12 * a02)
+        + a02 * (a01 * a12 - a11 * a02)
+    )
+    s = (i1.abs() / 3.0).clamp_min(1e-12)
+    tol = 1e-9
+    ok = (i1 >= -tol * s) & (i2 >= -tol * s * s) & (i3 >= -tol * s * s * s)
+    eye3 = torch.eye(3, dtype=k_sym.dtype, device=k_sym.device)[None]
+    iso_fallback = (i1 / 3.0).clamp_min(0.0)[:, None, None] * eye3
+    return torch.where(ok[:, None, None], k_sym, iso_fallback)
+
+
+def _spd_project_12x12(mat: torch.Tensor) -> torch.Tensor:
+    """O(3)-equivariant PSD projection for batched symmetric (B, 12, 12) matrices (zero syncs)."""
+    sym = 0.5 * (mat + mat.transpose(-1, -2))
+    if sym.shape[0] == 0:
+        return sym
+    if sym.is_cuda and torch.cuda.is_current_stream_capturing():
+        ev, vec = _eigh_sym_jacobi(sym, sweeps=8)
+    else:
+        ev, vec = torch.linalg.eigh(sym)
+    scaled = vec * ev.clamp_min(0.0)[:, None, :]
+    out = (scaled[:, :, None, :] * vec[:, None, :, :]).sum(dim=-1)
+    return 0.5 * (out + out.transpose(-1, -2))
+
+
+def _permute_abd_h12_to_cliques(
+    abd_h12: torch.Tensor,
+    abd_node_indices: torch.Tensor | None,
+    clique_nodes: torch.Tensor,
+) -> torch.Tensor:
+    """Align ``abd_h12 (B_in, 12, 12)`` to ``clique_nodes (B_clq, 4)`` with zero host syncs.
+
+    When ``abd_node_indices`` is omitted and ``B_in == B_clq``, assumes 1-to-1 clique order.
+    Otherwise matches each clique body and its 4 node slots by pure on-device tensor comparison.
+    """
+    b_clq = int(clique_nodes.shape[0])
+    dev = clique_nodes.device
+    h12_d = abd_h12.detach().to(device=dev, dtype=torch.float64)
+    if b_clq == 0:
+        return torch.empty((0, 12, 12), dtype=torch.float64, device=dev)
+    b_in = int(h12_d.shape[0])
+    if b_in == 0:
+        return torch.zeros((b_clq, 12, 12), dtype=torch.float64, device=dev)
+
+    if abd_node_indices is None:
+        if b_in == b_clq:
+            return h12_d
+        out = torch.zeros((b_clq, 12, 12), dtype=torch.float64, device=dev)
+        k = min(b_in, b_clq)
+        out[:k] = h12_d[:k]
+        return out
+
+    src_nodes = abd_node_indices.detach().to(device=dev, dtype=torch.long)  # (B_in, 4)
+    # Match each clique c against source body b by exact 4-node set equality:
+    # eq[c, b, s_c, s_b] = (clique_nodes[c, s_c] == src_nodes[b, s_b])
+    eq = clique_nodes[:, None, :, None] == src_nodes[None, :, None, :]  # (B_clq, B_in, 4, 4)
+    match_cnt = eq.any(dim=-1).sum(dim=-1)  # (B_clq, B_in)
+    best_b = match_cnt.argmax(dim=-1)       # (B_clq,)
+    found = match_cnt.amax(dim=-1) == 4     # (B_clq,)
+
+    # Gather matched source body H12 and permute its 4x4 of 3x3 blocks into clique_nodes slot order
+    h_sel = h12_d[best_b].reshape(b_clq, 4, 3, 4, 3)  # (B_clq, 4, 3, 4, 3)
+    ar_c = torch.arange(b_clq, device=dev, dtype=torch.long)
+    # perm[c, s_c] = source slot index s_b matching clique_nodes[c, s_c]
+    eq_best = eq[ar_c, best_b]  # (B_clq, 4, 4)
+    perm = eq_best.to(torch.int64).argmax(dim=-1)  # (B_clq, 4)
+
+    # Permute axes 1 and 3 using pure advanced indexing (zero host syncs)
+    h_p1 = h_sel[ar_c[:, None], perm]  # (B_clq, 4, 3, 4, 3)
+    h_p2 = h_p1.permute(0, 3, 1, 2, 4)[ar_c[:, None], perm].permute(0, 2, 3, 1, 4)
+    out = h_p2.reshape(b_clq, 12, 12)
+    return torch.where(found[:, None, None], out, torch.zeros_like(out))
+
+
+def _collapse_surface_stencil_to_8(
+    sv_a: torch.Tensor,
+    w_a: torch.Tensor,
+    sv_b: torch.Tensor,
+    w_b: torch.Tensor,
+    vert_global_nodes: torch.Tensor,
+    vert_weights: torch.Tensor,
+    surface_body_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Collapse a bipartite surface stencil ``(side A, side B)`` to exact 8-slot global nodes/weights.
+
+    Each side has up to 3 surface vertices (all on the same deformable mesh or same ABD body).
+    - If a side is on an ABD body ``b``, its surface vertices linearly combine onto body ``b``'s
+      exact 4 global ABD nodes ``(4*b + 0..3)`` in slots ``0..3`` (side A) or ``4..7`` (side B).
+    - If a side is deformable (1..3 vertices), its global nodes occupy slots ``0..k-1`` (side A)
+      or ``4..4+k-1`` (side B) with remaining slots zero-weighted.
+
+    Returns ``(nodes (M, 8) int64, weights (M, 8) float64)`` satisfying ``sum_k weights[m, k] == 0``.
+    """
+    m = int(sv_a.shape[0])
+    dev = sv_a.device
+
+    def _side_to_4(sv: torch.Tensor, w_surf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # sv: (M, K_s) with K_s in {1, 2, 3}; w_surf: (M, K_s)
+        k_s = int(sv.shape[1])
+        b_id = surface_body_ids[sv[:, 0]]  # (M,) >= 0 iff ABD body
+        is_abd = b_id >= 0
+        # ABD path: all K_s vertices on this side belong to the same ABD body -> sum linear weights
+        g_nodes_k = vert_global_nodes[sv]  # (M, K_s, 4)
+        w_embed_k = vert_weights[sv]       # (M, K_s, 4)
+        abd_nodes = g_nodes_k[:, 0, :]     # (M, 4)
+        abd_w = (w_surf.unsqueeze(-1) * w_embed_k).sum(dim=1)  # (M, 4)
+
+        # Deformable path: each surface vertex maps to 1 global node g_nodes_k[:, j, 0]
+        def_nodes = torch.zeros((m, 4), dtype=torch.long, device=dev)
+        def_w = torch.zeros((m, 4), dtype=torch.float64, device=dev)
+        def_nodes[:, :k_s] = g_nodes_k[:, :, 0]
+        def_w[:, :k_s] = w_surf
+        nodes4 = torch.where(is_abd[:, None], abd_nodes, def_nodes)
+        w4 = torch.where(is_abd[:, None], abd_w, def_w)
+        return nodes4, w4
+
+    na, wa = _side_to_4(sv_a, w_a)
+    nb, wb = _side_to_4(sv_b, w_b)
+    return torch.cat((na, nb), dim=1), torch.cat((wa, wb), dim=1)
+
+
+# ----------------------------------------------------------------------------------------------
+# Live physics extractors (UnifiedSurfaceIPC & ClothIPC) -> DynamicContactPack
+# ----------------------------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def extract_surface_ipc_contact_pack(
+    ipc_engine: Any,
+    x_global: torch.Tensor,
+    x_prev_global: torch.Tensor | None = None,
+    *,
+    x_lag_global: torch.Tensor | None = None,
+    candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    friction_lag: Any = None,
+    abd_contact_h12: torch.Tensor | None = None,
+    max_stencils: int | None = None,
+    friction_hess_scale: float = 1.0,
+    friction_hess_cap_ratio: float | None = None,
+    include_abd_h12: bool = True,
+) -> DynamicContactPack:
+    """Extract exact 8-slot dynamic contact stencils + 12x12 ABD torque blocks from ``UnifiedSurfaceIPC``.
+
+    Uses exact C^2 VT + EE normal barrier curvature ``k_n (n n^T)`` AND exact C^2 Coulomb friction
+    tangential Hessian ``H_fric`` (with optional AVBD tangential Hessian bounding), collapsed onto
+    exact global nodes with ``sum_k w_{s,k} == 0`` (exact rigid co-motion nullspace & O(3) equivariance).
+    """
+    from ..physics.abd.surface_ipc import (
+        _classify_ee,
+        _classify_vt,
+        friction_potential_derivatives,
+        ipc_barrier_derivatives,
+    )
+
+    x64 = x_global.detach().to(dtype=torch.float64)
+    dev = x64.device
+    x_surf = ipc_engine.embed_surface(x64)
+    vt_v, vt_f, ee_a, ee_b = (
+        ipc_engine.detect_candidates(x_surf) if candidates is None else candidates
+    )
+    w_vt, w_ee, eps_x = ipc_engine._pair_weights(vt_v, vt_f, ee_a, ee_b, torch.float64, dev)
+    d_hat = float(ipc_engine.config.d_hat)
+    stiff = float(ipc_engine.config.stiffness)
+    b_eps = float(ipc_engine.config.barrier_eps)
+
+    v_gnodes = ipc_engine._vert_global_nodes.to(device=dev)
+    v_weights = ipc_engine._vert_weights_f64.to(device=dev)
+    s_bids = ipc_engine.surface_body_ids.to(device=dev)
+
+    nodes_parts: list[torch.Tensor] = []
+    weights_parts: list[torch.Tensor] = []
+    k33_parts: list[torch.Tensor] = []
+
+    # 1. Active VT normal IPC barrier stencils: K_s = (w_a * d2phi_eff) * (n n^T)
+    if vt_v.numel() > 0:
+        faces = ipc_engine.faces.to(device=dev)
+        sv = torch.stack((vt_v, faces[vt_f, 0], faces[vt_f, 1], faces[vt_f, 2]), dim=-1)
+        xs = x_surf[sv]
+        _reg, bary, r, d2 = _classify_vt(xs[:, 0], xs[:, 1], xs[:, 2], xs[:, 3])
+        d = torch.sqrt(d2.clamp_min(1e-30))
+        act = (d < d_hat) & (d > 1e-12)
+        if bool(act.any()):
+            sv_a_act = sv[act]
+            bary_a = bary[act]
+            r_a = r[act]
+            d_a = d[act]
+            w_a = w_vt[act]
+            _phi, _dphi, d2phi = ipc_barrier_derivatives(d_a, d_hat, stiff, b_eps)
+            k_n = (w_a * d2phi).clamp_min(0.0)
+            n_hat = r_a / d_a.unsqueeze(-1)
+            k33 = k_n[:, None, None] * (n_hat[:, :, None] * n_hat[:, None, :])
+            gn, gw = _collapse_surface_stencil_to_8(
+                sv_a_act[:, 0:1],
+                torch.ones((sv_a_act.shape[0], 1), dtype=torch.float64, device=dev),
+                sv_a_act[:, 1:4],
+                -bary_a,
+                v_gnodes,
+                v_weights,
+                s_bids,
+            )
+            nodes_parts.append(gn)
+            weights_parts.append(gw)
+            k33_parts.append(k33)
+
+    # 2. Active EE normal IPC barrier stencils: K_s = (w_a * m_val * d2phi) * (n n^T)
+    if ee_a.numel() > 0:
+        edges = ipc_engine.edges.to(device=dev)
+        sv = torch.stack((edges[ee_a, 0], edges[ee_a, 1], edges[ee_b, 0], edges[ee_b, 1]), dim=-1)
+        xs = x_surf[sv]
+        _reg, s_p, t_p, r, d2 = _classify_ee(xs[:, 0], xs[:, 1], xs[:, 2], xs[:, 3])
+        d = torch.sqrt(d2.clamp_min(1e-30))
+        act = (d < d_hat) & (d > 1e-12)
+        if bool(act.any()):
+            sv_e = sv[act]
+            xs_e = xs[act]
+            s_a, t_a = s_p[act], t_p[act]
+            r_a, d_a = r[act], d[act]
+            w_a = w_ee[act]
+            _phi, _dphi, d2phi = ipc_barrier_derivatives(d_a, d_hat, stiff, b_eps)
+            if ipc_engine.config.use_ee_mollifier:
+                ea = xs_e[:, 1] - xs_e[:, 0]
+                eb = xs_e[:, 3] - xs_e[:, 2]
+                c = torch.linalg.cross(ea, eb, dim=-1).square().sum(dim=-1)
+                ex = eps_x[act]
+                ratio = (c / ex.clamp_min(1e-30)).clamp(0.0, 1.0)
+                m_val = torch.where(c < ex, -ratio * ratio + 2.0 * ratio, torch.ones_like(ratio))
+            else:
+                m_val = torch.ones_like(d_a)
+            k_n = (w_a * m_val * d2phi).clamp_min(0.0)
+            n_hat = r_a / d_a.unsqueeze(-1)
+            k33 = k_n[:, None, None] * (n_hat[:, :, None] * n_hat[:, None, :])
+            gn, gw = _collapse_surface_stencil_to_8(
+                sv_e[:, 0:2],
+                torch.stack((1.0 - s_a, s_a), dim=-1),
+                sv_e[:, 2:4],
+                torch.stack((-(1.0 - t_a), -t_a), dim=-1),
+                v_gnodes,
+                v_weights,
+                s_bids,
+            )
+            nodes_parts.append(gn)
+            weights_parts.append(gw)
+            k33_parts.append(k33)
+
+    # 3. Active C^2 smooth Coulomb friction stencils (stick & slip regimes, exact tangential H_u)
+    mu = float(ipc_engine.config.friction)
+    if mu > 0.0 and x_prev_global is not None and friction_hess_scale > 0.0:
+        lag_state = friction_lag
+        if lag_state is None:
+            x_lag = x_prev_global.detach() if x_lag_global is None else x_lag_global.detach()
+            lag_state = ipc_engine.build_friction_lag(x_lag.to(dtype=torch.float64), candidates=(vt_v, vt_f, ee_a, ee_b))
+        x_prev_surf = ipc_engine.embed_surface(x_prev_global.detach().to(dtype=torch.float64, device=dev))
+        disp_surf = x_surf - x_prev_surf
+        eps_u = max(float(ipc_engine.config.friction_eps) * float(ipc_engine.dt), 1e-12)
+
+        for is_vt, sv_f, w_f, n_f, load_f in (
+            (True, lag_state.vt_stencil_verts, lag_state.vt_weights, lag_state.vt_normals, lag_state.vt_loads),
+            (False, lag_state.ee_stencil_verts, lag_state.ee_weights, lag_state.ee_normals, lag_state.ee_loads),
+        ):
+            if sv_f.numel() == 0:
+                continue
+            sv_f = sv_f.to(device=dev)
+            w_f = w_f.to(device=dev, dtype=torch.float64)
+            n_f = n_f.to(device=dev, dtype=torch.float64)
+            f_lim = mu * load_f.to(device=dev, dtype=torch.float64)
+            du = (w_f.unsqueeze(-1) * disp_surf[sv_f]).sum(dim=1)
+            u_t = du - (du * n_f).sum(dim=-1, keepdim=True) * n_f
+            _ef, _gu, h_u = friction_potential_derivatives(u_t, n_f, f_lim, eps_u)
+            h_u = h_u * float(friction_hess_scale)
+            if friction_hess_cap_ratio is not None and friction_hess_cap_ratio > 0.0:
+                # AVBD-inspired O(3)-invariant tangential Hessian cap relative to normal load / d_hat
+                h_tr = ((h_u[:, 0, 0] + h_u[:, 1, 1] + h_u[:, 2, 2]) / 2.0).clamp_min(1e-30)
+                k_cap = float(friction_hess_cap_ratio) * (load_f.to(device=dev, dtype=torch.float64) / max(d_hat, 1e-6))
+                scale_c = torch.where(h_tr > k_cap, k_cap / h_tr, torch.ones_like(h_tr))
+                h_u = h_u * scale_c[:, None, None]
+            if is_vt:
+                gn, gw = _collapse_surface_stencil_to_8(
+                    sv_f[:, 0:1],
+                    w_f[:, 0:1],
+                    sv_f[:, 1:4],
+                    w_f[:, 1:4],
+                    v_gnodes,
+                    v_weights,
+                    s_bids,
+                )
+            else:
+                gn, gw = _collapse_surface_stencil_to_8(
+                    sv_f[:, 0:2],
+                    w_f[:, 0:2],
+                    sv_f[:, 2:4],
+                    w_f[:, 2:4],
+                    v_gnodes,
+                    v_weights,
+                    s_bids,
+                )
+            nodes_parts.append(gn)
+            weights_parts.append(gw)
+            k33_parts.append(h_u)
+
+    if nodes_parts:
+        st_nodes = torch.cat(nodes_parts, dim=0)
+        st_weights = torch.cat(weights_parts, dim=0)
+        st_k33 = _psd_safeguard3x3(torch.cat(k33_parts, dim=0))
+        st_valid = torch.ones((st_nodes.shape[0],), dtype=torch.bool, device=dev)
+    else:
+        st_nodes = torch.zeros((0, 8), dtype=torch.long, device=dev)
+        st_weights = torch.zeros((0, 8), dtype=torch.float64, device=dev)
+        st_k33 = torch.zeros((0, 3, 3), dtype=torch.float64, device=dev)
+        st_valid = torch.zeros((0,), dtype=torch.bool, device=dev)
+
+    if max_stencils is not None:
+        cap = int(max_stencils)
+        cur = int(st_nodes.shape[0])
+        if cur > cap:
+            # Keep top-stiffness stencils deterministically (O(3)-invariant Frobenius norm)
+            scores = (st_k33 * st_k33).sum(dim=(-1, -2))
+            _, top_idx = torch.topk(scores, k=cap, largest=True, sorted=False)
+            st_nodes = st_nodes[top_idx]
+            st_weights = st_weights[top_idx]
+            st_k33 = st_k33[top_idx]
+            st_valid = st_valid[top_idx]
+        elif cur < cap:
+            pad = cap - cur
+            st_nodes = torch.cat((st_nodes, torch.zeros((pad, 8), dtype=torch.long, device=dev)), dim=0)
+            st_weights = torch.cat((st_weights, torch.zeros((pad, 8), dtype=torch.float64, device=dev)), dim=0)
+            st_k33 = torch.cat((st_k33, torch.zeros((pad, 3, 3), dtype=torch.float64, device=dev)), dim=0)
+            st_valid = torch.cat((st_valid, torch.zeros((pad,), dtype=torch.bool, device=dev)), dim=0)
+
+    abd_h12_out: torch.Tensor | None = None
+    abd_nidx: torch.Tensor | None = None
+    if include_abd_h12 and ipc_engine.num_abd_bodies > 0:
+        b_cnt = int(ipc_engine.num_abd_bodies)
+        off = int(ipc_engine.abd_offset)
+        four = torch.arange(4, device=dev, dtype=torch.long)
+        abd_nidx = off + torch.arange(b_cnt, device=dev, dtype=torch.long)[:, None] * 4 + four[None, :]
+        if abd_contact_h12 is not None:
+            abd_h12_out = abd_contact_h12.detach().to(device=dev, dtype=torch.float64)
+        else:
+            ct = ipc_engine.eval_all(
+                x64,
+                None if x_prev_global is None else x_prev_global.detach().to(dtype=torch.float64),
+                x_lag_global=x_lag_global,
+                candidates=(vt_v, vt_f, ee_a, ee_b),
+                friction_lag=friction_lag,
+                need_grad=False,
+                need_hess=True,
+                project_spd=True,
+            )
+            abd_h12_out = ct.abd_hess12
+
+    return DynamicContactPack(
+        stencil_nodes=st_nodes,
+        stencil_weights=st_weights,
+        stencil_k33=st_k33,
+        stencil_valid=st_valid,
+        abd_contact_h12=abd_h12_out,
+        abd_node_indices=abd_nidx,
+        max_blocks_per_stencil=4,
+    )
+
+
+@torch.no_grad()
+def extract_cloth_ipc_contact_pack(
+    cloth_problem: Any,
+    x: torch.Tensor,
+    x_prev: torch.Tensor | None,
+    ctx: Any,
+    *,
+    max_stencils: int | None = None,
+) -> DynamicContactPack:
+    """Extract active cloth-cloth / inter-layer VT + EE dynamic contact stencils from ``ClothIPCProblem``.
+
+    Directly enables cross-layer force/friction transfer in multi-layer cloth manipulation
+    scenes such as ``manip_cloth_pinch_lift``.
+    """
+    from ..physics.abd.surface_ipc import (
+        _classify_ee,
+        _classify_vt,
+        friction_potential_derivatives,
+        ipc_barrier_derivatives,
+    )
+
+    x64 = x.detach().to(dtype=torch.float64)
+    dev = x64.device
+    snap = getattr(ctx, "cloth_snapshot", None)
+    if snap is None or getattr(snap, "pairs", None) is None:
+        return empty_contact_pack(dev, max_stencils=0 if max_stencils is None else max_stencils, stencil_width=4)
+
+    pairs = snap.pairs
+    model = cloth_problem.model
+    d_hat = float(model.config.cloth_contact_radius)
+    # ClothIPCProblem uses coeff = stiffness / 3.0 in energy/contact.py:ipc_contact_potential
+    stiff = float(model.config.cloth_contact_stiffness) / 3.0
+    b_eps = float(model.config.barrier_eps)
+    mu = float(model.material.friction)
+    dt = float(model.config.dt)
+    eps_u = max(float(getattr(model.config, "friction_eps", 1e-3)) * dt, 1e-12)
+
+    nodes_parts: list[torch.Tensor] = []
+    weights_parts: list[torch.Tensor] = []
+    k33_parts: list[torch.Tensor] = []
+
+    if stiff > 0.0 and d_hat > 0.0:
+        # VT cloth-cloth pairs
+        vt_v = pairs.vertex_ids.to(device=dev, dtype=torch.long)
+        vt_f = pairs.face_ids.to(device=dev, dtype=torch.long)
+        if vt_v.numel() > 0:
+            faces = model.faces.to(device=dev, dtype=torch.long)
+            sv = torch.stack((vt_v, faces[vt_f, 0], faces[vt_f, 1], faces[vt_f, 2]), dim=-1)
+            xs = x64[sv]
+            _reg, bary, r, d2 = _classify_vt(xs[:, 0], xs[:, 1], xs[:, 2], xs[:, 3])
+            d = torch.sqrt(d2.clamp_min(1e-30))
+            act = (d < d_hat) & (d > 1e-12)
+            if bool(act.any()):
+                sv_a = sv[act]
+                bary_a = bary[act]
+                r_a = r[act]
+                d_a = d[act]
+                w4 = torch.cat((torch.ones((sv_a.shape[0], 1), dtype=torch.float64, device=dev), -bary_a), dim=-1)
+                _phi, dphi, d2phi = ipc_barrier_derivatives(d_a, d_hat, stiff, b_eps)
+                n_hat = r_a / d_a.unsqueeze(-1)
+                k33 = d2phi.clamp_min(0.0)[:, None, None] * (n_hat[:, :, None] * n_hat[:, None, :])
+                if mu > 0.0 and x_prev is not None:
+                    xp64 = x_prev.detach().to(device=dev, dtype=torch.float64)
+                    du = (w4.unsqueeze(-1) * (x64[sv_a] - xp64[sv_a])).sum(dim=1)
+                    u_t = du - (du * n_hat).sum(dim=-1, keepdim=True) * n_hat
+                    f_lim = mu * (-dphi).clamp_min(0.0)
+                    _, _, h_u = friction_potential_derivatives(u_t, n_hat, f_lim, eps_u)
+                    k33 = k33 + h_u
+                nodes_parts.append(sv_a)
+                weights_parts.append(w4)
+                k33_parts.append(k33)
+
+        # EE cloth-cloth pairs
+        ee_a = pairs.edge_a.to(device=dev, dtype=torch.long)
+        ee_b = pairs.edge_b.to(device=dev, dtype=torch.long)
+        if ee_a.numel() > 0:
+            edges = model.edges.to(device=dev, dtype=torch.long)
+            sv = torch.stack((edges[ee_a, 0], edges[ee_a, 1], edges[ee_b, 0], edges[ee_b, 1]), dim=-1)
+            xs = x64[sv]
+            _reg, s_p, t_p, r, d2 = _classify_ee(xs[:, 0], xs[:, 1], xs[:, 2], xs[:, 3])
+            d = torch.sqrt(d2.clamp_min(1e-30))
+            act = (d < d_hat) & (d > 1e-12)
+            if bool(act.any()):
+                sv_a = sv[act]
+                s_a, t_a = s_p[act], t_p[act]
+                r_a, d_a = r[act], d[act]
+                w4 = torch.stack((1.0 - s_a, s_a, -(1.0 - t_a), -t_a), dim=-1)
+                _phi, dphi, d2phi = ipc_barrier_derivatives(d_a, d_hat, stiff, b_eps)
+                n_hat = r_a / d_a.unsqueeze(-1)
+                k33 = d2phi.clamp_min(0.0)[:, None, None] * (n_hat[:, :, None] * n_hat[:, None, :])
+                if mu > 0.0 and x_prev is not None:
+                    xp64 = x_prev.detach().to(device=dev, dtype=torch.float64)
+                    du = (w4.unsqueeze(-1) * (x64[sv_a] - xp64[sv_a])).sum(dim=1)
+                    u_t = du - (du * n_hat).sum(dim=-1, keepdim=True) * n_hat
+                    f_lim = mu * (-dphi).clamp_min(0.0)
+                    _, _, h_u = friction_potential_derivatives(u_t, n_hat, f_lim, eps_u)
+                    k33 = k33 + h_u
+                nodes_parts.append(sv_a)
+                weights_parts.append(w4)
+                k33_parts.append(k33)
+
+    if nodes_parts:
+        st_nodes = torch.cat(nodes_parts, dim=0)
+        st_weights = torch.cat(weights_parts, dim=0)
+        st_k33 = _psd_safeguard3x3(torch.cat(k33_parts, dim=0))
+        st_valid = torch.ones((st_nodes.shape[0],), dtype=torch.bool, device=dev)
+    else:
+        st_nodes = torch.zeros((0, 4), dtype=torch.long, device=dev)
+        st_weights = torch.zeros((0, 4), dtype=torch.float64, device=dev)
+        st_k33 = torch.zeros((0, 3, 3), dtype=torch.float64, device=dev)
+        st_valid = torch.zeros((0,), dtype=torch.bool, device=dev)
+
+    if max_stencils is not None:
+        cap = int(max_stencils)
+        cur = int(st_nodes.shape[0])
+        if cur > cap:
+            scores = (st_k33 * st_k33).sum(dim=(-1, -2))
+            _, top_idx = torch.topk(scores, k=cap, largest=True, sorted=False)
+            st_nodes = st_nodes[top_idx]
+            st_weights = st_weights[top_idx]
+            st_k33 = st_k33[top_idx]
+            st_valid = st_valid[top_idx]
+        elif cur < cap:
+            pad = cap - cur
+            st_nodes = torch.cat((st_nodes, torch.zeros((pad, 4), dtype=torch.long, device=dev)), dim=0)
+            st_weights = torch.cat((st_weights, torch.zeros((pad, 4), dtype=torch.float64, device=dev)), dim=0)
+            st_k33 = torch.cat((st_k33, torch.zeros((pad, 3, 3), dtype=torch.float64, device=dev)), dim=0)
+            st_valid = torch.cat((st_valid, torch.zeros((pad,), dtype=torch.bool, device=dev)), dim=0)
+
+    return DynamicContactPack(
+        stencil_nodes=st_nodes,
+        stencil_weights=st_weights,
+        stencil_k33=st_k33,
+        stencil_valid=st_valid,
+        max_blocks_per_stencil=4,
+    )
+
+
+# ----------------------------------------------------------------------------------------------
+# Dynamic Contact Surrogate Builder (zero host syncs, zero double-counting, 100% O(3) equivariant)
+# ----------------------------------------------------------------------------------------------
+
+
+def _accumulate_dynamic_contact_diags(
+    n: int,
+    topo: ExactCliqueTopology,
+    contact_pack: DynamicContactPack | None,
+    device: torch.device,
+) -> tuple[
+    torch.Tensor,          # dyn_diag33 (N, 3, 3) float64
+    torch.Tensor | None,   # st_nodes (M_st, S) or None
+    torch.Tensor | None,   # st_weights (M_st, S) masked float64 or None
+    torch.Tensor | None,   # st_k33 (M_st, 3, 3) masked float64 or None
+    torch.Tensor | None,   # e_u (M_e,) or None
+    torch.Tensor | None,   # e_v (M_e,) or None
+    torch.Tensor | None,   # e_k33 (M_e, 3, 3) masked float64 or None
+    torch.Tensor | None,   # abd_stencil_h12 (B, 12, 12) float64 or None
+    torch.Tensor | None,   # abd_extra_h12 (B, 12, 12) float64 or None
+]:
+    """Compute exact per-node diagonal 3x3 and per-ABD-clique 12x12 contributions from DynamicContactPack.
+
+    Pure on-device masked tensor ops (ZERO host syncs, 100% CUDA-graph capture safe).
+    """
+    dyn_diag = torch.zeros((n, 3, 3), dtype=torch.float64, device=device)
+    st_nodes: torch.Tensor | None = None
+    st_weights: torch.Tensor | None = None
+    st_k33: torch.Tensor | None = None
+    e_u: torch.Tensor | None = None
+    e_v: torch.Tensor | None = None
+    e_k33: torch.Tensor | None = None
+
+    b_clq = topo.num_cliques
+    abd_stencil_h12 = torch.zeros((b_clq, 12, 12), dtype=torch.float64, device=device) if b_clq > 0 else None
+
+    if contact_pack is None:
+        return dyn_diag, None, None, None, None, None, None, abd_stencil_h12, None
+
+    # Build node -> (clique_id, slot_in_clique) lookup on device for exact ABD 12x12 stencil condensation
+    if b_clq > 0:
+        node_to_clq = torch.full((n,), -1, dtype=torch.long, device=device)
+        node_to_slot = torch.zeros((n,), dtype=torch.long, device=device)
+        c_ids = torch.arange(b_clq, dtype=torch.long, device=device)[:, None].expand(b_clq, 4)
+        s_ids = torch.arange(4, dtype=torch.long, device=device)[None, :].expand(b_clq, 4)
+        node_to_clq[topo.clique_nodes] = c_ids
+        node_to_slot[topo.clique_nodes] = s_ids
+    else:
+        node_to_clq = None
+        node_to_slot = None
+
+    # 1. Multi-node contact stencils H_s = (w_s w_s^T) (x) K_s
+    if (
+        contact_pack.stencil_nodes is not None
+        and contact_pack.stencil_weights is not None
+        and contact_pack.stencil_k33 is not None
+        and int(contact_pack.stencil_nodes.shape[0]) > 0
+    ):
+        st_nodes = contact_pack.stencil_nodes.detach().to(device=device, dtype=torch.long)
+        st_w_raw = contact_pack.stencil_weights.detach().to(device=device, dtype=torch.float64)
+        st_k_raw = _psd_safeguard3x3(contact_pack.stencil_k33.detach().to(device=device, dtype=torch.float64))
+        if contact_pack.stencil_valid is not None:
+            vmask = contact_pack.stencil_valid.detach().to(device=device, dtype=torch.float64)
+            st_weights = st_w_raw * vmask[:, None]
+            st_k33 = st_k_raw * vmask[:, None, None]
+        else:
+            st_weights = st_w_raw
+            st_k33 = st_k_raw
+
+        s_width = int(st_nodes.shape[1])
+        # Diagonal contribution per slot: w_{s,k}^2 * K_s
+        w2 = st_weights.square()  # (M_st, S)
+        diag_contrib = (w2[:, :, None, None] * st_k33[:, None, :, :]).reshape(-1, 3, 3)
+        dyn_diag.index_add_(0, st_nodes.reshape(-1), diag_contrib)
+
+        # Exact ABD 12x12 intra-body stencil condensation:
+        # For any pair of slots (k, l) in stencil s hitting the SAME ABD clique b,
+        # accumulate (w_{s,k} * w_{s,l}) * K_s into abd_stencil_h12[b, 3*slot_k:..., 3*slot_l:...].
+        if b_clq > 0 and abd_stencil_h12 is not None and node_to_clq is not None and node_to_slot is not None:
+            st_clq = node_to_clq[st_nodes]    # (M_st, S) in [-1, B)
+            st_slot = node_to_slot[st_nodes]  # (M_st, S) in [0, 4)
+            # Vectorized scatter into (B, 4, 4, 3, 3) without any host sync!
+            h_clq_flat = torch.zeros((b_clq * 16, 3, 3), dtype=torch.float64, device=device)
+            for k in range(s_width):
+                ck = st_clq[:, k]
+                sk = st_slot[:, k]
+                wk = st_weights[:, k]
+                in_b_k = ck >= 0
+                for l_idx in range(s_width):
+                    cl = st_clq[:, l_idx]
+                    sl = st_slot[:, l_idx]
+                    wl = st_weights[:, l_idx]
+                    same_b = in_b_k & (ck == cl)
+                    w_kl = torch.where(same_b, wk * wl, torch.zeros_like(wk))
+                    c_safe = torch.where(same_b, ck, torch.zeros_like(ck))
+                    idx16 = c_safe * 16 + sk * 4 + sl
+                    h_clq_flat.index_add_(0, idx16, w_kl[:, None, None] * st_k33)
+            abd_stencil_h12 = (
+                h_clq_flat.reshape(b_clq, 4, 4, 3, 3)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(b_clq, 12, 12)
+            )
+            abd_stencil_h12 = 0.5 * (abd_stencil_h12 + abd_stencil_h12.transpose(-1, -2))
+
+    # 2. Optional pairwise cross-body contact edges (u_c, v_c, K_c)
+    if (
+        contact_pack.edge_u is not None
+        and contact_pack.edge_v is not None
+        and contact_pack.edge_k33 is not None
+        and int(contact_pack.edge_u.shape[0]) > 0
+    ):
+        e_u = contact_pack.edge_u.detach().to(device=device, dtype=torch.long)
+        e_v = contact_pack.edge_v.detach().to(device=device, dtype=torch.long)
+        e_k_raw = _psd_safeguard3x3(contact_pack.edge_k33.detach().to(device=device, dtype=torch.float64))
+        if contact_pack.edge_valid is not None:
+            emask = contact_pack.edge_valid.detach().to(device=device, dtype=torch.float64)
+            e_k33 = e_k_raw * emask[:, None, None]
+        else:
+            e_k33 = e_k_raw
+        dyn_diag.index_add_(0, e_u, e_k33)
+        dyn_diag.index_add_(0, e_v, e_k33)
+
+        if b_clq > 0 and abd_stencil_h12 is not None and node_to_clq is not None and node_to_slot is not None:
+            # Diagonal + intra-clique edge contributions to ABD 12x12 blocks
+            h_clq_flat = abd_stencil_h12.reshape(b_clq, 4, 3, 4, 3).permute(0, 1, 3, 2, 4).reshape(b_clq * 16, 3, 3)
+            cu, cv = node_to_clq[e_u], node_to_clq[e_v]
+            su, sv_s = node_to_slot[e_u], node_to_slot[e_v]
+            for c_end, s_end in ((cu, su), (cv, sv_s)):
+                in_b = c_end >= 0
+                c_s = torch.where(in_b, c_end, torch.zeros_like(c_end))
+                k_m = torch.where(in_b[:, None, None], e_k33, torch.zeros_like(e_k33))
+                h_clq_flat.index_add_(0, c_s * 16 + s_end * 4 + s_end, k_m)
+            same_uv = (cu >= 0) & (cu == cv)
+            c_s = torch.where(same_uv, cu, torch.zeros_like(cu))
+            k_neg = torch.where(same_uv[:, None, None], -e_k33, torch.zeros_like(e_k33))
+            h_clq_flat.index_add_(0, c_s * 16 + su * 4 + sv_s, k_neg)
+            h_clq_flat.index_add_(0, c_s * 16 + sv_s * 4 + su, k_neg)
+            abd_stencil_h12 = (
+                h_clq_flat.reshape(b_clq, 4, 4, 3, 3)
+                .permute(0, 1, 3, 2, 4)
+                .reshape(b_clq, 12, 12)
+            )
+            abd_stencil_h12 = 0.5 * (abd_stencil_h12 + abd_stencil_h12.transpose(-1, -2))
+
+    # 3. Exact residual 12x12 ABD contact torque Hessian (non-GN geometric curvature or ABD-world contacts)
+    abd_extra_h12: torch.Tensor | None = None
+    if b_clq > 0 and contact_pack.abd_contact_h12 is not None and int(contact_pack.abd_contact_h12.shape[0]) > 0:
+        h12_aligned = _permute_abd_h12_to_cliques(
+            contact_pack.abd_contact_h12, contact_pack.abd_node_indices, topo.clique_nodes
+        )
+        assert abd_stencil_h12 is not None
+        abd_extra_h12 = _spd_project_12x12(h12_aligned - abd_stencil_h12)
+        # Add diagonal 3x3 blocks of abd_extra_h12 into dyn_diag so hess6 subtraction avoids double-counting
+        h_ex_43 = abd_extra_h12.reshape(b_clq, 4, 3, 4, 3)
+        for s in range(4):
+            dyn_diag.index_add_(0, topo.clique_nodes[:, s], h_ex_43[:, s, :, s, :])
+
+    return (
+        dyn_diag,
+        st_nodes,
+        st_weights,
+        st_k33,
+        e_u,
+        e_v,
+        e_k33,
+        abd_stencil_h12,
+        abd_extra_h12,
+    )
+
+
+def build_dynamic_contact_surrogate(
+    h6: torch.Tensor,
+    k_rest_tr: torch.Tensor,
+    m_diag: torch.Tensor,
+    topo: ExactCliqueTopology,
+    prev_axes: torch.Tensor,
+    contact_pack: DynamicContactPack | None = None,
+    *,
+    scale_gamma: float = 0.98,
+    contact_mult: float = 50.0,
+    shell_normal_alpha: float = 0.07,
+    shell_cond_beta: float = 1e-3,
+    shell_min_ratio: float = 1000.0,
+) -> dict[str, Any]:
+    """Build strictly O(N + E + M_st) dynamic-contact-coupled SPD surrogate H_surr_dyn.
+
+    Key mathematical properties:
+      - Zero double-counting: dynamic contact diagonal ``dyn_diag`` is subtracted from ``k33``
+        (with O(3)-equivariant PSD safeguard) BEFORE ABD frame extraction, elastic harmonic edge
+        assembly, and residual diagonal contact separation.
+      - Zero fake world-anchoring on two-way contacts: only true external/world collider stiffness
+        remains in ``k_contact_rem``; all inter-body contacts live in ``stencils``, ``edges``, and
+        ``abd_extra_h12``.
+      - 100% O(3)-equivariant, zero family IDs, zero host syncs (CUDA-graph safe).
+    """
+    dev = h6.device
+    n = int(m_diag.shape[0])
+    eye3 = torch.eye(3, dtype=torch.float64, device=dev)
+    h33 = unpack_sym3x3(h6.detach().double())
+    m_d = m_diag.detach().double().clamp_min(1e-12)
+    k33_total = _psd_safeguard3x3(h33 - m_d[:, None, None] * eye3[None])
+
+    # 0. Accumulate dynamic contact diagonal & exact 12x12 ABD contact blocks
+    (
+        dyn_diag,
+        st_nodes,
+        st_weights,
+        st_k33,
+        e_u,
+        e_v,
+        e_k33,
+        abd_stencil_h12,
+        abd_extra_h12,
+    ) = _accumulate_dynamic_contact_diags(n, topo, contact_pack, dev)
+
+    # Subtract dynamic contact diagonal BEFORE ABD frame recovery and elastic edge assembly!
+    k33 = _psd_safeguard3x3(k33_total - dyn_diag)
+    k_tr = ((k33[:, 0, 0] + k33[:, 1, 1] + k33[:, 2, 2]) / 3.0).clamp_min(0.0)
+    dyn_tr = ((dyn_diag[:, 0, 0] + dyn_diag[:, 1, 1] + dyn_diag[:, 2, 2]) / 3.0).clamp_min(0.0)
+
+    # 1. Exact barycentric ball-joint stiffness k_j
+    joint_k = torch.empty(0, dtype=torch.float64, device=dev)
+    k33_after_joints = k33.clone()
+    if topo.joint_v.numel() > 0:
+        j_cnt = int(topo.joint_v.numel())
+        ev_jv, _ = _eigh3x3_fast(k33[topo.joint_v])
+        ev_min_jv = ev_jv[:, 0].clamp_min(0.0)
+        k_el_est = torch.zeros(j_cnt, dtype=torch.float64, device=dev)
+        if topo.j_nbr_uniq_u.numel() > 0:
+            ev_u, _ = _eigh3x3_fast(k33[topo.j_nbr_uniq_u])
+            min_ev_u = ev_u[:, 0].clamp_min(0.0)[topo.j_nbr_inv_u]
+            k_el_est.index_add_(0, topo.j_nbr_j, min_ev_u)
+            k_el_est = k_el_est / topo.j_nbr_cnt
+        k_keep = torch.minimum(k_el_est, 0.5 * ev_min_jv)
+        mult = topo.joint_v_mult[topo.joint_v].clamp_min(1.0)
+        q0_k = k_tr[topo.clique_nodes[topo.joint_cid, 0]]
+        joint_k = torch.minimum((ev_min_jv - k_keep).clamp_min(0.0) / mult, q0_k)
+        k33_after_joints.index_add_(0, topo.joint_v, -joint_k[:, None, None] * eye3[None])
+        k33_clq = k33.clone()
+        for k_slot in range(4):
+            wk2 = topo.joint_w5[:, k_slot].square()
+            k33_clq.index_add_(0, topo.joint_nodes5[:, k_slot], -(joint_k * wk2)[:, None, None] * eye3[None])
+    else:
+        k33_clq = k33
+
+    # 2. Exact sheared 12x12 ABD orthogonality + consistent mass Hessian (uncorrupted by contact!)
+    abd_h12: torch.Tensor | None = None
+    a_orth: torch.Tensor | None = None
+    a_signed: torch.Tensor | None = None
+    if topo.num_cliques > 0:
+        abd_h12, a_orth, a_signed = _build_sheared_abd_h12(
+            k33_clq, topo.clique_nodes, prev_axes, m_d, eigh3_fn=_eigh3x3_fast,
+        )
+
+    # 3. Rest-capped elastic edges w_e and residual world/external diagonal contact k_contact_rem
+    k33_non_clq = _psd_safeguard3x3(k33_after_joints * (~topo.in_clique).double()[:, None, None])
+    k_el_tr = ((k33_non_clq[:, 0, 0] + k33_non_clq[:, 1, 1] + k33_non_clq[:, 2, 2]) / 3.0).clamp_min(0.0)
+    k_cap = contact_mult * k_rest_tr
+    is_ext_contact_v = k_el_tr > k_cap
+    cap_ratio = torch.where(is_ext_contact_v, k_cap / k_el_tr.clamp_min(1e-12), torch.ones_like(k_el_tr))
+    k_el = k33_non_clq * cap_ratio[:, None, None]
+    k_el_c = k_el_tr * cap_ratio
+    k_contact_rem = k33_non_clq - k_el
+    contact_active = is_ext_contact_v.any() | (dyn_tr > 1e-6 * k_rest_tr.clamp_min(1.0)).any()
+
+    if topo.any_planar:
+        tr_k = (k33_non_clq[:, 0, 0] + k33_non_clq[:, 1, 1] + k33_non_clq[:, 2, 2]).clamp_min(1e-12)
+        frob2_k = (k33_non_clq * k33_non_clq).sum(dim=(-1, -2))
+        rank1_spike = (frob2_k > 0.58 * (tr_k * tr_k)) & (tr_k > 15.0 * m_d)
+        trace_spike = k_el_tr > 1.10 * k_rest_tr
+        planar_barrier = topo.has_normal_space & (trace_spike | rank1_spike)
+        contact_active = contact_active | planar_barrier.any()
+    if topo.num_cliques > 0:
+        clq_contact = (k_tr > k_cap) & topo.in_clique
+        cap_clq = torch.where(clq_contact, k_cap / k_tr.clamp_min(1e-12), torch.ones_like(k_tr))
+        k_contact_rem = k_contact_rem + k33 * ((1.0 - cap_clq) * topo.in_clique.double())[:, None, None]
+        contact_active = contact_active | clq_contact.any()
+
+    u_e, v_e = topo.u_e, topo.v_e
+    if u_e.numel() > 0:
+        if topo.any_planar and shell_normal_alpha < 1.0:
+            k_scene_max = k_tr.amax()
+            ev_el, vec_el = _eigh3x3_fast(k_el)
+            l0 = ev_el[:, 0].clamp_min(0.0)
+            l1 = ev_el[:, 1].clamp_min(0.0)
+            v0 = vec_el[:, :, 0]
+            shell_mask = (
+                topo.has_normal_space
+                & (~topo.is_joint_v)
+                & (~is_ext_contact_v)
+                & (l1 > 1.05 * l0)
+                & (l0 > shell_min_ratio * m_d)
+            )
+            l0_floor = torch.minimum(l0, shell_cond_beta * k_scene_max)
+            l0_new = torch.where(shell_mask, torch.maximum(shell_normal_alpha * l0, l0_floor), l0)
+            k_el_eff = k_el - (l0 - l0_new)[:, None, None] * (v0[:, :, None] * v0[:, None, :])
+            k_el_c = ((k_el_eff[:, 0, 0] + k_el_eff[:, 1, 1] + k_el_eff[:, 2, 2]) / 3.0).clamp_min(0.0)
+            reg_i = torch.where(shell_mask, (1e-5 * l0_new).clamp_min(1e-12), (1e-5 * k_el_c).clamp_min(1e-12))
+        else:
+            k_el_eff = k_el
+            reg_i = (1e-5 * k_el_c).clamp_min(1e-12)
+        k_inv = _inv3x3_batch(k_el_eff + reg_i[:, None, None] * eye3[None])
+        w_raw = _inv3x3_batch(k_inv[u_e] + k_inv[v_e])
+        w_tr = ((w_raw[:, 0, 0] + w_raw[:, 1, 1] + w_raw[:, 2, 2]) / 3.0).clamp_min(0.0)
+        deg_w = torch.zeros(n, dtype=torch.float64, device=dev)
+        deg_w.index_add_(0, u_e, w_tr)
+        deg_w.index_add_(0, v_e, w_tr)
+        s_u = (scale_gamma * k_el_c[u_e]) / deg_w[u_e].clamp_min(1e-12)
+        s_v = (scale_gamma * k_el_c[v_e]) / deg_w[v_e].clamp_min(1e-12)
+        w_e = w_raw * torch.minimum(s_u, s_v).clamp_max(1.0)[:, None, None]
+    else:
+        w_e = torch.empty((0, 3, 3), dtype=torch.float64, device=dev)
+
+    return {
+        "w_e": w_e,
+        "k_contact_rem": k_contact_rem,
+        "joint_k": joint_k,
+        "abd_h12": abd_h12,
+        "abd_stencil_h12": abd_stencil_h12,
+        "abd_extra_h12": abd_extra_h12,
+        "a_orth": a_orth,
+        "a_signed": a_signed,
+        "contact_active": contact_active,
+        "st_nodes": st_nodes,
+        "st_weights": st_weights,
+        "st_k33": st_k33,
+        "e_u": e_u,
+        "e_v": e_v,
+        "e_k33": e_k33,
+        "max_blocks_per_stencil": 4 if contact_pack is None else int(contact_pack.max_blocks_per_stencil),
+    }
+
+
+# ----------------------------------------------------------------------------------------------
+# Dynamic Contact-Coupled 2-Level 6-DOF SA-AMG Solver
+# ----------------------------------------------------------------------------------------------
+
+
+class DynamicContactSAAMGSolver:
+    """Strictly O(N + E + M_st) 2-level 6-DOF SA-AMG solver with dynamic contact coupling & 12x12 ABD blocks.
+
+    Features:
+      - Exact multi-node dynamic contact stencils and pairwise contact edges in ``spmv_batched``
+        and coarse Galerkin matrix ``A_c = P_0^T H_surr_dyn P_0``.
+      - Exact 12x12 ABD rigid-body contact torque Hessian condensation into both ``abd_l12``
+        Cholesky block smoother and ``A_c``.
+      - StiffGIPC stiffness-norm strength-of-connection dynamic coarse reassignment
+        ``s_ij = ||H_ij||_F / sqrt(||H_ii||_F ||H_jj||_F)`` (O(3)-invariant, zero host syncs).
+      - Provably-SPD symmetric V-cycle with stencil-cardinality-safe block-Jacobi damping.
+      - Strictly zero host syncs, zero family IDs, zero absolute coordinates, 100% O(3)-equivariant.
+    """
+
+    def __init__(
+        self,
+        m_diag: torch.Tensor,
+        pinned: torch.Tensor,
+        topo: ExactCliqueTopology,
+        surrogate: dict[str, Any],
+        *,
+        live_positions: torch.Tensor | None = None,
+        enable_stiff_contact_reagg: bool = True,
+        reagg_strength_thresh: float = 0.25,
+    ) -> None:
+        dev = m_diag.device
+        n = int(m_diag.shape[0])
+        self.n = n
+        self.dev = dev
+        self.topo = topo
+        self.w_e: torch.Tensor = surrogate["w_e"]
+        self.k_contact_rem: torch.Tensor = surrogate["k_contact_rem"]
+        self.joint_k: torch.Tensor = surrogate["joint_k"]
+        self.abd_h12: torch.Tensor | None = surrogate["abd_h12"]
+        self.abd_stencil_h12: torch.Tensor | None = surrogate["abd_stencil_h12"]
+        self.abd_extra_h12: torch.Tensor | None = surrogate["abd_extra_h12"]
+        self.a_orth: torch.Tensor | None = surrogate["a_orth"]
+        self.st_nodes: torch.Tensor | None = surrogate["st_nodes"]
+        self.st_weights: torch.Tensor | None = surrogate["st_weights"]
+        self.st_k33: torch.Tensor | None = surrogate["st_k33"]
+        self.e_u: torch.Tensor | None = surrogate["e_u"]
+        self.e_v: torch.Tensor | None = surrogate["e_v"]
+        self.e_k33: torch.Tensor | None = surrogate["e_k33"]
+        self.free_m = (~pinned)[:, None]
+        self.m_d = m_diag.detach().double().clamp_min(1e-12)
+        eye3 = torch.eye(3, dtype=torch.float64, device=dev)
+
+        has_stencils = (
+            self.st_nodes is not None
+            and self.st_weights is not None
+            and self.st_k33 is not None
+            and int(self.st_nodes.shape[0]) > 0
+        )
+        has_dyn_edges = (
+            self.e_u is not None
+            and self.e_v is not None
+            and self.e_k33 is not None
+            and int(self.e_u.shape[0]) > 0
+        )
+        # Provably-SPD smoother damping:
+        # For <=2-block edges, lambda_max(D_blk^{-1} H) <= 2 -> omega = 0.65 (< 2/2).
+        # For multi-node stencils with up to p_max <= 4 distinct solver blocks,
+        # lambda_max(D_blk^{-1} H) <= p_max <= 4 -> omega = 0.45 (< 2/4 = 0.50).
+        p_max = int(surrogate.get("max_blocks_per_stencil", 4)) if has_stencils else 2
+        self.smooth_omega = 0.65 if p_max <= 2 else min(0.45, 1.8 / float(p_max))
+
+        # 1. Exact 3x3 vertex diagonal blocks D_v (including dynamic contacts & ABD blocks)
+        d_v = self.m_d[:, None, None] * eye3[None] + self.k_contact_rem
+        if topo.u_e.numel() > 0:
+            d_v.index_add_(0, topo.u_e, self.w_e)
+            d_v.index_add_(0, topo.v_e, self.w_e)
+        if self.joint_k.numel() > 0:
+            d_v.index_add_(0, topo.joint_v, self.joint_k[:, None, None] * eye3[None])
+            for s in range(4):
+                wk2 = topo.joint_w5[:, s].square()
+                d_v.index_add_(0, topo.joint_nodes5[:, s], (self.joint_k * wk2)[:, None, None] * eye3[None])
+        if has_stencils:
+            assert self.st_nodes is not None and self.st_weights is not None and self.st_k33 is not None
+            w2 = self.st_weights.square()
+            d_v.index_add_(0, self.st_nodes.reshape(-1), (w2[:, :, None, None] * self.st_k33[:, None, :, :]).reshape(-1, 3, 3))
+        if has_dyn_edges:
+            assert self.e_u is not None and self.e_v is not None and self.e_k33 is not None
+            d_v.index_add_(0, self.e_u, self.e_k33)
+            d_v.index_add_(0, self.e_v, self.e_k33)
+        if self.abd_h12 is not None and topo.num_cliques > 0:
+            for s in range(4):
+                d_v[topo.clique_nodes[:, s]] = (
+                    d_v[topo.clique_nodes[:, s]] + self.abd_h12[:, 3 * s : 3 * s + 3, 3 * s : 3 * s + 3]
+                )
+        if self.abd_extra_h12 is not None and topo.num_cliques > 0:
+            for s in range(4):
+                d_v[topo.clique_nodes[:, s]] = (
+                    d_v[topo.clique_nodes[:, s]] + self.abd_extra_h12[:, 3 * s : 3 * s + 3, 3 * s : 3 * s + 3]
+                )
+        d_tr = ((d_v[:, 0, 0] + d_v[:, 1, 1] + d_v[:, 2, 2]) / 3.0).clamp_min(1e-12)
+        self.d_v = d_v
+        self.d_v_inv = _inv3x3_batch(d_v + (1e-6 * d_tr)[:, None, None] * eye3[None])
+        self._d_soft_cache: torch.Tensor | None = None
+        self._nn_weight_cache: torch.Tensor | None = None
+
+        # 2. Exact 12x12 ABD clique Cholesky factors (Primal-Dual Rigid Contact Torque Condensation!)
+        self.abd_l12: torch.Tensor | None = None
+        if self.abd_h12 is not None and topo.num_cliques > 0:
+            d12 = self.abd_h12.clone()
+            for s in range(4):
+                n_s = topo.clique_nodes[:, s]
+                d12[:, 3 * s : 3 * s + 3, 3 * s : 3 * s + 3] += (
+                    self.m_d[n_s, None, None] * eye3[None] + self.k_contact_rem[n_s]
+                )
+            if self.joint_k.numel() > 0:
+                w4 = topo.joint_w5[:, :4]
+                ww = self.joint_k[:, None, None] * (w4[:, :, None] * w4[:, None, :])
+                j12 = torch.einsum("jkl,ab->jkalb", ww, eye3).reshape(-1, 12, 12)
+                d12.index_add_(0, topo.joint_cid, j12)
+            # Exact full 12x12 contact torque blocks (from both stencils and residual geometric/world terms!)
+            if self.abd_stencil_h12 is not None:
+                d12 = d12 + self.abd_stencil_h12
+            if self.abd_extra_h12 is not None:
+                d12 = d12 + self.abd_extra_h12
+            d12 = 0.5 * (d12 + d12.transpose(-1, -2))
+            d12_tr = d12.diagonal(dim1=-2, dim2=-1).abs().mean(dim=-1).clamp_min(1e-12)
+            eye12 = torch.eye(12, dtype=torch.float64, device=dev)[None]
+            d12 = d12 + (1e-6 * d12_tr)[:, None, None] * eye12
+            l12, info12 = torch.linalg.cholesky_ex(d12)
+            bad12 = info12 != 0
+            self.abd_l12 = torch.where(bad12[:, None, None], eye12.expand_as(l12), l12)
+
+        # 3. StiffGIPC Stiffness-Norm Strength-of-Connection Dynamic Contact Re-Aggregation
+        #    s_{i, c} = ||H_{i, c}||_F / sqrt(||H_{ii}||_F ||H_{cc}||_F) (strictly O(3)-invariant, zero syncs!)
+        c_cnt = topo.C_top
+        f2c = topo.f2c_top
+        if enable_stiff_contact_reagg and (has_stencils or has_dyn_edges) and c_cnt > 1:
+            f2c = self._stiff_contact_reaggregate(
+                f2c, c_cnt, d_v, reagg_strength_thresh=reagg_strength_thresh
+            )
+        self.c_cnt = c_cnt
+        self.f2c = f2c
+
+        # 4. 6-DOF Rigid-Body Tentative Prolongator P_0 using live relative lever arms (O(3)-equivariant!)
+        if live_positions is not None and int(live_positions.shape[0]) == n:
+            x_l = live_positions.detach().double()
+            # Anchor each cluster COM: use exact ABD q0 for clique clusters so contact-reaggregated
+            # soft vertices pivot about the true rigid body center!
+            cnt_c = torch.zeros(c_cnt, dtype=torch.float64, device=dev)
+            sum_x = torch.zeros((c_cnt, 3), dtype=torch.float64, device=dev)
+            cnt_c.index_add_(0, f2c, torch.ones(n, dtype=torch.float64, device=dev))
+            sum_x.index_add_(0, f2c, x_l)
+            cm_l = sum_x / cnt_c.clamp_min(1.0)[:, None]
+            if topo.num_cliques > 0:
+                clq_c = f2c[topo.clique_nodes[:, 0]]
+                cm_l[clq_c] = x_l[topo.clique_nodes[:, 0]]
+            r_live = x_l - cm_l[f2c]
+        else:
+            r_live = topo.r_rest.clone()
+            if self.a_orth is not None and topo.num_cliques > 0:
+                r_live.index_fill_(0, topo.clique_nodes[:, 0], 0.0)
+                for k in range(3):
+                    r_live[topo.clique_nodes[:, k + 1]] = topo.clique_r0_lens[:, k : k + 1] * self.a_orth[:, k, :]
+        b_i = torch.zeros((n, 3, 6), dtype=torch.float64, device=dev)
+        b_i[:, :, :3] = eye3[None]
+        b_i[:, :, 3:] = -_skew(r_live)
+        self.b_i = b_i * self.free_m[:, :, None].double()  # (N, 3, 6)
+        self.b_i_t = self.b_i.transpose(-1, -2)            # (N, 6, 3)
+
+        # 5. Assemble EXACT 6C x 6C Coarse Galerkin Matrix A_c = P_0^T H_surr_dyn P_0 in O(N + E + M_st)
+        a_blk = torch.zeros((c_cnt * c_cnt, 6, 6), dtype=torch.float64, device=dev)
+        ci = torch.arange(c_cnt, device=dev)
+
+        # 5a. Mass + residual external/world diagonal contact
+        d_mc = self.m_d[:, None, None] * eye3[None] + self.k_contact_rem
+        bmb = torch.bmm(self.b_i_t, torch.bmm(d_mc, self.b_i))
+        a_diag = torch.zeros((c_cnt, 6, 6), dtype=torch.float64, device=dev)
+        a_diag.index_add_(0, f2c, bmb)
+        a_blk[ci * c_cnt + ci] = a_diag
+
+        # 5b. Internal elastic edges w_e
+        if topo.u_e.numel() > 0:
+            bu = self.b_i[topo.u_e]
+            bv = self.b_i[topo.v_e]
+            cu = f2c[topo.u_e]
+            cv = f2c[topo.v_e]
+            wbu = torch.bmm(self.w_e, bu)
+            wbv = torch.bmm(self.w_e, bv)
+            a_blk.index_add_(0, cu * c_cnt + cu, torch.bmm(bu.transpose(-1, -2), wbu))
+            a_blk.index_add_(0, cv * c_cnt + cv, torch.bmm(bv.transpose(-1, -2), wbv))
+            cross_uv = -torch.bmm(bu.transpose(-1, -2), wbv)
+            a_blk.index_add_(0, cu * c_cnt + cv, cross_uv)
+            a_blk.index_add_(0, cv * c_cnt + cu, cross_uv.transpose(-1, -2))
+
+        # 5c. Barycentric ball joints
+        if self.joint_k.numel() > 0:
+            c_clq = f2c[topo.clique_nodes[topo.joint_cid, 0]]
+            c_ext = f2c[topo.joint_v]
+            b_clq4 = self.b_i[topo.clique_nodes[topo.joint_cid]]
+            b_anc = (topo.joint_w5[:, :4, None, None] * b_clq4).sum(dim=1)
+            b_ext = self.b_i[topo.joint_v]
+            kj = self.joint_k[:, None, None]
+            a_blk.index_add_(0, c_clq * c_cnt + c_clq, kj * torch.bmm(b_anc.transpose(-1, -2), b_anc))
+            a_blk.index_add_(0, c_ext * c_cnt + c_ext, kj * torch.bmm(b_ext.transpose(-1, -2), b_ext))
+            cross_j = -kj * torch.bmm(b_anc.transpose(-1, -2), b_ext)
+            a_blk.index_add_(0, c_clq * c_cnt + c_ext, cross_j)
+            a_blk.index_add_(0, c_ext * c_cnt + c_clq, cross_j.transpose(-1, -2))
+
+        # 5d. Exact ABD 12x12 consistent rotational mass/shear + residual 12x12 contact torque into A_c!
+        if topo.num_cliques > 0 and (self.abd_h12 is not None or self.abd_extra_h12 is not None):
+            h12_ac = torch.zeros((topo.num_cliques, 12, 12), dtype=torch.float64, device=dev)
+            if self.abd_h12 is not None:
+                h12_ac = h12_ac + self.abd_h12
+            if self.abd_extra_h12 is not None:
+                h12_ac = h12_ac + self.abd_extra_h12
+            b_clq_12x6 = self.b_i[topo.clique_nodes].reshape(topo.num_cliques, 12, 6)
+            ac_clq = torch.bmm(b_clq_12x6.transpose(-1, -2), torch.bmm(h12_ac, b_clq_12x6))  # (B, 6, 6)
+            c_b = f2c[topo.clique_nodes[:, 0]]
+            a_blk.index_add_(0, c_b * c_cnt + c_b, ac_clq)
+
+        # 5e. Exact multi-node dynamic contact stencils: P_0^T ((w w^T) (x) K_s) P_0
+        if has_stencils:
+            assert self.st_nodes is not None and self.st_weights is not None and self.st_k33 is not None
+            # u_st: (M_st, S, 3, 6) = w_{s,k} * B_{n_{s,k}}
+            b_st = self.b_i[self.st_nodes]  # (M_st, S, 3, 6)
+            u_st = self.st_weights[:, :, None, None] * b_st  # (M_st, S, 3, 6)
+            # v_st: (M_st, S, 3, 6) = K_s @ u_st
+            v_st = torch.einsum("mab,msbc->msac", self.st_k33, u_st)
+            # g_st: (M_st, S, S, 6, 6) = u_{s,k}^T @ v_{s,l}
+            g_st = torch.einsum("msac,mtad->mstcd", u_st, v_st)
+            c_st = f2c[self.st_nodes]  # (M_st, S)
+            idx_pair = (c_st[:, :, None] * c_cnt + c_st[:, None, :]).reshape(-1)
+            a_blk.index_add_(0, idx_pair, g_st.reshape(-1, 6, 6))
+
+        # 5f. Optional pairwise dynamic contact edges: P_0^T ((e_u - e_v)(e_u - e_v)^T (x) K_e) P_0
+        if has_dyn_edges:
+            assert self.e_u is not None and self.e_v is not None and self.e_k33 is not None
+            bu = self.b_i[self.e_u]
+            bv = self.b_i[self.e_v]
+            cu = f2c[self.e_u]
+            cv = f2c[self.e_v]
+            kbu = torch.bmm(self.e_k33, bu)
+            kbv = torch.bmm(self.e_k33, bv)
+            a_blk.index_add_(0, cu * c_cnt + cu, torch.bmm(bu.transpose(-1, -2), kbu))
+            a_blk.index_add_(0, cv * c_cnt + cv, torch.bmm(bv.transpose(-1, -2), kbv))
+            cross_e = -torch.bmm(bu.transpose(-1, -2), kbv)
+            a_blk.index_add_(0, cu * c_cnt + cv, cross_e)
+            a_blk.index_add_(0, cv * c_cnt + cu, cross_e.transpose(-1, -2))
+
+        ac = a_blk.reshape(c_cnt, c_cnt, 6, 6).permute(0, 2, 1, 3).reshape(6 * c_cnt, 6 * c_cnt)
+        ac = 0.5 * (ac + ac.T)
+        # O(3)-equivariant isotropic 3x3-block trace regularization for both translation and rotation DOFs
+        diag_ac = ac.diagonal().reshape(2 * c_cnt, 3)
+        blk_tr = (diag_ac.abs().sum(dim=-1, keepdim=True) / 3.0).clamp_min(1e-12)
+        reg_ac = (1e-6 * blk_tr).clamp_min(1e-8).expand(-1, 3).reshape(6 * c_cnt)
+        ac.diagonal().add_(reg_ac)
+        l_ac, info_ac = torch.linalg.cholesky_ex(ac)
+        eye_c = torch.eye(6 * c_cnt, dtype=torch.float64, device=dev)
+        self.l_ac = torch.where(info_ac != 0, eye_c, l_ac)
+
+    def _stiff_contact_reaggregate(
+        self,
+        f2c_base: torch.Tensor,
+        c_cnt: int,
+        d_v: torch.Tensor,
+        *,
+        reagg_strength_thresh: float = 0.25,
+    ) -> torch.Tensor:
+        """StiffGIPC stiffness-norm dynamic contact aggregation (O(3)-invariant, zero host syncs).
+
+        For each non-clique free vertex ``i`` strongly coupled via dynamic contact to a neighbor
+        cluster ``c != f2c_base[i]`` with normalized stiffness ratio
+        ``s_{i, c} = ||H_{i, c}||_F / sqrt(||H_{ii}||_F * ||H_{cc,avg}||_F) > thresh``,
+        binds ``i`` to the highest-strength partner cluster (favoring stiffer/rigid clusters)
+        so strongly clamped soft finger pads or pinched cloth layers co-move smoothly on the
+        coarse grid without normal locking.
+        """
+        dev = f2c_base.device
+        n = self.n
+        frob_v = (d_v * d_v).sum(dim=(-1, -2)).sqrt().clamp_min(1e-12)  # (N,) O(3)-invariant!
+
+        # Only re-aggregate non-clique free vertices so ABD 4-cliques always remain intact
+        can_move = (~self.topo.in_clique) & self.free_m[:, 0]
+        # Accumulate contact coupling Frobenius strength from each vertex i to each target cluster c
+        # Note: C_top <= 16, so (N, C_top) is tiny (< 16*N scalars) and 100% zero-sync!
+        score_nc = torch.zeros((n, c_cnt), dtype=torch.float64, device=dev)
+        # Prefer merging softer vertices into stiffer partner clusters (symmetric tie-break via cluster stiffness)
+        c_stiff = torch.zeros((c_cnt,), dtype=torch.float64, device=dev)
+        c_cnt_v = torch.zeros((c_cnt,), dtype=torch.float64, device=dev)
+        c_stiff.index_add_(0, f2c_base, frob_v)
+        c_cnt_v.index_add_(0, f2c_base, torch.ones(n, dtype=torch.float64, device=dev))
+        c_stiff_avg = (c_stiff / c_cnt_v.clamp_min(1.0)).clamp_min(1e-12)
+
+        if (
+            self.st_nodes is not None
+            and self.st_weights is not None
+            and self.st_k33 is not None
+            and int(self.st_nodes.shape[0]) > 0
+        ):
+            s_width = int(self.st_nodes.shape[1])
+            k_frob = (self.st_k33 * self.st_k33).sum(dim=(-1, -2)).sqrt()  # (M_st,)
+            # Use isotropic/minimum stiffness signal + Frobenius norm so pure-normal slip contacts
+            # still propagate normal stiffness while 3D sticking contacts have strongest pull.
+            st_c = f2c_base[self.st_nodes]  # (M_st, S)
+            for k in range(s_width):
+                nk = self.st_nodes[:, k]
+                ck = st_c[:, k]
+                wk = self.st_weights[:, k].abs()
+                for l_idx in range(s_width):
+                    if k == l_idx:
+                        continue
+                    nl = self.st_nodes[:, l_idx]
+                    cl = st_c[:, l_idx]
+                    wl = self.st_weights[:, l_idx].abs()
+                    cross = (ck != cl) & (wk > 1e-12) & (wl > 1e-12)
+                    # Normalized StiffGIPC strength s_ij = ||w_k w_l K_s||_F / sqrt(||D_i||_F ||D_j||_F)
+                    h_ij_f = wk * wl * k_frob
+                    denom = (frob_v[nk] * frob_v[nl]).sqrt().clamp_min(1e-12)
+                    s_ij = torch.where(cross, h_ij_f / denom, torch.zeros_like(h_ij_f))
+                    # Direction bias: merge softer cluster vertex toward stiffer/clique partner
+                    # (never let two equal-stiffness clusters swap back-and-forth cyclically)
+                    stiffer_target = (c_stiff_avg[cl] > 1.05 * c_stiff_avg[ck]) | (
+                        (c_stiff_avg[cl] >= 0.95 * c_stiff_avg[ck]) & (cl < ck)
+                    )
+                    s_ij = torch.where(stiffer_target, s_ij, torch.zeros_like(s_ij))
+                    flat_idx = nk * c_cnt + cl
+                    score_nc.reshape(-1).index_add_(0, flat_idx, s_ij)
+
+        if (
+            self.e_u is not None
+            and self.e_v is not None
+            and self.e_k33 is not None
+            and int(self.e_u.shape[0]) > 0
+        ):
+            kf = (self.e_k33 * self.e_k33).sum(dim=(-1, -2)).sqrt()
+            cu = f2c_base[self.e_u]
+            cv = f2c_base[self.e_v]
+            denom = (frob_v[self.e_u] * frob_v[self.e_v]).sqrt().clamp_min(1e-12)
+            s_uv = torch.where(cu != cv, kf / denom, torch.zeros_like(kf))
+            u_to_v = (c_stiff_avg[cv] > 1.05 * c_stiff_avg[cu]) | (
+                (c_stiff_avg[cv] >= 0.95 * c_stiff_avg[cu]) & (cv < cu)
+            )
+            score_nc.reshape(-1).index_add_(0, self.e_u * c_cnt + cv, torch.where(u_to_v, s_uv, torch.zeros_like(s_uv)))
+            score_nc.reshape(-1).index_add_(0, self.e_v * c_cnt + cu, torch.where(~u_to_v, s_uv, torch.zeros_like(s_uv)))
+
+        best_s, best_c = score_nc.max(dim=-1)
+        do_move = can_move & (best_s > float(reagg_strength_thresh))
+        return torch.where(do_move, best_c, f2c_base)
+
+    def spmv_batched(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply sparse H_surr_dyn to batched multi-vector X of shape (N, 3, K) in O(K * (N + E + M_st))."""
+        x = x.masked_fill(~self.free_m[:, :, None], 0.0)
+        k_col = x.shape[-1]
+        y = self.m_d[:, None, None] * x + torch.bmm(self.k_contact_rem, x)
+        topo = self.topo
+        if topo.u_e.numel() > 0:
+            diff = x[topo.u_e] - x[topo.v_e]
+            f = torch.bmm(self.w_e, diff)
+            y = y.index_add(0, topo.u_e, f)
+            y = y.index_add(0, topo.v_e, -f)
+        if self.joint_k.numel() > 0:
+            x5 = x[topo.joint_nodes5]
+            diff_j = (topo.joint_w5[:, :, None, None] * x5).sum(dim=1)
+            fj = self.joint_k[:, None, None] * diff_j
+            fj_all = (topo.joint_w5[:, :, None, None] * fj[:, None, :, :]).reshape(-1, 3, k_col)
+            y = y.index_add(0, topo.joint_nodes5_flat, fj_all)
+        if self.abd_h12 is not None and topo.num_cliques > 0:
+            x_c = x[topo.clique_nodes].reshape(topo.num_cliques, 12, k_col)
+            h12_tot = self.abd_h12 if self.abd_extra_h12 is None else (self.abd_h12 + self.abd_extra_h12)
+            y_c = torch.bmm(h12_tot, x_c).reshape(topo.num_cliques * 4, 3, k_col)
+            y = y.index_add(0, topo.clique_nodes.reshape(-1), y_c)
+        elif self.abd_extra_h12 is not None and topo.num_cliques > 0:
+            x_c = x[topo.clique_nodes].reshape(topo.num_cliques, 12, k_col)
+            y_c = torch.bmm(self.abd_extra_h12, x_c).reshape(topo.num_cliques * 4, 3, k_col)
+            y = y.index_add(0, topo.clique_nodes.reshape(-1), y_c)
+        if (
+            self.st_nodes is not None
+            and self.st_weights is not None
+            and self.st_k33 is not None
+            and int(self.st_nodes.shape[0]) > 0
+        ):
+            # r_st: (M_st, 3, K) = sum_s w_{m,s} * x[n_{m,s}]
+            x_st = x[self.st_nodes]  # (M_st, S, 3, K)
+            r_st = (self.st_weights[:, :, None, None] * x_st).sum(dim=1)  # (M_st, 3, K)
+            f_st = torch.bmm(self.st_k33, r_st)  # (M_st, 3, K)
+            f_all = (self.st_weights[:, :, None, None] * f_st[:, None, :, :]).reshape(-1, 3, k_col)
+            y = y.index_add(0, self.st_nodes.reshape(-1), f_all)
+        if (
+            self.e_u is not None
+            and self.e_v is not None
+            and self.e_k33 is not None
+            and int(self.e_u.shape[0]) > 0
+        ):
+            diff_c = x[self.e_u] - x[self.e_v]
+            f_c = torch.bmm(self.e_k33, diff_c)
+            y = y.index_add(0, self.e_u, f_c)
+            y = y.index_add(0, self.e_v, -f_c)
+        return y.masked_fill(~self.free_m[:, :, None], 0.0)
+
+    def block_smooth_batched(self, r: torch.Tensor) -> torch.Tensor:
+        """Exact 3x3 vertex + 12x12 ABD contact-torque Cholesky block smoother on (N, 3, K)."""
+        out = torch.bmm(self.d_v_inv, r)
+        if self.abd_l12 is not None and self.topo.num_cliques > 0:
+            k_col = r.shape[-1]
+            rc = r[self.topo.clique_nodes].reshape(self.topo.num_cliques, 12, k_col)
+            xc = torch.cholesky_solve(rc, self.abd_l12).reshape(self.topo.num_cliques * 4, 3, k_col)
+            out = out.index_copy(0, self.topo.clique_nodes.reshape(-1), xc)
+        return out.masked_fill(~self.free_m[:, :, None], 0.0)
+
+    def vcycle_batched(self, r: torch.Tensor) -> torch.Tensor:
+        """Provably-SPD symmetric 2-level 6-DOF dynamic-contact SA-AMG V-cycle on (N, 3, K)."""
+        k_col = r.shape[-1]
+        om = self.smooth_omega
+        x0 = om * self.block_smooth_batched(r)
+        res = r - self.spmv_batched(x0)
+        r_loc = torch.bmm(self.b_i_t, res)
+        rc = torch.zeros((self.c_cnt, 6, k_col), dtype=torch.float64, device=self.dev)
+        rc = rc.index_add(0, self.f2c, r_loc)
+        ec = torch.cholesky_solve(rc.reshape(6 * self.c_cnt, k_col), self.l_ac).reshape(self.c_cnt, 6, k_col)
+        dx_c = torch.bmm(self.b_i, ec[self.f2c])
+        x1 = (x0 + dx_c).masked_fill(~self.free_m[:, :, None], 0.0)
+        res2 = r - self.spmv_batched(x1)
+        return (x1 + om * self.block_smooth_batched(res2)).masked_fill(~self.free_m[:, :, None], 0.0)
+
+    @property
+    def d_soft(self) -> torch.Tensor:
+        """O(3)-invariant soft-shell spectral scale matching ``SAAMGSolver.d_soft``."""
+        if self._d_soft_cache is None:
+            ev_d, _ = _eigh3x3_fast(self.d_v)
+            e0_c = ev_d[:, 0].clamp_min(self.m_d)
+            e1 = ev_d[:, 1].clamp_min(0.0)
+            soft_shell = (
+                self.topo.has_normal_space
+                & (~self.topo.is_joint_v)
+                & (~self.topo.in_clique)
+                & (e1 > 5.0 * e0_c)
+            )
+            self._d_soft_cache = torch.where(soft_shell, e0_c, torch.zeros_like(self.m_d))
+        return self._d_soft_cache
+
+    @property
+    def nn_filter_weight(self) -> torch.Tensor:
+        """O(3)-invariant soft-mode spectral weight for neural residual filtering across all topologies.
+
+        - Planar thin-shell vertices (``has_normal_space``): matches ``d_soft`` (soft bending eigenvalue).
+        - Non-planar 3D vertices (Tet/Rod): smallest SPD diagonal eigenvalue ``e0_c >= m_d`` so
+          ``H_surr_dyn^{-1} (w * u_nn)`` preserves soft elastic & tangential modes while suppressing
+          stiff barrier-normal violations.
+        - ABD rigid-body 4-cliques (``in_clique``): inertia scale ``m_d`` so ``H_surr_dyn^{-1} (m_d * u_nn)``
+          projects neural updates onto the orthogonality-preserving 6-DOF rigid-body subspace.
+        """
+        if self._nn_weight_cache is None:
+            ev_d, _ = _eigh3x3_fast(self.d_v)
+            e0_c = ev_d[:, 0].clamp_min(self.m_d)
+            non_planar_w = torch.where(self.topo.in_clique, self.m_d, e0_c)
+            if self.topo.any_planar:
+                e1 = ev_d[:, 1].clamp_min(0.0)
+                soft_shell = (
+                    self.topo.has_normal_space
+                    & (~self.topo.is_joint_v)
+                    & (~self.topo.in_clique)
+                    & (e1 > 5.0 * e0_c)
+                )
+                planar_w = torch.where(soft_shell, e0_c, torch.zeros_like(self.m_d))
+                self._nn_weight_cache = torch.where(self.topo.has_normal_space, planar_w, non_planar_w)
+            else:
+                self._nn_weight_cache = non_planar_w
+        return self._nn_weight_cache
+
+    def solve_batched(self, rhs: torch.Tensor, *, n_cg: int = 12) -> torch.Tensor:
+        """Zero-sync, CUDA-graph-safe batched 2-level Dynamic-Contact SA-AMG PCG on (N, 3, K)."""
+        b = rhs.double().masked_fill(~self.free_m[:, :, None], 0.0)
+        x = torch.zeros_like(b)
+        r = b.clone()
+        z = self.vcycle_batched(r)
+        p = z.clone()
+        rz = (r * z).sum(dim=(0, 1))
+        for _ in range(n_cg):
+            ap = self.spmv_batched(p)
+            pap = (p * ap).sum(dim=(0, 1))
+            active = (rz > 1e-28) & (pap > 1e-28)
+            alpha = torch.where(active, rz / pap.clamp_min(1e-30), torch.zeros_like(rz))
+            x = x + alpha[None, None, :] * p
+            r = r - alpha[None, None, :] * ap
+            z = self.vcycle_batched(r)
+            rz_new = (r * z).sum(dim=(0, 1))
+            beta = torch.where(active & (rz_new > 1e-28), rz_new / rz.clamp_min(1e-30), torch.zeros_like(rz))
+            p = z + beta[None, None, :] * p
+            rz = rz_new
+        return x
+
+
+# ----------------------------------------------------------------------------------------------
+# Drop-in Dynamic-Contact SA-AMG Preconditioned L-BFGS Step
+# ----------------------------------------------------------------------------------------------
+
+
+def dynamic_contact_sa_amg_step(
+    *,
+    raw_gradient: torch.Tensor,
+    hessian6: torch.Tensor,
+    inertia_diag: torch.Tensor,
+    pinned: torch.Tensor,
+    graph: MeshGraph,
+    x_rest: torch.Tensor | None,
+    S_m: torch.Tensor,
+    Y_m: torch.Tensor,
+    valid: torch.Tensor,
+    ptr: torch.Tensor,
+    is_frame_boundary: torch.Tensor,
+    cache: SAAMGStateCache,
+    contact_pack: DynamicContactPack | None = None,
+    live_positions: torch.Tensor | None = None,
+    u_nn: torch.Tensor | None = None,
+    nn_residual_scale: float = 0.0,
+    is_cold_start: bool = False,
+    lbfgs_window: int = 8,
+    n_cg: int = 12,
+    gamma_min: float = 0.15,
+    gamma_max: float | None = None,
+    init_step: float = 0.65,
+    max_coarse: int = 16,
+    enable_stiff_contact_reagg: bool = True,
+    reagg_strength_thresh: float = 0.25,
+    S_v: torch.Tensor | None = None,
+    Y_v: torch.Tensor | None = None,
+    H_inv: torch.Tensor | None = None,
+    u_sub: torch.Tensor | None = None,
+    g_exact_rem: torch.Tensor | None = None,
+    use_galerkin: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute strictly O(N + E + M_st) Dynamic-Contact SA-AMG Preconditioned L-BFGS descent step.
+
+    Zero host syncs, 100% CUDA-graph capture safe, zero family IDs, strictly O(3)-equivariant.
+    Returns ``(p_amg (N, 3) float64, contact_active () bool)``.
+    """
+    dev = raw_gradient.device
+    pin_m = pinned[:, None]
+    g = raw_gradient.detach().double().masked_fill(pin_m, 0.0)
+    state = cache.get_or_build(
+        graph, x_rest, hessian6, inertia_diag, max_coarse=max_coarse, is_cold_start=is_cold_start,
+    )
+    topo = state.topo
+
+    next_step = torch.where(is_frame_boundary, torch.zeros_like(state.step_in_frame), state.step_in_frame + 1)
+    state.step_in_frame.copy_(next_step)
+
+    ref_axes = state.prev_axes
+    if live_positions is not None and topo.num_cliques > 0:
+        x_l = live_positions.detach().double()
+        q0_l = x_l[topo.clique_nodes[:, 0]]
+        ax_list = []
+        for k in range(3):
+            dv = x_l[topo.clique_nodes[:, k + 1]] - q0_l
+            ax_list.append(dv / dv.norm(dim=-1, keepdim=True).clamp_min(1e-12))
+        ref_axes = torch.stack(ax_list, dim=1)
+
+    surr = build_dynamic_contact_surrogate(
+        hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, contact_pack=contact_pack,
+    )
+    contact_active: torch.Tensor = surr["contact_active"]
+    cd_prev = state.contact_cooldown
+    cd_next = torch.where(contact_active, torch.full_like(cd_prev, 60), (cd_prev - 1).clamp_min(0))
+    state.contact_cooldown.copy_(cd_next)
+    contact_active = cd_next > 0
+    a_signed = surr["a_signed"]
+    if a_signed is not None and topo.num_cliques > 0 and live_positions is None:
+        update_ax = state.step_in_frame >= 1
+        state.prev_axes.copy_(torch.where(update_ax, a_signed.detach(), state.prev_axes))
+
+    solver = DynamicContactSAAMGSolver(
+        inertia_diag,
+        pinned,
+        topo,
+        surr,
+        live_positions=live_positions,
+        enable_stiff_contact_reagg=enable_stiff_contact_reagg,
+        reagg_strength_thresh=reagg_strength_thresh,
+    )
+
+    m = int(S_m.shape[0])
+    w = min(lbfgs_window, m)
+    offs = torch.arange(w, dtype=torch.long, device=dev)
+    idx_w = (ptr.squeeze() - w + offs) % m
+    skip_slot0 = (idx_w == 0) & (state.step_in_frame <= m)
+
+    h6_d = hessian6.detach().double()
+    h_tr_diag = ((h6_d[:, 0].abs() + h6_d[:, 1].abs() + h6_d[:, 2].abs()) / 3.0).clamp_min(1e-12)
+    h_tr_max = h_tr_diag.masked_fill(pinned, 0.0).amax()
+    h_tr_min = h_tr_diag.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+    secant_f32_limited = (h_tr_max / h_tr_min) > 1e7
+    v_w = valid[idx_w] & (~skip_slot0) & (~secant_f32_limited)
+
+    s_w = S_m[idx_w]
+    y_w = Y_m[idx_w]
+    sy_w = (s_w * y_w).sum(dim=(1, 2))
+    ok_w = v_w & (sy_w > 1e-24)
+    rho_w = torch.where(ok_w, 1.0 / sy_w.clamp_min(1e-24), torch.zeros_like(sy_w))
+
+    q = g.clone()
+    alphas = [torch.zeros((), dtype=torch.float64, device=dev)] * w
+    for i in range(w - 1, -1, -1):
+        a_i = rho_w[i] * (s_w[i] * q).sum()
+        alphas[i] = a_i
+        q = q - a_i * y_w[i]
+
+    allow_galerkin = (topo.num_cliques == 0) and (not topo.any_planar)
+    # With exact dynamic contact & 12x12 ABD condensation, H_surr_dyn closely matches H_true,
+    # allowing fuller Newton-like BB2 scaling up to 1.0 (instead of capping cliques at 0.60).
+    has_dyn_contact = contact_pack is not None and (
+        (surr["st_nodes"] is not None and int(surr["st_nodes"].shape[0]) > 0)
+        or (surr["e_u"] is not None and int(surr["e_u"].shape[0]) > 0)
+        or (surr["abd_extra_h12"] is not None)
+    )
+    default_gmax = 1.0 if (allow_galerkin or has_dyn_contact) else 0.60
+    eff_gamma_max = default_gmax if gamma_max is None else float(gamma_max)
+    if use_galerkin is not None:
+        use_galerkin = use_galerkin & (~secant_f32_limited)
+    has_galerkin_inputs = (
+        allow_galerkin
+        and use_galerkin is not None
+        and S_v is not None
+        and Y_v is not None
+        and H_inv is not None
+        and u_sub is not None
+        and g_exact_rem is not None
+    )
+    rhs0 = torch.where(use_galerkin, g_exact_rem, q) if has_galerkin_inputs else q  # type: ignore[arg-type]
+
+    y_last = y_w[-1]
+    has_last = ok_w[-1]
+    use_nn_filt = (u_nn is not None) and (nn_residual_scale > 0.0)
+    f_nn: torch.Tensor | None = None
+    if use_nn_filt:
+        assert u_nn is not None
+        f_nn = (solver.nn_filter_weight[:, None] * u_nn.double()).masked_fill(pin_m, 0.0)
+        rhs = torch.stack((rhs0, y_last, f_nn), dim=-1)
+        sol = solver.solve_batched(rhs, n_cg=n_cg)
+        r0 = sol[:, :, 0]
+        hy_last = sol[:, :, 1]
+        u_nn_filt = sol[:, :, 2]
+    else:
+        rhs = torch.stack((rhs0, y_last), dim=-1)
+        sol = solver.solve_batched(rhs, n_cg=n_cg)
+        r0 = sol[:, :, 0]
+        hy_last = sol[:, :, 1]
+        u_nn_filt = None
+
+    yhy = (y_last * hy_last).sum()
+    sy_last = sy_w[-1]
+    bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
+    fallback_gamma = (
+        torch.where(use_galerkin, yhy.new_full((), 0.50), yhy.new_full((), init_step))
+        if has_galerkin_inputs
+        else yhy.new_full((), init_step)
+    )
+    gamma = torch.where(
+        bb2_ok,
+        (sy_last / yhy.clamp_min(1e-24)).clamp(gamma_min, eff_gamma_max),
+        fallback_gamma,
+    )
+    r = gamma * r0
+
+    for i in range(w):
+        b_i = rho_w[i] * (y_w[i] * r).sum()
+        r = r + s_w[i] * (alphas[i] - b_i)
+
+    p = -r
+    if has_galerkin_inputs:
+        assert S_v is not None and Y_v is not None and H_inv is not None
+        assert u_sub is not None and g_exact_rem is not None and use_galerkin is not None
+        z_gal = (-gamma * r0).masked_fill(pin_m, 0.0)
+        c_z = H_inv @ (Y_v @ z_gal.reshape(-1))
+        z_orth = (z_gal - (c_z @ S_v).reshape_as(z_gal)).masked_fill(pin_m, 0.0)
+        z_n2 = (z_gal * z_gal).sum()
+        zo_n2 = (z_orth * z_orth).sum()
+        zo_g = (z_orth * g_exact_rem).sum()
+        zo_bad = (zo_g >= 0.0) | (zo_n2 > 9.0 * z_n2)
+        z_use = torch.where(zo_bad, z_gal, z_orth)
+        p_gal = (u_sub + z_use).masked_fill(pin_m, 0.0)
+        p = torch.where(use_galerkin, p_gal, p)
+
+    # Zero-sync mathematical descent guard
+    pg = (p * g).sum()
+    uphill = pg >= 0.0
+    p_fb = -init_step * torch.bmm(solver.d_v_inv, g[:, :, None])[:, :, 0]
+    p = torch.where(uphill, p_fb, p)
+
+    if u_nn_filt is not None and f_nn is not None:
+        gu_f = (u_nn_filt.detach() * g).sum()
+        g_n2 = (g * g).sum()
+        u_desc = torch.where(gu_f < 0.0, u_nn_filt, torch.zeros_like(u_nn_filt))
+        p_max = p.detach().norm(dim=-1).amax()
+        u_max = u_desc.detach().norm(dim=-1).amax()
+        if topo.any_planar:
+            u_cap = (nn_residual_scale * p_max).clamp_max(0.04)
+            u_sc = torch.where(
+                (u_max > u_cap) & (u_max > 1e-18), u_cap / u_max.clamp_min(1e-18), torch.ones_like(u_max)
+            )
+        else:
+            # Zero-extra-SpMV exact quadratic trust scaling for non-planar 3D rigid/Tet HOI:
+            # u^T H_surr u == u^T f_nn since H_surr u = f_nn. Bounds neural residual strictly
+            # below surrogate curvature overshoot and scales cleanly to zero as ||g|| -> 0.
+            uhu_f = (u_desc.detach() * f_nn.detach()).sum()
+            alpha_q = torch.where(
+                (gu_f < 0.0) & (uhu_f > 1e-24),
+                (-gu_f / uhu_f.clamp_min(1e-24)).clamp(0.0, 1.0),
+                torch.zeros_like(uhu_f),
+            )
+            eff_scale = 0.25 * float(nn_residual_scale) * alpha_q
+            u_cap = (0.25 * float(nn_residual_scale) * p_max).clamp_max(0.04)
+            u_cap_sc = torch.where(
+                (u_max > u_cap) & (u_max > 1e-18), u_cap / u_max.clamp_min(1e-18), torch.ones_like(u_max)
+            )
+            u_sc = torch.minimum(eff_scale, u_cap_sc)
+        p = p + torch.where(g_n2 > 1e-24, u_sc, torch.zeros_like(u_sc)) * u_desc
+
+    p = p.masked_fill(pin_m, 0.0)
+    return p, contact_active
+
+
+# ----------------------------------------------------------------------------------------------
+# Non-invasive Wrapper Connecting Frozen Champion MultigridOptimizer to DynamicContactSAAMG
+# ----------------------------------------------------------------------------------------------
+
+
+class DynamicContactNeuralRunner:
+    """Zero-retrain adapter pairing any frozen Champion ``MultigridOptimizer`` with ``DynamicContactSAAMG``.
+
+    Preserves all learned GNN weights, features, Krylov ring buffer, and trust-region logic of
+    ``MultigridOptimizer`` while routing the SA-AMG preconditioner through
+    ``dynamic_contact_sa_amg_step(..., contact_pack=contact_pack)`` without modifying ``sa_amg.py``
+    or ``multigrid.py``.
+    """
+
+    def __init__(
+        self,
+        network: Any,
+        *,
+        n_cg: int = 12,
+        init_step: float = 0.65,
+        enable_stiff_contact_reagg: bool = True,
+        reagg_strength_thresh: float = 0.25,
+    ) -> None:
+        self.network = network
+        self.n_cg = int(n_cg)
+        self.init_step = float(init_step)
+        self.enable_stiff_contact_reagg = bool(enable_stiff_contact_reagg)
+        self.reagg_strength_thresh = float(reagg_strength_thresh)
+        self._cache = SAAMGStateCache()
+
+    def reset_cache(self) -> None:
+        self._cache = SAAMGStateCache()
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        *,
+        gradient: torch.Tensor,
+        history: Any,
+        pinned: torch.Tensor,
+        graph: MeshGraph,
+        hessian6: torch.Tensor | None = None,
+        inertia_diag: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        contact_pack: DynamicContactPack | None = None,
+    ) -> tuple[torch.Tensor, Any]:
+        """Execute frozen Champion GNN + DynamicContactSAAMG with exact History parity."""
+        from ..physics.abd.math import solve_sym3x3_blocks
+        from ..state import History
+        from .features import multigrid_node_features
+
+        net = self.network
+        if (
+            (not getattr(net, "sa_amg_precond", False))
+            or hessian6 is None
+            or inertia_diag is None
+            or getattr(net, "krylov_dim", 0) <= 0
+        ):
+            return net(
+                gradient=gradient,
+                history=history,
+                pinned=pinned,
+                graph=graph,
+                hessian6=hessian6,
+                inertia_diag=inertia_diag,
+                positions=positions,
+            )
+
+        batch, vertices, _ = gradient.shape
+        true_raw_gradient = gradient.masked_fill(pinned[None, :, None], 0.0) if pinned is not None else gradient
+        # Keep Krylov frame-boundary detection in exact parity with MultigridOptimizer (positions=None)
+        # while supplying live_positions strictly to DynamicContactSAAMG's O(3)-equivariant lever arms.
+        krylov_state = net._krylov_prepare_single_with_flag(
+            true_raw_gradient, pinned, history, positions=None, hessian6=hessian6,
+        )
+        (
+            next_krylov_s,
+            next_krylov_y,
+            next_krylov_valid,
+            next_krylov_ptr,
+            S_v,
+            Y_v,
+            H_inv,
+            u_sub,
+            g_rem,
+            d_inv_sqrt,
+            is_frame_boundary,
+            g_exact_rem,
+            use_galerkin,
+        ) = krylov_state
+        has_v = next_krylov_valid.any()
+        net_gradient = gradient
+        if net.krylov_pre_residual:
+            g_rem_in = g_rem.to(gradient.dtype)[None]
+            net_gradient = torch.where(has_v, g_rem_in, gradient)
+        krylov_res6 = None
+        if net.krylov_res_encoder:
+            g_rem_zeroed = torch.where(has_v, g_rem, torch.zeros_like(g_rem))
+            krylov_res6 = net._compute_krylov_res6_single(g_rem_zeroed, hessian6, pinned)
+
+        features, _, p_newton, _ = multigrid_node_features(
+            gradient=net_gradient,
+            history=history,
+            pinned=pinned,
+            graph=graph,
+            local_features=net.local_features,
+            latent_dim=net.latent_dim,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            hessian_features=net.hessian_features,
+            interface_features=net.interface_features,
+            secant_momentum=net.secant_momentum,
+            hessian_frame=net.hessian_frame,
+            return_newton=True,
+        )
+
+        live_pos: torch.Tensor | None = None
+        lever_triple = None
+        next_evec_init = history.evec_init
+        next_evec_prev = history.evec_prev
+        next_evec_valid = history.evec_valid
+        if net.rodrigues_coarse or net.geom_features:
+            if positions is not None:
+                pos = positions.detach()
+                live_pos = pos[None] if pos.ndim == 2 else pos
+            elif (
+                history.positions is not None
+                and hasattr(graph, "compute_corotational_lever_arms")
+                and getattr(graph, "coarse", None) is not None
+            ):
+                graph_mg: Any = graph
+                r_phys, r_hat, sigma_c, next_evec_init, next_evec_prev, next_evec_valid = (
+                    graph_mg.compute_corotational_lever_arms(
+                        history.positions.flatten(0, 1),
+                        hessian6,
+                        history.evec_init,
+                        history.evec_prev,
+                        history.evec_valid,
+                    )
+                )
+                lever_triple = (r_phys, r_hat, sigma_c)
+            elif history.positions is not None:
+                live_pos = history.positions
+
+        base_ls_v = history.log_scale.mean(dim=-1, keepdim=True).expand(batch, vertices, 1).flatten(0, 1)
+        normalized, coarse_dir, rigid_dx = net._encode_hidden_with_coarse(
+            features.flatten(0, 1),
+            graph,
+            live_positions=None if live_pos is None else live_pos.flatten(0, 1),
+            lever_triple=lever_triple,
+            base_log_scale_per_vertex=base_ls_v,
+            krylov_res6=krylov_res6,
+        )
+        direction, local_offset, _ = net._head_outputs(normalized)
+        hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
+        direction = direction.reshape(batch, vertices, 3)
+        delta_global = net.scale_controller(hidden.mean(dim=1, keepdim=True))
+        log_scale = net._clamp_scale(history.log_scale + delta_global.to(history.log_scale.dtype))
+        if local_offset is not None:
+            effective_log_scale = net._clamp_scale(log_scale + local_offset.reshape(batch, vertices, 3).to(log_scale.dtype))
+            multigrid_step = effective_log_scale.exp() * direction
+        else:
+            multigrid_step = log_scale.exp() * direction
+        if coarse_dir is not None:
+            multigrid_step = multigrid_step + log_scale.exp() * coarse_dir.reshape(batch, vertices, 3)
+
+        update = multigrid_step
+        g_norm = true_raw_gradient.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
+        g_gate = (g_norm / (g_norm + 1e-12)).to(update.dtype)
+        if rigid_dx is not None:
+            r_dx = rigid_dx.reshape(batch, vertices, 3)
+            if pinned is not None:
+                r_dx = r_dx.masked_fill(pinned[None, :, None], 0.0)
+            update = update + g_gate * r_dx.to(update.dtype)
+        if net.momentum_head is not None:
+            beta = (0.95 * torch.tanh(net.momentum_head(normalized))).reshape(batch, vertices, 1)
+            s_prev = history.last_update.detach().to(update.dtype)
+            if pinned is not None:
+                s_prev = s_prev.masked_fill(pinned[None, :, None], 0.0)
+            update = update + (beta * g_gate) * s_prev
+
+        live_pos_2d = None if positions is None else (positions[0] if positions.ndim == 3 else positions)
+        x_rest = None if history.positions is None else history.positions[0]
+        is_capturing = true_raw_gradient.is_cuda and torch.cuda.is_current_stream_capturing()
+        is_cold_start = (not is_capturing) and (
+            history.krylov_valid is None
+            or ((not bool(history.krylov_valid.any())) and float(history.last_update.detach().abs().amax()) < 1e-14)
+        )
+
+        p_amg, contact_active = dynamic_contact_sa_amg_step(
+            raw_gradient=true_raw_gradient[0],
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            pinned=pinned,
+            graph=graph,
+            x_rest=x_rest,
+            S_m=next_krylov_s,
+            Y_m=next_krylov_y,
+            valid=next_krylov_valid,
+            ptr=next_krylov_ptr,
+            is_frame_boundary=is_frame_boundary,
+            cache=self._cache,
+            contact_pack=contact_pack,
+            live_positions=live_pos_2d,
+            u_nn=update[0],
+            nn_residual_scale=float(getattr(net, "sa_amg_nn_residual", 0.0)),
+            is_cold_start=is_cold_start,
+            n_cg=self.n_cg,
+            init_step=self.init_step,
+            enable_stiff_contact_reagg=self.enable_stiff_contact_reagg,
+            reagg_strength_thresh=self.reagg_strength_thresh,
+            S_v=S_v,
+            Y_v=Y_v,
+            H_inv=H_inv,
+            u_sub=u_sub,
+            g_exact_rem=g_exact_rem,
+            use_galerkin=use_galerkin,
+        )
+
+        # Check whether active dynamic cross-body contact stencils/edges/12x12 blocks are present
+        has_dyn_contact = torch.zeros((), dtype=torch.bool, device=true_raw_gradient.device)
+        if contact_pack is not None:
+            if contact_pack.stencil_valid is not None and int(contact_pack.stencil_valid.numel()) > 0:
+                has_dyn_contact = has_dyn_contact | contact_pack.stencil_valid.any()
+            elif contact_pack.stencil_nodes is not None and int(contact_pack.stencil_nodes.shape[0]) > 0:
+                has_dyn_contact = torch.ones((), dtype=torch.bool, device=true_raw_gradient.device)
+            if contact_pack.edge_valid is not None and int(contact_pack.edge_valid.numel()) > 0:
+                has_dyn_contact = has_dyn_contact | contact_pack.edge_valid.any()
+            elif contact_pack.edge_u is not None and int(contact_pack.edge_u.shape[0]) > 0:
+                has_dyn_contact = torch.ones((), dtype=torch.bool, device=true_raw_gradient.device)
+            if contact_pack.abd_contact_h12 is not None and int(contact_pack.abd_contact_h12.shape[0]) > 0:
+                has_dyn_contact = has_dyn_contact | (contact_pack.abd_contact_h12.abs().amax() > 1e-12)
+
+        pin_m = pinned[:, None]
+        p_max = p_amg.detach().norm(dim=-1).amax()
+        amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
+        p_scale = torch.where(
+            (p_max > amg_cap) & (p_max > 1e-18), amg_cap / p_max.clamp_min(1e-18), torch.ones_like(p_max)
+        )
+        u_amg = (p_amg * p_scale).masked_fill(pin_m, 0.0)[None].to(update.dtype)
+
+        # Compute exact Neural Krylov branch (matching MultigridOptimizer.forward for anti-seesaw parity
+        # when NO dynamic cross-body contacts exist, e.g. pure kinematic OBB colliders!)
+        u_krylov = net._krylov_combine_single(
+            update, true_raw_gradient, pinned, S_v, Y_v, H_inv, u_sub, g_rem, d_inv_sqrt, next_krylov_valid,
+        )
+        p_trust = p_newton
+        if net.krylov_pre_residual:
+            p_trust = solve_sym3x3_blocks(
+                hessian6.detach().float(), true_raw_gradient[0].detach().float(), eps=1e-9, reg_rel=1e-4
+            )
+        u_krylov, ls_krylov, did_bt_krylov, did_ov_krylov = net._apply_krylov_trust_and_backtrack_single(
+            u_krylov,
+            log_scale,
+            true_raw_gradient,
+            history,
+            pinned,
+            p_trust,
+            next_krylov_valid.any(),
+            is_frame_boundary=is_frame_boundary,
+        )
+
+        # Posterior directional secant monotone backtrack on u_amg (exact parity with MultigridOptimizer!)
+        g_bt = true_raw_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+        s_prev_bt = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
+        g_prev_bt = history.last_gradient[0].detach().double().masked_fill(pin_m, 0.0)
+        s_n2_bt = (s_prev_bt * s_prev_bt).sum()
+        gp_s_bt = (g_prev_bt * s_prev_bt).sum()
+        gc_s_bt = (g_bt * s_prev_bt).sum()
+        de_trap_bt = 0.5 * (gp_s_bt + gc_s_bt)
+        sy_bt = gc_s_bt - gp_s_bt
+        did_bt = (s_n2_bt > 1e-20) & (de_trap_bt > 0.0) & (gc_s_bt > 0.0) & (~is_frame_boundary)
+        alpha_bt = torch.where(
+            (gp_s_bt < 0.0) & (sy_bt > 1e-18),
+            (-gp_s_bt / sy_bt.clamp_min(1e-18)).clamp(0.05, 0.5),
+            gp_s_bt.new_full((), 0.25),
+        )
+        u_bt = ((alpha_bt - 1.0) * s_prev_bt).masked_fill(pin_m, 0.0)[None].to(u_amg.dtype)
+        damped_ls = net._clamp_scale(history.log_scale - math.log(2.0))
+        u_amg = torch.where(did_bt, u_bt, u_amg)
+        ls_amg = torch.where(did_bt, damped_ls, ls_krylov)
+
+        if history.ext_force_seen is not None:
+            ext_unpinned = (~pinned.any()) & history.ext_force_seen.any()
+            contact_active = contact_active | ext_unpinned
+
+        # Contact-gated trust cap on u_krylov (matching MultigridOptimizer)
+        p_max_c = p_trust.detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+        u_kr_max = u_krylov[0].detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+        ov_kr = contact_active & did_ov_krylov
+        c_nom = torch.where(next_krylov_valid.any(), p_max_c.new_full((), 4.0), p_max_c.new_full((), 1.0))
+        c_ov = torch.where(next_krylov_valid.any(), p_max_c.new_full((), 1.5), p_max_c.new_full((), 0.5))
+        cap_c = (torch.where(ov_kr, c_ov, c_nom) * p_max_c).clamp_max(0.08)
+        need_cap_c = contact_active & (~did_bt_krylov) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
+        sc_c = torch.where(need_cap_c, cap_c / u_kr_max.clamp_min(1e-18), u_kr_max.new_ones(()))
+        u_krylov = u_krylov * sc_c.to(u_krylov.dtype)
+        damped_ls_c = net._clamp_scale(history.log_scale - math.log(4.0))
+        ls_krylov = torch.where(
+            contact_active & did_bt_krylov,
+            damped_ls_c,
+            torch.where(ov_kr, torch.minimum(ls_krylov, history.log_scale), ls_krylov),
+        )
+
+        # On planar thin-shell contact (no 3D rigid cliques), apply the same scale-invariant barrier
+        # trust cap to u_amg so multi-layer pinched cloth never overshoots a stiff rigid-jaw IPC wall.
+        st_cached = self._cache._by_graph.get(
+            (id(graph), int(graph.row_ptr.data_ptr()), int(graph.neighbors.data_ptr()), vertices)
+        )
+        if st_cached is not None and st_cached.topo.any_planar and st_cached.topo.num_cliques == 0:
+            u_amg_max = u_amg[0].detach().float().masked_fill(pin_m, 0.0).norm(dim=-1).amax()
+            need_cap_a = contact_active & (~did_bt) & (u_amg_max > cap_c) & (u_amg_max > 1e-18)
+            sc_a = torch.where(need_cap_a, cap_c / u_amg_max.clamp_min(1e-18), u_amg_max.new_ones(()))
+            u_amg = u_amg * sc_a.to(u_amg.dtype)
+
+        # Exact Galerkin polish parity with MultigridOptimizer
+        g_sq_d = (d_inv_sqrt * g_bt).square().sum()
+        g_rem_sq_d = (d_inv_sqrt * g_rem).square().sum()
+        G_sy_chk = S_v @ Y_v.T
+        g_sy_asym_chk = (G_sy_chk - G_sy_chk.T).norm() / G_sy_chk.norm().clamp_min(1e-18)
+        h6_chk = hessian6.detach().double()
+        h_tr_chk = ((h6_chk[:, 0].abs() + h6_chk[:, 1].abs() + h6_chk[:, 2].abs()) / 3.0).clamp_min(1e-12)
+        secant_f32_lim = (
+            h_tr_chk.masked_fill(pinned, 0.0).amax()
+            / h_tr_chk.masked_fill(pinned, 1e30).amin().clamp_min(1e-12)
+        ) > 1e7
+        exact_polish = (
+            (next_krylov_valid.sum() >= 2)
+            & (g_sy_asym_chk < 1e-2)
+            & (g_rem_sq_d < 1e-4 * g_sq_d)
+            & (g_sq_d > 1e-24)
+            & (~secant_f32_lim)
+        )
+
+        # Key PROB-002 routing:
+        # When dynamic cross-body contact pack is active, DynamicContactSAAMG handles the contact
+        # interface directly (never discarding cross-body coupling by falling back to Krylov!).
+        # When no dynamic contact pack is supplied and external kinematic contact spikes engage,
+        # retain MultigridOptimizer's exact Krylov handoff for 100% anti-seesaw parity.
+        use_krylov_fallback = (contact_active & (~has_dyn_contact)) | exact_polish
+        u_out = torch.where(use_krylov_fallback, u_krylov, u_amg).masked_fill(pinned[None, :, None], 0.0)
+        log_scale_out = torch.where(use_krylov_fallback, ls_krylov, ls_amg)
+
+        next_ext_force_seen = history.ext_force_seen
+        if getattr(net, "conserve_momentum", False):
+            u_out, next_ext_force_seen = net._apply_momentum_conservation_single(
+                u_out, true_raw_gradient, inertia_diag, pinned, history, is_frame_boundary=is_frame_boundary,
+            )
+        next_latent = net._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
+
+        next_history = History(
+            true_raw_gradient,
+            u_out,
+            log_scale_out,
+            next_latent,
+            positions=history.positions,
+            evec_init=next_evec_init,
+            evec_prev=next_evec_prev,
+            evec_valid=next_evec_valid,
+            ext_force_seen=next_ext_force_seen,
+            krylov_s=next_krylov_s,
+            krylov_y=next_krylov_y,
+            krylov_valid=next_krylov_valid,
+            krylov_ptr=next_krylov_ptr,
+        )
+        return u_out, next_history
+
+
+def dynamic_contact_amg_train_step(
+    *,
+    u_nn: torch.Tensor,
+    raw_gradient: torch.Tensor,
+    hessian6: torch.Tensor,
+    inertia_diag: torch.Tensor,
+    pinned: torch.Tensor,
+    graph: MeshGraph,
+    x_rest: torch.Tensor | None,
+    S_m: torch.Tensor,
+    Y_m: torch.Tensor,
+    valid: torch.Tensor,
+    ptr: torch.Tensor,
+    is_frame_boundary: torch.Tensor,
+    cache: SAAMGStateCache,
+    contact_pack: DynamicContactPack | None = None,
+    live_positions: torch.Tensor | None = None,
+    nn_residual_scale: float = 0.5,
+    is_cold_start: bool = False,
+    n_cg: int = 8,
+    init_step: float = 0.65,
+    enable_stiff_contact_reagg: bool = True,
+    reagg_strength_thresh: float = 0.25,
+) -> torch.Tensor:
+    """Differentiable training-inference parity wrapper pairing DynamicContactSAAMG with neural residual ``u_nn``.
+
+    Computes the dynamic-contact SA-AMG + L-BFGS base step ``p_base`` under ``torch.no_grad()``
+    and filters the trainable neural proposal ``u_nn`` through the exact same SPD operator
+    ``H_surr_dyn^{-1} (nn_filter_weight * u_nn)`` with full autograd flow into ``u_nn`` (and
+    detached trust-region scaling matching inference).
+    """
+    dev = raw_gradient.device
+    pin_m = pinned[:, None]
+    out_dtype = u_nn.dtype
+
+    with torch.no_grad():
+        p_base, contact_active = dynamic_contact_sa_amg_step(
+            raw_gradient=raw_gradient,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            pinned=pinned,
+            graph=graph,
+            x_rest=x_rest,
+            S_m=S_m,
+            Y_m=Y_m,
+            valid=valid,
+            ptr=ptr,
+            is_frame_boundary=is_frame_boundary,
+            cache=cache,
+            contact_pack=contact_pack,
+            live_positions=live_positions,
+            u_nn=None,
+            nn_residual_scale=0.0,
+            is_cold_start=is_cold_start,
+            n_cg=n_cg,
+            init_step=init_step,
+            enable_stiff_contact_reagg=enable_stiff_contact_reagg,
+            reagg_strength_thresh=reagg_strength_thresh,
+        )
+        p_max = p_base.norm(dim=-1).amax()
+        amg_cap = torch.where(contact_active, p_max.new_full((), 0.02), p_max.new_full((), 0.08))
+        p_scale = torch.where(
+            (p_max > amg_cap) & (p_max > 1e-18), amg_cap / p_max.clamp_min(1e-18), torch.ones_like(p_max)
+        )
+        p_base = (p_base * p_scale).masked_fill(pin_m, 0.0)
+
+        # Build the exact same SPD operator for differentiable filtering of u_nn
+        state = cache.get_or_build(
+            graph, x_rest, hessian6, inertia_diag, max_coarse=16, is_cold_start=False,
+        )
+        topo = state.topo
+        ref_axes = state.prev_axes
+        if live_positions is not None and topo.num_cliques > 0:
+            x_l = live_positions.detach().double()
+            q0_l = x_l[topo.clique_nodes[:, 0]]
+            ref_axes = torch.stack(
+                [
+                    (x_l[topo.clique_nodes[:, k + 1]] - q0_l)
+                    / (x_l[topo.clique_nodes[:, k + 1]] - q0_l).norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                    for k in range(3)
+                ],
+                dim=1,
+            )
+        surr = build_dynamic_contact_surrogate(
+            hessian6, state.k_rest_tr, inertia_diag, topo, ref_axes, contact_pack=contact_pack,
+        )
+        solver = DynamicContactSAAMGSolver(
+            inertia_diag,
+            pinned,
+            topo,
+            surr,
+            live_positions=live_positions,
+            enable_stiff_contact_reagg=enable_stiff_contact_reagg,
+            reagg_strength_thresh=reagg_strength_thresh,
+        )
+        w_nn = solver.nn_filter_weight.detach()
+
+    # Differentiable SPD-filtered neural residual u_nn_filt = H_surr_dyn^{-1} (w_nn * u_nn)
+    f_nn = (w_nn[:, None] * u_nn.double()).masked_fill(pin_m, 0.0)
+    u_nn_filt = solver.vcycle_batched(f_nn[:, :, None])[:, :, 0]
+
+    with torch.no_grad():
+        g_d = raw_gradient.detach().double().masked_fill(pin_m, 0.0)
+        g_n2 = (g_d * g_d).sum()
+        p_max_b = p_base.norm(dim=-1).amax()
+        u_max = u_nn_filt.detach().norm(dim=-1).amax()
+        scale_nom = 0.25 * max(float(nn_residual_scale), 0.1)
+        u_cap = (scale_nom * p_max_b.clamp_min(1e-5)).clamp_max(0.04)
+        u_sc = torch.where(
+            (u_max > u_cap) & (u_max > 1e-18),
+            u_cap / u_max.clamp_min(1e-18),
+            torch.full_like(u_max, scale_nom),
+        )
+        u_sc = torch.where(g_n2 > 1e-24, u_sc, torch.zeros_like(u_sc))
+
+    out = (p_base + u_sc * u_nn_filt).masked_fill(pin_m, 0.0)
+    return out.to(device=dev, dtype=out_dtype)
+
+
+__all__ = [
+    "DynamicContactNeuralRunner",
+    "DynamicContactPack",
+    "DynamicContactSAAMGSolver",
+    "build_dynamic_contact_surrogate",
+    "dynamic_contact_amg_train_step",
+    "dynamic_contact_sa_amg_step",
+    "empty_contact_pack",
+    "extract_cloth_ipc_contact_pack",
+    "extract_surface_ipc_contact_pack",
+]

@@ -79,7 +79,9 @@ from ..physics.abd.math import (
     body_nodes,
     node_weights,
     outer_sym6,
+    pack_sym3x3,
     spd_project_sym3x3,
+    unpack_sym3x3,
 )
 from ..physics.coupled import _tet_energy_f64
 
@@ -557,15 +559,11 @@ class HOIBenchProblem(BenchProblem):
         else:
             inertia_diag = abd_inert
 
-        # Build unified coupling graph: ABD K4 + joints + Tet edges + body-vertex bindings + contact pairs
+        # Build unified structural coupling graph: ABD K4 + bilateral joints + Tet edges + ABD-Tet bindings.
+        # Dynamic unilateral contacts (body_pair_contacts, tet_body_contacts) are strictly excluded from static
+        # adjacency (matching CoupledSystem) so SA-AMG clique detection preserves every ABD 4-clique cleanly
+        # without fabricating fake BallJoints; live contact coupling is supplied via DynamicContactPack.
         edge_parts: list[torch.Tensor] = [abd_graph_edges(self.n_bodies, self.abd.joints, device=device)]
-        # Add body-pair contact edges so graph neural solvers can pass messages across contacting bodies
-        for cp in body_pair_contacts:
-            ia = torch.arange(4, device=device) + 4 * cp.body_a
-            ib = torch.arange(4, device=device) + 4 * cp.body_b
-            src = ia[:, None].expand(4, 4).reshape(-1)
-            dst = ib[None, :].expand(4, 4).reshape(-1)
-            edge_parts.append(torch.stack((torch.minimum(src, dst), torch.maximum(src, dst)), dim=0))
         if tet is not None:
             tets = tet.tets.to(device=device, dtype=torch.int64)
             tet_e = torch.cat([tets[:, [i, j]] for i in range(4) for j in range(i + 1, 4)], dim=0) + self.n_abd
@@ -578,10 +576,6 @@ class HOIBenchProblem(BenchProblem):
                     for k_node in range(4):
                         na = ba * 4 + k_node
                         edge_parts.append(torch.stack((torch.minimum(na, vb), torch.maximum(na, vb)), dim=0))
-            for tc in tet_body_contacts:
-                vids = torch.tensor(tc.tet_vids, device=device, dtype=torch.int64) + self.n_abd
-                b0 = torch.full_like(vids, tc.body_id * 4)
-                edge_parts.append(torch.stack((torch.minimum(b0, vids), torch.maximum(b0, vids)), dim=0))
 
         undir = torch.cat(edge_parts, dim=1)
         undir = torch.unique(undir.T, dim=0).T
@@ -980,44 +974,361 @@ class HOIBenchProblem(BenchProblem):
                     h_add[:, 2] = k_j
                     h6.index_add_(0, v_ids, h_add)
 
-        # Add servo diagonal stiffness contributions
+        # Add servo exact 12x12 diagonal stiffness contributions
         targets = (
             ctx.body_curr.to(device=x64.device, dtype=torch.float64)
             if ctx.body_curr is not None
             else self._servo_target_fn(self.dt).to(device=x64.device, dtype=torch.float64)
         )
+        servo_h12 = self._assemble_servo_h12_f64(q64, targets)
+        if servo_h12 is not None:
+            h12_43 = servo_h12.reshape(self.n_bodies, 4, 3, 4, 3)
+            for s in range(4):
+                diag_s = h12_43[:, s, :, s, :]  # (B, 3, 3)
+                idx_s = torch.arange(self.n_bodies, device=x64.device, dtype=torch.long) * 4 + s
+                h6.index_add_(0, idx_s, pack_sym3x3(diag_s))
+
+        h6.add_(self._assemble_contact_hess6_f64(x64, c64))
+        return spd_project_sym3x3(h6, 1e-6)
+
+    def _assemble_servo_h12_f64(
+        self, q64: torch.Tensor, targets: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Assemble exact O(3)-equivariant (B, 12, 12) SPD Hessians for all Prismatic & Wrist servos."""
+        if (not self.prismatic_servos) and (not self.wrist_servos):
+            return None
+        dev = q64.device
+        eye3 = torch.eye(3, dtype=torch.float64, device=dev)
+        h12 = torch.zeros((self.n_bodies, 12, 12), dtype=torch.float64, device=dev)
+        nodes = body_nodes(q64)
+        a_all = affine_matrices(q64, self.abd.lengths, _validate=False)
+
         for ps in self.prismatic_servos:
             s, _, _ = ps.anchor_and_stroke(q64, self.abd.lengths)
             k_eff_s = ps.kp / ((1.0 + ((s - targets[ps.target_idx]) * ps.kp / max(ps.f_max, 1e-9)).square()) ** 1.5)
             k_lim_lo = ipc_normal_stiffness_f64((s - ps.s_min).unsqueeze(0), ps.limit_margin, ps.k_limit, 1e-2).squeeze()
             k_lim_hi = ipc_normal_stiffness_f64((ps.s_max - s).unsqueeze(0), ps.limit_margin, ps.k_limit, 1e-2).squeeze()
-            k_s = float((k_eff_s + ps.kd / self.dt + k_lim_lo + k_lim_hi).item())
+            k_s = k_eff_s + ps.kd / self.dt + k_lim_lo + k_lim_hi
             u, v1, v2, _, _ = ps._basis(q64)
-            h_anc = outer_sym6(u.unsqueeze(0), k_s, 0.0) + outer_sym6(v1.unsqueeze(0), ps.k_trans, 0.0) + outer_sym6(v2.unsqueeze(0), ps.k_trans, 0.0)
-            loc = torch.tensor([ps.local_anchor], dtype=torch.float64, device=x64.device)
-            w = node_weights(loc, self.abd.lengths[ps.body_id : ps.body_id + 1])[0]
-            for k in range(4):
-                h6[4 * ps.body_id + k].add_(w[k].square() * h_anc[0])
-            # Orientation lock stiffness on ABD nodes
-            inv_l2 = 1.0 / float(self.abd.lengths[ps.body_id].square().item())
+            h_anc = (
+                k_s * (u[:, None] * u[None, :])
+                + ps.k_trans * (v1[:, None] * v1[None, :] + v2[:, None] * v2[None, :])
+            )
+            loc = torch.tensor([ps.local_anchor], dtype=torch.float64, device=dev)
+            w = node_weights(loc, self.abd.lengths[ps.body_id : ps.body_id + 1])[0]  # (4,)
+            ww = w[:, None] * w[None, :]  # (4, 4)
+            h12[ps.body_id] = h12[ps.body_id] + (ww[:, None, :, None] * h_anc[None, :, None, :]).reshape(12, 12)
+            # Exact rotational lock: 0.5 * k_rot / L^2 * sum_{k=1..3} ||q_k - q_0 - L r_k||^2
+            inv_l2 = 1.0 / self.abd.lengths[ps.body_id].square().clamp_min(1e-12)
             kr_d = ps.k_rot * inv_l2
-            h6[4 * ps.body_id, :3] += 3.0 * kr_d
-            h6[4 * ps.body_id + 1 : 4 * ps.body_id + 4, :3] += kr_d
+            h12[ps.body_id, 0:3, 0:3] = h12[ps.body_id, 0:3, 0:3] + (3.0 * kr_d) * eye3
+            for k in range(1, 4):
+                sl_k = slice(3 * k, 3 * k + 3)
+                h12[ps.body_id, sl_k, sl_k] = h12[ps.body_id, sl_k, sl_k] + kr_d * eye3
+                h12[ps.body_id, 0:3, sl_k] = h12[ps.body_id, 0:3, sl_k] - kr_d * eye3
+                h12[ps.body_id, sl_k, 0:3] = h12[ps.body_id, sl_k, 0:3] - kr_d * eye3
 
         for ws in self.wrist_servos:
-            c_cur = body_nodes(q64)[ws.body_id, 0]
+            bid = ws.body_id
+            c_cur = nodes[bid, 0]
+            a_cur = a_all[bid]
             t_vec = targets[ws.target_slice : ws.target_slice + 12]
-            err_p = c_cur - t_vec[:3]
-            delta_p = ws.f_max / max(ws.kp_pos, 1e-9)
-            k_p_eff = ws.kp_pos / ((1.0 + (err_p * err_p).sum() / (delta_p * delta_p)) ** 1.5)
-            h6[4 * ws.body_id, :3] += float(k_p_eff.item()) + ws.kd_pos / self.dt
-            inv_l2 = 1.0 / float(self.abd.lengths[ws.body_id].square().item())
-            k_r_eff = (ws.kp_rot + 0.5 * ws.kd_rot / self.dt) * inv_l2
-            h6[4 * ws.body_id, :3] += 3.0 * k_r_eff
-            h6[4 * ws.body_id + 1 : 4 * ws.body_id + 4, :3] += k_r_eff
+            c_tgt = t_vec[:3]
+            r_tgt = t_vec[3:12].reshape(3, 3)
 
-        h6.add_(self._assemble_contact_hess6_f64(x64, c64))
-        return spd_project_sym3x3(h6, 1e-6)
+            # Exact 3x3 Huber position + damping Hessian on COM node q[bid, 0]
+            h_pos = (ws.kd_pos / self.dt) * eye3
+            if ws.kp_pos > 0.0 and ws.f_max > 0.0:
+                err_p = c_cur - c_tgt
+                delta_p = ws.f_max / ws.kp_pos
+                s_p = torch.sqrt(1.0 + (err_p * err_p).sum() / (delta_p * delta_p))
+                h_pos = h_pos + (ws.kp_pos / s_p) * (
+                    eye3 - (err_p[:, None] * err_p[None, :]) / (delta_p * delta_p * s_p * s_p)
+                )
+            h12[bid, 0:3, 0:3] = h12[bid, 0:3, 0:3] + h_pos
+
+            # Exact 12x12 Huber rotational impedance + damping Hessian (zero translation leakage!)
+            inv_l2 = 1.0 / self.abd.lengths[bid].square().clamp_min(1e-12)
+            k_r_d = (0.5 * ws.kd_rot / self.dt) * inv_l2
+            k_r_p = q64.new_zeros(())
+            e_rot_mat = a_cur - r_tgt
+            s_r = q64.new_ones(())
+            delta_r = 1.0
+            if ws.kp_rot > 0.0 and ws.tau_max > 0.0:
+                delta_r = math.sqrt(2.0) * ws.tau_max / ws.kp_rot
+                rho2 = (e_rot_mat * e_rot_mat).sum()
+                s_r = torch.sqrt(1.0 + rho2 / (delta_r * delta_r))
+                k_r_p = (0.5 * ws.kp_rot / s_r) * inv_l2
+            k_r_tot = k_r_p + k_r_d
+            h12[bid, 0:3, 0:3] = h12[bid, 0:3, 0:3] + (3.0 * k_r_tot) * eye3
+            for k in range(1, 4):
+                sl_k = slice(3 * k, 3 * k + 3)
+                h12[bid, sl_k, sl_k] = h12[bid, sl_k, sl_k] + k_r_tot * eye3
+                h12[bid, 0:3, sl_k] = h12[bid, 0:3, sl_k] - k_r_tot * eye3
+                h12[bid, sl_k, 0:3] = h12[bid, sl_k, 0:3] - k_r_tot * eye3
+            if ws.kp_rot > 0.0 and ws.tau_max > 0.0:
+                # Exact rank-1 Huber tangent softening term: -(0.5*kp_rot / (delta_r^2 * s_r^3 * L^2)) * v_e v_e^T
+                e0, e1, e2 = e_rot_mat[:, 0], e_rot_mat[:, 1], e_rot_mat[:, 2]
+                v_e = torch.cat((-(e0 + e1 + e2), e0, e1, e2), dim=0)  # (12,)
+                coeff_soft = (0.5 * ws.kp_rot / (delta_r * delta_r * s_r * s_r * s_r)) * inv_l2
+                h12[bid] = h12[bid] - coeff_soft * (v_e[:, None] * v_e[None, :])
+
+            # Exact Gauss-Newton 12x12 Hessian for unilateral tilt-limit C^2 barrier (zero translation leakage!)
+            if ws.tilt_limit_deg is not None and ws.k_tilt_limit > 0.0:
+                u_loc = torch.tensor(ws.tilt_local_axis, dtype=torch.float64, device=dev)
+                u_wref = torch.tensor(ws.tilt_world_axis, dtype=torch.float64, device=dev)
+                au = a_cur @ u_loc
+                au_norm = au.norm().clamp_min(1e-12)
+                u_cur = au / au_norm
+                cos_th = (u_cur * u_wref).sum()
+                cos_lim = math.cos(math.radians(ws.tilt_limit_deg))
+                margin_cos = max(
+                    1e-3,
+                    math.cos(math.radians(max(0.0, ws.tilt_limit_deg - ws.tilt_margin_deg))) - cos_lim,
+                )
+                k_lim = ipc_normal_stiffness_f64((cos_th - cos_lim).unsqueeze(0), margin_cos, ws.k_tilt_limit, 1e-2).squeeze()
+                g_u = (u_wref - cos_th * u_cur) / au_norm
+                w_123 = u_loc / self.abd.lengths[bid].clamp_min(1e-12)
+                w_tilt = torch.cat((-w_123.sum().unsqueeze(0), w_123), dim=0)  # (4,), sum == 0
+                ww_t = w_tilt[:, None] * w_tilt[None, :]
+                gg_t = g_u[:, None] * g_u[None, :]
+                h12[bid] = h12[bid] + k_lim * (ww_t[:, None, :, None] * gg_t[None, :, None, :]).reshape(12, 12)
+
+        return 0.5 * (h12 + h12.transpose(-1, -2))
+
+    @torch.no_grad()
+    def extract_dynamic_contact_pack(
+        self,
+        x: torch.Tensor,
+        current: torch.Tensor,
+        ctx: StepContext,
+        *,
+        max_stencils: int | None = None,
+    ) -> Any:
+        """Extract exact 8-slot dynamic contact stencils + 12x12 ABD contact/servo Hessians for DynamicContactSAAMG.
+
+        Produces:
+          - Multi-node 8-slot stencils ``(w_s w_s^T) (x) K_s`` with ``sum_k w_{s,k} == 0`` for all
+            active two-way ABD<->ABD and Tet<->ABD IPC normal + Coulomb friction contacts.
+          - Exact ``(B, 12, 12)`` ABD Hessian blocks combining intra-body contact torque Hessians,
+            table-plane & static-wall contact torque Hessians, and Prismatic/Wrist servo Hessians
+            (with zero translational leakage and exact diagonal de-duplication against ``eval_f32``).
+        Strictly O(3)-equivariant, zero family IDs, zero absolute world coordinates.
+        """
+        from ..nn.dynamic_contact_amg import DynamicContactPack
+        from ..nn.dynamic_contact_amg import _psd_safeguard3x3 as _spd_safeguard3x3
+
+        x64 = x.detach().to(device=self.device, dtype=torch.float64)
+        c64 = current.detach().to(device=self.device, dtype=torch.float64)
+        dev = x64.device
+        q64 = x64[: self.n_abd]
+        cq64 = c64[: self.n_abd]
+        nodes = body_nodes(q64)
+        nodes_prev = body_nodes(cq64)
+        a_cur = affine_matrices(q64, self.abd.lengths, _validate=False)
+        a_prev = affine_matrices(cq64, self.abd.lengths, _validate=False)
+        eps_f = self.friction_eps * self.dt
+
+        st_nodes_parts: list[torch.Tensor] = []
+        st_weights_parts: list[torch.Tensor] = []
+        st_k33_parts: list[torch.Tensor] = []
+
+        abd_h12 = torch.zeros((self.n_bodies, 12, 12), dtype=torch.float64, device=dev)
+        four = torch.arange(4, device=dev, dtype=torch.long)
+
+        def _add_abd_12x12(bid: int, w_pts: torch.Tensor, k33_pts: torch.Tensor) -> None:
+            # w_pts: (M, 4), k33_pts: (M, 3, 3) -> sum_m (w_m w_m^T) (x) K_m
+            ww = w_pts[:, :, None] * w_pts[:, None, :]  # (M, 4, 4)
+            h_blk = torch.einsum("mij,mab->iajb", ww, k33_pts).reshape(12, 12)
+            abd_h12[bid] = abd_h12[bid] + h_blk
+
+        # A. Two-way dynamic ABD <-> ABD stencils + exact intra-body 12x12 torque blocks
+        for cp in self.body_pair_contacts:
+            for src_b, dst_b in ((cp.body_a, cp.body_b), (cp.body_b, cp.body_a)):
+                p_src = self._body_sample_world_f64(q64, src_b)
+                w_area = 0.5 * self.body_samples_weights[src_b]
+                sd, n_w, p_loc, p_cp_loc = obb_signed_distance_f64(
+                    p_src, nodes[dst_b, 0], a_cur[dst_b], self.body_half_extents[dst_b]
+                )
+                active = sd < self.d_hat
+                if not bool(active.any()):
+                    continue
+                sd_a = sd[active]
+                n_a = n_w[active]
+                w_a = w_area[active]
+                _, load_a = _ipc_potential_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                k_n = w_a * ipc_normal_stiffness_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                h_pts = outer_sym6(n_a, k_n, 0.0)
+                if cp.friction > 0.0 and eps_f > 0.0:
+                    p_src_prev = self._body_sample_world_f64(cq64, src_b)[active]
+                    p_cp_a = p_cp_loc[active]
+                    p_dst_cur = nodes[dst_b, 0].unsqueeze(0) + p_cp_a @ a_cur[dst_b].transpose(0, 1)
+                    p_dst_prev = nodes_prev[dst_b, 0].unsqueeze(0) + p_cp_a @ a_prev[dst_b].transpose(0, 1)
+                    rel = (p_src[active] - p_src_prev) - (p_dst_cur - p_dst_prev)
+                    h_pts = h_pts + friction_tangent_hessian6_spd_f64(n_a, rel, cp.friction * w_a * load_a, eps_f)
+                k33_a = _spd_safeguard3x3(unpack_sym3x3(h_pts))
+                m_act = int(k33_a.shape[0])
+                w_src = node_weights(
+                    self.body_samples_local[src_b][active],
+                    self.abd.lengths[src_b : src_b + 1].expand(m_act),
+                )
+                w_dst = node_weights(
+                    p_loc[active],
+                    self.abd.lengths[dst_b : dst_b + 1].expand(m_act),
+                )
+                n_src = (4 * src_b + four).unsqueeze(0).expand(m_act, 4)
+                n_dst = (4 * dst_b + four).unsqueeze(0).expand(m_act, 4)
+                st_nodes_parts.append(torch.cat((n_src, n_dst), dim=1))
+                st_weights_parts.append(torch.cat((w_src, -w_dst), dim=1))
+                st_k33_parts.append(k33_a)
+                _add_abd_12x12(src_b, w_src, k33_a)
+                _add_abd_12x12(dst_b, w_dst, k33_a)
+
+        # B. Two-way dynamic Tet <-> ABD stencils + exact intra-body 12x12 torque blocks
+        if self.tet is not None and self._tet_contact_tensors:
+            xt64 = x64[self.n_abd :]
+            ct64 = c64[self.n_abd :]
+            for vids, w_area, dst_b, mu in self._tet_contact_tensors:
+                p_tet = xt64[vids]
+                sd, n_w, p_loc, p_cp_loc = obb_signed_distance_f64(
+                    p_tet, nodes[dst_b, 0], a_cur[dst_b], self.body_half_extents[dst_b]
+                )
+                active = sd < self.d_hat
+                if not bool(active.any()):
+                    continue
+                sd_a = sd[active]
+                n_a = n_w[active]
+                w_a = w_area[active]
+                vids_a = vids[active]
+                _, load_a = _ipc_potential_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                k_n = w_a * ipc_normal_stiffness_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                h_pts = outer_sym6(n_a, k_n, 0.0)
+                if mu > 0.0 and eps_f > 0.0:
+                    p_cp_a = p_cp_loc[active]
+                    p_dst_cur = nodes[dst_b, 0].unsqueeze(0) + p_cp_a @ a_cur[dst_b].transpose(0, 1)
+                    p_dst_prev = nodes_prev[dst_b, 0].unsqueeze(0) + p_cp_a @ a_prev[dst_b].transpose(0, 1)
+                    rel = (p_tet[active] - ct64[vids_a]) - (p_dst_cur - p_dst_prev)
+                    h_pts = h_pts + friction_tangent_hessian6_spd_f64(n_a, rel, mu * w_a * load_a, eps_f)
+                k33_a = _spd_safeguard3x3(unpack_sym3x3(h_pts))
+                m_act = int(k33_a.shape[0])
+                w_dst = node_weights(
+                    p_loc[active],
+                    self.abd.lengths[dst_b : dst_b + 1].expand(m_act),
+                )
+                n_tet4 = torch.zeros((m_act, 4), dtype=torch.long, device=dev)
+                w_tet4 = torch.zeros((m_act, 4), dtype=torch.float64, device=dev)
+                n_tet4[:, 0] = vids_a + self.n_abd
+                w_tet4[:, 0] = 1.0
+                n_dst = (4 * dst_b + four).unsqueeze(0).expand(m_act, 4)
+                st_nodes_parts.append(torch.cat((n_tet4, n_dst), dim=1))
+                st_weights_parts.append(torch.cat((w_tet4, -w_dst), dim=1))
+                st_k33_parts.append(k33_a)
+                _add_abd_12x12(dst_b, w_dst, k33_a)
+
+        # C. Static table plane -> exact 12x12 ABD contact torque blocks
+        if self.table_y is not None:
+            n_up = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64, device=dev)
+            for bid in self.table_body_ids:
+                p_src = self._body_sample_world_f64(q64, bid)
+                w_area = self.body_samples_weights[bid]
+                sd = p_src[:, 1] - self.table_y
+                active = sd < self.d_hat
+                if not bool(active.any()):
+                    continue
+                sd_a = sd[active]
+                w_a = w_area[active]
+                _, load_a = _ipc_potential_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                k_n = w_a * ipc_normal_stiffness_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                n_exp = n_up.unsqueeze(0).expand(int(sd_a.shape[0]), 3)
+                h_pts = outer_sym6(n_exp, k_n, 0.0)
+                if self.table_friction > 0.0 and eps_f > 0.0:
+                    rel = p_src[active] - self._body_sample_world_f64(cq64, bid)[active]
+                    h_pts = h_pts + friction_tangent_hessian6_spd_f64(
+                        n_exp, rel, self.table_friction * w_a * load_a, eps_f
+                    )
+                k33_a = _spd_safeguard3x3(unpack_sym3x3(h_pts))
+                w_src = node_weights(
+                    self.body_samples_local[bid][active],
+                    self.abd.lengths[bid : bid + 1].expand(int(k33_a.shape[0])),
+                )
+                _add_abd_12x12(bid, w_src, k33_a)
+
+        # D. Static OBB environment walls -> exact 12x12 ABD contact torque blocks
+        for c_w, r_w, h_w, mu_w in self._static_wall_tensors:
+            for bid in range(self.n_bodies):
+                p_src = self._body_sample_world_f64(q64, bid)
+                w_area = self.body_samples_weights[bid]
+                sd, n_w, _, _ = obb_signed_distance_f64(p_src, c_w, r_w, h_w)
+                active = sd < self.d_hat
+                if not bool(active.any()):
+                    continue
+                sd_a = sd[active]
+                n_a = n_w[active]
+                w_a = w_area[active]
+                _, load_a = _ipc_potential_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                k_n = w_a * ipc_normal_stiffness_f64(sd_a, self.d_hat, self.contact_k, self.barrier_eps)
+                h_pts = outer_sym6(n_a, k_n, 0.0)
+                if mu_w > 0.0 and eps_f > 0.0:
+                    rel = p_src[active] - self._body_sample_world_f64(cq64, bid)[active]
+                    h_pts = h_pts + friction_tangent_hessian6_spd_f64(n_a, rel, mu_w * w_a * load_a, eps_f)
+                k33_a = _spd_safeguard3x3(unpack_sym3x3(h_pts))
+                w_src = node_weights(
+                    self.body_samples_local[bid][active],
+                    self.abd.lengths[bid : bid + 1].expand(int(k33_a.shape[0])),
+                )
+                _add_abd_12x12(bid, w_src, k33_a)
+
+        # E. Exact 12x12 ABD Prismatic & CompliantWrist servo Hessians (zero translational leakage!)
+        targets = (
+            ctx.body_curr.to(device=dev, dtype=torch.float64)
+            if ctx.body_curr is not None
+            else self._servo_target_fn(self.dt).to(device=dev, dtype=torch.float64)
+        )
+        servo_h12 = self._assemble_servo_h12_f64(q64, targets)
+        if servo_h12 is not None:
+            abd_h12 = abd_h12 + servo_h12
+
+        if st_nodes_parts:
+            st_nodes = torch.cat(st_nodes_parts, dim=0)
+            st_weights = torch.cat(st_weights_parts, dim=0)
+            st_k33 = torch.cat(st_k33_parts, dim=0)
+            st_valid = torch.ones((st_nodes.shape[0],), dtype=torch.bool, device=dev)
+        else:
+            st_nodes = torch.zeros((0, 8), dtype=torch.long, device=dev)
+            st_weights = torch.zeros((0, 8), dtype=torch.float64, device=dev)
+            st_k33 = torch.zeros((0, 3, 3), dtype=torch.float64, device=dev)
+            st_valid = torch.zeros((0,), dtype=torch.bool, device=dev)
+
+        if max_stencils is not None:
+            cap = int(max_stencils)
+            cur = int(st_nodes.shape[0])
+            if cur > cap:
+                scores = (st_k33 * st_k33).sum(dim=(-1, -2))
+                _, top_idx = torch.topk(scores, k=cap, largest=True, sorted=False)
+                st_nodes, st_weights, st_k33, st_valid = (
+                    st_nodes[top_idx], st_weights[top_idx], st_k33[top_idx], st_valid[top_idx]
+                )
+            elif cur < cap:
+                pad = cap - cur
+                st_nodes = torch.cat((st_nodes, torch.zeros((pad, 8), dtype=torch.long, device=dev)), dim=0)
+                st_weights = torch.cat((st_weights, torch.zeros((pad, 8), dtype=torch.float64, device=dev)), dim=0)
+                st_k33 = torch.cat((st_k33, torch.zeros((pad, 3, 3), dtype=torch.float64, device=dev)), dim=0)
+                st_valid = torch.cat((st_valid, torch.zeros((pad,), dtype=torch.bool, device=dev)), dim=0)
+
+        abd_nidx = (
+            torch.arange(self.n_bodies, device=dev, dtype=torch.long)[:, None] * 4 + four[None, :]
+            if self.n_bodies > 0
+            else None
+        )
+        return DynamicContactPack(
+            stencil_nodes=st_nodes,
+            stencil_weights=st_weights,
+            stencil_k33=st_k33,
+            stencil_valid=st_valid,
+            abd_contact_h12=0.5 * (abd_h12 + abd_h12.transpose(-1, -2)) if self.n_bodies > 0 else None,
+            abd_node_indices=abd_nidx,
+            max_blocks_per_stencil=4,
+        )
 
     def eval_f32(
         self,
@@ -1067,6 +1378,23 @@ class HOIBenchProblem(BenchProblem):
             g = torch.autograd.grad(e, x64)[0].detach() if need_grad else None
         h6 = self._assemble_full_hess6_f64(x64.detach(), i64, c64, ctx) if need_hess_diag else None
         return e.detach(), g, h6
+
+    @torch.no_grad()
+    def eval_lagged_energy_f64(
+        self,
+        x: torch.Tensor,
+        inertial: torch.Tensor,
+        current: torch.Tensor,
+        ctx: StepContext,
+        x_lag: torch.Tensor,
+    ) -> float:
+        """Evaluate the exact fixed-lag variational energy ``E(x; x_lag)`` for consistent Armijo line search."""
+        x64 = x.detach().to(device=self.device, dtype=torch.float64)
+        i64 = inertial.detach().to(device=self.device, dtype=torch.float64)
+        c64 = current.detach().to(device=self.device, dtype=torch.float64)
+        xl64 = x_lag.detach().to(device=self.device, dtype=torch.float64)
+        e64 = self._eval_energy_f64_differentiable(x64, i64, c64, ctx, x_lag=xl64)
+        return float(e64.item())
 
     # -- Clearance, Penetration Audit, & Anti-Locking Rigid-Consistent DAT (PROB-001) ---------
 

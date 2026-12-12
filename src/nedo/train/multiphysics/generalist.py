@@ -298,6 +298,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 sa_amg_cotrain=args.sa_amg_cotrain,
                 sa_amg_nn_residual=args.sa_amg_nn_residual,
                 sync_k_steps=args.sync_k_steps,
+                buckling_prob=args.proc_cloth_buckling_prob,
+                prebuckled_prob=args.proc_cloth_prebuckled_prob,
+                loss_mode=args.proc_cloth_loss_mode,
+                bptt_unroll=args.proc_cloth_bptt_unroll,
+                cold_reset_prob=args.proc_cloth_cold_reset_prob,
             )
         elif f == "tet":
             adapters[f] = TetFamilyAdapter(
@@ -348,6 +353,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                 sync_k_steps=args.sync_k_steps,
             )
         elif f == "contact_manip":
+            cm_probs: tuple[float, float, float, float] | None = None
+            if args.contact_manip_regime_probs.strip():
+                parts = [float(tok.strip()) for tok in args.contact_manip_regime_probs.split(",") if tok.strip()]
+                if len(parts) != 4:
+                    raise ValueError(
+                        f"contact_manip_regime_probs must have 4 values, got {args.contact_manip_regime_probs!r}"
+                    )
+                cm_probs = (parts[0], parts[1], parts[2], parts[3])
             adapters[f] = ContactManipFamilyAdapter(
                 network, device,
                 pool_size=pool_spec["contact_manip"], batch_size=batch_spec["contact_manip"],
@@ -359,6 +372,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 dat_gamma=args.contact_manip_dat_gamma,
                 krylov_cotrain=args.contact_manip_krylov_cotrain,
                 bptt_unroll=args.contact_manip_bptt_unroll,
+                mag_weight=args.contact_manip_mag_weight,
+                overshoot_weight=args.contact_manip_overshoot_weight,
+                cold_reset_prob=args.contact_manip_cold_reset_prob,
+                regime_probs=cm_probs,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,
                 sync_k_steps=args.sync_k_steps,
@@ -375,6 +392,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 dat_gamma=args.hoi_manip_dat_gamma,
                 use_rigid_dat=args.hoi_manip_rigid_dat,
                 krylov_cotrain=args.hoi_manip_krylov_cotrain,
+                use_dynamic_contact_amg=args.hoi_manip_dynamic_contact_amg,
                 bptt_unroll=args.hoi_manip_bptt_unroll,
                 iteration_budgets=iteration_budgets,
                 max_verts=args.max_verts_per_family,

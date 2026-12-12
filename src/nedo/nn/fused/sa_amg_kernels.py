@@ -46,7 +46,7 @@ def sa_eigh3x3_sym_kernel(MAT33, EVALS, EVECS, M, ROWS: tl.constexpr):
 
 @triton.jit
 def sa_planar_normal_kernel(
-    POS, SA_NBR, SA_EID, SA_BDEG, IN_CLIQUE, HAS_NORMAL_OUT,
+    POS, SA_NBR, SA_EID, SA_BDEG, IN_CLIQUE, HAS_NORMAL_OUT, N_REST_OUT,
     N, F_PAD, E_SENT, BM: tl.constexpr,
 ):
     """Zero-allocation vertex-centric planar edge-span detection in float64 registers."""
@@ -87,10 +87,13 @@ def sa_planar_normal_kernel(
         c02 += ux * uz
         c12 += uy * uz
 
-    e0, e1, e2, _v00, _v10, _v20, _v01, _v11, _v21, _v02, _v12, _v22 = _eigh3x3_f64(c00, c11, c22, c01, c02, c12)
+    e0, e1, e2, v00, v10, v20, _v01, _v11, _v21, _v02, _v12, _v22 = _eigh3x3_f64(c00, c11, c22, c01, c02, c12)
     in_clq = tl.load(IN_CLIQUE + rows, valid, 0) != 0
     is_planar = valid & (~in_clq) & (e2 > 1e-6) & (e1 > 0.05 * e2) & (e0 < 1e-4 * e2)
     tl.store(HAS_NORMAL_OUT + rows, is_planar.to(tl.uint8), valid)
+    tl.store(N_REST_OUT + rows * 3 + 0, tl.where(is_planar, v00, 0.0), valid)
+    tl.store(N_REST_OUT + rows * 3 + 1, tl.where(is_planar, v10, 0.0), valid)
+    tl.store(N_REST_OUT + rows * 3 + 2, tl.where(is_planar, v20, 0.0), valid)
 
 
 # ---------------------------------------------------------------------------
@@ -278,14 +281,15 @@ def sa_surr_vert_kernel(
     c00, c11, c22 = n00 - e00, n11 - e11, n22 - e22
     c01, c02, c12 = n01 - e01, n02 - e02, n12 - e12
 
-    ca_flag = is_contact
+    ca_hard = is_contact
+    ca_planar = tl.zeros((ROWS,), tl.int1)
     if ANY_PLANAR:
         has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
         tr_k = tl.maximum(n00 + n11 + n22, 1e-12)
         frob2 = n00 * n00 + n11 * n11 + n22 * n22 + 2.0 * (n01 * n01 + n02 * n02 + n12 * n12)
         rank1_spike = (frob2 > 0.58 * tr_k * tr_k) & (tr_k > 15.0 * m_d)
         trace_spike = k_el_tr > 1.10 * k_rest
-        ca_flag = ca_flag | (has_n & (trace_spike | rank1_spike))
+        ca_planar = has_n & (trace_spike | rank1_spike)
 
     if HAS_CLIQUES:
         clq_contact = in_clq & (k_tr > k_cap)
@@ -297,7 +301,7 @@ def sa_surr_vert_kernel(
         c01 = c01 + k01 * clq_fac
         c02 = c02 + k02 * clq_fac
         c12 = c12 + k12 * clq_fac
-        ca_flag = ca_flag | clq_contact
+        ca_hard = ca_hard | clq_contact
 
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     tl.store(K_CONTACT6 + rows * 6 + 0, c00.to(PTYPE), valid)
@@ -327,8 +331,10 @@ def sa_surr_vert_kernel(
         tl.store(K_INV6 + rows * 6 + 4, i02, valid)
         tl.store(K_INV6 + rows * 6 + 5, i12, valid)
 
-    ca_any = (tl.sum(ca_flag.to(tl.int32), 0) > 0).to(tl.uint8)
-    tl.store(CA_PARTS + pid, ca_any)
+    # Bit 0 = hard contact (50x rest cap / clique), Bit 1 = planar 1.10x barrier (gated on ~secant_f32_lim)
+    ca_hard_any = (tl.sum(ca_hard.to(tl.int32), 0) > 0).to(tl.uint8)
+    ca_planar_any = (tl.sum(ca_planar.to(tl.int32), 0) > 0).to(tl.uint8)
+    tl.store(CA_PARTS + pid, ca_hard_any | (ca_planar_any << 1))
     is_pin = valid & (tl.load(PIN + rows, valid, 0) != 0)
     pin_any = (tl.sum(is_pin.to(tl.int32), 0) > 0).to(tl.uint8)
     tl.store(PIN_PARTS + pid, pin_any)
@@ -345,11 +351,11 @@ def sa_surr_vert_kernel(
 
 @triton.jit
 def sa_surr_planar_delock_kernel(
-    K_EL6, INERT, HAS_NORMAL, IS_JOINT_U8, IS_CONTACT_U8, K_TR_MAX_PARTS,
-    K_EL_C, K_INV6, N, NPARTS, SHELL_ALPHA, SHELL_BETA, SHELL_MIN_RATIO,
+    K_EL6, INERT, HAS_NORMAL, IS_JOINT_U8, IN_CLIQUE_U8, IS_CONTACT_U8, K_TR_MAX_PARTS, BLEND_META,
+    K_EL_C, K_INV6, N_LIVE_OUT, V_SHELL_OUT, N, NPARTS, SHELL_ALPHA, SHELL_BETA, SHELL_MIN_RATIO, SHELL_L1_RATIO,
     PARTS: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Thin-shell Gauss-Newton normal de-locking + ``k_inv6`` (exact O(3)-equivariant parity with sa_amg.py)."""
+    """Thin-shell live normal extraction, shell mask, optional GN normal de-locking, and ``k_inv6``."""
     p = tl.arange(0, PARTS)
     pm = p < NPARTS
     k_scene_max = tl.max(tl.load(K_TR_MAX_PARTS + p, pm, 0.0), 0)
@@ -373,10 +379,20 @@ def sa_surr_planar_delock_kernel(
     l1 = tl.maximum(l1_raw, 0.0)
     has_n = valid & (tl.load(HAS_NORMAL + rows, valid, 0) != 0)
     is_jv = valid & (tl.load(IS_JOINT_U8 + rows, valid, 0) != 0)
+    is_clq = valid & (tl.load(IN_CLIQUE_U8 + rows, valid, 0) != 0)
     is_ct = valid & (tl.load(IS_CONTACT_U8 + rows, valid, 0) != 0)
-    sm = has_n & (~is_jv) & (~is_ct) & (l1 > 1.05 * l0) & (l0 > SHELL_MIN_RATIO * m_d)
+    v_shell = has_n & (~is_jv) & (~is_clq) & (~is_ct) & (l1 > 1.05 * l0) & (l1 > SHELL_L1_RATIO * m_d)
+    tl.store(N_LIVE_OUT + rows * 3 + 0, v0x, valid)
+    tl.store(N_LIVE_OUT + rows * 3 + 1, v0y, valid)
+    tl.store(N_LIVE_OUT + rows * 3 + 2, v0z, valid)
+    tl.store(V_SHELL_OUT + rows, v_shell.to(tl.uint8), valid)
+
+    any_pin_d = tl.load(BLEND_META + 0) > 0.5
+    eff_alpha = tl.where(any_pin_d, SHELL_ALPHA, tl.minimum(SHELL_ALPHA, 0.07))
+    do_alpha = eff_alpha < 1.0
+    sm = do_alpha & has_n & (~is_jv) & (~is_ct) & (l1 > 1.05 * l0) & (l0 > SHELL_MIN_RATIO * m_d)
     l0_floor = tl.minimum(l0, SHELL_BETA * k_scene_max)
-    l0_new = tl.where(sm, tl.maximum(SHELL_ALPHA * l0, l0_floor), l0)
+    l0_new = tl.where(sm, tl.maximum(eff_alpha * l0, l0_floor), l0)
     dl = l0 - l0_new
 
     f00 = e00 - dl * v0x * v0x
@@ -422,7 +438,12 @@ def sa_branch_decide_kernel(
     next_step = tl.where(is_fb, tl.zeros((), tl.int64), cur_step + 1)
     tl.store(STEP_IN_FRAME, next_step)
 
-    ca_now = tl.sum(tl.load(CA_PARTS + p, pm, 0).to(tl.int32), 0) > 0
+    h_tr_max = tl.max(tl.load(H_TR_MAX_PARTS + p, pm, 0.0), 0)
+    h_tr_min = tl.maximum(tl.min(tl.load(H_TR_MIN_PARTS + p, pm, 1e30), 0), 1e-12)
+    secant_f32_lim = (h_tr_max / h_tr_min) > 1e7
+
+    ca_bits = tl.load(CA_PARTS + p, pm, 0).to(tl.int32)
+    ca_now = (tl.sum(ca_bits & 1, 0) > 0) | ((tl.sum((ca_bits >> 1) & 1, 0) > 0) & (~secant_f32_lim))
     cd_prev = tl.load(CONTACT_COOLDOWN)
     cd_next = tl.where(ca_now, tl.full((), 60, tl.int64), tl.maximum(cd_prev - 1, 0))
     tl.store(CONTACT_COOLDOWN, cd_next)
@@ -434,10 +455,6 @@ def sa_branch_decide_kernel(
     else:
         ext_any = False
     contact_active = ca_eff | ((~any_pin) & ext_any)
-
-    h_tr_max = tl.max(tl.load(H_TR_MAX_PARTS + p, pm, 0.0), 0)
-    h_tr_min = tl.maximum(tl.min(tl.load(H_TR_MIN_PARTS + p, pm, 1e30), 0), 1e-12)
-    secant_f32_lim = (h_tr_max / h_tr_min) > 1e7
 
     slots = tl.arange(0, M_PAD)
     sm = slots < M
@@ -469,6 +486,7 @@ def sa_branch_decide_kernel(
     tl.store(BLEND_META + 5, ca_eff.to(tl.float64))
     tl.store(BLEND_META + 6, use_gal_eff.to(tl.float64))
     tl.store(BLEND_META + 7, secant_f32_lim.to(tl.float64))
+    tl.store(BLEND_META + 8, any_planar_dyn.to(tl.float64))
     tl.store(FLAG_RUN_GNN, run_gnn.to(tl.int32))
     tl.store(FLAG_RUN_KRYLOV, use_krylov.to(tl.int32))
     tl.store(FLAG_RUN_SA, run_sa.to(tl.int32))
@@ -565,9 +583,11 @@ def sa_rlive_sub_kernel(POS, F2C, CM_SUM, R_LIVE, N, ROWS: tl.constexpr):
 @triton.jit
 def sa_surr_edge_scale_ac_kernel(
     U_E, V_E, W_RAW6, S_VERT, W_E6, R_LIVE, PIN, F2C, EDGE_SAME_CMASK, A_BLK,
-    E, C_CNT, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
+    POS_REF, N_REST, N_LIVE, V_SHELL_U8, BLEND_META,
+    E, C_CNT, BETA_N, BETA_T, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
+    EDGE_DELOCK: tl.constexpr = False,
 ):
-    """Scale ``w_e = w_raw * min(s_u, s_v, 1)`` and accumulate edge Galerkin blocks into ``A_BLK``.
+    """Scale ``w_e = w_raw * min(s_u, s_v, 1)``, apply co-rotational edge-aligned shell de-locking, and accumulate ``A_BLK``.
 
     Edges are sorted by ``(cu != cv, cu)`` once at topology build time so intra-cluster blocks reduce
     the 6 unique symmetric rotation entries in-block (~256x fewer global double atomics).
@@ -587,6 +607,114 @@ def sa_surr_edge_scale_ac_kernel(
     w01 = tl.load(W_RAW6 + e * 6 + 3, valid, 0.0) * sc
     w02 = tl.load(W_RAW6 + e * 6 + 4, valid, 0.0) * sc
     w12 = tl.load(W_RAW6 + e * 6 + 5, valid, 0.0) * sc
+
+    if EDGE_DELOCK:
+        any_pin_ed = tl.load(BLEND_META + 0) > 0.5
+        vs_u = tl.load(V_SHELL_U8 + u, valid, 0) != 0
+        vs_v = tl.load(V_SHELL_U8 + v, valid, 0) != 0
+        xu = tl.load(POS_REF + u * 3 + 0, valid, 0.0).to(tl.float64)
+        yu = tl.load(POS_REF + u * 3 + 1, valid, 0.0).to(tl.float64)
+        zu = tl.load(POS_REF + u * 3 + 2, valid, 0.0).to(tl.float64)
+        xv = tl.load(POS_REF + v * 3 + 0, valid, 0.0).to(tl.float64)
+        yv = tl.load(POS_REF + v * 3 + 1, valid, 0.0).to(tl.float64)
+        zv = tl.load(POS_REF + v * 3 + 2, valid, 0.0).to(tl.float64)
+        dx = xv - xu
+        dy = yv - yu
+        dz = zv - zu
+        d_len = tl.sqrt(dx * dx + dy * dy + dz * dz)
+        ok_e = valid & any_pin_ed & vs_u & vs_v & (d_len > 1e-12)
+        inv_dl = 1.0 / tl.maximum(d_len, 1e-12)
+        ehx, ehy, ehz = dx * inv_dl, dy * inv_dl, dz * inv_dl
+
+        nux = tl.load(N_LIVE + u * 3 + 0, valid, 0.0)
+        nuy = tl.load(N_LIVE + u * 3 + 1, valid, 0.0)
+        nuz = tl.load(N_LIVE + u * 3 + 2, valid, 0.0)
+        nvx = tl.load(N_LIVE + v * 3 + 0, valid, 0.0)
+        nvy = tl.load(N_LIVE + v * 3 + 1, valid, 0.0)
+        nvz = tl.load(N_LIVE + v * 3 + 2, valid, 0.0)
+        nsg = tl.where((nux * nvx + nuy * nvy + nuz * nvz) < 0.0, -1.0, 1.0)
+        nmx, nmy, nmz = nux + nsg * nvx, nuy + nsg * nvy, nuz + nsg * nvz
+        inv_nm = 1.0 / tl.maximum(tl.sqrt(nmx * nmx + nmy * nmy + nmz * nmz), 1e-12)
+        nmx, nmy, nmz = nmx * inv_nm, nmy * inv_nm, nmz * inv_nm
+
+        rux = tl.load(N_REST + u * 3 + 0, valid, 0.0)
+        ruy = tl.load(N_REST + u * 3 + 1, valid, 0.0)
+        ruz = tl.load(N_REST + u * 3 + 2, valid, 0.0)
+        rvx = tl.load(N_REST + v * 3 + 0, valid, 0.0)
+        rvy = tl.load(N_REST + v * 3 + 1, valid, 0.0)
+        rvz = tl.load(N_REST + v * 3 + 2, valid, 0.0)
+        rsg = tl.where((rux * rvx + ruy * rvy + ruz * rvz) < 0.0, -1.0, 1.0)
+        rmx, rmy, rmz = rux + rsg * rvx, ruy + rsg * rvy, ruz + rsg * rvz
+        inv_rm = 1.0 / tl.maximum(tl.sqrt(rmx * rmx + rmy * rmy + rmz * rmz), 1e-12)
+        rmx, rmy, rmz = rmx * inv_rm, rmy * inv_rm, rmz * inv_rm
+
+        eh_dot_n = ehx * nmx + ehy * nmy + ehz * nmz
+        is_live = tl.abs(eh_dot_n) < 0.03
+        rdot = rmx * nmx + rmy * nmy + rmz * nmz
+        bsg = tl.where(rdot < 0.0, -1.0, 1.0)
+        bx, by, bz = bsg * nmx, bsg * nmy, bsg * nmz
+        nd = tl.minimum(tl.abs(rdot), 1.0)
+        kx = rmy * bz - rmz * by
+        ky = rmz * bx - rmx * bz
+        kz = rmx * by - rmy * bx
+        kvx = ky * ehz - kz * ehy
+        kvy = kz * ehx - kx * ehz
+        kvz = kx * ehy - ky * ehx
+        kkvx = ky * kvz - kz * kvy
+        kkvy = kz * kvx - kx * kvz
+        kkvz = kx * kvy - ky * kvx
+        inv_1c = 1.0 / tl.maximum(1.0 + nd, 1e-6)
+        erx = ehx + kvx + kkvx * inv_1c
+        ery = ehy + kvy + kkvy * inv_1c
+        erz = ehz + kvz + kkvz * inv_1c
+        inv_er = 1.0 / tl.maximum(tl.sqrt(erx * erx + ery * ery + erz * erz), 1e-12)
+        erx, ery, erz = erx * inv_er, ery * inv_er, erz * inv_er
+
+        e1x = tl.where(is_live, ehx, erx)
+        e1y = tl.where(is_live, ehy, ery)
+        e1z = tl.where(is_live, ehz, erz)
+        e1n = e1x * nmx + e1y * nmy + e1z * nmz
+        e1x = e1x - e1n * nmx
+        e1y = e1y - e1n * nmy
+        e1z = e1z - e1n * nmz
+        inv_e1 = 1.0 / tl.maximum(tl.sqrt(e1x * e1x + e1y * e1y + e1z * e1z), 1e-12)
+        e1x, e1y, e1z = e1x * inv_e1, e1y * inv_e1, e1z * inv_e1
+
+        e2x = nmy * e1z - nmz * e1y
+        e2y = nmz * e1x - nmx * e1z
+        e2z = nmx * e1y - nmy * e1x
+        inv_e2 = 1.0 / tl.maximum(tl.sqrt(e2x * e2x + e2y * e2y + e2z * e2z), 1e-12)
+        e2x, e2y, e2z = e2x * inv_e2, e2y * inv_e2, e2z * inv_e2
+
+        q1x, q1y, q1z = _mv_sym3x3(w00, w11, w22, w01, w02, w12, e1x, e1y, e1z)
+        q2x, q2y, q2z = _mv_sym3x3(w00, w11, w22, w01, w02, w12, e2x, e2y, e2z)
+        qnx, qny, qnz = _mv_sym3x3(w00, w11, w22, w01, w02, w12, nmx, nmy, nmz)
+        a1 = tl.maximum(e1x * q1x + e1y * q1y + e1z * q1z, 0.0)
+        a2 = tl.maximum(e2x * q2x + e2y * q2y + e2z * q2z, 0.0)
+        an = tl.maximum(nmx * qnx + nmy * qny + nmz * qnz, 0.0)
+
+        trust = tl.where(is_live, 1.0, tl.minimum(tl.maximum((nd - 0.15) / 0.40, 0.0), 1.0))
+        ebt = BETA_T * trust + 1.0 * (1.0 - trust)
+        ebn = BETA_N * trust + 0.07 * (1.0 - trust)
+        s2 = ebt * a2
+        sn = ebn * an
+
+        p00 = a1 * e1x * e1x + s2 * e2x * e2x + sn * nmx * nmx
+        p11 = a1 * e1y * e1y + s2 * e2y * e2y + sn * nmy * nmy
+        p22 = a1 * e1z * e1z + s2 * e2z * e2z + sn * nmz * nmz
+        p01 = a1 * e1x * e1y + s2 * e2x * e2y + sn * nmx * nmy
+        p02 = a1 * e1x * e1z + s2 * e2x * e2z + sn * nmx * nmz
+        p12 = a1 * e1y * e1z + s2 * e2y * e2z + sn * nmy * nmz
+
+        tr_old = tl.maximum(w00 + w11 + w22, 0.0)
+        tr_new = tl.maximum(p00 + p11 + p22, 1e-12)
+        r_sc = tl.minimum(tr_old / tr_new, 3.0)
+        w00 = tl.where(ok_e, p00 * r_sc, w00)
+        w11 = tl.where(ok_e, p11 * r_sc, w11)
+        w22 = tl.where(ok_e, p22 * r_sc, w22)
+        w01 = tl.where(ok_e, p01 * r_sc, w01)
+        w02 = tl.where(ok_e, p02 * r_sc, w02)
+        w12 = tl.where(ok_e, p12 * r_sc, w12)
 
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     tl.store(W_E6 + e * 6 + 0, w00.to(PTYPE), valid)
@@ -1296,19 +1424,13 @@ def sa_coarse_solve_only_kernel(
 
 @triton.jit
 def sa_prolong_add_kernel(
-    X0, EC, R_LIVE, PIN, F2C, X1, RZ_NEXT_SCALAR, PAP_SCALAR,
+    X0, EC, R_LIVE, PIN, F2C, X1,
     N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr, PCG_F32: tl.constexpr = False,
 ):
-    """Prolongate ``X1 = X0 + B_i @ EC[f2c]`` and zero ``RZ_NEXT_SCALAR`` + ``PAP_SCALAR`` for next stage."""
+    """Prolongate ``X1 = X0 + B_i @ EC[f2c]``."""
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     zero = tl.full((), 0.0, PTYPE)
     pid = tl.program_id(0)
-    if pid == 0:
-        k_offs = tl.arange(0, 4)
-        km = k_offs < K
-        z64 = tl.zeros((4,), tl.float64)
-        tl.store(RZ_NEXT_SCALAR + k_offs, z64, km)
-        tl.store(PAP_SCALAR + k_offs, z64, km)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     free = valid & (tl.load(PIN + rows, valid, 1) == 0)
@@ -1447,7 +1569,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
     tl.store(Z_OUT + 0 * STRIDE_K + rows * 3 + 0, z0, valid)
     tl.store(Z_OUT + 0 * STRIDE_K + rows * 3 + 1, z1, valid)
     tl.store(Z_OUT + 0 * STRIDE_K + rows * 3 + 2, z2, valid)
-    tl.atomic_add(RZ_PARTS + 0, tl.sum(r0_0.to(tl.float64) * z0.to(tl.float64) + r0_1.to(tl.float64) * z1.to(tl.float64) + r0_2.to(tl.float64) * z2.to(tl.float64), 0))
+    tl.store(RZ_PARTS + 0 * PARTS + pid, tl.sum(r0_0.to(tl.float64) * z0.to(tl.float64) + r0_1.to(tl.float64) * z1.to(tl.float64) + r0_2.to(tl.float64) * z2.to(tl.float64), 0))
 
     if K > 1:
         r1_0 = tl.load(R + 1 * STRIDE_K + rows * 3 + 0, free, 0.0)
@@ -1460,7 +1582,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
         tl.store(Z_OUT + 1 * STRIDE_K + rows * 3 + 0, z0, valid)
         tl.store(Z_OUT + 1 * STRIDE_K + rows * 3 + 1, z1, valid)
         tl.store(Z_OUT + 1 * STRIDE_K + rows * 3 + 2, z2, valid)
-        tl.atomic_add(RZ_PARTS + 1, tl.sum(r1_0.to(tl.float64) * z0.to(tl.float64) + r1_1.to(tl.float64) * z1.to(tl.float64) + r1_2.to(tl.float64) * z2.to(tl.float64), 0))
+        tl.store(RZ_PARTS + 1 * PARTS + pid, tl.sum(r1_0.to(tl.float64) * z0.to(tl.float64) + r1_1.to(tl.float64) * z1.to(tl.float64) + r1_2.to(tl.float64) * z2.to(tl.float64), 0))
 
     if K > 2:
         r2_0 = tl.load(R + 2 * STRIDE_K + rows * 3 + 0, free, 0.0)
@@ -1473,7 +1595,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
         tl.store(Z_OUT + 2 * STRIDE_K + rows * 3 + 0, z0, valid)
         tl.store(Z_OUT + 2 * STRIDE_K + rows * 3 + 1, z1, valid)
         tl.store(Z_OUT + 2 * STRIDE_K + rows * 3 + 2, z2, valid)
-        tl.atomic_add(RZ_PARTS + 2, tl.sum(r2_0.to(tl.float64) * z0.to(tl.float64) + r2_1.to(tl.float64) * z1.to(tl.float64) + r2_2.to(tl.float64) * z2.to(tl.float64), 0))
+        tl.store(RZ_PARTS + 2 * PARTS + pid, tl.sum(r2_0.to(tl.float64) * z0.to(tl.float64) + r2_1.to(tl.float64) * z1.to(tl.float64) + r2_2.to(tl.float64) * z2.to(tl.float64), 0))
 
     if K > 3:
         r3_0 = tl.load(R + 3 * STRIDE_K + rows * 3 + 0, free, 0.0)
@@ -1486,7 +1608,7 @@ def sa_spmv_postsmooth_rz_fused_kernel(
         tl.store(Z_OUT + 3 * STRIDE_K + rows * 3 + 0, z0, valid)
         tl.store(Z_OUT + 3 * STRIDE_K + rows * 3 + 1, z1, valid)
         tl.store(Z_OUT + 3 * STRIDE_K + rows * 3 + 2, z2, valid)
-        tl.atomic_add(RZ_PARTS + 3, tl.sum(r3_0.to(tl.float64) * z0.to(tl.float64) + r3_1.to(tl.float64) * z1.to(tl.float64) + r3_2.to(tl.float64) * z2.to(tl.float64), 0))
+        tl.store(RZ_PARTS + 3 * PARTS + pid, tl.sum(r3_0.to(tl.float64) * z0.to(tl.float64) + r3_1.to(tl.float64) * z1.to(tl.float64) + r3_2.to(tl.float64) * z2.to(tl.float64), 0))
 
 
 @triton.jit
@@ -1522,8 +1644,8 @@ def sa_postsmooth_from_ax_kernel(
 
 
 @triton.jit
-def sa_dot_parts_kernel(A, B, OUT_SCALAR, N, STRIDE_K, PARTS, K: tl.constexpr, ROWS: tl.constexpr):
-    """Atomic float64 dot product ``sum(A * B)`` across ``K`` columns into zeroed ``OUT_SCALAR``."""
+def sa_dot_parts_kernel(A, B, OUT_PARTS, N, STRIDE_K, PARTS, K: tl.constexpr, ROWS: tl.constexpr):
+    """Deterministic per-block float64 dot product ``sum(A * B)`` across ``K`` columns into ``OUT_PARTS[k, pid]``."""
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
@@ -1534,16 +1656,13 @@ def sa_dot_parts_kernel(A, B, OUT_SCALAR, N, STRIDE_K, PARTS, K: tl.constexpr, R
             + tl.load(A + off + 1, valid, 0.0).to(tl.float64) * tl.load(B + off + 1, valid, 0.0).to(tl.float64)
             + tl.load(A + off + 2, valid, 0.0).to(tl.float64) * tl.load(B + off + 2, valid, 0.0).to(tl.float64)
         )
-        tl.atomic_add(OUT_SCALAR + k, tl.sum(d, 0))
+        tl.store(OUT_PARTS + k * PARTS + pid, tl.sum(d, 0))
 
 
 @triton.jit
-def sa_cg_init_p_kernel(Z, P, PAP_SCALAR, N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr):
-    """Copy ``P = Z`` and zero ``PAP_SCALAR`` (RZ_CUR is already populated atomically by initial V-cycle)."""
+def sa_cg_init_p_kernel(Z, P, N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr):
+    """Copy ``P = Z`` (initial ``RZ_PARTS`` is already populated deterministically by the first V-cycle)."""
     pid = tl.program_id(0)
-    if pid == 0:
-        k_offs = tl.arange(0, 4)
-        tl.store(PAP_SCALAR + k_offs, tl.zeros((4,), tl.float64), k_offs < K)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
     for k in tl.static_range(0, K):
@@ -1653,7 +1772,7 @@ def sa_cg_spmv_pap_fused_kernel(
     tl.store(AP_OUT + 0 * STRIDE_K + rows * 3 + 0, y0_0, valid)
     tl.store(AP_OUT + 0 * STRIDE_K + rows * 3 + 1, y0_1, valid)
     tl.store(AP_OUT + 0 * STRIDE_K + rows * 3 + 2, y0_2, valid)
-    tl.atomic_add(PAP_PARTS + 0, tl.sum(x0_0.to(tl.float64) * y0_0.to(tl.float64) + x0_1.to(tl.float64) * y0_1.to(tl.float64) + x0_2.to(tl.float64) * y0_2.to(tl.float64), 0))
+    tl.store(PAP_PARTS + 0 * PARTS + pid, tl.sum(x0_0.to(tl.float64) * y0_0.to(tl.float64) + x0_1.to(tl.float64) * y0_1.to(tl.float64) + x0_2.to(tl.float64) * y0_2.to(tl.float64), 0))
 
     if K > 1:
         y1_0 = tl.where(free, y1_0, zero)
@@ -1662,7 +1781,7 @@ def sa_cg_spmv_pap_fused_kernel(
         tl.store(AP_OUT + 1 * STRIDE_K + rows * 3 + 0, y1_0, valid)
         tl.store(AP_OUT + 1 * STRIDE_K + rows * 3 + 1, y1_1, valid)
         tl.store(AP_OUT + 1 * STRIDE_K + rows * 3 + 2, y1_2, valid)
-        tl.atomic_add(PAP_PARTS + 1, tl.sum(x1_0.to(tl.float64) * y1_0.to(tl.float64) + x1_1.to(tl.float64) * y1_1.to(tl.float64) + x1_2.to(tl.float64) * y1_2.to(tl.float64), 0))
+        tl.store(PAP_PARTS + 1 * PARTS + pid, tl.sum(x1_0.to(tl.float64) * y1_0.to(tl.float64) + x1_1.to(tl.float64) * y1_1.to(tl.float64) + x1_2.to(tl.float64) * y1_2.to(tl.float64), 0))
     if K > 2:
         y2_0 = tl.where(free, y2_0, zero)
         y2_1 = tl.where(free, y2_1, zero)
@@ -1670,7 +1789,7 @@ def sa_cg_spmv_pap_fused_kernel(
         tl.store(AP_OUT + 2 * STRIDE_K + rows * 3 + 0, y2_0, valid)
         tl.store(AP_OUT + 2 * STRIDE_K + rows * 3 + 1, y2_1, valid)
         tl.store(AP_OUT + 2 * STRIDE_K + rows * 3 + 2, y2_2, valid)
-        tl.atomic_add(PAP_PARTS + 2, tl.sum(x2_0.to(tl.float64) * y2_0.to(tl.float64) + x2_1.to(tl.float64) * y2_1.to(tl.float64) + x2_2.to(tl.float64) * y2_2.to(tl.float64), 0))
+        tl.store(PAP_PARTS + 2 * PARTS + pid, tl.sum(x2_0.to(tl.float64) * y2_0.to(tl.float64) + x2_1.to(tl.float64) * y2_1.to(tl.float64) + x2_2.to(tl.float64) * y2_2.to(tl.float64), 0))
     if K > 3:
         y3_0 = tl.where(free, y3_0, zero)
         y3_1 = tl.where(free, y3_1, zero)
@@ -1678,13 +1797,13 @@ def sa_cg_spmv_pap_fused_kernel(
         tl.store(AP_OUT + 3 * STRIDE_K + rows * 3 + 0, y3_0, valid)
         tl.store(AP_OUT + 3 * STRIDE_K + rows * 3 + 1, y3_1, valid)
         tl.store(AP_OUT + 3 * STRIDE_K + rows * 3 + 2, y3_2, valid)
-        tl.atomic_add(PAP_PARTS + 3, tl.sum(x3_0.to(tl.float64) * y3_0.to(tl.float64) + x3_1.to(tl.float64) * y3_1.to(tl.float64) + x3_2.to(tl.float64) * y3_2.to(tl.float64), 0))
+        tl.store(PAP_PARTS + 3 * PARTS + pid, tl.sum(x3_0.to(tl.float64) * y3_0.to(tl.float64) + x3_1.to(tl.float64) * y3_1.to(tl.float64) + x3_2.to(tl.float64) * y3_2.to(tl.float64), 0))
 
 
 @triton.jit
 def sa_cg_update_xr_presmooth_kernel(
-    X, R, P, AP, D_V_INV6, PIN, X0, RZ_SCALAR, PAP_SCALAR, ACTIVE_OUT, RC_BUF,
-    N, STRIDE_K, OMEGA,
+    X, R, P, AP, D_V_INV6, PIN, X0, RZ_PARTS, PAP_PARTS, ACTIVE_OUT, RC_BUF,
+    N, STRIDE_K, OMEGA, SA_PARTS,
     M_C: tl.constexpr, M_C_PAD: tl.constexpr, K: tl.constexpr, ROWS: tl.constexpr, DO_PRESMOOTH: tl.constexpr,
     PCG_F32: tl.constexpr = False, RC_STRIPES: tl.constexpr = 1,
 ):
@@ -1717,8 +1836,13 @@ def sa_cg_update_xr_presmooth_kernel(
         d00, d11, d22, d01, d02, d12 = z0, z0, z0, z0, z0, z0
 
     for k in tl.static_range(0, K):
-        rz = tl.load(RZ_SCALAR + k)
-        pap = tl.load(PAP_SCALAR + k)
+        rz = tl.zeros((), tl.float64)
+        pap = tl.zeros((), tl.float64)
+        for p0 in range(0, SA_PARTS, 64):
+            p = p0 + tl.arange(0, 64)
+            pm = p < SA_PARTS
+            rz += tl.sum(tl.load(RZ_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
+            pap += tl.sum(tl.load(PAP_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
         active = (rz > 1e-28) & (pap > 1e-28)
         alpha = tl.where(active, rz / tl.maximum(pap, 1e-30), 0.0).to(PTYPE)
         if pid == 0:
@@ -1752,19 +1876,24 @@ def sa_cg_update_xr_presmooth_kernel(
 
 @triton.jit
 def sa_cg_update_p_kernel(
-    Z, P, RZ_CUR_SCALAR, RZ_NEXT_SCALAR, ACTIVE_IN,
-    N, STRIDE_K, K: tl.constexpr, ROWS: tl.constexpr,
+    Z, P, RZ_CUR_PARTS, RZ_NEXT_PARTS, ACTIVE_IN,
+    N, STRIDE_K, SA_PARTS, K: tl.constexpr, ROWS: tl.constexpr,
     PCG_F32: tl.constexpr = False,
 ):
-    """Race-free CG ``beta = rz_next / rz_cur``, ``p = z + beta * p`` (caller ping-pongs rz_cur/rz_next)."""
+    """Race-free deterministic CG ``beta = rz_next / rz_cur``, ``p = z + beta * p`` (ping-pong rz_cur/rz_next)."""
     PTYPE: tl.constexpr = tl.float32 if PCG_F32 else tl.float64
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     valid = rows < N
 
     for k in tl.static_range(0, K):
-        rz_old = tl.load(RZ_CUR_SCALAR + k)
-        rz_new = tl.load(RZ_NEXT_SCALAR + k)
+        rz_old = tl.zeros((), tl.float64)
+        rz_new = tl.zeros((), tl.float64)
+        for p0 in range(0, SA_PARTS, 64):
+            p = p0 + tl.arange(0, 64)
+            pm = p < SA_PARTS
+            rz_old += tl.sum(tl.load(RZ_CUR_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
+            rz_new += tl.sum(tl.load(RZ_NEXT_PARTS + k * SA_PARTS + p, pm, 0.0), 0)
         active = (tl.load(ACTIVE_IN + k) != 0) & (rz_new > 1e-28)
         beta = tl.where(active, rz_new / tl.maximum(rz_old, 1e-30), 0.0).to(PTYPE)
         off = k * STRIDE_K + rows * 3
@@ -1782,7 +1911,7 @@ def sa_cg_update_p_kernel(
 def sa_lbfgs_bwd_scalars_kernel(
     G_RAW, SG_RAW, VALID, PTR, KSCALAR, STEP_IN_FRAME, BLEND_META,
     IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W,
-    M: tl.constexpr, W: tl.constexpr, UPDATE_STEP: tl.constexpr = True,
+    M: tl.constexpr, W: tl.constexpr, BASE_W: tl.constexpr = 8, UPDATE_STEP: tl.constexpr = True,
 ):
     """Single-block exact Nocedal-Wright backward recurrence using Stage-0 ``G_RAW`` & ``SG_RAW``."""
     cur_step = tl.load(STEP_IN_FRAME)
@@ -1795,14 +1924,44 @@ def sa_lbfgs_bwd_scalars_kernel(
 
     secant_lim = tl.load(BLEND_META + 7) > 0.5
     ptr_v = tl.load(PTR)
-    # Compute chronological window indices, sy_w, ok_w, rho_w
+    # Pass 1: chronological window indices & candidate mask (for exact G_RAW symmetry check)
+    cand_cnt = tl.zeros((), tl.int32)
     for i in range(W):
         idx = (ptr_v - W + i + 4 * M) % M
         tl.store(IDX_W + i, idx)
         v_i = tl.load(VALID + idx) != 0
         skip0 = (idx == 0) & (next_step <= M)
+        cand_i = v_i & (~skip0)
+        tl.store(OK_W + i, cand_i.to(tl.uint8))
+        cand_cnt += cand_i.to(tl.int32)
+    tl.debug_barrier()
+
+    # Exact symmetry ratio ||G_w - G_w^T||_F / ||G_w||_F over active candidate slots (only needed when secant_lim)
+    ext_sym_ok = tl.zeros((), tl.int1)
+    if secant_lim:
+        diff_sq = tl.zeros((), tl.float64)
+        norm_sq = tl.zeros((), tl.float64)
+        for i in range(W):
+            if tl.load(OK_W + i) != 0:
+                idx_i = tl.load(IDX_W + i)
+                for j in range(W):
+                    if tl.load(OK_W + j) != 0:
+                        idx_j = tl.load(IDX_W + j)
+                        gij = tl.load(G_RAW + idx_i * M + idx_j)
+                        gji = tl.load(G_RAW + idx_j * M + idx_i)
+                        d = gij - gji
+                        diff_sq += d * d
+                        norm_sq += gij * gij
+        asym_w = tl.sqrt(diff_sq) / tl.maximum(tl.sqrt(norm_sq), 1e-18)
+        ext_sym_ok = (cand_cnt >= 4) & (asym_w < 0.03)
+
+    # Pass 2: finalize sy_w, ok_w, rho_w
+    for i in range(W):
+        idx = tl.load(IDX_W + i)
+        cand_i = tl.load(OK_W + i) != 0
         sy = tl.load(G_RAW + idx * M + idx)
-        ok = v_i & (~skip0) & (sy > 1e-24) & (~secant_lim)
+        in_base = i >= (W - BASE_W)
+        ok = cand_i & (sy > 1e-24) & tl.where(secant_lim, ext_sym_ok, in_base)
         rho = tl.where(ok, 1.0 / tl.maximum(sy, 1e-24), 0.0)
         tl.store(SY_W + i, sy)
         tl.store(OK_W + i, ok.to(tl.uint8))
@@ -1927,11 +2086,11 @@ def sa_lbfgs_fwd_dots_kernel(
 @triton.jit
 def sa_lbfgs_fwd_scalars_kernel(
     G_RAW, IDX_W, RHO_W, ALPHAS_W, SY_W, OK_W, YR_PARTS, YHY_PARTS, BLEND_META,
-    CFWD_W, GAMMA_OUT, GAL_YZ_RAW, NPARTS, GAMMA_MIN, GAMMA_MAX, GAMMA_MAX_GAL, INIT_STEP,
+    CFWD_W, GAMMA_OUT, NPARTS, GAMMA_MIN, GAMMA_MAX, GAMMA_MAX_GAL, INIT_STEP,
     M: tl.constexpr, M_PAD: tl.constexpr, W: tl.constexpr, PARTS: tl.constexpr,
     ALLOW_GALERKIN: tl.constexpr = True,
 ):
-    """Single-block exact Nocedal-Wright forward recurrence producing ``gamma``, ``c_fwd``, and zeroing ``GAL_YZ_RAW``."""
+    """Single-block exact Nocedal-Wright forward recurrence producing ``gamma`` and ``c_fwd``."""
     p = tl.arange(0, PARTS)
     pm = p < NPARTS
     yhy = tl.sum(tl.load(YHY_PARTS + p, pm, 0.0), 0)
@@ -1939,7 +2098,9 @@ def sa_lbfgs_fwd_scalars_kernel(
     has_last = tl.load(OK_W + (W - 1)) != 0
     bb2_ok = has_last & (yhy > 1e-24) & (sy_last > 1e-24)
     use_gal = (tl.load(BLEND_META + 6) > 0.5) if ALLOW_GALERKIN else False
-    fb_gamma = tl.where(use_gal, 0.50, INIT_STEP)
+    secant_lim = tl.load(BLEND_META + 7) > 0.5
+    eff_init = tl.where(secant_lim, 0.20, INIT_STEP)
+    fb_gamma = tl.where(use_gal, 0.50, eff_init)
     eff_gmax = tl.where(use_gal, GAMMA_MAX_GAL, GAMMA_MAX)
     gamma = tl.where(
         bb2_ok,
@@ -1947,10 +2108,6 @@ def sa_lbfgs_fwd_scalars_kernel(
         fb_gamma,
     )
     tl.store(GAMMA_OUT, gamma)
-
-    if ALLOW_GALERKIN:
-        offs_m = tl.arange(0, M_PAD)
-        tl.store(GAL_YZ_RAW + offs_m, tl.zeros((M_PAD,), tl.float64), offs_m < M)
 
     for i in range(W):
         idx_i = tl.load(IDX_W + i)
@@ -1969,10 +2126,10 @@ def sa_lbfgs_fwd_scalars_kernel(
 
 @triton.jit
 def sa_gal_prep_yz_kernel(
-    SOL, PIN, GAMMA_IN, Y_M, VALID, BLEND_META, Z64, GAL_YZ_RAW, N, N3, STRIDE_K,
+    SOL, PIN, GAMMA_IN, Y_M, VALID, BLEND_META, Z64, GAL_YZ_PARTS, N, N3, STRIDE_K, NPARTS,
     M: tl.constexpr, ROWS: tl.constexpr,
 ):
-    """Fused ``z_gal = -gamma * sol[:, :, 0]`` and incremental active-slot ``GAL_YZ_RAW = Y_M @ z_gal``."""
+    """Fused ``z_gal = -gamma * sol[:, :, 0]`` and deterministic per-block ``GAL_YZ_PARTS = Y_M @ z_gal``."""
     if tl.load(BLEND_META + 6) <= 0.5:
         return
     pid = tl.program_id(0)
@@ -1995,7 +2152,7 @@ def sa_gal_prep_yz_kernel(
                 + zy * tl.load(Y_M + base + 1, free, 0.0)
                 + zz * tl.load(Y_M + base + 2, free, 0.0)
             )
-            tl.atomic_add(GAL_YZ_RAW + j, tl.sum(dot, 0))
+            tl.store(GAL_YZ_PARTS + j * NPARTS + pid, tl.sum(dot, 0))
 
 
 @triton.jit
@@ -2200,18 +2357,24 @@ def sa_final_blend_reduce_kernel(
     s_n2_bt = tl.load(BLEND_META + 1)
     gp_s_bt = tl.load(BLEND_META + 2)
     gc_s_bt = tl.load(BLEND_META + 3)
+    sec_lim_bt = tl.load(BLEND_META + 7) > 0.5
     is_fb = tl.load(KSCALAR + 0) > 0.5
     de_trap_bt = 0.5 * (gp_s_bt + gc_s_bt)
     sy_bt = gc_s_bt - gp_s_bt
-    did_bt_amg = (s_n2_bt > 1e-20) & (de_trap_bt > 0.0) & (gc_s_bt > 0.0) & (~is_fb)
+    did_bt_amg = (s_n2_bt > 1e-20) & (~is_fb) & tl.where(
+        sec_lim_bt,
+        (gp_s_bt < 0.0) & (gc_s_bt > -0.25 * gp_s_bt),
+        (de_trap_bt > 0.0) & (gc_s_bt > 0.0),
+    )
+    alpha_hi = tl.where(sec_lim_bt, 0.80, 0.50)
     alpha_bt = tl.where(
         (gp_s_bt < 0.0) & (sy_bt > 1e-18),
-        tl.minimum(tl.maximum(-gp_s_bt / tl.maximum(sy_bt, 1e-18), 0.05), 0.5),
+        tl.minimum(tl.maximum(-gp_s_bt / tl.maximum(sy_bt, 1e-18), 0.05), alpha_hi),
         0.25,
     )
     bt_coeff_amg = alpha_bt - 1.0
 
-    amg_cap = tl.where(contact_active, 0.02, 0.08)
+    amg_cap = tl.where(contact_active | sec_lim_bt, 0.02, 0.08)
     # Note: when K > 2 and u_mult > 0, exact p_max is read from BLEND_META[4]; when K == 2, p_max_raw is exact!
     p_max_eff = tl.load(BLEND_META + 4) if K > 2 else p_max_raw
     p_scale = tl.where((p_max_eff > amg_cap) & (p_max_eff > 1e-18), amg_cap / tl.maximum(p_max_eff, 1e-18), 1.0)
@@ -2233,7 +2396,10 @@ def sa_final_blend_reduce_kernel(
         cap_val_kr = tl.minimum(c_trust_kr * p_max_kr, 0.08)
         u_kr_max = tl.minimum(u_max_raw_kr, cap_val_kr)
         ov_kr = contact_active & (~is_fb) & (s_n2_kr > 1e-20) & (gc_s_kr > 0.0)
-        c_contact = tl.where(ov_kr, tl.where(has_valid_kr, 1.5, 0.5), tl.where(has_valid_kr, 4.0, 1.0))
+        any_planar_kr = tl.load(BLEND_META + 8) > 0.5
+        gal_spd_kr = (tl.load(KMETA + 5) > 0.5) & any_planar_kr
+        c_nom_kr = tl.where(gal_spd_kr, 32.0, tl.where(has_valid_kr, 4.0, 1.0))
+        c_contact = tl.where(ov_kr, tl.where(has_valid_kr, 1.5, 0.5), c_nom_kr)
         cap_c = tl.minimum(c_contact * p_max_kr, 0.08)
         need_cap_c = contact_active & (~did_bt_kr) & (u_kr_max > cap_c) & (u_kr_max > 1e-18)
         kr_scale = tl.where(need_cap_c, cap_c / tl.maximum(u_kr_max, 1e-18), 1.0)
@@ -2435,7 +2601,9 @@ def sa_bt_reduce_kernel(
     if UPDATE_COOLDOWN:
         any_pin = (tl.sum(tl.load(BT_PARTS + 0 * PARTS + p, pm, 0.0), 0) > 0.5).to(tl.float64)
         tl.store(BLEND_META + 0, any_pin)
-        ca_now = tl.sum(tl.load(CA_PARTS + p, pm, 0).to(tl.int32), 0) > 0
+        secant_lim_bt = tl.load(BLEND_META + 7) > 0.5
+        ca_bits = tl.load(CA_PARTS + p, pm, 0).to(tl.int32)
+        ca_now = (tl.sum(ca_bits & 1, 0) > 0) | ((tl.sum((ca_bits >> 1) & 1, 0) > 0) & (~secant_lim_bt))
         cd_prev = tl.load(CONTACT_COOLDOWN)
         cd_next = tl.where(ca_now, tl.full((), 60, tl.int64), tl.maximum(cd_prev - 1, 0))
         tl.store(CONTACT_COOLDOWN, cd_next)

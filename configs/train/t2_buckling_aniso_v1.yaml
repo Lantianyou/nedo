@@ -1,0 +1,110 @@
+# Route A (lane2, 4 GPUs): Thin-Shell Buckling + Anisotropic 3x3 SA-AMG Co-Training Polish
+# Warm-starts from verified PR #23 + #24 + #25 record holder t2_soup_4a_4c (ext30_np_gm=2.40x,
+# contact_filter=1.02x, friction_time=0.97x, manip=6.21x, nonlin_lowfreq=5.45x with
+# nonlin_buckling_strip=29.66x).
+# Targets reducing nonlin_buckling_strip -> <= 4.0x (nonlin_lowfreq <= 2.0x -> 3/4 <= 2.0x,
+# closing PROB-005 & unlocking Wave-2) while strictly preserving contact_filter<=1.5x,
+# friction_time<=2.0x, manip<=6.5x, and 10/10 Extended K=15/30 + 13/13 Core 13.
+
+families: cloth,proc_cloth,tet,rod,abd,coupled,contact_manip
+batch_spec: cloth=8,proc_cloth=10,tet=12,rod=8,abd=8,coupled=12,contact_manip=12
+pool_spec: cloth=32,proc_cloth=48,tet=48,rod=32,abd=40,coupled=48,contact_manip=56
+weight_spec: cloth=5.5,proc_cloth=10.0,tet=2.5,rod=2.0,abd=1.0,coupled=4.5,contact_manip=10.0
+family_grad_norm_spec: cloth=asinh,proc_cloth=l2,tet=l2,rod=l2,abd=l2,coupled=l2,contact_manip=asinh
+proc_cloth_min_verts: 100
+proc_cloth_max_verts: 1800
+proc_cloth_buckling_prob: 0.70
+proc_cloth_prebuckled_prob: 0.45
+proc_cloth_loss_mode: precond_3x3_h050
+proc_cloth_bptt_unroll: true
+proc_cloth_cold_reset_prob: 0.35
+data_root: /data/shared/datasets
+wide_cloth_material: true
+multi_dt_cloth: true
+
+# Cloth IPC + DAT (anti-forgetting with exact energy-metric 3x3 preconditioning)
+dat_ipc: true
+cloth_contact_model: ipc
+cloth_dat: "true"
+cloth_dat_ste: tangent
+cloth_dat_unproj_weight: 0.25
+cloth_dat_waste_weight: 0.05
+cloth_dat_gamma: -1.0
+cloth_loss_mode: precond_3x3_h050
+cloth_krylov_cotrain: false
+cloth_bptt_unroll: false
+clean_cloth_init: true
+contact_ramp_steps: 10000
+
+# Procedural Bilateral Contact-Friction & Cloth Manipulation (PR #25 anti-overshoot & cold-start guard)
+contact_manip_loss_mode: precond_3x3_h050
+contact_manip_unproj_weight: 0.25
+contact_manip_waste_weight: 0.08
+contact_manip_dat_gamma: 0.85
+contact_manip_krylov_cotrain: false
+contact_manip_bptt_unroll: true
+contact_manip_mag_weight: false
+contact_manip_overshoot_weight: 2.5
+contact_manip_cold_reset_prob: 0.50
+contact_manip_regime_probs: "0.40,0.35,0.15,0.10"
+
+# Tet & Coupled
+tet_max_hetero_ratio: 10000000.0
+tet_loss_mode: precond_h025
+tet_bptt_unroll: true
+sync_k_steps: true
+coupled_loss_mode: precond_h025
+bptt_unroll: true
+coupled_stiff_max: 100000000.0
+coupled_k_max: 100000000.0
+coupled_mag_weight: true
+
+# Architecture (exact match to verified champion checkpoint, fused-backend compatible)
+width: 128
+depth: 1
+coarse_depth: 6
+coarse_levels: 2
+latent_dim: 16
+hessian_features: diag3x3
+coarsen_mode: stiffness_twin_amg
+target_coarsen_ratio: 10.0
+amg_ratio_threshold: 10.0
+offset_min: -9.0
+offset_max: 2.0
+coarse_skip: true
+interface_features: true
+spectral_film: true
+secant_momentum: true
+hessian_frame: true
+stiff_msg: true
+rodrigues_coarse: true
+conserve_momentum: true
+geom_features: true
+zero_dir_bias: true
+krylov_dim: 28
+krylov_pre_residual: true
+krylov_res_encoder: true
+sa_amg_nn_residual: 0.55
+sa_amg_cotrain: true
+compile: true
+
+# Optimization (conservative 600-step 4-GPU DDP polish from t2_soup_4a_4c)
+init_weights: /data/shared/runs/unified/t2_soup_4a_4c/weights_ema_latest.pt
+steps: 600
+unroll_steps: 8
+iter_budgets: "8,12,15,20,30"
+grad_norm_mode: l2
+grad_asinh_scale: 1.0
+eq_family_grad: true
+lr_max: 1.2e-5
+lr_min: 5.0e-7
+warmup: 30
+grad_clip: 1.0
+ema_decay: 0.993
+horizon_step_offset: 8000
+log_every: 50
+conflict_every: 1000
+save_every: 200
+screen_scene: nonlin_buckling_strip
+screen_k: 30
+seed: 202661
