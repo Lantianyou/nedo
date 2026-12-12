@@ -319,6 +319,10 @@ def _build_cnt_layer_pile(manifest: SceneManifest, device: torch.device) -> Clot
     v_np, f_np, slices = _make_cloth_layers_np(
         nx, ny, length_x=side, width_z=side, y_levels=y_levels
     )
+    # Deterministic sub-cell stagger breaks degenerate vertex-on-vertex / parallel-edge contact kinks
+    for k, sl in enumerate(slices):
+        v_np[sl, 0] += ((k % 3) - 1) * 0.0037
+        v_np[sl, 2] += (((k // 3) % 2) - 0.5) * 0.0041
     rest = torch.as_tensor(v_np, dtype=torch.float32, device=device)
     faces = torch.as_tensor(f_np, dtype=torch.long, device=device)
 

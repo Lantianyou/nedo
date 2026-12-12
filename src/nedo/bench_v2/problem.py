@@ -128,9 +128,9 @@ def _friction_work_f64(
     pos = dist2 > 1e-24
     dist = torch.sqrt(torch.where(pos, dist2, torch.ones_like(dist2)))
     dist = torch.where(pos, dist, torch.zeros_like(dist))
-    ratio = (dist / epsilon).clamp_max(1.0)
     val_slip = load * (dist - epsilon / 3.0)
-    val_stick = load * dist * ratio * (1.0 - ratio / 3.0)
+    # Express quadratic term directly via `dist2` so the exact C^2 stick Hessian (2*load/eps) survives at dist2 == 0
+    val_stick = load * (dist2 / epsilon) * (1.0 - dist / (3.0 * epsilon))
     return torch.where(dist < epsilon, val_stick, val_slip)
 
 
@@ -177,7 +177,11 @@ def _segment_closest_params_f64(
     b0: torch.Tensor,
     b1: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Vectorized float64 exact closest-point parameters `(s, t)` on segments `[a0, a1]` and `[b0, b1]`."""
+    """Vectorized float64 exact closest-point parameters `(s, t)` on segments `[a0, a1]` and `[b0, b1]`.
+
+    Evaluates all 4 boundary segment-endpoint projections plus the interior skew-line solution
+    so parallel, coplanar, and staggered edge pairs remain strictly continuous with zero `1/D` jump.
+    """
     u = a1 - a0
     v = b1 - b0
     w = a0 - b0
@@ -188,35 +192,53 @@ def _segment_closest_params_f64(
     e = (v * w).sum(dim=-1)
     D = a * c - b * b
 
-    eps = 1e-14
-    sN = torch.where(D < eps, torch.zeros_like(D), b * e - c * d)
-    sD = torch.where(D < eps, torch.ones_like(D), D)
-    tN = torch.where(D < eps, e, a * e - b * d)
-    tD = torch.where(D < eps, c, D)
+    safe_a = a.clamp_min(1e-24)
+    safe_c = c.clamp_min(1e-24)
+    zero = torch.zeros_like(a)
+    one = torch.ones_like(a)
 
-    neg_s = sN < 0.0
-    sN = torch.where(neg_s, torch.zeros_like(sN), sN)
-    tN = torch.where(neg_s, e, tN)
-    tD = torch.where(neg_s, c, tD)
+    def _dist2(s_c: torch.Tensor, t_c: torch.Tensor) -> torch.Tensor:
+        diff = w + s_c[:, None] * u - t_c[:, None] * v
+        return (diff * diff).sum(dim=-1)
 
-    gt_s = sN > sD
-    sN = torch.where(gt_s, sD, sN)
-    tN = torch.where(gt_s, e + b, tN)
-    tD = torch.where(gt_s, c, tD)
+    # 4 boundary faces of [0, 1]^2 (exact for all parallel / staggered / endpoint cases)
+    t1 = torch.where(c > 0.0, (e / safe_c).clamp(0.0, 1.0), zero)
+    s_best, t_best = zero, t1
+    d2_best = _dist2(s_best, t_best)
 
-    neg_t = tN < 0.0
-    tN = torch.where(neg_t, torch.zeros_like(tN), tN)
-    sN = torch.where(neg_t & (-d < 0.0), torch.zeros_like(sN), torch.where(neg_t & (-d > a), sD, torch.where(neg_t, -d, sN)))
-    sD = torch.where(neg_t & (~((-d < 0.0) | (-d > a))), a, sD)
+    t2 = torch.where(c > 0.0, ((e + b) / safe_c).clamp(0.0, 1.0), zero)
+    d2_2 = _dist2(one, t2)
+    m2 = d2_2 < d2_best
+    s_best = torch.where(m2, one, s_best)
+    t_best = torch.where(m2, t2, t_best)
+    d2_best = torch.where(m2, d2_2, d2_best)
 
-    gt_t = tN > tD
-    tN = torch.where(gt_t, tD, tN)
-    val = -d + b
-    sN = torch.where(gt_t & (val < 0.0), torch.zeros_like(sN), torch.where(gt_t & (val > a), sD, torch.where(gt_t, val, sN)))
-    sD = torch.where(gt_t & (~((val < 0.0) | (val > a))), a, sD)
+    s3 = torch.where(a > 0.0, (-d / safe_a).clamp(0.0, 1.0), zero)
+    d2_3 = _dist2(s3, zero)
+    m3 = d2_3 < d2_best
+    s_best = torch.where(m3, s3, s_best)
+    t_best = torch.where(m3, zero, t_best)
+    d2_best = torch.where(m3, d2_3, d2_best)
 
-    sc = torch.where(sD.abs() < eps, torch.zeros_like(sN), (sN / torch.where(sD.abs() < eps, torch.ones_like(sD), sD)).clamp(0.0, 1.0))
-    tc = torch.where(tD.abs() < eps, torch.zeros_like(tN), (tN / torch.where(tD.abs() < eps, torch.ones_like(tD), tD)).clamp(0.0, 1.0))
+    s4 = torch.where(a > 0.0, ((b - d) / safe_a).clamp(0.0, 1.0), zero)
+    d2_4 = _dist2(s4, one)
+    m4 = d2_4 < d2_best
+    s_best = torch.where(m4, s4, s_best)
+    t_best = torch.where(m4, one, t_best)
+    d2_best = torch.where(m4, d2_4, d2_best)
+
+    # Interior skew-line minimum (strictly inside (0, 1)^2 and non-parallel)
+    non_par = D > 1e-18 * (a * c).clamp_min(1e-24)
+    safe_D = torch.where(non_par, D, one)
+    s0 = (b * e - c * d) / safe_D
+    t0 = (a * e - b * d) / safe_D
+    valid0 = non_par & (s0 > 0.0) & (s0 < 1.0) & (t0 > 0.0) & (t0 < 1.0)
+    s0_safe = torch.where(valid0, s0, s_best)
+    t0_safe = torch.where(valid0, t0, t_best)
+    d2_0 = _dist2(s0_safe, t0_safe)
+    m0 = valid0 & (d2_0 < d2_best)
+    sc = torch.where(m0, s0_safe, s_best)
+    tc = torch.where(m0, t0_safe, t_best)
     return sc, tc
 
 
@@ -808,12 +830,21 @@ class ClothIPCProblem(BenchProblem):
                     closest_d = bary_all[:, 0:1] * a_d + bary_all[:, 1:2] * b_d + bary_all[:, 2:3] * c_d
                     sep_d = p_d - closest_d
                     keep_vt = (sep_d * sep_d).sum(dim=-1) < (cloth_r * cloth_r)
+                    if cloth_mu > 0.0 and eps_f > 0.0 and x_lag is not None:
+                        p_l = x_ref_load[v_ids]
+                        a_l, b_l, c_l = x_ref_load[i0], x_ref_load[i1], x_ref_load[i2]
+                        bary_l_all = _triangle_closest_bary_f64(a_l, b_l, c_l, p_l)
+                        sep_l_all = p_l - (
+                            bary_l_all[:, 0:1] * a_l + bary_l_all[:, 1:2] * b_l + bary_l_all[:, 2:3] * c_l
+                        )
+                        keep_vt = keep_vt | ((sep_l_all * sep_l_all).sum(dim=-1) < (cloth_r * cloth_r))
                 if bool(keep_vt.any()):
                     v_ids = v_ids[keep_vt]
                     i0, i1, i2 = i0[keep_vt], i1[keep_vt], i2[keep_vt]
-                    bary = bary_all[keep_vt]
                     p = x64[v_ids]
                     a, b, c = x64[i0], x64[i1], x64[i2]
+                    # Differentiable barycentric projection gives exact tangential zero-stiffness Hessian n*n^T
+                    bary = _triangle_closest_bary_f64(a, b, c, p)
                     closest = bary[:, 0:1] * a + bary[:, 1:2] * b + bary[:, 2:3] * c
                     sep = p - closest
                     dist = torch.sqrt((sep * sep).sum(dim=-1).clamp_min(1e-24))
@@ -824,7 +855,14 @@ class ClothIPCProblem(BenchProblem):
                     energy = energy + vt_val.sum()
                     if cloth_mu > 0.0 and eps_f > 0.0:
                         with torch.no_grad():
-                            sep_l = x_ref_load[v_ids] - (bary[:, 0:1] * x_ref_load[i0] + bary[:, 1:2] * x_ref_load[i1] + bary[:, 2:3] * x_ref_load[i2])
+                            bary_l = _triangle_closest_bary_f64(
+                                x_ref_load[i0], x_ref_load[i1], x_ref_load[i2], x_ref_load[v_ids]
+                            )
+                            sep_l = x_ref_load[v_ids] - (
+                                bary_l[:, 0:1] * x_ref_load[i0]
+                                + bary_l[:, 1:2] * x_ref_load[i1]
+                                + bary_l[:, 2:3] * x_ref_load[i2]
+                            )
                             dist_l = torch.sqrt((sep_l * sep_l).sum(dim=-1).clamp_min(1e-24))
                             normal = sep_l / dist_l.clamp_min(1e-12)[:, None]
                             if contact_mode in (1, 2):
@@ -833,9 +871,9 @@ class ClothIPCProblem(BenchProblem):
                                 _, vt_load_lag = _cubic_potential_f64(dist_l, cloth_r, cloth_k)
                         slip = (
                             (x64[v_ids] - c64[v_ids])
-                            - bary[:, 0:1] * (x64[i0] - c64[i0])
-                            - bary[:, 1:2] * (x64[i1] - c64[i1])
-                            - bary[:, 2:3] * (x64[i2] - c64[i2])
+                            - bary_l[:, 0:1] * (x64[i0] - c64[i0])
+                            - bary_l[:, 1:2] * (x64[i1] - c64[i1])
+                            - bary_l[:, 2:3] * (x64[i2] - c64[i2])
                         )
                         energy = energy + _friction_work_f64(slip, normal, cloth_mu * vt_load_lag, eps_f).sum()
 
@@ -852,6 +890,14 @@ class ClothIPCProblem(BenchProblem):
                         x_det[b0_id] + t_d[:, None] * (x_det[b1_id] - x_det[b0_id])
                     )
                     keep_ee = (sep_d * sep_d).sum(dim=-1) < (cloth_r * cloth_r)
+                    if cloth_mu > 0.0 and eps_f > 0.0 and x_lag is not None:
+                        s_l_all, t_l_all = _segment_closest_params_f64(
+                            x_ref_load[a0_id], x_ref_load[a1_id], x_ref_load[b0_id], x_ref_load[b1_id]
+                        )
+                        sep_l_all = (x_ref_load[a0_id] + s_l_all[:, None] * (x_ref_load[a1_id] - x_ref_load[a0_id])) - (
+                            x_ref_load[b0_id] + t_l_all[:, None] * (x_ref_load[b1_id] - x_ref_load[b0_id])
+                        )
+                        keep_ee = keep_ee | ((sep_l_all * sep_l_all).sum(dim=-1) < (cloth_r * cloth_r))
                 if bool(keep_ee.any()):
                     a0_id, a1_id = a0_id[keep_ee], a1_id[keep_ee]
                     b0_id, b1_id = b0_id[keep_ee], b1_id[keep_ee]
@@ -878,10 +924,10 @@ class ClothIPCProblem(BenchProblem):
                             else:
                                 _, ee_load_lag = _cubic_potential_f64(dist_l, cloth_r, cloth_k)
                         slip = (
-                            (1.0 - s)[:, None] * (x64[a0_id] - c64[a0_id])
-                            + s[:, None] * (x64[a1_id] - c64[a1_id])
-                            - (1.0 - t)[:, None] * (x64[b0_id] - c64[b0_id])
-                            - t[:, None] * (x64[b1_id] - c64[b1_id])
+                            (1.0 - s_l)[:, None] * (x64[a0_id] - c64[a0_id])
+                            + s_l[:, None] * (x64[a1_id] - c64[a1_id])
+                            - (1.0 - t_l)[:, None] * (x64[b0_id] - c64[b0_id])
+                            - t_l[:, None] * (x64[b1_id] - c64[b1_id])
                         )
                         energy = energy + _friction_work_f64(slip, normal, cloth_mu * ee_load_lag, eps_f).sum()
         return energy
