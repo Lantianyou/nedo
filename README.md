@@ -75,15 +75,10 @@ nedo infer --config examples/configs/two-layers.yaml \
 # Render a rollout to MP4
 nedo render outputs/two-layers
 
-# Prepare cloth training data and train
+# Prepare cloth training data, train generalist, and run bench_v2
 nedo prepare --config configs/train/cloth.yaml
-nedo train --config configs/train/multigrid.yaml --output outputs/train_multigrid
-nedo train --config configs/train/dat_ipc.yaml --output outputs/train_dat_ipc
-
-# Multi-physics specialist / generalist training & evaluation
 nedo multiphysics generalist --help
-nedo eval suite --ckpt checkpoints/2026-12-10-foundation-v2-w128.pt \
-  --name foundation_w128 --fused --out outputs/eval_foundation
+nedo eval bench --help
 ```
 
 ### Upstream Example Scenes & Training Data

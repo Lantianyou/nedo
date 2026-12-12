@@ -44,7 +44,7 @@ def test_parse_legacy_cli_flags_100pct_compatible() -> None:
             "--no-sync-k-steps",
             "--coupled-loss-mode",
             "precond_h050",
-            "--coupled-disp-weight",
+            "--sa-amg-nn-residual",
             "0.35",
             "--bptt-unroll",
             "--width",
@@ -78,7 +78,7 @@ def test_parse_legacy_cli_flags_100pct_compatible() -> None:
     assert cfg.tet_loss_mode == "precond_h050"
     assert cfg.sync_k_steps is False
     assert cfg.coupled_loss_mode == "precond_h050"
-    assert cfg.coupled_disp_weight == pytest.approx(0.35)
+    assert cfg.sa_amg_nn_residual == pytest.approx(0.35)
     assert cfg.coarse_skip is False
     assert cfg.krylov_dim == 8
     assert cfg.parsed_iter_budgets() == (15, 20, 30)
@@ -169,6 +169,6 @@ def test_config_rejects_invalid_yaml_and_missing_out(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         parse_generalist_config(["--out", "/tmp/x", "--offset-min", "2.0", "--offset-max", "1.0"])
 
-    cfg = GeneralistConfig(out="/tmp/ok", coupled_disp_weight=1.5)
-    with pytest.raises(ValueError, match="coupled_disp_weight"):
+    cfg = GeneralistConfig(out="/tmp/ok", steps=0)
+    with pytest.raises(ValueError, match="steps"):
         cfg.validate()

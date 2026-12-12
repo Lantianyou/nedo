@@ -128,29 +128,8 @@ def _pack_v2_block(block_mod, device: torch.device, dtype: torch.dtype, has_stif
     return packed
 
 
-def has_v2_features(network) -> bool:
-    """True when ``network`` enables any NeDO V2 extension beyond the classic Foundation V2 kernel set."""
-    return (
-        bool(getattr(network, "secant_momentum", False))
-        or bool(getattr(network, "hessian_frame", False))
-        or bool(getattr(network, "stiff_msg", False))
-        or bool(getattr(network, "rodrigues_coarse", False))
-        or bool(getattr(network, "monotone_guard", False))
-        or bool(getattr(network, "coarse_local_scale", False))
-        or bool(getattr(network, "conserve_momentum", False))
-        or bool(getattr(network, "geom_features", False))
-        or bool(getattr(network, "jacobi_smoother", False))
-        or bool(getattr(network, "zero_dir_bias", False))
-        or int(getattr(network, "krylov_dim", 0)) > 0
-        or bool(getattr(network, "krylov_pre_residual", False))
-        or bool(getattr(network, "krylov_res_encoder", False))
-    )
-
-
 def supports_v2(network, graph=None) -> bool:
-    """Check whether a NeDO V2 ``MultigridOptimizer`` is supported by the fused V2 Triton + CUDA-Graph engine."""
-    if bool(getattr(network, "equivariant_vec", False)):
-        return False
+    """Check whether a ``MultigridOptimizer`` is supported by the fused Triton + CUDA-Graph engine."""
     width = getattr(network, "width", 0)
     coarse_block = getattr(network, "coarse_block", None)
     post_block = getattr(network, "post_block", None)
@@ -163,7 +142,6 @@ def supports_v2(network, graph=None) -> bool:
     stiff_msg = bool(getattr(network, "stiff_msg", False))
     rodrigues_coarse = bool(getattr(network, "rodrigues_coarse", False))
     geom_features = bool(getattr(network, "geom_features", False))
-    jacobi_smoother = bool(getattr(network, "jacobi_smoother", False))
     krylov_dim = int(getattr(network, "krylov_dim", 0))
     krylov_res_encoder = bool(getattr(network, "krylov_res_encoder", False))
     if krylov_dim < 0 or krylov_dim == 1 or krylov_dim > 64:
@@ -216,8 +194,6 @@ def supports_v2(network, graph=None) -> bool:
         )
         mom_head = getattr(network, "momentum_head", None)
         mom_ok = (mom_head is not None and mom_head.in_features == width and mom_head.out_features == 1) if secant_momentum else mom_head is None
-        jac_head = getattr(network, "jacobi_head", None)
-        jac_ok = (jac_head is not None and jac_head.in_features == width and jac_head.out_features == 1) if jacobi_smoother else jac_head is None
         rot_head = getattr(network, "coarse_rot_head", None)
         tq_proj = getattr(network, "restrict_torque_proj", None)
         rot_ok = (
@@ -285,15 +261,12 @@ def supports_v2(network, graph=None) -> bool:
             and (not interface_features or hessian_features != "none")
             and (not hessian_frame or hessian_features != "none")
             and (not stiff_msg or hessian_features != "none")
-            and (not jacobi_smoother or hessian_features != "none")
             and film_ok
             and stiff_ok
             and mom_ok
-            and jac_ok
             and rot_ok
             and geom_ok
             and kr_ok
-            and getattr(network, "step_anchor", "none") == "none"
             and network.input_encoder[0].in_features == expected_in
             and network.input_encoder[0].out_features == width
             and network.input_encoder[2].in_features == width
@@ -339,13 +312,21 @@ def supports_v2(network, graph=None) -> bool:
 
 
 class FusedMultigridV2Engine:
-    """Fused Triton + transparent CUDA-Graph replay engine for full NeDO V2 networks."""
+    """Fused Triton + transparent CUDA-Graph replay engine for MultigridOptimizer networks."""
+
+    WIDTHS = WIDTHS
+    LATENT_DIM = LATENT_DIM
+    supports = staticmethod(supports_v2)
+
+    @classmethod
+    def from_model(cls, model, graph, device=None, **kwargs) -> FusedMultigridV2Engine:
+        return cls(model, graph, device, **kwargs)
 
     def __init__(
         self,
         network,
         graph,
-        device: torch.device,
+        device_or_vertices: torch.device | str | int | None = None,
         *,
         dtype: torch.dtype = torch.float16,
         block: tuple[int, int] | None = None,
@@ -354,6 +335,21 @@ class FusedMultigridV2Engine:
         stages: int = 1,
         gather_unroll: int = 8,
     ) -> None:
+        if isinstance(device_or_vertices, int) and not isinstance(device_or_vertices, bool):
+            vertices_hint: int | None = int(device_or_vertices)
+            device = graph.row_ptr.device
+        elif device_or_vertices is None:
+            vertices_hint = None
+            device = graph.row_ptr.device
+        else:
+            vertices_hint = None
+            device = torch.device(device_or_vertices)
+        if device.type != "cuda":
+            raise ValueError("FusedMultigridOptimizer requires a CUDA device")
+        if not supports_v2(network, graph):
+            raise ValueError("FusedMultigridOptimizer does not support this network configuration")
+        if vertices_hint is not None and vertices_hint != len(graph.row_ptr) - 1:
+            raise ValueError(f"Expected graph with {vertices_hint} vertices, got {len(graph.row_ptr) - 1}")
         self.network = network
         self.graph = graph
         self.device = device
@@ -364,7 +360,6 @@ class FusedMultigridV2Engine:
         self.coarse_vertices = len(graph.coarse.row_ptr) - 1
         self.coarse_depth = int(network.coarse_depth)
         self.coarse_skip = bool(network.coarse_skip)
-        self.coarse_local_scale = bool(getattr(network, "coarse_local_scale", False))
         self.post_smooth = bool(network.post_smooth)
         self.hmode = HESSIAN_MODES[network.hessian_features]
         self.has_iface = bool(network.interface_features)
@@ -373,9 +368,7 @@ class FusedMultigridV2Engine:
         self.has_stiff = bool(getattr(network, "stiff_msg", False))
         self.has_rodrigues = bool(getattr(network, "rodrigues_coarse", False))
         self.has_geom = bool(getattr(network, "geom_features", False))
-        self.has_jacobi = bool(getattr(network, "jacobi_smoother", False))
         self.has_zero_dir_bias = bool(getattr(network, "zero_dir_bias", False))
-        self.has_monotone = bool(getattr(network, "monotone_guard", False))
         self.has_conserve = bool(getattr(network, "conserve_momentum", False))
         self.krylov_dim = int(getattr(network, "krylov_dim", 0))
         self.has_krylov = self.krylov_dim > 0
@@ -577,16 +570,6 @@ class FusedMultigridV2Engine:
                 if self.has_secant
                 else torch.zeros(1, device=device)
             )
-            self.jac_w = (
-                pack_weight(network.jacobi_head, device, scale=out_norm.weight, out_dtype=torch.float32).squeeze(1).contiguous()
-                if self.has_jacobi
-                else torch.zeros(w, device=device)
-            )
-            self.jac_b = (
-                pack_bias(network.jacobi_head, device, norm=out_norm)
-                if self.has_jacobi
-                else torch.zeros(1, device=device)
-            )
             self.w_norm, self.b_norm = torch.zeros(16, device=device), torch.zeros(16, device=device)
             self.f1_w, self.f2_w = torch.zeros(16, dtype=dtype, device=device), torch.zeros(16, dtype=dtype, device=device)
             self.f1_b, self.f2_b = torch.zeros(16, device=device), torch.zeros(16, device=device)
@@ -605,12 +588,6 @@ class FusedMultigridV2Engine:
                 else torch.zeros(w, device=device)
             )
             self.mom_b = pack_bias(network.momentum_head, device) if self.has_secant else torch.zeros(1, device=device)
-            self.jac_w = (
-                pack_weight(network.jacobi_head, device, out_dtype=torch.float32).squeeze(1).contiguous()
-                if self.has_jacobi
-                else torch.zeros(w, device=device)
-            )
-            self.jac_b = pack_bias(network.jacobi_head, device) if self.has_jacobi else torch.zeros(1, device=device)
             self.f1_w = pack_weight(film.first, device, rows=16, columns=FILM_HIDDEN, out_dtype=torch.float32)
             self.f1_b = pack_bias(film.first, device, size=FILM_HIDDEN)
             self.f2_w = pack_weight(film.last, device, rows=FILM_HIDDEN, columns=2 * w, out_dtype=torch.float32)
@@ -1438,6 +1415,29 @@ class FusedMultigridV2Engine:
             cg.replay()
         return self.update, self._build_output_history(history, positions, has_pos, has_hist_pos, has_inertia)
 
+    def step(
+        self,
+        gradient: torch.Tensor,
+        history: History,
+        pinned: torch.Tensor,
+        *,
+        hessian6: torch.Tensor | None = None,
+        inertia_diag: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        inv_g_rms: torch.Tensor | None = None,
+        graph=None,
+    ) -> tuple[torch.Tensor, History]:
+        return self(
+            gradient=gradient,
+            history=history,
+            pinned=pinned,
+            graph=graph,
+            hessian6=hessian6,
+            inertia_diag=inertia_diag,
+            positions=positions,
+            inv_g_rms=inv_g_rms,
+        )
+
     def _snapshot_io(self) -> dict[str, torch.Tensor]:
         io = self.io
         names = (
@@ -1749,7 +1749,6 @@ class FusedMultigridV2Engine:
                 ROWS=rows, PARTS=partsp, num_warps=4,
             )
 
-        has_mono_active = self.has_monotone and (not self.has_krylov)
         has_cons_active = self.has_conserve and has_inertia
         has_lever_active = self.needs_levers and (has_pos or has_hist_pos)
         use_geom = self.has_geom and has_lever_active
@@ -1872,27 +1871,27 @@ class FusedMultigridV2Engine:
             mg_v2_post_heads[self.f_grid](
                 *block_args,
                 self.d1, self.bd1, self.d2, self.bd2, self.lat_w, self.lat_b,
-                self.mom_w, self.mom_b, self.jac_w, self.jac_b,
+                self.mom_w, self.mom_b,
                 io.latent, io.pinned, self.pool, self.head_out, self.latent, n,
                 self.f_padded, self.f_padded, mid, half,
                 self.cond, self.w_norm, self.b_norm, self.f1_w, self.f1_b, self.f2_w, self.f2_b,
                 self.f1_w2, self.f2_w2,
                 W=w, UNROLL=unroll, BM=self.f_block, EPS=eps,
                 MLP_CHUNKS=mlp_chunks, MLP_OUT=mlp_out, HAS_BLOCK=has_block,
-                HAS_STIFF=self.has_stiff, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
+                HAS_STIFF=self.has_stiff, HAS_SECANT=self.has_secant,
                 PREC=prec, HAS_FILM=self.has_film, COND_DIM=self.cond_dim,
                 FILM_PREC=FILM_PRECISION, FILM_MODE=FILM_MODE,
                 num_warps=self.f_warps, num_stages=self.stages,
             )
             mg_v2_finish[(triton.cdiv(n, 512),)](
                 self.pool, self.head_out, self.ls_in, self.true_raw, self.last_gradient, io.last_update,
-                io.pinned, hess, self.sums,
+                io.pinned, self.sums,
                 self.cdir, self.omega_c, self.trigid_c, self.r_phys, self.f2c,
                 self.s1, self.bs1, self.s2, self.bs2, self.update, self.log_scale,
                 contact_cd_prev, n, parts, self.max_log_scale,
                 W=w, PARTS=partsp, ROWS=512,
-                HAS_SKIP=self.coarse_skip, COARSE_LOCAL_SCALE=self.coarse_local_scale,
-                HAS_RODRIGUES=use_rod, HAS_SECANT=self.has_secant, HAS_JACOBI=self.has_jacobi,
+                HAS_SKIP=self.coarse_skip,
+                HAS_RODRIGUES=use_rod, HAS_SECANT=self.has_secant,
                 HAS_CONTACT_CD=sa_amg_active,
                 num_warps=4,
             )
@@ -1921,7 +1920,7 @@ class FusedMultigridV2Engine:
                     ROWS=rows, PARTS=partsp, num_warps=4,
                 )
 
-            if self.has_krylov or has_mono_active or has_cons_active:
+            if self.has_krylov or has_cons_active:
                 u_target = self.update if direct_out else self.u_krylov
                 if not direct_out:
                     self.ls_krylov.copy_(self.log_scale)
@@ -1931,7 +1930,7 @@ class FusedMultigridV2Engine:
                     self.p_raw, self.pmax_parts, u_target, self.true_raw, io.last_gradient, io.last_update,
                     self.pn, hess, inert, io.pinned, self.tm_stat, n, parts,
                     ROWS=rows, PARTS=partsp,
-                    HAS_KRYLOV=self.has_krylov, HAS_MONOTONE=has_mono_active,
+                    HAS_KRYLOV=self.has_krylov,
                     HAS_CONSERVE=has_cons_active, HAS_INERT=has_inertia,
                     SOLVE_P_TRUST=solve_p_trust,
                     num_warps=4,
@@ -1941,7 +1940,7 @@ class FusedMultigridV2Engine:
                     io.ext_force_seen, self.ext_force_seen_u8_out,
                     self.tm_stat, self.kscalar, self.kmeta, blend_meta, n, parts, self.max_log_scale,
                     ROWS=rows, PARTS=partsp,
-                    HAS_KRYLOV=self.has_krylov, HAS_MONOTONE=has_mono_active,
+                    HAS_KRYLOV=self.has_krylov,
                     HAS_CONSERVE=(has_cons_active and direct_out), HAS_INERT=has_inertia, HAS_HESS=(hmode != 0),
                     HAS_CONTACT_GUARD=(contact_guard and sa_amg_active),
                     num_warps=4,

@@ -116,7 +116,6 @@ def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> N
     target.parent.mkdir(parents=True)
     target.write_text(
         "class M:\n"
-        "    def _apply_secant_backtrack_single(self, x): return x\n"
         "    def _apply_krylov_trust_and_backtrack_single(self, x): return x.new_tensor(1.0)\n"
         "    def _apply_momentum_conservation_single(self, x): return x.item()\n"
         "    def _apply_momentum_conservation_packed(self, x): return x\n",

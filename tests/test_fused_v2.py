@@ -122,9 +122,6 @@ class TestFusedV2SupportsCPU(unittest.TestCase):
         self.assertIs(fused_backend(net_v2), FusedMultigridOptimizer)
 
         for extra in (
-            dict(monotone_guard=True, krylov_dim=0, krylov_res_encoder=False),
-            dict(coarse_local_scale=True),
-            dict(jacobi_smoother=True),
             dict(krylov_pre_residual=True),
             dict(post_smooth=False),
             dict(spectral_film=False),
@@ -132,7 +129,6 @@ class TestFusedV2SupportsCPU(unittest.TestCase):
             self.assertTrue(FusedMultigridOptimizer.supports(_v2_network(dev, **extra)), extra)
 
         for unsupported in (
-            dict(equivariant_vec=True),
             dict(krylov_dim=80),
             dict(width=48),
         ):
@@ -208,7 +204,7 @@ class TestFusedV2CUDA(unittest.TestCase):
                         x_ref = x_ref + u_ref[0].masked_fill(pinned[:, None], 0.0)
 
     def test_unpinned_momentum_conservation_and_variants(self):
-        """Exercise conserve_momentum on unpinned mesh + monotone_guard + jacobi_smoother + coarse_local_scale."""
+        """Exercise conserve_momentum on unpinned mesh and optional V2 variants."""
         rest, graph, pinned, h6, inert = self._scene(10, pinned_top=False)
         n = len(rest)
         gen = torch.Generator(device=self.device).manual_seed(17)
@@ -218,7 +214,6 @@ class TestFusedV2CUDA(unittest.TestCase):
 
         for overrides in (
             dict(conserve_momentum=True),
-            dict(monotone_guard=True, krylov_dim=0, krylov_res_encoder=False, jacobi_smoother=True, coarse_local_scale=True),
             dict(krylov_pre_residual=True, post_smooth=False, spectral_film=False),
         ):
             net = _v2_network(self.device, **overrides)

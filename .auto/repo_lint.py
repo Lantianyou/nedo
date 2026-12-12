@@ -30,7 +30,6 @@ AGENTS_MAX_BYTES = 2048
 RETIRED_BRANCH_NAMES: tuple[str, ...] = ("nedo/unified",)
 
 CUDA_GRAPH_GUARDED_METHODS: tuple[tuple[str, str], ...] = (
-    ("src/nedo/nn/multigrid.py", "_apply_secant_backtrack_single"),
     ("src/nedo/nn/multigrid.py", "_apply_krylov_trust_and_backtrack_single"),
     ("src/nedo/nn/multigrid.py", "_apply_momentum_conservation_single"),
     ("src/nedo/nn/multigrid.py", "_apply_momentum_conservation_packed"),

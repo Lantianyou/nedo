@@ -254,9 +254,9 @@ class TestContactStabilityTriadCUDA(unittest.TestCase):
                     hessian6=h_smooth, inertia_diag=inertia, positions=x_pos,
                 )
             cd_e = net._sa_amg_cache.peek_contact_cooldown(graph, n, dev)
-            assert cd_e is not None and fused._v2 is not None and fused._v2._sa_bufs is not None
+            assert cd_e is not None and fused._sa_bufs is not None
             self.assertEqual(int(cd_e.item()), 0)
-            self.assertEqual(int(fused._v2._sa_bufs.contact_cooldown.item()), 0)
+            self.assertEqual(int(fused._sa_bufs.contact_cooldown.item()), 0)
             self.assertLess(
                 float((u_e - u_f).abs().max().item()),
                 2e-4,
@@ -284,9 +284,9 @@ class TestContactStabilityTriadCUDA(unittest.TestCase):
                     hessian6=h_contact, inertia_diag=inertia, positions=x_pos,
                 )
             cd_e = net._sa_amg_cache.peek_contact_cooldown(graph, n, dev)
-            assert cd_e is not None and fused._v2 is not None and fused._v2._sa_bufs is not None
+            assert cd_e is not None and fused._sa_bufs is not None
             self.assertEqual(int(cd_e.item()), 60)
-            self.assertEqual(int(fused._v2._sa_bufs.contact_cooldown.item()), 60)
+            self.assertEqual(int(fused._sa_bufs.contact_cooldown.item()), 60)
             u_err = float((u_e - u_f).abs().max().item())
             ls_err = float((h_e.log_scale - h_f.log_scale).abs().max().item())
             self.assertLess(u_err, 5e-4, f"Contact step {step} update eager/fused mismatch: {u_err:.3e}")

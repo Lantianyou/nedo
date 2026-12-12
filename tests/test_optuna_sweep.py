@@ -62,7 +62,7 @@ def test_example_sweep_spec_dry_run_status_and_export(tmp_path: Path) -> None:
     assert best_cfg.out == ""
     assert best_cfg.dat_ipc is True
     assert best_cfg.clean_cloth_init is True
-    assert 0.10 <= best_cfg.coupled_disp_weight <= 0.60
+    assert 0.10 <= best_cfg.sa_amg_nn_residual <= 0.60
     assert best_cfg.tet_loss_mode in ("precond_h025", "precond_h050")
     weights = best_cfg.parsed_weight_spec()
     assert 1.0 <= weights["coupled"] <= 3.0
@@ -80,7 +80,7 @@ def test_multi_objective_pareto_and_bench_objective_extraction(tmp_path: Path) -
                 "objective_mode": "multi",
                 "checkpoints": [500, 1000],
                 "search_space": {
-                    "coupled_disp_weight": {"type": "float", "low": 0.1, "high": 0.5},
+                    "sa_amg_nn_residual": {"type": "float", "low": 0.1, "high": 0.5},
                     "lr_max": {"type": "float", "low": 5e-5, "high": 2e-4, "log": True},
                 },
             }
@@ -95,7 +95,7 @@ def test_multi_objective_pareto_and_bench_objective_extraction(tmp_path: Path) -
     assert (
         mod.main(["export-best", "--study", "pareto_smoke", "--storage", str(journal), "--out", str(exported)]) == 0
     )
-    assert load_generalist_yaml(exported).coupled_disp_weight >= 0.1
+    assert load_generalist_yaml(exported).sa_amg_nn_residual >= 0.1
 
     # Stage-1 passing run strictly dominates any failing run under stage1_penalty_gm.
     passing_payload = {

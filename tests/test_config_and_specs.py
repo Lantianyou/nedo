@@ -49,7 +49,6 @@ def test_network_config_validation_and_invariants() -> None:
         depth=2,
         multigrid=True,
         hessian_features="diag3x3",
-        step_anchor="newton_hybrid",
         coarsen_mode="stiffness_twin_amg",
         offset_min=-9.0,
         offset_max=2.0,
@@ -61,8 +60,6 @@ def test_network_config_validation_and_invariants() -> None:
 
     with pytest.raises(ValidationError):
         NetworkConfig(hessian_features="full3x3")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        NetworkConfig(step_anchor="lbfgs")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         NetworkConfig(coarsen_mode="unknown_amg")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
@@ -211,7 +208,7 @@ def test_checkpoint_multigrid_key_stripping_and_validation(tmp_path: Path) -> No
     # Dynamic derivation must track every NetworkConfig field beyond flat core keys.
     expected_mg_keys = set(NetworkConfig.__dataclass_fields__) - {"width", "depth", "initial_scale", "multigrid"}
     assert set(_MULTIGRID_CONFIG_KEYS) == expected_mg_keys
-    assert {"krylov_dim", "rodrigues_coarse", "equivariant_vec", "equiv_scale_gap"} <= set(_MULTIGRID_CONFIG_KEYS)
+    assert {"krylov_dim", "rodrigues_coarse", "geom_features", "zero_dir_bias"} <= set(_MULTIGRID_CONFIG_KEYS)
 
     dummy_state = {"w": torch.zeros(2, 2)}
 
@@ -230,7 +227,7 @@ def test_checkpoint_multigrid_key_stripping_and_validation(tmp_path: Path) -> No
         coarsen_mode="stiffness_twin_amg",
         krylov_dim=4,
         rodrigues_coarse=True,
-        equivariant_vec=False,  # default -> must be stripped
+        geom_features=False,  # default -> must be stripped
     )
     mg_ckpt = {"network": dummy_state, "config": {"network": dataclasses.asdict(mg_cfg)}}
     mg_inf = inference_weights(mg_ckpt)
@@ -239,8 +236,8 @@ def test_checkpoint_multigrid_key_stripping_and_validation(tmp_path: Path) -> No
     assert mg_net_cfg["coarsen_mode"] == "stiffness_twin_amg"
     assert mg_net_cfg["krylov_dim"] == 4
     assert mg_net_cfg["rodrigues_coarse"] is True
-    assert "equivariant_vec" not in mg_net_cfg
-    assert "equiv_scale_gap" not in mg_net_cfg
+    assert "geom_features" not in mg_net_cfg
+    assert "zero_dir_bias" not in mg_net_cfg
 
     # Corrupt enum value in checkpoint network config must be rejected by load_optimizer().
     bad_ckpt = tmp_path / "bad_enum.pt"
