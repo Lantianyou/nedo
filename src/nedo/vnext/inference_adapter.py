@@ -158,6 +158,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
     multigrid: bool = True
     supports_solver_cuda_graph: bool = False
     use_armijo_safeguard: bool = True
+    use_friction_majorizer: bool = True
 
     def __init__(
         self,
@@ -165,7 +166,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
         cfg: NPCOv2Config | None = None,
         *,
         amg_refresh_interval: int = 15,
-        amg_frame_refresh: int = 10,
+        amg_frame_refresh: int = 1,
         use_cuda_graph: bool = True,
     ) -> None:
         super().__init__()

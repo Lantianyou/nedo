@@ -120,7 +120,12 @@ class Solver:
             else:
                 self.max_log_scale = None
             if hasattr(self.network, "configure_step_cap"):
-                self.network.configure_step_cap(0.5 * self.dat.gamma * self.dat.query_radius)
+                cap = (
+                    max(0.01, 2.0 * self.dat.gamma * self.dat.query_radius)
+                    if bool(getattr(self.network, "use_friction_majorizer", False))
+                    else 0.5 * self.dat.gamma * self.dat.query_radius
+                )
+                self.network.configure_step_cap(cap)
         else:
             self.dat = None
             self.max_log_scale = None
@@ -367,6 +372,7 @@ class Solver:
                     need_energy=False, need_grad=False, need_hess=True,
                     hess6_out=None if out is None else out[0],
                 )
+                fric_maj = bool(getattr(self.network, "use_friction_majorizer", False))
                 add_contact_hessian6(
                     m, candidate, hess6,
                     body_contact=body_contact,
@@ -376,10 +382,12 @@ class Solver:
                     cloth_stiffness=cloth_stiffness,
                     edge_epsilon=self.config.edge_eps,
                     current=current,
+                    friction_majorizer=fric_maj,
                 )
                 if isinstance(self.energy, StitchEnergy):
                     self.energy.add_block_hessian6(hess6)
                 return hess6, inertia_diag
+            fric_maj = bool(getattr(self.network, "use_friction_majorizer", False))
             hess6, inertia_diag = cloth_block_hessian6(
                 m, candidate,
                 body_contact=body_contact,
@@ -389,6 +397,7 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
                 edge_epsilon=self.config.edge_eps,
                 current=current,
+                friction_majorizer=fric_maj,
                 out=out,
             )
             if isinstance(self.energy, StitchEnergy):
