@@ -8140,31 +8140,19 @@ class HOIFusedPhysicsEngine:
             self.device,
         )
 
-    def project_dat_and_armijo_into(
+    def _eval_trials_lagged_energy(
         self,
-        cand32: torch.Tensor,
-        x_prop32: torch.Tensor,
+        n_trials: int,
         i64: torch.Tensor,
         c64: torch.Tensor,
         targets64: torch.Tensor,
-        cand_next32: torch.Tensor,
-        last_upd32: torch.Tensor,
-        *,
-        use_line_search: bool = True,
     ) -> None:
-        """Zero-host-sync DAT projection + parallel 2D 7-alpha fixed-lag Armijo + on-device update."""
-        self.project_dat_into(cand32, x_prop32, self.x_dat32, compute_slope=True)
-        self.e_trials.zero_()
-        _launch_wp(
-            hoi_armijo_x_init_kernel,
-            (self.n_trials, self.n_nodes),
-            [cand32, self.p_safe64, self.alphas, self.x_trial_buf],
-            self.device,
-        )
+        """Evaluate fixed-lag FP64 energies for `x_trial_buf[:n_trials]` using cached lag friction state."""
+        self.e_trials[:n_trials].zero_()
         if self.n_bodies > 0:
             _launch_wp(
                 hoi_armijo_abd_kernel,
-                (self.n_trials, self.n_bodies),
+                (n_trials, self.n_bodies),
                 [
                     self.x_trial_buf,
                     i64,
@@ -8183,7 +8171,7 @@ class HOIFusedPhysicsEngine:
         if self.n_joints > 0:
             _launch_wp(
                 hoi_armijo_joints_kernel,
-                (self.n_trials, self.n_joints),
+                (n_trials, self.n_joints),
                 [
                     self.x_trial_buf,
                     self.n_abd,
@@ -8202,7 +8190,7 @@ class HOIFusedPhysicsEngine:
         if self.n_tet > 0:
             _launch_wp(
                 hoi_armijo_tet_v_kernel,
-                (self.n_trials, self.n_tet),
+                (n_trials, self.n_tet),
                 [
                     self.x_trial_buf,
                     i64,
@@ -8217,7 +8205,7 @@ class HOIFusedPhysicsEngine:
         if self.n_tets > 0:
             _launch_wp(
                 hoi_armijo_tet_snh_kernel,
-                (self.n_trials, self.n_tets),
+                (n_trials, self.n_tets),
                 [
                     self.x_trial_buf,
                     self.n_abd,
@@ -8233,7 +8221,7 @@ class HOIFusedPhysicsEngine:
         if self.n_ws > 0:
             _launch_wp(
                 hoi_armijo_ws_kernel,
-                (self.n_trials, self.n_ws),
+                (n_trials, self.n_ws),
                 [
                     self.x_trial_buf,
                     self.a_trial_buf,
@@ -8262,7 +8250,7 @@ class HOIFusedPhysicsEngine:
         if self.m_ab > 0:
             _launch_wp(
                 hoi_armijo_contacts_ab_kernel,
-                (self.n_trials, self.m_ab),
+                (n_trials, self.m_ab),
                 [
                     self.x_trial_buf,
                     self.a_trial_buf,
@@ -8288,7 +8276,7 @@ class HOIFusedPhysicsEngine:
         if self.m_tb > 0:
             _launch_wp(
                 hoi_armijo_contacts_tb_kernel,
-                (self.n_trials, self.m_tb),
+                (n_trials, self.m_tb),
                 [
                     self.x_trial_buf,
                     self.a_trial_buf,
@@ -8314,7 +8302,7 @@ class HOIFusedPhysicsEngine:
         if self.m_tbl > 0:
             _launch_wp(
                 hoi_armijo_contacts_tbl_kernel,
-                (self.n_trials, self.m_tbl),
+                (n_trials, self.m_tbl),
                 [
                     self.x_trial_buf,
                     c64,
@@ -8334,7 +8322,7 @@ class HOIFusedPhysicsEngine:
         if self.m_wall > 0:
             _launch_wp(
                 hoi_armijo_contacts_wall_kernel,
-                (self.n_trials, self.m_wall),
+                (n_trials, self.m_wall),
                 [
                     self.x_trial_buf,
                     c64,
@@ -8354,6 +8342,40 @@ class HOIFusedPhysicsEngine:
                 ],
                 self.device,
             )
+
+    def eval_lagged_energy_single_f64(
+        self,
+        x64: torch.Tensor,
+        i64: torch.Tensor,
+        c64: torch.Tensor,
+        targets64: torch.Tensor,
+    ) -> float:
+        """Evaluate exact FP64 fixed-lag energy for a single candidate using cached lag state (~0.2ms)."""
+        self.x_trial_buf[0].copy_(x64)
+        self._eval_trials_lagged_energy(1, i64, c64, targets64)
+        return float(self.e_trials[0].item())
+
+    def project_dat_and_armijo_into(
+        self,
+        cand32: torch.Tensor,
+        x_prop32: torch.Tensor,
+        i64: torch.Tensor,
+        c64: torch.Tensor,
+        targets64: torch.Tensor,
+        cand_next32: torch.Tensor,
+        last_upd32: torch.Tensor,
+        *,
+        use_line_search: bool = True,
+    ) -> None:
+        """Zero-host-sync DAT projection + parallel 2D 7-alpha fixed-lag Armijo + on-device update."""
+        self.project_dat_into(cand32, x_prop32, self.x_dat32, compute_slope=True)
+        _launch_wp(
+            hoi_armijo_x_init_kernel,
+            (self.n_trials, self.n_nodes),
+            [cand32, self.p_safe64, self.alphas, self.x_trial_buf],
+            self.device,
+        )
+        self._eval_trials_lagged_energy(self.n_trials, i64, c64, targets64)
         _launch_wp(
             hoi_armijo_select_update_kernel,
             1,

@@ -289,6 +289,14 @@ class _PureSpringOracle:
     def restore_context(self, phys: PhysicsState, snap: dict) -> None:
         del phys, snap
 
+    def sync_feasible_state(
+        self,
+        phys: PhysicsState,
+        x_final_f64: torch.Tensor,
+        body_final: torch.Tensor | None,
+    ) -> None:
+        del phys, x_final_f64, body_final
+
 
 # ---------------------------------------------------------------------------
 # 1. LocalMetric64 Exact FP64 SPD & Frozen Backward Tests

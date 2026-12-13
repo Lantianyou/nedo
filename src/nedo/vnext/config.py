@@ -51,6 +51,9 @@ class NPCOv2Config:
     stall_grad_rel_floor: float = 1e-6
     stall_grad_abs_floor: float = 1e-12
     tier1_init_step: float = 0.65
+    # Spectral & curvature-mismatch guards (pure local invariants, zero scene IDs)
+    extreme_cond_thresh: float = 1e7
+    tier1_ls_shrink_thresh: float = 0.25
 
     # Unified W=1 Decoupled Backward (W2-B locked: avoids W=4 IPC barrier Hessian blow-up)
     bptt_window: int = 1

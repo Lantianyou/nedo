@@ -205,6 +205,7 @@ class NPCOv2Net(nn.Module):
         *,
         live_positions: torch.Tensor | None = None,
         hessian6: torch.Tensor | None = None,
+        free_idx: torch.Tensor | None = None,
     ) -> NPCOv2Proposal:
         del live_positions, hessian6
         dev = grad_f64.device
@@ -230,8 +231,11 @@ class NPCOv2Net(nn.Module):
             gp_hat_u = soft_clip((gp_hat / s_g).float()).masked_fill(pin_m, 0.0)
 
             h_tr = metric.h_trace
-            free_h = h_tr[~pinned]
-            med_h = free_h.median().clamp_min(1e-12) if free_h.numel() > 0 else h_tr.median().clamp_min(1e-12)
+            if free_idx is not None:
+                med_h = h_tr.index_select(0, free_idx).median().clamp_min(1e-12) if int(free_idx.numel()) > 0 else h_tr.median().clamp_min(1e-12)
+            else:
+                free_h = h_tr[~pinned]
+                med_h = free_h.median().clamp_min(1e-12) if free_h.numel() > 0 else h_tr.median().clamp_min(1e-12)
             log_stiff_rel = (torch.log((h_tr / med_h).clamp_min(1e-6)).clamp(-10.0, 10.0) / 5.0).float()
 
             m_d = inertia_diag.detach().double().clamp_min(1e-12)

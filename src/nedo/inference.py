@@ -11,7 +11,7 @@ import torch
 import yaml
 
 from . import profile as _prof
-from .checkpoint import load_optimizer
+from .checkpoint import load_checkpoint, load_optimizer
 from .collision.joint import JointBodyConfig
 from .collision.topology import morton_mesh_permutation
 from .config import TetMaterial, load_config, resolve_device
@@ -177,7 +177,17 @@ def run_rollout(
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
     plan, config, scene = load_plan_and_scene(path, device)
-    network = load_optimizer(checkpoint_path, device=device, eval_mode=True)
+    raw_ckpt = load_checkpoint(checkpoint_path)
+    if raw_ckpt.get("arch") == "npco_v2":
+        from .vnext.checkpoint import load_npco_v2_checkpoint
+        from .vnext.inference_adapter import NPCOv2OptimizerAdapter
+
+        vnext_model, vnext_cfg, _ = load_npco_v2_checkpoint(
+            checkpoint_path, device=device, use_ema=True, eval_mode=True
+        )
+        network = NPCOv2OptimizerAdapter(vnext_model, vnext_cfg).eval()
+    else:
+        network = load_optimizer(checkpoint_path, device=device, eval_mode=True)
 
     orig_faces = scene.faces
     orig_components = scene.components

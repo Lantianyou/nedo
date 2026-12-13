@@ -157,6 +157,15 @@ class UnifiedSolver:
         if opt.g_met_0 is None:
             opt.g_met_0 = max(g_met, 1e-12)
 
+        # Pure local spectral-contrast invariant: when stiffness jumps > 1e7:1 (e.g. 1e8:1 nu=0.499),
+        # global Euclidean dot products (BFGS secant & 4D global-energy Ritz) are 99.99999% dominated
+        # by stiff modes and inject noise onto soft bands -> guard with local V-cycle + Tier-1 PCG.
+        extreme_cond = False
+        if bool(free.any()):
+            h_tr_f = metric.h_trace[free].clamp_min(1e-12)
+            stiff_ratio = float((h_tr_f.amax() / h_tr_f.amin().clamp_min(1e-12)).item())
+            extreme_cond = stiff_ratio > float(cfg.extreme_cond_thresh)
+
         # 3. Build honest 2-level 6-DOF AMG bundle (reused by Tier-0 V-cycle, Secant B_0, and Tier-1!)
         t_v0 = time.perf_counter()
         sa_state = oracle.sa_cache.get_or_build(
@@ -216,8 +225,11 @@ class UnifiedSolver:
 
             t_s0 = time.perf_counter()
             secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
-            secant_op.prepare_iter(opt.secant_s, opt.secant_y, solver=amg_bundle.solver)
-            if not use_neural:
+            if extreme_cond:
+                secant_op.prepare_iter([], [], solver=amg_bundle.solver)
+            else:
+                secant_op.prepare_iter(opt.secant_s, opt.secant_y, solver=amg_bundle.solver)
+            if (not use_neural) or (extreme_cond and not record_trace):
                 sub_out = solve_subspace_2d_num(
                     p_vcycle, opt.last_step, g_f64, pinned, secant_op, reg_eps=cfg.subspace_reg_eps,
                 )
@@ -306,14 +318,25 @@ class UnifiedSolver:
         is_stalled_step = (
             (not t0_rejected)
             and unconverged
-            and (opt.de_ref > 1e-12)
-            and (de_t0 < cfg.stall_prog_tol * opt.de_ref)
+            and (
+                ((opt.de_ref > 1e-12) and (de_t0 < cfg.stall_prog_tol * opt.de_ref))
+                or (alpha_used < float(cfg.tier1_ls_shrink_thresh))
+                or extreme_cond
+            )
         )
         opt.stall_count = (opt.stall_count + 1) if is_stalled_step else 0
 
-        # 7. On-Demand Tier-1 Escalator (0 extra AMG builds; reuses amg_bundle with n_cg=3 PCG)
+        # 7. On-Demand Tier-1 Escalator (0 extra AMG builds; reuses amg_bundle with PCG)
         need_t1_rej = t0_rejected and unconverged
-        need_t1_stall = (opt.stall_count >= cfg.stall_patience) and unconverged
+        need_t1_severe = (
+            (not t0_rejected)
+            and unconverged
+            and (
+                (alpha_used < 0.5 * float(cfg.tier1_ls_shrink_thresh))
+                or extreme_cond
+            )
+        )
+        need_t1_stall = ((opt.stall_count >= cfg.stall_patience) or need_t1_severe) and unconverged
         escalated = False
 
         if (need_t1_rej or need_t1_stall) and (opt.escalations_used < max_escalations):
@@ -344,6 +367,9 @@ class UnifiedSolver:
                 telemetry.vcycle_tier1_ms += (time.perf_counter() - t_e0) * 1000.0
 
             t_els0 = time.perf_counter()
+            if oracle.dat_enabled and not t0_rejected:
+                # Tier-0 accepted a step (updating DAT snapshot to x_new_det), but Tier-1 searches from phys.x.
+                oracle.sync_feasible_state(phys, phys.x, phys.body_pos)
             ls_t1 = run_line_search_1d(
                 oracle,
                 phys,
@@ -369,6 +395,9 @@ class UnifiedSolver:
                 de_t1 = max(0.0, e_before - e_after)
                 if de_t1 > opt.de_ref:
                     opt.de_ref = de_t1
+            elif oracle.dat_enabled and not t0_rejected:
+                # Keeping Tier-0's accepted x_new_det -> ensure DAT snapshot matches x_new_det.
+                oracle.sync_feasible_state(phys, x_new_det, b_new)
 
         # 8. Optional Differentiable StepTrace (ONLY when record_trace=True; 0 cost in inference)
         trace: StepTrace | None = None

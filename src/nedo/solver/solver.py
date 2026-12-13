@@ -119,6 +119,13 @@ class Solver:
                 self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
             else:
                 self.max_log_scale = None
+            if hasattr(self.network, "configure_step_cap"):
+                cap = (
+                    max(0.01, 2.0 * self.dat.gamma * self.dat.query_radius)
+                    if bool(getattr(self.network, "use_friction_majorizer", False))
+                    else 0.5 * self.dat.gamma * self.dat.query_radius
+                )
+                self.network.configure_step_cap(cap)
         else:
             self.dat = None
             self.max_log_scale = None
@@ -182,9 +189,12 @@ class Solver:
             state.collision_snapshot = self.detect(projected)
             self.contact_refreshes += 1
             self.invalidate_hessian()
+            self._armijo_energy_cache = None
         return projected
 
     def inference_network(self):
+        if not bool(getattr(self.network, "supports_solver_cuda_graph", True)):
+            return self.network
         version = (
             id(self.network),
             id(self.graph),
@@ -279,6 +289,9 @@ class Solver:
                 self.init_dat_candidate(state, target)
             state.iteration = 0
             self.invalidate_hessian()
+            self._armijo_energy_cache = None
+            if hasattr(self.network, "on_new_frame"):
+                self.network.on_new_frame(state.positions)
             if state.history is None:
                 state.history = self.network.initial_history(state.positions[None])
         finally:
@@ -359,6 +372,7 @@ class Solver:
                     need_energy=False, need_grad=False, need_hess=True,
                     hess6_out=None if out is None else out[0],
                 )
+                fric_maj = bool(getattr(self.network, "use_friction_majorizer", False))
                 add_contact_hessian6(
                     m, candidate, hess6,
                     body_contact=body_contact,
@@ -368,10 +382,12 @@ class Solver:
                     cloth_stiffness=cloth_stiffness,
                     edge_epsilon=self.config.edge_eps,
                     current=current,
+                    friction_majorizer=fric_maj,
                 )
                 if isinstance(self.energy, StitchEnergy):
                     self.energy.add_block_hessian6(hess6)
                 return hess6, inertia_diag
+            fric_maj = bool(getattr(self.network, "use_friction_majorizer", False))
             hess6, inertia_diag = cloth_block_hessian6(
                 m, candidate,
                 body_contact=body_contact,
@@ -381,6 +397,7 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
                 edge_epsilon=self.config.edge_eps,
                 current=current,
+                friction_majorizer=fric_maj,
                 out=out,
             )
             if isinstance(self.energy, StitchEnergy):
@@ -485,6 +502,89 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
             )
             update, history = self.network_update(inputs)
+            if bool(getattr(self.network, "use_armijo_safeguard", False)) and not self.network.training:
+                current = state.candidate.detach()
+                cached_e = getattr(self, "_armijo_energy_cache", None)
+                if cached_e is not None:
+                    e_before_t, e_before = cached_e
+                else:
+                    e_before_t, _ = self.energy.evaluate(
+                        current,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                    e_before = float(e_before_t.item())
+                tol_e = 1e-10 * max(abs(e_before), 1.0)
+                dx_raw = update[0]
+                refreshes_before = self.contact_refreshes
+                cand1 = self._truncate(state, self.constrain(current + dx_raw, control))
+                if self.contact_refreshes != refreshes_before:
+                    # Contact snapshot changed during DAT refresh: re-evaluate e_before under new contacts
+                    e_before_t, _ = self.energy.evaluate(
+                        current,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                    e_before = float(e_before_t.item())
+                    tol_e = 1e-10 * max(abs(e_before), 1.0)
+                p_safe = cand1 - current
+                alpha = 1.0
+                best_res: StepResult | None = None
+                for _ls in range(6):
+                    cand_prop = cand1 if _ls == 0 else self.constrain(current + alpha * p_safe, control)
+                    e_try_t, terms_try = self.energy.evaluate(
+                        cand_prop,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                    e_try = float(e_try_t.item())
+                    if math.isfinite(e_try) and e_try <= e_before + tol_e:
+                        self._armijo_energy_cache = (e_try_t, e_try)
+                        next_history = History(
+                            history.last_gradient.clone(),
+                            (cand_prop - current)[None],
+                            self.clamp_log_scale(history.log_scale).clone(),
+                            None if history.latent is None else history.latent.clone(),
+                            positions=current[None].detach().clone(),
+                        )
+                        best_res = StepResult(cand_prop, next_history, e_try_t, terms_try if compute_energy else {})
+                        break
+                    alpha *= 0.5
+                if best_res is not None:
+                    return best_res
+                self._armijo_energy_cache = (e_before_t, e_before)
+                # Reject uphill step cleanly without corrupting state
+                rej_terms = {}
+                if compute_energy:
+                    _, rej_terms = self.energy.evaluate(
+                        current,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                zero_hist = History(
+                    history.last_gradient.clone(),
+                    torch.zeros_like(update),
+                    self.clamp_log_scale(history.log_scale).clone(),
+                    None if history.latent is None else history.latent.clone(),
+                    positions=current[None].detach().clone(),
+                )
+                return StepResult(current, zero_hist, e_before_t, rej_terms)
             return self.evaluate_update(
                 state,
                 control,
@@ -530,6 +630,7 @@ class Solver:
             use_graph = (
                 self.config.cuda_graph
                 and not self.network.training
+                and bool(getattr(self.network, "supports_solver_cuda_graph", True))
             )
             if use_graph:
                 from .graph import ITER_INDEX
@@ -631,6 +732,7 @@ class Solver:
                 len(controls) > 1
                 and self.config.cuda_graph
                 and not self.network.training
+                and bool(getattr(self.network, "supports_solver_cuda_graph", True))
             )
             if use_graph:
                 self.inference_network()

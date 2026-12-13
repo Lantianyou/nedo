@@ -30,7 +30,8 @@ def main() -> None:
         help="Benchmark suite to certify",
     )
     parser.add_argument("--k", type=int, default=15, help="Iteration budget K")
-    parser.add_argument("--max-escalations", type=int, default=3, help="Max Tier-1 escalations for full NPCO v2")
+    parser.add_argument("--max-escalations", type=int, default=8, help="Max Tier-1 escalations for full NPCO v2")
+    parser.add_argument("--tier1-n-cg", type=int, default=8, help="Tier-1 PCG iterations per escalation (0 extra AMG builds)")
     parser.add_argument("--include-pure-tier0", action="store_true", help="Also evaluate Pure Tier-0 (max_escalations=0)")
     parser.add_argument("--core-ref-cache", type=Path, default=Path("/data/shared/ref_caches/bench_unified"))
     parser.add_argument("--ext-ref-cache", type=Path, default=Path("/data/shared/ref_caches/bench_v2_extended"))
@@ -47,9 +48,12 @@ def main() -> None:
         cfg_t0 = dataclasses.replace(base_cfg, max_escalations=0, use_fused_kernels=(dev.type == "cuda"))
         solvers.append(NPCOv2BenchSolver(model, cfg_t0, name="npco_v2_tier0"))
     cfg_full = dataclasses.replace(
-        base_cfg, max_escalations=int(args.max_escalations), use_fused_kernels=(dev.type == "cuda")
+        base_cfg,
+        max_escalations=int(args.max_escalations),
+        tier1_n_cg=int(args.tier1_n_cg),
+        use_fused_kernels=(dev.type == "cuda"),
     )
-    solvers.append(NPCOv2BenchSolver(model, cfg_full, name=f"npco_v2_esc{args.max_escalations}"))
+    solvers.append(NPCOv2BenchSolver(model, cfg_full, name=f"npco_v2_esc{args.max_escalations}_cg{args.tier1_n_cg}"))
 
     report: dict[str, Any] = {"checkpoint": str(args.checkpoint), "metadata": meta, "K": args.k, "suites": {}}
 
