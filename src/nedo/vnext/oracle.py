@@ -32,6 +32,7 @@ from ..nn.dynamic_contact_amg import (
     merge_contact_packs,
 )
 from ..nn.sa_amg import SAAMGStateCache
+from ..state import ContactSnapshot
 from .state import OracleEval, PhysicsState, ProjectionResult
 
 
@@ -104,6 +105,13 @@ class PhysicsOracle(Protocol):
     def snapshot_context(self, phys: PhysicsState) -> dict[str, Any]: ...
 
     def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None: ...
+
+    def sync_feasible_state(
+        self,
+        phys: PhysicsState,
+        x_final_f64: torch.Tensor,
+        body_final: torch.Tensor | None,
+    ) -> None: ...
 
 
 @torch.no_grad()
@@ -570,6 +578,43 @@ class BenchProblemOracle:
         ctx.cross_pairs = snap["cross_pairs"]
         ctx.contact_normals = snap["contact_normals"]
 
+    @torch.no_grad()
+    def sync_feasible_state(
+        self,
+        phys: PhysicsState,
+        x_final_f64: torch.Tensor,
+        body_final: torch.Tensor | None,
+    ) -> None:
+        """Re-synchronize BodyDAT / ContactSnapshot / body_contact after line-search rollback or alpha < 1.
+
+        `BodyDAT.project` calls `self.detect(x_dat)` at `alpha=1.0` when `refresh_interval=1` and resets
+        `updates=0`. If 1D line search subsequently selects `alpha < 1.0` or rejects (`alpha = 0`), the
+        spatial hash snapshot would otherwise stay anchored at the rejected `x_dat` on the next step.
+        """
+        ctx = phys.ctx
+        if ctx is None or not self.dat_enabled:
+            return
+        x_f32 = x_final_f64.detach().to(device=self._dev, dtype=torch.float32)
+        if ctx.body_dat is not None:
+            b_src = body_final if body_final is not None else ctx.body_curr
+            if b_src is not None:
+                b_f32 = b_src.detach().to(device=self._dev, dtype=torch.float32)
+                ctx.body_dat.detect(ctx.body_dat.pack(x_f32, b_f32))
+                ctx.collision_snapshot = ctx.body_dat.cloth_snapshot
+                ctx.cross_pairs = ctx.body_dat.cross_pairs
+                ctx.body_curr = b_f32
+                if ctx.body_prev is not None:
+                    q_fn = getattr(self.problem, "_query_body_contact", None)
+                    if callable(q_fn):
+                        ctx.body_contact = q_fn(x_f32, b_f32, ctx.body_prev, ctx, refit=False)
+                return
+        if ctx.collision_snapshot is not None:
+            det = getattr(self.problem, "detector", None)
+            scfg = getattr(self.problem, "solver_config", None)
+            if det is not None and scfg is not None:
+                pairs = det.detect(x_f32, scfg.query_radius, capture=False)
+                ctx.collision_snapshot = ContactSnapshot(x_f32.clone(), pairs)
+
 
 class CoupledSystemOracle:
     """`PhysicsOracle` adapter wrapping a procedural `CoupledSystem` (Cloth/Tet/Rod/ABD/4-Way).
@@ -815,3 +860,11 @@ class CoupledSystemOracle:
 
     def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None:
         del phys, snap
+
+    def sync_feasible_state(
+        self,
+        phys: PhysicsState,
+        x_final_f64: torch.Tensor,
+        body_final: torch.Tensor | None,
+    ) -> None:
+        del phys, x_final_f64, body_final

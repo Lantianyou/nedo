@@ -344,6 +344,9 @@ class UnifiedSolver:
                 telemetry.vcycle_tier1_ms += (time.perf_counter() - t_e0) * 1000.0
 
             t_els0 = time.perf_counter()
+            if oracle.dat_enabled and not t0_rejected:
+                # Tier-0 accepted a step (updating DAT snapshot to x_new_det), but Tier-1 searches from phys.x.
+                oracle.sync_feasible_state(phys, phys.x, phys.body_pos)
             ls_t1 = run_line_search_1d(
                 oracle,
                 phys,
@@ -369,6 +372,9 @@ class UnifiedSolver:
                 de_t1 = max(0.0, e_before - e_after)
                 if de_t1 > opt.de_ref:
                     opt.de_ref = de_t1
+            elif oracle.dat_enabled and not t0_rejected:
+                # Keeping Tier-0's accepted x_new_det -> ensure DAT snapshot matches x_new_det.
+                oracle.sync_feasible_state(phys, x_new_det, b_new)
 
         # 8. Optional Differentiable StepTrace (ONLY when record_trace=True; 0 cost in inference)
         trace: StepTrace | None = None

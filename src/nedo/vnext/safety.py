@@ -155,9 +155,17 @@ def run_line_search_1d(
             tr.e_val < e_before - 1e-15 or g_norm < 1e-10
         )
 
+    def _finalize(accepted: LineSearchTrial | None) -> LineSearchOutcome:
+        if oracle.dat_enabled:
+            if accepted is None:
+                oracle.sync_feasible_state(phys, x_base_f64, phys.body_pos)
+            elif accepted.alpha < 1.0 - 1e-9:
+                oracle.sync_feasible_state(phys, accepted.proj.x_dat_f64, accepted.proj.body_positions)
+        return LineSearchOutcome(accepted=accepted, trial_alpha1=tr1, num_evals=n_evals)
+
     if ls_mode == "discrete_armijo":
         if _passes_armijo(tr1):
-            return LineSearchOutcome(accepted=tr1, trial_alpha1=tr1, num_evals=n_evals)
+            return _finalize(tr1)
         alpha = 0.5
         while n_evals < max_evals and alpha >= alpha_min:
             tr = _eval_safe_segment_alpha(
@@ -165,14 +173,14 @@ def run_line_search_1d(
             )
             n_evals += 1
             if _passes_armijo(tr):
-                return LineSearchOutcome(accepted=tr, trial_alpha1=tr1, num_evals=n_evals)
+                return _finalize(tr)
             alpha *= 0.5
-        return LineSearchOutcome(accepted=None, trial_alpha1=tr1, num_evals=n_evals)
+        return _finalize(None)
 
     if s0 >= 0.0:
         if _passes_armijo(tr1):
-            return LineSearchOutcome(accepted=tr1, trial_alpha1=tr1, num_evals=n_evals)
-        return LineSearchOutcome(accepted=None, trial_alpha1=tr1, num_evals=n_evals)
+            return _finalize(tr1)
+        return _finalize(None)
 
     best_acc: LineSearchTrial | None = tr1 if _passes_armijo(tr1) else None
 
@@ -184,7 +192,7 @@ def run_line_search_1d(
 
     # Fast path: smooth interior minimizer >= 1.0 and alpha=1 already satisfies Armijo -> 0 overhead!
     if alpha_q >= 0.999 and best_acc is not None:
-        return LineSearchOutcome(accepted=tr1, trial_alpha1=tr1, num_evals=n_evals)
+        return _finalize(tr1)
 
     tr_q = _eval_safe_segment_alpha(
         oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, alpha_q, x_lag=x_lag
@@ -211,7 +219,7 @@ def run_line_search_1d(
                 a_curr, e_curr = ac, tr_c.e_val
 
     if best_acc is not None:
-        return LineSearchOutcome(accepted=best_acc, trial_alpha1=tr1, num_evals=n_evals)
+        return _finalize(best_acc)
 
     # Safeguarded continuous backtracking loop for steep contact barriers
     while n_evals < max_evals and a_curr > alpha_min * 1.01:
@@ -243,11 +251,11 @@ def run_line_search_1d(
                     n_evals += 1
                     if _passes_armijo(tr_p) and tr_p.e_val < best_acc.e_val:
                         best_acc = tr_p
-            return LineSearchOutcome(accepted=best_acc, trial_alpha1=tr1, num_evals=n_evals)
+            return _finalize(best_acc)
         a_prev, e_prev = a_curr, e_curr
         a_curr, e_curr = a_next, tr_n.e_val
 
-    return LineSearchOutcome(accepted=None, trial_alpha1=tr1, num_evals=n_evals)
+    return _finalize(None)
 
 
 def pick_dat_normals(proj: ProjectionResult, mode: DATNormalMode) -> torch.Tensor:
