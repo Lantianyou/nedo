@@ -1528,6 +1528,106 @@ def _ipc_friction_eval_scatter_kernel(
 # ----------------------------------------------------------------------------------------------
 
 
+@wp.kernel
+def _ipc_build_vt_friction_lag_kernel(
+    act_sv: wp.array2d(dtype=wp.int32),
+    act_bary: wp.array2d(dtype=wp.float64),
+    act_r: wp.array(dtype=wp.vec3d),
+    act_d: wp.array(dtype=wp.float64),
+    act_w: wp.array(dtype=wp.float64),
+    n_act: int,
+    d_hat: wp.float64,
+    stiff: wp.float64,
+    d_min: wp.float64,
+    v0: wp.float64,
+    l0: wp.float64,
+    k0: wp.float64,
+    out_sv: wp.array2d(dtype=wp.int64),
+    out_w: wp.array2d(dtype=wp.float64),
+    out_n: wp.array(dtype=wp.vec3d),
+    out_load: wp.array(dtype=wp.float64),
+    out_cnt: wp.array(dtype=wp.int32),
+):
+    tid = wp.tid()
+    if tid >= n_act:
+        return
+    d = act_d[tid]
+    if d <= wp.float64(1.0e-12) or d >= d_hat:
+        return
+    _phi, dphi, _d2phi = _ipc_barrier_f64(d, d_hat, stiff, d_min, v0, l0, k0)
+    load = wp.max(-act_w[tid] * dphi, wp.float64(0.0))
+    slot = wp.atomic_add(out_cnt, 0, 1)
+    out_sv[slot, 0] = wp.int64(act_sv[tid, 0])
+    out_sv[slot, 1] = wp.int64(act_sv[tid, 1])
+    out_sv[slot, 2] = wp.int64(act_sv[tid, 2])
+    out_sv[slot, 3] = wp.int64(act_sv[tid, 3])
+    out_w[slot, 0] = wp.float64(1.0)
+    out_w[slot, 1] = -act_bary[tid, 0]
+    out_w[slot, 2] = -act_bary[tid, 1]
+    out_w[slot, 3] = -act_bary[tid, 2]
+    out_n[slot] = act_r[tid] * (wp.float64(1.0) / d)
+    out_load[slot] = load
+
+
+@wp.kernel
+def _ipc_build_ee_friction_lag_kernel(
+    x_surf: wp.array(dtype=wp.vec3d),
+    act_sv: wp.array2d(dtype=wp.int32),
+    act_st: wp.array2d(dtype=wp.float64),
+    act_r: wp.array(dtype=wp.vec3d),
+    act_d: wp.array(dtype=wp.float64),
+    act_w: wp.array(dtype=wp.float64),
+    act_ex: wp.array(dtype=wp.float64),
+    n_act: int,
+    use_mollifier: int,
+    d_hat: wp.float64,
+    stiff: wp.float64,
+    d_min: wp.float64,
+    v0: wp.float64,
+    l0: wp.float64,
+    k0: wp.float64,
+    out_sv: wp.array2d(dtype=wp.int64),
+    out_w: wp.array2d(dtype=wp.float64),
+    out_n: wp.array(dtype=wp.vec3d),
+    out_load: wp.array(dtype=wp.float64),
+    out_cnt: wp.array(dtype=wp.int32),
+):
+    tid = wp.tid()
+    if tid >= n_act:
+        return
+    d = act_d[tid]
+    if d <= wp.float64(1.0e-12) or d >= d_hat:
+        return
+    _phi, dphi, _d2phi = _ipc_barrier_f64(d, d_hat, stiff, d_min, v0, l0, k0)
+    m_val = wp.float64(1.0)
+    if use_mollifier != 0:
+        a0 = x_surf[act_sv[tid, 0]]
+        a1 = x_surf[act_sv[tid, 1]]
+        b0 = x_surf[act_sv[tid, 2]]
+        b1 = x_surf[act_sv[tid, 3]]
+        cr = wp.cross(a1 - a0, b1 - b0)
+        c2 = wp.dot(cr, cr)
+        ex = act_ex[tid]
+        if c2 < ex:
+            ratio = wp.clamp(c2 / wp.max(ex, wp.float64(1.0e-30)), wp.float64(0.0), wp.float64(1.0))
+            m_val = -ratio * ratio + wp.float64(2.0) * ratio
+    load = wp.max(-act_w[tid] * m_val * dphi, wp.float64(0.0))
+    slot = wp.atomic_add(out_cnt, 1, 1)
+    out_sv[slot, 0] = wp.int64(act_sv[tid, 0])
+    out_sv[slot, 1] = wp.int64(act_sv[tid, 1])
+    out_sv[slot, 2] = wp.int64(act_sv[tid, 2])
+    out_sv[slot, 3] = wp.int64(act_sv[tid, 3])
+    s_p = act_st[tid, 0]
+    t_p = act_st[tid, 1]
+    one = wp.float64(1.0)
+    out_w[slot, 0] = one - s_p
+    out_w[slot, 1] = s_p
+    out_w[slot, 2] = -(one - t_p)
+    out_w[slot, 3] = -t_p
+    out_n[slot] = act_r[tid] * (one / d)
+    out_load[slot] = load
+
+
 class SurfaceIPCWarpWorkspace:
     """Reusable GPU Warp buffers & BVHs for ``UnifiedSurfaceIPC`` (broadphase + eval + ContactPack)."""
 
@@ -1646,6 +1746,10 @@ class SurfaceIPCWarpWorkspace:
         self._face_bvh: wp.Bvh | None = None
         self._edge_bvh: wp.Bvh | None = None
         self._bvh_step = 0
+        self.verlet = ipc.get_shared_verlet() if hasattr(ipc, "get_shared_verlet") else None
+        self.use_verlet: bool = True
+        self._lag_cnt = torch.zeros(2, dtype=torch.int32, device=dev)
+        self._lag_cnt_wp = from_torch(self._lag_cnt)
 
     def _alloc_cand_buffers(self, vt_cap: int, ee_cap: int) -> None:
         dev = self.device
@@ -1872,9 +1976,17 @@ class SurfaceIPCWarpWorkspace:
         xs = x_surf_f64.contiguous()
         xs_wp = from_torch(xs, dtype=wp.vec3d)
         if candidates is None:
-            n_vt, n_ee = self._detect_bvh_raw(xs, self._d_hat)
-            cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
-            cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
+            if self.use_verlet and self.verlet is not None:
+                _hit, n_vt, n_ee = self.verlet.check_and_get(xs, query_radius=self._d_hat)
+                self._energy_buf.zero_()
+                cand_v_wp = self.verlet._cand_v_wp
+                cand_f_wp = self.verlet._cand_f_wp
+                cand_ea_wp = self.verlet._cand_ea_wp
+                cand_eb_wp = self.verlet._cand_eb_wp
+            else:
+                n_vt, n_ee = self._detect_bvh_raw(xs, self._d_hat)
+                cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
+                cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
         else:
             vt_v, vt_f, ee_a, ee_b = candidates
             n_vt, n_ee = int(vt_v.numel()), int(ee_a.numel())
@@ -1940,6 +2052,141 @@ class SurfaceIPCWarpWorkspace:
         return self._energy_buf[0].clone()
 
     @torch.no_grad()
+    def build_friction_lag_warp(
+        self,
+        x_surf_f64: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        """Fast GPU Warp friction-lag builder reusing SharedVerletBroadphase (~0.1ms vs ~9ms eager PyTorch)."""
+        dev = self.device
+        xs = x_surf_f64.contiguous()
+        xs_wp = from_torch(xs, dtype=wp.vec3d)
+        if self.use_verlet and self.verlet is not None:
+            _hit, n_cand_vt, n_cand_ee = self.verlet.check_and_get(xs, query_radius=self._d_hat)
+            self._counters[2:4].zero_()
+            cand_v_wp = self.verlet._cand_v_wp
+            cand_f_wp = self.verlet._cand_f_wp
+            cand_ea_wp = self.verlet._cand_ea_wp
+            cand_eb_wp = self.verlet._cand_eb_wp
+        else:
+            n_cand_vt, n_cand_ee = self._detect_bvh_raw(xs, self._d_hat)
+            cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
+            cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
+
+        d_hat64 = wp.float64(self._d_hat)
+        stiff64 = wp.float64(self._stiff)
+        d_min64 = wp.float64(self._d_min)
+        v0_64 = wp.float64(self._v0)
+        l0_64 = wp.float64(self._l0)
+        k0_64 = wp.float64(self._k0)
+
+        def _filter() -> None:
+            with wp.ScopedStream(warp_stream(dev), sync_enter=False, sync_exit=False):
+                if n_cand_vt > 0:
+                    wp.launch(
+                        _ipc_vt_active_filter_kernel,
+                        dim=n_cand_vt,
+                        inputs=[
+                            xs_wp, self._faces_wp, cand_v_wp, cand_f_wp, n_cand_vt,
+                            self._v_areas_wp, self._f_areas_wp, self.area_weighted,
+                            d_hat64, self._max_act_vt, self._counters_wp,
+                            self._act_vt_sv_wp, self._act_vt_reg_wp,
+                            self._act_vt_bary_wp, self._act_vt_r_wp,
+                            self._act_vt_d_wp, self._act_vt_w_wp,
+                        ],
+                        device=self.wp_device,
+                    )
+                if n_cand_ee > 0:
+                    wp.launch(
+                        _ipc_ee_active_filter_kernel,
+                        dim=n_cand_ee,
+                        inputs=[
+                            xs_wp, self._edges_wp, cand_ea_wp, cand_eb_wp, n_cand_ee,
+                            self._e_lens_wp, self.area_weighted,
+                            d_hat64, self._max_act_ee, self._counters_wp,
+                            self._act_ee_sv_wp, self._act_ee_reg_wp,
+                            self._act_ee_st_wp, self._act_ee_r_wp,
+                            self._act_ee_d_wp, self._act_ee_w_wp,
+                            self._act_ee_ex_wp,
+                        ],
+                        device=self.wp_device,
+                    )
+
+        _filter()
+        c_act = self._counters[2:4].cpu().tolist()
+        n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
+        if n_act_vt > self._max_act_vt or n_act_ee > self._max_act_ee:
+            self._alloc_act_buffers(max(self._max_act_vt, n_act_vt + 512), max(self._max_act_ee, n_act_ee + 512))
+            self._counters[2:4].zero_()
+            _filter()
+            c_act = self._counters[2:4].cpu().tolist()
+            n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
+
+        empty_i4 = torch.empty((0, 4), dtype=torch.int64, device=dev)
+        empty_f4 = torch.empty((0, 4), dtype=torch.float64, device=dev)
+        empty_f3 = torch.empty((0, 3), dtype=torch.float64, device=dev)
+        empty_f1 = torch.empty((0,), dtype=torch.float64, device=dev)
+
+        if n_act_vt == 0 and n_act_ee == 0:
+            return empty_i4, empty_f4, empty_f3, empty_f1, empty_i4, empty_f4, empty_f3, empty_f1
+
+        self._lag_cnt.zero_()
+        vt_sv_buf = torch.empty((max(1, n_act_vt), 4), dtype=torch.int64, device=dev)
+        vt_w_buf = torch.empty((max(1, n_act_vt), 4), dtype=torch.float64, device=dev)
+        vt_n_buf = torch.empty((max(1, n_act_vt), 3), dtype=torch.float64, device=dev)
+        vt_l_buf = torch.empty((max(1, n_act_vt),), dtype=torch.float64, device=dev)
+        ee_sv_buf = torch.empty((max(1, n_act_ee), 4), dtype=torch.int64, device=dev)
+        ee_w_buf = torch.empty((max(1, n_act_ee), 4), dtype=torch.float64, device=dev)
+        ee_n_buf = torch.empty((max(1, n_act_ee), 3), dtype=torch.float64, device=dev)
+        ee_l_buf = torch.empty((max(1, n_act_ee),), dtype=torch.float64, device=dev)
+
+        with wp.ScopedStream(warp_stream(dev), sync_enter=False, sync_exit=False):
+            if n_act_vt > 0:
+                wp.launch(
+                    _ipc_build_vt_friction_lag_kernel,
+                    dim=n_act_vt,
+                    inputs=[
+                        self._act_vt_sv_wp, self._act_vt_bary_wp, self._act_vt_r_wp,
+                        self._act_vt_d_wp, self._act_vt_w_wp, n_act_vt,
+                        d_hat64, stiff64, d_min64, v0_64, l0_64, k0_64,
+                        from_torch(vt_sv_buf), from_torch(vt_w_buf),
+                        from_torch(vt_n_buf, dtype=wp.vec3d), from_torch(vt_l_buf),
+                        self._lag_cnt_wp,
+                    ],
+                    device=self.wp_device,
+                )
+            if n_act_ee > 0:
+                wp.launch(
+                    _ipc_build_ee_friction_lag_kernel,
+                    dim=n_act_ee,
+                    inputs=[
+                        xs_wp, self._act_ee_sv_wp, self._act_ee_st_wp, self._act_ee_r_wp,
+                        self._act_ee_d_wp, self._act_ee_w_wp, self._act_ee_ex_wp,
+                        n_act_ee, self.use_mollifier,
+                        d_hat64, stiff64, d_min64, v0_64, l0_64, k0_64,
+                        from_torch(ee_sv_buf), from_torch(ee_w_buf),
+                        from_torch(ee_n_buf, dtype=wp.vec3d), from_torch(ee_l_buf),
+                        self._lag_cnt_wp,
+                    ],
+                    device=self.wp_device,
+                )
+
+        lc = self._lag_cnt.cpu().tolist()
+        nv_l, ne_l = int(lc[0]), int(lc[1])
+        return (
+            vt_sv_buf[:nv_l] if nv_l > 0 else empty_i4,
+            vt_w_buf[:nv_l] if nv_l > 0 else empty_f4,
+            vt_n_buf[:nv_l] if nv_l > 0 else empty_f3,
+            vt_l_buf[:nv_l] if nv_l > 0 else empty_f1,
+            ee_sv_buf[:ne_l] if ne_l > 0 else empty_i4,
+            ee_w_buf[:ne_l] if ne_l > 0 else empty_f4,
+            ee_n_buf[:ne_l] if ne_l > 0 else empty_f3,
+            ee_l_buf[:ne_l] if ne_l > 0 else empty_f1,
+        )
+
+    @torch.no_grad()
     def eval_full(
         self,
         x_surf_f64: torch.Tensor,
@@ -1954,6 +2201,7 @@ class SurfaceIPCWarpWorkspace:
         spd_eps: float,
         fast_f32_spd: bool = False,
         want_contact_pack: bool = True,
+        want_active_edges: bool = True,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -1971,9 +2219,18 @@ class SurfaceIPCWarpWorkspace:
         xs_wp = from_torch(xs, dtype=wp.vec3d)
 
         if candidates is None:
-            n_cand_vt, n_cand_ee = self._detect_bvh_raw(xs, self._d_hat)
-            cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
-            cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
+            if self.use_verlet and self.verlet is not None:
+                _hit, n_cand_vt, n_cand_ee = self.verlet.check_and_get(xs, query_radius=self._d_hat)
+                self._counters[2:4].zero_()
+                self._energy_buf.zero_()
+                cand_v_wp = self.verlet._cand_v_wp
+                cand_f_wp = self.verlet._cand_f_wp
+                cand_ea_wp = self.verlet._cand_ea_wp
+                cand_eb_wp = self.verlet._cand_eb_wp
+            else:
+                n_cand_vt, n_cand_ee = self._detect_bvh_raw(xs, self._d_hat)
+                cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
+                cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
         else:
             vt_v, vt_f, ee_a, ee_b = candidates
             n_cand_vt, n_cand_ee = int(vt_v.numel()), int(ee_a.numel())
@@ -2119,14 +2376,16 @@ class SurfaceIPCWarpWorkspace:
                 h_use_wp = self._h_st_wp
                 if need_hess and project_spd:
                     if fast_f32_spd:
-                        wp.launch(
-                            _ipc_spd_project_12x12_f32_kernel,
-                            dim=n_act_vt,
+                        from .persistent_pcg_mega import ipc_spd_project_12x12_tiled_kernel
+
+                        wp.launch_tiled(
+                            ipc_spd_project_12x12_tiled_kernel,
+                            dim=[n_act_vt],
                             inputs=[
                                 self._h_st_wp, n_act_vt, spd_eps64,
-                                self._work_a32_wp, self._work_v32_wp,
                                 self._h_st_spd_wp,
                             ],
+                            block_dim=64,
                             device=self.wp_device,
                         )
                     else:
@@ -2177,14 +2436,16 @@ class SurfaceIPCWarpWorkspace:
                 h_use_wp = self._h_st_wp
                 if need_hess and project_spd:
                     if fast_f32_spd:
-                        wp.launch(
-                            _ipc_spd_project_12x12_f32_kernel,
-                            dim=n_act_ee,
+                        from .persistent_pcg_mega import ipc_spd_project_12x12_tiled_kernel
+
+                        wp.launch_tiled(
+                            ipc_spd_project_12x12_tiled_kernel,
+                            dim=[n_act_ee],
                             inputs=[
                                 self._h_st_wp, n_act_ee, spd_eps64,
-                                self._work_a32_wp, self._work_v32_wp,
                                 self._h_st_spd_wp,
                             ],
+                            block_dim=64,
                             device=self.wp_device,
                         )
                     else:
@@ -2242,8 +2503,8 @@ class SurfaceIPCWarpWorkspace:
         hess6_out = self._hess6_buf[: self.n_global].clone() if need_hess else None
         abd_hess12_out = self._abd12_buf[: self.nb].clone() if (need_hess and self.nb > 0) else None
 
-        # Deduplicate active contact edges on GPU
-        if total_raw_edges > 0 and (need_grad or need_hess):
+        # Deduplicate active contact edges on GPU only when requested (avoids 2 host syncs in hot loop!)
+        if want_active_edges and total_raw_edges > 0 and (need_grad or need_hess):
             raw_e = self._edge_buf[:total_raw_edges]
             diff = raw_e[:, 0] != raw_e[:, 1]
             valid_e = raw_e[diff]
@@ -2258,12 +2519,12 @@ class SurfaceIPCWarpWorkspace:
 
         cp_tuple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if emit_cp != 0:
-            v_mask = self._cp_valid[:total_stencils] != 0
-            cp_tuple = (
-                self._cp_nodes[:total_stencils][v_mask].clone(),
-                self._cp_weights[:total_stencils][v_mask].clone(),
-                self._cp_k33[:total_stencils][v_mask].clone(),
-            )
+            # Zero-host-sync contact pack: mask invalid slots to zero weight/stiffness instead of boolean compaction!
+            v_ok = (self._cp_valid[:total_stencils] != 0)
+            cp_nodes = self._cp_nodes[:total_stencils].clone()
+            cp_w = torch.where(v_ok[:, None], self._cp_weights[:total_stencils], torch.zeros_like(self._cp_weights[:total_stencils]))
+            cp_k = torch.where(v_ok[:, None, None], self._cp_k33[:total_stencils], torch.zeros_like(self._cp_k33[:total_stencils]))
+            cp_tuple = (cp_nodes, cp_w, cp_k)
         elif want_contact_pack and need_hess:
             cp_tuple = (
                 torch.zeros((0, 8), dtype=torch.int64, device=dev),

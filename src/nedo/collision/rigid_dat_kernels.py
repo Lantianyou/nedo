@@ -488,6 +488,16 @@ def _dat_vt_narrow_fast_kernel(
     p11 = x_prop[t1]
     p21 = x_prop[t2]
 
+    # Early-out static stencils (identical semantics to swept-BVH moving filter when fed from Verlet list)
+    eps_mv = wp.float64(1.0e-24)
+    if (
+        wp.length_sq(pv1 - pv) <= eps_mv
+        and wp.length_sq(p01 - p0) <= eps_mv
+        and wp.length_sq(p11 - p1) <= eps_mv
+        and wp.length_sq(p21 - p2) <= eps_mv
+    ):
+        return
+
     # Exact float64 swept AABB overlap check matching dat.py (1e-4 margin)
     margin = wp.float64(1.0e-4)
     v_lo = wp.min(pv, pv1)
@@ -682,6 +692,15 @@ def _dat_ee_narrow_fast_kernel(
     pa01, pa11 = x_prop[a0], x_prop[a1]
     pb01, pb11 = x_prop[b0], x_prop[b1]
 
+    eps_mv = wp.float64(1.0e-24)
+    if (
+        wp.length_sq(pa01 - pa0) <= eps_mv
+        and wp.length_sq(pa11 - pa1) <= eps_mv
+        and wp.length_sq(pb01 - pb0) <= eps_mv
+        and wp.length_sq(pb11 - pb1) <= eps_mv
+    ):
+        return
+
     margin = wp.float64(1.0e-4)
     a_lo = wp.min(wp.min(pa0, pa01), wp.min(pa1, pa11))
     a_hi = wp.max(wp.max(pa0, pa01), wp.max(pa1, pa11))
@@ -855,6 +874,23 @@ def _dat_ee_narrow_fb_kernel(
 # ----------------------------------------------------------------------------------------------
 
 
+@wp.kernel
+def _dat_init_verlet_pass_kernel(
+    nv: int,
+    nb: int,
+    vert_frac_q: wp.array(dtype=wp.int64),
+    body_frac_q: wp.array(dtype=wp.int64),
+    counters: wp.array(dtype=wp.int32),
+):
+    tid = wp.tid()
+    if tid < 5:
+        counters[tid] = int(0)
+    if tid < nv:
+        vert_frac_q[tid] = wp.int64(_FRAC_ONE_I64)
+    if tid < nb:
+        body_frac_q[tid] = wp.int64(_FRAC_ONE_I64)
+
+
 class RigidDATWarpWorkspace:
     """Reusable GPU buffers & BVHs for zero-allocation ``RigidConsistentDAT`` passes."""
 
@@ -918,6 +954,10 @@ class RigidDATWarpWorkspace:
         self._face_bvh: wp.Bvh | None = None
         self._edge_bvh: wp.Bvh | None = None
         self._bvh_step = 0
+        self.verlet = ipc.get_shared_verlet() if hasattr(ipc, "get_shared_verlet") else None
+        # For self-contacting dense cloth (e.g. US-2), moved-only swept BVH produces ~10x fewer
+        # pairs than an inflated static Verlet skin; use Verlet on multi-body non-self-contact scenes.
+        self.use_verlet: bool = not bool(ipc.config.self_contact)
 
     def _alloc_pair_buffers(self, vt_cap: int, ee_cap: int) -> None:
         dev = self.device
@@ -967,84 +1007,113 @@ class RigidDATWarpWorkspace:
         dim_aabb = max(5, self.nv, self.nf, self.ne, self.nb)
         gamma64 = wp.float64(gamma)
 
-        with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
-            wp.launch(
-                _dat_build_aabbs_kernel,
-                dim=dim_aabb,
-                inputs=[
-                    xc_wp, xp_wp, self._faces_wp, self._edges_wp,
-                    self.nv, self.nf, self.ne, self.nb,
-                    self._vert_lo_wp, self._vert_hi_wp,
-                    self._face_lo_wp, self._face_hi_wp,
-                    self._edge_lo_wp, self._edge_hi_wp,
-                    self._vert_moved_wp,
-                    self._vert_frac_q_wp, self._body_frac_q_wp, self._counters_wp,
-                ],
-                device=self.wp_device,
-            )
-
-            need_rebuild = (self._bvh_step % 32 == 0)
-            self._bvh_step += 1
-
-            if self.nf > 0:
-                if self._face_bvh is None:
-                    self._face_bvh = wp.Bvh(self._face_lo_wp, self._face_hi_wp)
-                elif need_rebuild:
-                    self._face_bvh.rebuild()
-                else:
-                    self._face_bvh.refit()
-
-            if self.ne > 1:
-                if self._edge_bvh is None:
-                    self._edge_bvh = wp.Bvh(self._edge_lo_wp, self._edge_hi_wp)
-                elif need_rebuild:
-                    self._edge_bvh.rebuild()
-                else:
-                    self._edge_bvh.refit()
-
-            def _collect_pairs() -> None:
-                if self.nv > 0 and self.nf > 0 and self._face_bvh is not None:
+        use_verlet_hit = False
+        pair_v_wp = self._pair_v_wp
+        pair_f_wp = self._pair_f_wp
+        pair_ea_wp = self._pair_ea_wp
+        pair_eb_wp = self._pair_eb_wp
+        n_vt = 0
+        n_ee = 0
+        if self.use_verlet and self.verlet is not None:
+            hit_ok, v_vt, v_ee = self.verlet.check_and_get(xc, x_prop_f64=xp, query_radius=0.0)
+            if hit_ok:
+                use_verlet_hit = True
+                n_vt, n_ee = v_vt, v_ee
+                pair_v_wp = self.verlet._cand_v_wp
+                pair_f_wp = self.verlet._cand_f_wp
+                pair_ea_wp = self.verlet._cand_ea_wp
+                pair_eb_wp = self.verlet._cand_eb_wp
+                with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
                     wp.launch(
-                        _dat_bvh_collect_vt_kernel,
-                        dim=self.nv,
-                        inputs=[
-                            self._face_bvh.id,
-                            self._vert_lo_wp, self._vert_hi_wp, self._vert_moved_wp,
-                            self._faces_wp, self._v_body_wp, self._f_body_wp,
-                            self._v_dom_wp, self._f_dom_wp, self.self_contact,
-                            self._max_vt_pairs, self._counters_wp,
-                            self._pair_v_wp, self._pair_f_wp,
-                        ],
-                        device=self.wp_device,
-                    )
-                if self.ne > 1 and self._edge_bvh is not None:
-                    wp.launch(
-                        _dat_bvh_collect_ee_kernel,
-                        dim=self.ne,
-                        inputs=[
-                            self._edge_bvh.id,
-                            self._edge_lo_wp, self._edge_hi_wp, self._vert_moved_wp,
-                            self._edges_wp, self._e_body_wp, self._e_dom_wp, self.self_contact,
-                            self._max_ee_pairs, self._counters_wp,
-                            self._pair_ea_wp, self._pair_eb_wp,
-                        ],
+                        _dat_init_verlet_pass_kernel,
+                        dim=max(5, self.nv, self.nb),
+                        inputs=[self.nv, self.nb, self._vert_frac_q_wp, self._body_frac_q_wp, self._counters_wp],
                         device=self.wp_device,
                     )
 
-            _collect_pairs()
-
-        c_pair = self._counters[:2].cpu().tolist()
-        n_vt, n_ee = int(c_pair[0]), int(c_pair[1])
-        if n_vt > self._max_vt_pairs or n_ee > self._max_ee_pairs:
-            self._alloc_pair_buffers(
-                max(self._max_vt_pairs, n_vt + 2048),
-                max(self._max_ee_pairs, n_ee + 4096),
-            )
-            self._counters[:2].zero_()
+        if not use_verlet_hit:
             with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
+                wp.launch(
+                    _dat_build_aabbs_kernel,
+                    dim=dim_aabb,
+                    inputs=[
+                        xc_wp, xp_wp, self._faces_wp, self._edges_wp,
+                        self.nv, self.nf, self.ne, self.nb,
+                        self._vert_lo_wp, self._vert_hi_wp,
+                        self._face_lo_wp, self._face_hi_wp,
+                        self._edge_lo_wp, self._edge_hi_wp,
+                        self._vert_moved_wp,
+                        self._vert_frac_q_wp, self._body_frac_q_wp, self._counters_wp,
+                    ],
+                    device=self.wp_device,
+                )
+
+                need_rebuild = (self._bvh_step % 32 == 0)
+                self._bvh_step += 1
+
+                if self.nf > 0:
+                    if self._face_bvh is None:
+                        self._face_bvh = wp.Bvh(self._face_lo_wp, self._face_hi_wp)
+                    elif need_rebuild:
+                        self._face_bvh.rebuild()
+                    else:
+                        self._face_bvh.refit()
+
+                if self.ne > 1:
+                    if self._edge_bvh is None:
+                        self._edge_bvh = wp.Bvh(self._edge_lo_wp, self._edge_hi_wp)
+                    elif need_rebuild:
+                        self._edge_bvh.rebuild()
+                    else:
+                        self._edge_bvh.refit()
+
+                def _collect_pairs() -> None:
+                    if self.nv > 0 and self.nf > 0 and self._face_bvh is not None:
+                        wp.launch(
+                            _dat_bvh_collect_vt_kernel,
+                            dim=self.nv,
+                            inputs=[
+                                self._face_bvh.id,
+                                self._vert_lo_wp, self._vert_hi_wp, self._vert_moved_wp,
+                                self._faces_wp, self._v_body_wp, self._f_body_wp,
+                                self._v_dom_wp, self._f_dom_wp, self.self_contact,
+                                self._max_vt_pairs, self._counters_wp,
+                                self._pair_v_wp, self._pair_f_wp,
+                            ],
+                            device=self.wp_device,
+                        )
+                    if self.ne > 1 and self._edge_bvh is not None:
+                        wp.launch(
+                            _dat_bvh_collect_ee_kernel,
+                            dim=self.ne,
+                            inputs=[
+                                self._edge_bvh.id,
+                                self._edge_lo_wp, self._edge_hi_wp, self._vert_moved_wp,
+                                self._edges_wp, self._e_body_wp, self._e_dom_wp, self.self_contact,
+                                self._max_ee_pairs, self._counters_wp,
+                                self._pair_ea_wp, self._pair_eb_wp,
+                            ],
+                            device=self.wp_device,
+                        )
+
                 _collect_pairs()
+
             c_pair = self._counters[:2].cpu().tolist()
             n_vt, n_ee = int(c_pair[0]), int(c_pair[1])
+            if n_vt > self._max_vt_pairs or n_ee > self._max_ee_pairs:
+                self._alloc_pair_buffers(
+                    max(self._max_vt_pairs, n_vt + 2048),
+                    max(self._max_ee_pairs, n_ee + 4096),
+                )
+                self._counters[:2].zero_()
+                with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
+                    _collect_pairs()
+                c_pair = self._counters[:2].cpu().tolist()
+                n_vt, n_ee = int(c_pair[0]), int(c_pair[1])
+            pair_v_wp = self._pair_v_wp
+            pair_f_wp = self._pair_f_wp
+            pair_ea_wp = self._pair_ea_wp
+            pair_eb_wp = self._pair_eb_wp
 
         def _run_narrowphase() -> None:
             with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
@@ -1054,7 +1123,7 @@ class RigidDATWarpWorkspace:
                         dim=n_vt,
                         inputs=[
                             xc_wp, xp_wp, self._faces_wp, self._v_body_wp,
-                            self._pair_v_wp, self._pair_f_wp, n_vt, gamma64,
+                            pair_v_wp, pair_f_wp, n_vt, gamma64,
                             self._vert_frac_q_wp, self._body_frac_q_wp,
                             self._counters_wp, self._max_planes,
                             self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
@@ -1068,7 +1137,7 @@ class RigidDATWarpWorkspace:
                         dim=n_ee,
                         inputs=[
                             xc_wp, xp_wp, self._edges_wp, self._v_body_wp,
-                            self._pair_ea_wp, self._pair_eb_wp, n_ee, gamma64,
+                            pair_ea_wp, pair_eb_wp, n_ee, gamma64,
                             self._vert_frac_q_wp, self._body_frac_q_wp,
                             self._counters_wp, self._max_planes,
                             self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
@@ -1099,7 +1168,7 @@ class RigidDATWarpWorkspace:
                         dim=n_vt_fb,
                         inputs=[
                             xc_wp, xp_wp, self._faces_wp, self._v_body_wp,
-                            self._pair_v_wp, self._pair_f_wp, self._vt_fb_wp, n_vt_fb, gamma64,
+                            pair_v_wp, pair_f_wp, self._vt_fb_wp, n_vt_fb, gamma64,
                             self._vert_frac_q_wp, self._body_frac_q_wp,
                             self._counters_wp, self._max_planes,
                             self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
@@ -1112,7 +1181,7 @@ class RigidDATWarpWorkspace:
                         dim=n_ee_fb,
                         inputs=[
                             xc_wp, xp_wp, self._edges_wp, self._v_body_wp,
-                            self._pair_ea_wp, self._pair_eb_wp, self._ee_fb_wp, n_ee_fb, gamma64,
+                            pair_ea_wp, pair_eb_wp, self._ee_fb_wp, n_ee_fb, gamma64,
                             self._vert_frac_q_wp, self._body_frac_q_wp,
                             self._counters_wp, self._max_planes,
                             self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
@@ -1138,7 +1207,7 @@ class RigidDATWarpWorkspace:
                             dim=n_vt_fb,
                             inputs=[
                                 xc_wp, xp_wp, self._faces_wp, self._v_body_wp,
-                                self._pair_v_wp, self._pair_f_wp, self._vt_fb_wp, n_vt_fb, gamma64,
+                                pair_v_wp, pair_f_wp, self._vt_fb_wp, n_vt_fb, gamma64,
                                 self._vert_frac_q_wp, self._body_frac_q_wp,
                                 self._counters_wp, self._max_planes,
                                 self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
@@ -1151,7 +1220,7 @@ class RigidDATWarpWorkspace:
                             dim=n_ee_fb,
                             inputs=[
                                 xc_wp, xp_wp, self._edges_wp, self._v_body_wp,
-                                self._pair_ea_wp, self._pair_eb_wp, self._ee_fb_wp, n_ee_fb, gamma64,
+                                pair_ea_wp, pair_eb_wp, self._ee_fb_wp, n_ee_fb, gamma64,
                                 self._vert_frac_q_wp, self._body_frac_q_wp,
                                 self._counters_wp, self._max_planes,
                                 self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,

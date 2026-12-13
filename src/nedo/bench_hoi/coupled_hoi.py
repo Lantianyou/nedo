@@ -696,7 +696,7 @@ class CoupledHOIBenchProblem(BenchProblem):
         ):
             t_ipc0 = time.perf_counter()
             ct = sys.surface_ipc_engine.eval_all(
-                x, current, need_grad=need_grad, need_hess=need_hess, project_spd=True,
+                x, current, need_grad=need_grad, need_hess=need_hess, project_spd=True, want_active_edges=False,
             )
             if total_e is not None:
                 total_e = total_e + ct.energy.to(torch.float32)
@@ -833,7 +833,7 @@ class CoupledHOIBenchProblem(BenchProblem):
         if prof is not None and self._sync_profile:
             _sync(self.device)
         t0 = time.perf_counter()
-        res = self.system.project_dat(x_proposed, x_current)
+        res = self.system.project_dat(x_proposed, x_current, need_min_def=False)
         if prof is not None:
             if self._sync_profile:
                 _sync(self.device)

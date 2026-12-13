@@ -67,6 +67,8 @@ def spd_project_sym3x3(h6: torch.Tensor, eps: float = 1e-9, *, relative: bool = 
     if h6.numel() == 0:
         return h6
     # Fast exact Sylvester criterion check when relative=False: H - eps*I > 0 iff all 3 leading minors > 0
+    is_spd: torch.Tensor | None = None
+    capturing = h6.is_cuda and torch.cuda.is_current_stream_capturing()
     if not relative:
         eps_f = float(eps)
         a = h6[..., 0] - eps_f
@@ -83,7 +85,7 @@ def spd_project_sym3x3(h6: torch.Tensor, eps: float = 1e-9, *, relative: bool = 
         tol2 = 1e-10 * sc * sc
         tol3 = 1e-14 * sc * sc * sc
         is_spd = torch.isfinite(h6).all(dim=-1) & (a > tol1) & (m2 > tol2) & (det > tol3)
-        if bool(is_spd.all()):
+        if (not capturing) and bool(is_spd.all()):
             return h6
 
     m = unpack_sym3x3(h6)
@@ -92,7 +94,43 @@ def spd_project_sym3x3(h6: torch.Tensor, eps: float = 1e-9, *, relative: bool = 
     m_safe = torch.where(finite, m, eye)
     scale = m_safe.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)
     m_scaled = m_safe / scale
-    evals_s, evecs = torch.linalg.eigh(m_scaled)
+    if m_scaled.is_cuda and capturing:
+        # Pure-PyTorch CUDA-graph-safe 3x3 cyclic Jacobi eigensolver (zero cuSOLVER, zero extra imports)
+        a_j = m_scaled.clone()
+        v_j = eye.clone()
+        for _ in range(6):
+            for p_i, q_i in ((0, 1), (0, 2), (1, 2)):
+                apq = a_j[..., p_i, q_i]
+                app = a_j[..., p_i, p_i]
+                aqq = a_j[..., q_i, q_i]
+                nz = apq.abs() > 1e-15
+                tau = (aqq - app) / torch.where(nz, 2.0 * apq, torch.ones_like(apq))
+                t_rot = torch.where(
+                    tau >= 0.0,
+                    1.0 / (tau + torch.sqrt(1.0 + tau * tau)),
+                    -1.0 / (-tau + torch.sqrt(1.0 + tau * tau)),
+                )
+                t_rot = torch.where(nz, t_rot, torch.zeros_like(t_rot))
+                c_rot = torch.rsqrt(1.0 + t_rot * t_rot)
+                s_rot = t_rot * c_rot
+                # Rotate columns p_i, q_i of a_j and v_j
+                ap_c = a_j[..., :, p_i].clone()
+                aq_c = a_j[..., :, q_i].clone()
+                a_j[..., :, p_i] = c_rot.unsqueeze(-1) * ap_c - s_rot.unsqueeze(-1) * aq_c
+                a_j[..., :, q_i] = s_rot.unsqueeze(-1) * ap_c + c_rot.unsqueeze(-1) * aq_c
+                # Rotate rows p_i, q_i of a_j
+                ap_r = a_j[..., p_i, :].clone()
+                aq_r = a_j[..., q_i, :].clone()
+                a_j[..., p_i, :] = c_rot.unsqueeze(-1) * ap_r - s_rot.unsqueeze(-1) * aq_r
+                a_j[..., q_i, :] = s_rot.unsqueeze(-1) * ap_r + c_rot.unsqueeze(-1) * aq_r
+                vp_c = v_j[..., :, p_i].clone()
+                vq_c = v_j[..., :, q_i].clone()
+                v_j[..., :, p_i] = c_rot.unsqueeze(-1) * vp_c - s_rot.unsqueeze(-1) * vq_c
+                v_j[..., :, q_i] = s_rot.unsqueeze(-1) * vp_c + c_rot.unsqueeze(-1) * vq_c
+        evals_s = torch.diagonal(a_j, dim1=-2, dim2=-1)
+        evecs = v_j
+    else:
+        evals_s, evecs = torch.linalg.eigh(m_scaled)
     evals = evals_s * scale.squeeze(-1)
     if relative:
         tiny = torch.finfo(evals.dtype).tiny
@@ -103,7 +141,10 @@ def spd_project_sym3x3(h6: torch.Tensor, eps: float = 1e-9, *, relative: bool = 
     out = (evecs * evals.unsqueeze(-2)) @ evecs.transpose(-1, -2)
     out = 0.5 * (out + out.transpose(-1, -2))
     out = torch.where(finite, out, eye * max(eps, 1e-6))
-    return pack_sym3x3(out)
+    packed = pack_sym3x3(out)
+    if is_spd is not None:
+        return torch.where(is_spd[..., None], h6, packed)
+    return packed
 
 
 def solve_sym3x3_blocks(
@@ -217,7 +258,7 @@ def _lengths(lengths, ref: torch.Tensor, num_bodies: int | None = None, *, valid
     n = ref.shape[0] // 4 if num_bodies is None else int(num_bodies)
     if out.numel() != n:
         raise ValueError(f"lengths must have one entry per body ({n}), got {out.numel()}")
-    if validate and bool((out <= 0).any()):
+    if validate and (not (out.is_cuda and torch.cuda.is_current_stream_capturing())) and bool((out <= 0).any()):
         raise ValueError("lengths must be strictly positive")
     return out
 

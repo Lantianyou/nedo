@@ -805,14 +805,22 @@ class RigidConsistentDAT:
         )
 
         blocking_planes: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        if n_planes > 0:
-            bids_np = out_bid[:n_planes].cpu().numpy()
-            vids_np = out_vid[:n_planes].cpu().numpy()
-            ns_np = out_n[:n_planes].cpu().numpy()
-            ts_np = out_t[:n_planes].cpu().numpy()
-            for bid in np.unique(bids_np):
-                mask = bids_np == bid
-                blocking_planes[int(bid)] = (vids_np[mask], ns_np[mask], ts_np[mask])
+        if n_planes > 0 and nb > 0:
+            # Skip copying blocking planes to CPU when no free (unpinned) rigid body was clipped!
+            free_b_mask = getattr(self, "_free_body_mask_t", None)
+            if free_b_mask is None or free_b_mask.device != dev:
+                free_b_mask = torch.as_tensor(~self._pinned_body_np, dtype=torch.bool, device=dev)
+                self._free_body_mask_t = free_b_mask
+            any_free_b_clip = bool(((body_fracs < 1.0 - 1e-5) & free_b_mask).any().item())
+            if any_free_b_clip:
+                bids_np = out_bid[:n_planes].cpu().numpy()
+                vids_np = out_vid[:n_planes].cpu().numpy()
+                ns_np = out_n[:n_planes].cpu().numpy()
+                ts_np = out_t[:n_planes].cpu().numpy()
+                for bid in np.unique(bids_np):
+                    if not self._pinned_body_np[int(bid)]:
+                        mask = bids_np == bid
+                        blocking_planes[int(bid)] = (vids_np[mask], ns_np[mask], ts_np[mask])
 
         return vert_fracs, body_fracs, blocking_planes
 
@@ -1150,6 +1158,8 @@ class RigidConsistentDAT:
         self,
         proposed: torch.Tensor,
         current: torch.Tensor,
+        *,
+        need_min_def: bool = True,
     ) -> RigidDATResult:
         """Project proposed unified positions ``x_prop`` from collision-free ``x_cur``.
 
@@ -1187,7 +1197,7 @@ class RigidConsistentDAT:
             vert_fracs, body_fracs_p1, blocking_t = self._compute_pass_truncation(x_cur, x_prop)
             blocking_np = _pt_blocking_to_np(blocking_t)
         x_state, min_def_frac = self._apply_consistent_fractions(
-            x_cur, x_prop, vert_fracs, body_fracs_p1, need_min_def=True
+            x_cur, x_prop, vert_fracs, body_fracs_p1, need_min_def=need_min_def
         )
 
         reproj_passes = 0
