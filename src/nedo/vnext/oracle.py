@@ -532,10 +532,8 @@ class BenchProblemOracle:
         b_tgt = phys.body_target if advance_body else phys.body_pos
         proj = self.problem.project_dat(xp.float(), x0.float(), phys.body_pos, b_tgt, phys.ctx)
         c_mask = proj.clipped_mask.bool()
-        if self._preserve_unclipped_f64:
-            x_dat = torch.where(c_mask[:, None], proj.positions.double(), xp)
-        else:
-            x_dat = proj.positions.double()
+        # Preserve exact DAT-projected positions (never overwrite sub-1e-7 DAT clamps with unprojected xp)
+        x_dat = proj.positions.double()
         avg_nrm = proj.contact_normals.double()
         win_nrm, clip_nrm = extract_winning_dat_normals(
             self.problem, phys.ctx, x0, xp, x_dat, c_mask, avg_nrm,

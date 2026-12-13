@@ -71,33 +71,46 @@ def _cubic_minimizer(e0: float, s0: float, a0: float, e_a0: float, a1: float, e_
 
 
 @torch.no_grad()
-def _eval_trial_alpha(
+def _eval_safe_segment_alpha(
     oracle: PhysicsOracle,
     phys: PhysicsState,
     x_base_f64: torch.Tensor,
-    u_det_f64: torch.Tensor,
+    p_safe_f64: torch.Tensor,
+    proj_full: ProjectionResult,
     g_det_f64: torch.Tensor,
-    ctx_snap_init: dict[str, Any],
+    ctx_snap_after_dat: dict[str, Any],
     alpha: float,
     *,
     x_lag: torch.Tensor | None,
 ) -> LineSearchTrial:
-    oracle.restore_context(phys, ctx_snap_init)
-    x_prop = x_base_f64 + float(alpha) * u_det_f64
+    """Evaluate fixed-lag energy along the DAT-certified penetration-free segment `x_base + alpha * p_safe`."""
+    a = float(alpha)
+    x_try = proj_full.x_dat_f64 if a >= 1.0 else (x_base_f64 + a * p_safe_f64)
     if bool(oracle.pinned.any()):
-        x_prop = torch.where(oracle.pinned[:, None], x_base_f64, x_prop)
-
-    proj = oracle.project_feasible(phys, x_base_f64, x_prop, advance_body=False)
-    e_val = oracle.evaluate_lagged_energy(phys, proj.x_dat_f64, x_lag=x_lag)
-    dx_eff = (proj.x_dat_f64 - x_base_f64).masked_fill(oracle.pinned[:, None], 0.0)
+        x_try = torch.where(oracle.pinned[:, None], x_base_f64, x_try)
+    e_val = oracle.evaluate_lagged_energy(phys, x_try, x_lag=x_lag)
+    dx_eff = (x_try - x_base_f64).masked_fill(oracle.pinned[:, None], 0.0)
     slope_eff = float((g_det_f64 * dx_eff).sum().item())
+    proj_a = (
+        proj_full
+        if a >= 1.0
+        else ProjectionResult(
+            x_dat_f64=x_try,
+            body_positions=proj_full.body_positions,
+            needs_refresh=proj_full.needs_refresh,
+            clipped_mask=proj_full.clipped_mask,
+            avg_normals_f64=proj_full.avg_normals_f64,
+            win_normals_f64=proj_full.win_normals_f64,
+            clip_normals_f64=proj_full.clip_normals_f64,
+        )
+    )
     return LineSearchTrial(
-        alpha=float(alpha),
-        x_prop_f64=x_prop,
-        proj=proj,
+        alpha=a,
+        x_prop_f64=x_base_f64 + a * p_safe_f64,
+        proj=proj_a,
         e_val=e_val,
         slope_eff=slope_eff,
-        ctx_snap=oracle.snapshot_context(phys),
+        ctx_snap=ctx_snap_after_dat,
     )
 
 
@@ -116,15 +129,25 @@ def run_line_search_1d(
     alpha_min: float = 1e-4,
     max_evals: int = 8,
 ) -> LineSearchOutcome:
-    """Run monotone fixed-lag 1D line search (`continuous_quad_cubic` or `discrete_armijo`)."""
-    ctx_snap_init = oracle.snapshot_context(phys)
+    """Project once through DAT and run monotone fixed-lag 1D line search along the certified safe segment."""
     x_lag = x_base_f64.detach() if fixed_lag_friction else None
     g_norm = float(g_det_f64.norm().item())
-    s0_raw = float((g_det_f64 * u_det_f64).sum().item())
     tol_e = 1e-12 * max(abs(e_before), 1.0)
 
-    tr1 = _eval_trial_alpha(oracle, phys, x_base_f64, u_det_f64, g_det_f64, ctx_snap_init, 1.0, x_lag=x_lag)
+    # Project ONCE at alpha=1.0 -> every convex combination x_base + alpha * (x_dat - x_base) for alpha in [0, 1]
+    # is strictly collision-free without thrashing BodyDAT internal snapshots across trial alphas!
+    x_prop1 = x_base_f64 + u_det_f64
+    if bool(oracle.pinned.any()):
+        x_prop1 = torch.where(oracle.pinned[:, None], x_base_f64, x_prop1)
+    proj1 = oracle.project_feasible(phys, x_base_f64, x_prop1, advance_body=False)
+    p_safe = (proj1.x_dat_f64 - x_base_f64).masked_fill(oracle.pinned[:, None], 0.0)
+    ctx_snap_dat = oracle.snapshot_context(phys)
+
+    tr1 = _eval_safe_segment_alpha(
+        oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, 1.0, x_lag=x_lag
+    )
     n_evals = 1
+    s0 = tr1.slope_eff
 
     def _passes_armijo(tr: LineSearchTrial) -> bool:
         rhs = e_before + armijo_c1 * min(tr.slope_eff, 0.0) + tol_e
@@ -134,27 +157,23 @@ def run_line_search_1d(
 
     if ls_mode == "discrete_armijo":
         if _passes_armijo(tr1):
-            oracle.restore_context(phys, tr1.ctx_snap)
             return LineSearchOutcome(accepted=tr1, trial_alpha1=tr1, num_evals=n_evals)
         alpha = 0.5
         while n_evals < max_evals and alpha >= alpha_min:
-            tr = _eval_trial_alpha(oracle, phys, x_base_f64, u_det_f64, g_det_f64, ctx_snap_init, alpha, x_lag=x_lag)
+            tr = _eval_safe_segment_alpha(
+                oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, alpha, x_lag=x_lag
+            )
             n_evals += 1
             if _passes_armijo(tr):
-                oracle.restore_context(phys, tr.ctx_snap)
                 return LineSearchOutcome(accepted=tr, trial_alpha1=tr1, num_evals=n_evals)
             alpha *= 0.5
-        oracle.restore_context(phys, ctx_snap_init)
         return LineSearchOutcome(accepted=None, trial_alpha1=tr1, num_evals=n_evals)
 
-    if s0_raw >= 0.0:
+    if s0 >= 0.0:
         if _passes_armijo(tr1):
-            oracle.restore_context(phys, tr1.ctx_snap)
             return LineSearchOutcome(accepted=tr1, trial_alpha1=tr1, num_evals=n_evals)
-        oracle.restore_context(phys, ctx_snap_init)
         return LineSearchOutcome(accepted=None, trial_alpha1=tr1, num_evals=n_evals)
 
-    s0 = s0_raw
     best_acc: LineSearchTrial | None = tr1 if _passes_armijo(tr1) else None
 
     if math.isfinite(tr1.e_val):
@@ -165,10 +184,11 @@ def run_line_search_1d(
 
     # Fast path: smooth interior minimizer >= 1.0 and alpha=1 already satisfies Armijo -> 0 overhead!
     if alpha_q >= 0.999 and best_acc is not None:
-        oracle.restore_context(phys, tr1.ctx_snap)
         return LineSearchOutcome(accepted=tr1, trial_alpha1=tr1, num_evals=n_evals)
 
-    tr_q = _eval_trial_alpha(oracle, phys, x_base_f64, u_det_f64, g_det_f64, ctx_snap_init, alpha_q, x_lag=x_lag)
+    tr_q = _eval_safe_segment_alpha(
+        oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, alpha_q, x_lag=x_lag
+    )
     n_evals += 1
     if _passes_armijo(tr_q) and (best_acc is None or tr_q.e_val < best_acc.e_val):
         best_acc = tr_q
@@ -181,7 +201,9 @@ def run_line_search_1d(
         if ac is not None:
             ac = max(alpha_min, min(1.0, ac))
             if abs(ac - a_curr) > 1e-3 * max(a_curr, alpha_min) and abs(ac - 1.0) > 1e-3:
-                tr_c = _eval_trial_alpha(oracle, phys, x_base_f64, u_det_f64, g_det_f64, ctx_snap_init, ac, x_lag=x_lag)
+                tr_c = _eval_safe_segment_alpha(
+                    oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, ac, x_lag=x_lag
+                )
                 n_evals += 1
                 if _passes_armijo(tr_c) and (best_acc is None or tr_c.e_val < best_acc.e_val):
                     best_acc = tr_c
@@ -189,7 +211,6 @@ def run_line_search_1d(
                 a_curr, e_curr = ac, tr_c.e_val
 
     if best_acc is not None:
-        oracle.restore_context(phys, best_acc.ctx_snap)
         return LineSearchOutcome(accepted=best_acc, trial_alpha1=tr1, num_evals=n_evals)
 
     # Safeguarded continuous backtracking loop for steep contact barriers
@@ -207,25 +228,25 @@ def run_line_search_1d(
         a_hi = max(a_lo, 0.75 * a_curr)
         a_next = max(a_lo, min(a_hi, a_next))
 
-        tr_n = _eval_trial_alpha(oracle, phys, x_base_f64, u_det_f64, g_det_f64, ctx_snap_init, a_next, x_lag=x_lag)
+        tr_n = _eval_safe_segment_alpha(
+            oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, a_next, x_lag=x_lag
+        )
         n_evals += 1
         if _passes_armijo(tr_n):
             best_acc = tr_n
             if math.isfinite(e_curr) and n_evals < max_evals:
                 ac_pol = _cubic_minimizer(e_before, s0, a_curr, e_curr, a_next, tr_n.e_val)
                 if ac_pol is not None and alpha_min <= ac_pol <= 1.0 and abs(ac_pol - a_next) > 1e-3 * a_next:
-                    tr_p = _eval_trial_alpha(
-                        oracle, phys, x_base_f64, u_det_f64, g_det_f64, ctx_snap_init, ac_pol, x_lag=x_lag
+                    tr_p = _eval_safe_segment_alpha(
+                        oracle, phys, x_base_f64, p_safe, proj1, g_det_f64, ctx_snap_dat, ac_pol, x_lag=x_lag
                     )
                     n_evals += 1
                     if _passes_armijo(tr_p) and tr_p.e_val < best_acc.e_val:
                         best_acc = tr_p
-            oracle.restore_context(phys, best_acc.ctx_snap)
             return LineSearchOutcome(accepted=best_acc, trial_alpha1=tr1, num_evals=n_evals)
         a_prev, e_prev = a_curr, e_curr
         a_curr, e_curr = a_next, tr_n.e_val
 
-    oracle.restore_context(phys, ctx_snap_init)
     return LineSearchOutcome(accepted=None, trial_alpha1=tr1, num_evals=n_evals)
 
 
