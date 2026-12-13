@@ -72,6 +72,10 @@ class DynamicContactPack:
     abd_contact_h12: torch.Tensor | None = None  # (B, 12, 12) float SPD blocks
     abd_node_indices: torch.Tensor | None = None # (B, 4) int64 optional node ordering per body
 
+    # Optional pairwise ABD body-body coupled 24x24 PSD Hessian blocks (JointLimit, JointPDServo, Prismatic, Distance)
+    abd_pair_nodes: torch.Tensor | None = None   # (M_p, 8) int64 global node indices [body_a(4), body_b(4)]
+    abd_pair_h24: torch.Tensor | None = None     # (M_p, 24, 24) float symmetric PSD blocks
+
     # Compile-time upper bound on distinct solver blocks per stencil (for provably-SPD smoother omega)
     max_blocks_per_stencil: int = 4
 
@@ -94,6 +98,8 @@ class DynamicContactPack:
             edge_valid=_mv(self.edge_valid, False),
             abd_contact_h12=_mv(self.abd_contact_h12, True),
             abd_node_indices=_mv(self.abd_node_indices, False),
+            abd_pair_nodes=_mv(self.abd_pair_nodes, False),
+            abd_pair_h24=_mv(self.abd_pair_h24, True),
             max_blocks_per_stencil=self.max_blocks_per_stencil,
         )
 
@@ -672,6 +678,274 @@ def extract_cloth_ipc_contact_pack(
 # ----------------------------------------------------------------------------------------------
 
 
+@torch.no_grad()
+def extract_abd_joint_contact_pack(
+    abd_system: Any,
+    q_abd: torch.Tensor,
+    *,
+    node_offset: int = 0,
+) -> DynamicContactPack | None:
+    """Extract exact O(3)-equivariant stencils & coupled 12x12/24x24 Hessians for all ABD joints.
+
+    Covers ``BallJoint`` (body-body and body-world), ``RevoluteJoint`` (anchor + axis alignment),
+    ``JointLimit``, ``JointPDServo``, ``PrismaticJoint``, and ``DistanceJoint``. Body-vertex
+    couplings are left to ``ExactCliqueTopology.joint_v`` (zero double-counting).
+    """
+    joints = getattr(abd_system, "joints", ())
+    num_bodies = int(getattr(abd_system, "num_bodies", 0))
+    if num_bodies <= 0 or not joints:
+        return None
+
+    from ..physics.abd.joints import BallJoint, RevoluteJoint, node_weights
+
+    dev = q_abd.device
+    q64 = q_abd.detach().to(device=dev, dtype=torch.float64)
+    len64 = abd_system.lengths.detach().to(device=dev, dtype=torch.float64)
+    eye3 = torch.eye(3, dtype=torch.float64, device=dev)
+    four = torch.arange(4, dtype=torch.long, device=dev)
+
+    abd_h12 = torch.zeros((num_bodies, 12, 12), dtype=torch.float64, device=dev)
+    st_nodes_parts: list[torch.Tensor] = []
+    st_weights_parts: list[torch.Tensor] = []
+    st_k33_parts: list[torch.Tensor] = []
+    pair_nodes_parts: list[torch.Tensor] = []
+    pair_h24_parts: list[torch.Tensor] = []
+
+    def _add_ball_like(
+        body_a: torch.Tensor,
+        w_a: torch.Tensor,
+        stiff: torch.Tensor,
+        mode_b: str | None,
+        body_b: torch.Tensor | None,
+        w_b: torch.Tensor | None,
+    ) -> None:
+        m = int(body_a.numel())
+        if m == 0:
+            return
+        ba = body_a.to(device=dev, dtype=torch.long)
+        wa = w_a.to(device=dev, dtype=torch.float64)
+        ks = stiff.to(device=dev, dtype=torch.float64).clamp_min(0.0)
+        # Intra-body 12x12 block for body A: (k * wa wa^T) (x) I_3
+        ww_a = ks[:, None, None] * (wa[:, :, None] * wa[:, None, :])
+        h12_a = (ww_a[:, :, None, :, None] * eye3[None, None, :, None, :]).reshape(m, 12, 12)
+        abd_h12.index_add_(0, ba, h12_a)
+        if mode_b == "body" and body_b is not None and w_b is not None:
+            bb = body_b.to(device=dev, dtype=torch.long)
+            wb = w_b.to(device=dev, dtype=torch.float64)
+            ww_b = ks[:, None, None] * (wb[:, :, None] * wb[:, None, :])
+            h12_b = (ww_b[:, :, None, :, None] * eye3[None, None, :, None, :]).reshape(m, 12, 12)
+            abd_h12.index_add_(0, bb, h12_b)
+            na = node_offset + ba[:, None] * 4 + four[None, :]
+            nb = node_offset + bb[:, None] * 4 + four[None, :]
+            st_nodes_parts.append(torch.cat((na, nb), dim=1))
+            st_weights_parts.append(torch.cat((wa, -wb), dim=1))
+            st_k33_parts.append(ks[:, None, None] * eye3[None])
+
+    has_any = False
+    for jnt in joints:
+        mode_b = getattr(jnt, "mode_b", None)
+        if mode_b == "vertex":
+            # Soft-vertex-to-ABD couplings are already handled by ExactCliqueTopology.joint_v
+            continue
+        if isinstance(jnt, BallJoint):
+            if jnt.body_a.numel() == 0:
+                continue
+            has_any = True
+            wa = node_weights(jnt.local_a.to(device=dev, dtype=torch.float64), len64[jnt.body_a])
+            wb = (
+                node_weights(jnt.local_b.to(device=dev, dtype=torch.float64), len64[jnt.body_b])
+                if (mode_b == "body" and jnt.body_b is not None and jnt.local_b is not None)
+                else None
+            )
+            _add_ball_like(jnt.body_a, wa, jnt.stiffness, mode_b, jnt.body_b, wb)
+        elif isinstance(jnt, RevoluteJoint):
+            if jnt.body_a.numel() == 0:
+                continue
+            has_any = True
+            b_jnt = jnt.ball
+            wa = node_weights(b_jnt.local_a.to(device=dev, dtype=torch.float64), len64[b_jnt.body_a])
+            wb = (
+                node_weights(b_jnt.local_b.to(device=dev, dtype=torch.float64), len64[b_jnt.body_b])
+                if (b_jnt.mode_b == "body" and b_jnt.body_b is not None and b_jnt.local_b is not None)
+                else None
+            )
+            _add_ball_like(b_jnt.body_a, wa, b_jnt.stiffness, b_jnt.mode_b, b_jnt.body_b, wb)
+            w_ax_a, w_ax_b = jnt._axis_weights(len64)
+            _add_ball_like(jnt.body_a, w_ax_a, jnt.stiffness_axis, jnt.mode_b, jnt.body_b, w_ax_b)
+        elif hasattr(jnt, "coupled_hessian"):
+            ba = getattr(jnt, "body_a", None)
+            if ba is None or int(ba.numel()) == 0:
+                continue
+            has_any = True
+            h_cpl = jnt.coupled_hessian(q64, len64, project_psd=True, _validate=False).to(
+                device=dev, dtype=torch.float64
+            )
+            ba_l = ba.to(device=dev, dtype=torch.long)
+            if mode_b == "body":
+                bb = getattr(jnt, "body_b", None)
+                assert bb is not None
+                bb_l = bb.to(device=dev, dtype=torch.long)
+                na = node_offset + ba_l[:, None] * 4 + four[None, :]
+                nb = node_offset + bb_l[:, None] * 4 + four[None, :]
+                pair_nodes_parts.append(torch.cat((na, nb), dim=1))
+                pair_h24_parts.append(0.5 * (h_cpl + h_cpl.transpose(-1, -2)))
+            else:
+                abd_h12.index_add_(0, ba_l, 0.5 * (h_cpl + h_cpl.transpose(-1, -2)))
+
+    if not has_any:
+        return None
+
+    st_nodes = torch.cat(st_nodes_parts, dim=0) if st_nodes_parts else None
+    st_weights = torch.cat(st_weights_parts, dim=0) if st_weights_parts else None
+    st_k33 = torch.cat(st_k33_parts, dim=0) if st_k33_parts else None
+    st_valid = (
+        torch.ones((int(st_nodes.shape[0]),), dtype=torch.bool, device=dev) if st_nodes is not None else None
+    )
+    pair_nodes = torch.cat(pair_nodes_parts, dim=0) if pair_nodes_parts else None
+    pair_h24 = torch.cat(pair_h24_parts, dim=0) if pair_h24_parts else None
+    abd_nidx = node_offset + torch.arange(num_bodies, dtype=torch.long, device=dev)[:, None] * 4 + four[None, :]
+    return DynamicContactPack(
+        stencil_nodes=st_nodes,
+        stencil_weights=st_weights,
+        stencil_k33=st_k33,
+        stencil_valid=st_valid,
+        abd_contact_h12=0.5 * (abd_h12 + abd_h12.transpose(-1, -2)),
+        abd_node_indices=abd_nidx,
+        abd_pair_nodes=pair_nodes,
+        abd_pair_h24=pair_h24,
+        max_blocks_per_stencil=4,
+    )
+
+
+def merge_contact_packs(
+    pack_a: DynamicContactPack | None,
+    pack_b: DynamicContactPack | None,
+) -> DynamicContactPack | None:
+    """Merge two DynamicContactPacks (e.g. live surface IPC contacts + exact ABD articulated joints)."""
+    if pack_a is None:
+        return pack_b
+    if pack_b is None:
+        return pack_a
+
+    def _cat_stencils() -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        has_a = pack_a.stencil_nodes is not None and int(pack_a.stencil_nodes.shape[0]) > 0
+        has_b = pack_b.stencil_nodes is not None and int(pack_b.stencil_nodes.shape[0]) > 0
+        if not has_a:
+            return pack_b.stencil_nodes, pack_b.stencil_weights, pack_b.stencil_k33, pack_b.stencil_valid
+        if not has_b:
+            return pack_a.stencil_nodes, pack_a.stencil_weights, pack_a.stencil_k33, pack_a.stencil_valid
+        assert pack_a.stencil_nodes is not None and pack_a.stencil_weights is not None and pack_a.stencil_k33 is not None
+        assert pack_b.stencil_nodes is not None and pack_b.stencil_weights is not None and pack_b.stencil_k33 is not None
+        dev = pack_a.stencil_nodes.device
+        sa, sb = int(pack_a.stencil_nodes.shape[1]), int(pack_b.stencil_nodes.shape[1])
+        s_max = max(sa, sb)
+
+        def _pad(nodes: torch.Tensor, weights: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            cur = int(nodes.shape[1])
+            if cur == s_max:
+                return nodes, weights.to(dtype=torch.float64)
+            pad = s_max - cur
+            n_p = torch.cat((nodes, torch.zeros((nodes.shape[0], pad), dtype=nodes.dtype, device=dev)), dim=1)
+            w_p = torch.cat(
+                (weights.to(dtype=torch.float64), torch.zeros((weights.shape[0], pad), dtype=torch.float64, device=dev)),
+                dim=1,
+            )
+            return n_p, w_p
+
+        na, wa = _pad(pack_a.stencil_nodes, pack_a.stencil_weights)
+        nb, wb = _pad(pack_b.stencil_nodes.to(dev), pack_b.stencil_weights.to(dev))
+        va = (
+            pack_a.stencil_valid.to(device=dev, dtype=torch.bool)
+            if pack_a.stencil_valid is not None
+            else torch.ones((na.shape[0],), dtype=torch.bool, device=dev)
+        )
+        vb = (
+            pack_b.stencil_valid.to(device=dev, dtype=torch.bool)
+            if pack_b.stencil_valid is not None
+            else torch.ones((nb.shape[0],), dtype=torch.bool, device=dev)
+        )
+        return (
+            torch.cat((na, nb), dim=0),
+            torch.cat((wa, wb), dim=0),
+            torch.cat((pack_a.stencil_k33.to(dtype=torch.float64), pack_b.stencil_k33.to(device=dev, dtype=torch.float64)), dim=0),
+            torch.cat((va, vb), dim=0),
+        )
+
+    def _cat_edges() -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        has_a = pack_a.edge_u is not None and int(pack_a.edge_u.shape[0]) > 0
+        has_b = pack_b.edge_u is not None and int(pack_b.edge_u.shape[0]) > 0
+        if not has_a:
+            return pack_b.edge_u, pack_b.edge_v, pack_b.edge_k33, pack_b.edge_valid
+        if not has_b:
+            return pack_a.edge_u, pack_a.edge_v, pack_a.edge_k33, pack_a.edge_valid
+        assert pack_a.edge_u is not None and pack_a.edge_v is not None and pack_a.edge_k33 is not None
+        assert pack_b.edge_u is not None and pack_b.edge_v is not None and pack_b.edge_k33 is not None
+        dev = pack_a.edge_u.device
+        va = (
+            pack_a.edge_valid.to(device=dev, dtype=torch.bool)
+            if pack_a.edge_valid is not None
+            else torch.ones((pack_a.edge_u.shape[0],), dtype=torch.bool, device=dev)
+        )
+        vb = (
+            pack_b.edge_valid.to(device=dev, dtype=torch.bool)
+            if pack_b.edge_valid is not None
+            else torch.ones((pack_b.edge_u.shape[0],), dtype=torch.bool, device=dev)
+        )
+        return (
+            torch.cat((pack_a.edge_u, pack_b.edge_u.to(dev)), dim=0),
+            torch.cat((pack_a.edge_v, pack_b.edge_v.to(dev)), dim=0),
+            torch.cat((pack_a.edge_k33.to(dtype=torch.float64), pack_b.edge_k33.to(device=dev, dtype=torch.float64)), dim=0),
+            torch.cat((va, vb), dim=0),
+        )
+
+    def _cat_pairs() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        has_a = pack_a.abd_pair_nodes is not None and pack_a.abd_pair_h24 is not None and int(pack_a.abd_pair_nodes.shape[0]) > 0
+        has_b = pack_b.abd_pair_nodes is not None and pack_b.abd_pair_h24 is not None and int(pack_b.abd_pair_nodes.shape[0]) > 0
+        if not has_a:
+            return pack_b.abd_pair_nodes, pack_b.abd_pair_h24
+        if not has_b:
+            return pack_a.abd_pair_nodes, pack_a.abd_pair_h24
+        assert pack_a.abd_pair_nodes is not None and pack_a.abd_pair_h24 is not None
+        assert pack_b.abd_pair_nodes is not None and pack_b.abd_pair_h24 is not None
+        dev = pack_a.abd_pair_nodes.device
+        return (
+            torch.cat((pack_a.abd_pair_nodes, pack_b.abd_pair_nodes.to(dev)), dim=0),
+            torch.cat((pack_a.abd_pair_h24.to(dtype=torch.float64), pack_b.abd_pair_h24.to(device=dev, dtype=torch.float64)), dim=0),
+        )
+
+    st_n, st_w, st_k, st_v = _cat_stencils()
+    eu, ev, ek, eval_m = _cat_edges()
+    pn, ph = _cat_pairs()
+
+    h12_a, idx_a = pack_a.abd_contact_h12, pack_a.abd_node_indices
+    h12_b, idx_b = pack_b.abd_contact_h12, pack_b.abd_node_indices
+    if h12_a is None:
+        abd_h12, abd_idx = h12_b, idx_b
+    elif h12_b is None:
+        abd_h12, abd_idx = h12_a, idx_a
+    elif h12_a.shape == h12_b.shape:
+        abd_h12 = h12_a.to(dtype=torch.float64) + h12_b.to(device=h12_a.device, dtype=torch.float64)
+        abd_idx = idx_a if idx_a is not None else idx_b
+    else:
+        abd_h12, abd_idx = h12_a, idx_a
+
+    return DynamicContactPack(
+        stencil_nodes=st_n,
+        stencil_weights=st_w,
+        stencil_k33=st_k,
+        stencil_valid=st_v,
+        edge_u=eu,
+        edge_v=ev,
+        edge_k33=ek,
+        edge_valid=eval_m,
+        abd_contact_h12=abd_h12,
+        abd_node_indices=abd_idx,
+        abd_pair_nodes=pn,
+        abd_pair_h24=ph,
+        max_blocks_per_stencil=max(int(pack_a.max_blocks_per_stencil), int(pack_b.max_blocks_per_stencil)),
+    )
+
+
 def _accumulate_dynamic_contact_diags(
     n: int,
     topo: ExactCliqueTopology,
@@ -687,6 +961,8 @@ def _accumulate_dynamic_contact_diags(
     torch.Tensor | None,   # e_k33 (M_e, 3, 3) masked float64 or None
     torch.Tensor | None,   # abd_stencil_h12 (B, 12, 12) float64 or None
     torch.Tensor | None,   # abd_extra_h12 (B, 12, 12) float64 or None
+    torch.Tensor | None,   # abd_pair_nodes (M_p, 8) int64 or None
+    torch.Tensor | None,   # abd_pair_h24 (M_p, 24, 24) float64 or None
 ]:
     """Compute exact per-node diagonal 3x3 and per-ABD-clique 12x12 contributions from DynamicContactPack.
 
@@ -704,7 +980,7 @@ def _accumulate_dynamic_contact_diags(
     abd_stencil_h12 = torch.zeros((b_clq, 12, 12), dtype=torch.float64, device=device) if b_clq > 0 else None
 
     if contact_pack is None:
-        return dyn_diag, None, None, None, None, None, None, abd_stencil_h12, None
+        return dyn_diag, None, None, None, None, None, None, abd_stencil_h12, None, None, None
 
     # Build (and cache on topo) node -> (clique_id, slot_in_clique) lookup on device
     if b_clq > 0:
@@ -870,6 +1146,22 @@ def _accumulate_dynamic_contact_diags(
         for s in range(4):
             dyn_diag.index_add_(0, topo.clique_nodes[:, s], h_ex_43[:, s, :, s, :])
 
+    # 4. Optional pairwise ABD body-body 24x24 PSD Hessian blocks (JointLimit, JointPDServo, Prismatic, Distance)
+    abd_pair_nodes: torch.Tensor | None = None
+    abd_pair_h24: torch.Tensor | None = None
+    if (
+        contact_pack.abd_pair_nodes is not None
+        and contact_pack.abd_pair_h24 is not None
+        and int(contact_pack.abd_pair_nodes.shape[0]) > 0
+    ):
+        abd_pair_nodes = contact_pack.abd_pair_nodes.detach().to(device=device, dtype=torch.long).contiguous()
+        h24_raw = contact_pack.abd_pair_h24.detach().to(device=device, dtype=torch.float64)
+        abd_pair_h24 = 0.5 * (h24_raw + h24_raw.transpose(-1, -2)).contiguous()
+        m_p = int(abd_pair_nodes.shape[0])
+        h24_8 = abd_pair_h24.reshape(m_p, 8, 3, 8, 3)
+        for s in range(8):
+            dyn_diag.index_add_(0, abd_pair_nodes[:, s], h24_8[:, s, :, s, :])
+
     return (
         dyn_diag,
         st_nodes,
@@ -880,6 +1172,8 @@ def _accumulate_dynamic_contact_diags(
         e_k33,
         abd_stencil_h12,
         abd_extra_h12,
+        abd_pair_nodes,
+        abd_pair_h24,
     )
 
 
@@ -924,6 +1218,8 @@ def build_dynamic_contact_surrogate(
         e_k33,
         abd_stencil_h12,
         abd_extra_h12,
+        abd_pair_nodes,
+        abd_pair_h24,
     ) = _accumulate_dynamic_contact_diags(n, topo, contact_pack, dev)
 
     # Fused CUDA fast-path for non-planar 3D HOI/rigid/soft scenes (with or without ball joints!)
@@ -1055,6 +1351,8 @@ def build_dynamic_contact_surrogate(
             "abd_h12": abd_h12,
             "abd_stencil_h12": abd_stencil_h12,
             "abd_extra_h12": abd_extra_h12,
+            "abd_pair_nodes": abd_pair_nodes,
+            "abd_pair_h24": abd_pair_h24,
             "a_orth": a_orth,
             "a_signed": a_signed,
             "contact_active": ca_u8[0].view(torch.bool),
@@ -1184,6 +1482,8 @@ def build_dynamic_contact_surrogate(
         "abd_h12": abd_h12,
         "abd_stencil_h12": abd_stencil_h12,
         "abd_extra_h12": abd_extra_h12,
+        "abd_pair_nodes": abd_pair_nodes,
+        "abd_pair_h24": abd_pair_h24,
         "a_orth": a_orth,
         "a_signed": a_signed,
         "contact_active": contact_active,
@@ -1238,6 +1538,8 @@ class DynamicContactSAAMGSolver:
         self.abd_h12: torch.Tensor | None = surrogate["abd_h12"]
         self.abd_stencil_h12: torch.Tensor | None = surrogate["abd_stencil_h12"]
         self.abd_extra_h12: torch.Tensor | None = surrogate["abd_extra_h12"]
+        self.abd_pair_nodes: torch.Tensor | None = surrogate.get("abd_pair_nodes")
+        self.abd_pair_h24: torch.Tensor | None = surrogate.get("abd_pair_h24")
         self.a_orth: torch.Tensor | None = surrogate["a_orth"]
         self.st_nodes: torch.Tensor | None = surrogate["st_nodes"]
         self.st_weights: torch.Tensor | None = surrogate["st_weights"]
@@ -1261,6 +1563,15 @@ class DynamicContactSAAMGSolver:
             and self.e_k33 is not None
             and int(self.e_u.shape[0]) > 0
         )
+        has_abd_pairs = (
+            self.abd_pair_nodes is not None
+            and self.abd_pair_h24 is not None
+            and int(self.abd_pair_nodes.shape[0]) > 0
+        )
+        self.abd_chain_l: torch.Tensor | None = None
+        self.abd_chain_inv: torch.Tensor | None = None
+        self.abd_chain_nodes_flat: torch.Tensor | None = None
+        self.l_ac_inv: torch.Tensor | None = None
         # Provably-SPD smoother damping:
         # For <=2-block edges, lambda_max(D_blk^{-1} H) <= 2 -> omega = 0.65 (< 2/2).
         # For multi-node stencils with up to p_max <= 4 distinct solver blocks,
@@ -1349,6 +1660,13 @@ class DynamicContactSAAMGSolver:
                     [self.e_u.contiguous(), self.e_v.contiguous(), self.e_k33.contiguous(), free_u8, h_dense],
                     dev,
                 )
+            if has_abd_pairs and self.abd_pair_nodes is not None and self.abd_pair_h24 is not None:
+                m_p = int(self.abd_pair_nodes.shape[0])
+                p_dof = (self.abd_pair_nodes[:, :, None] * 3 + torch.arange(3, device=dev)[None, None, :]).reshape(m_p, 24)
+                p_free = self.free_m[self.abd_pair_nodes, 0][:, :, None].expand(m_p, 8, 3).reshape(m_p, 24)
+                h24_m = self.abd_pair_h24 * (p_free[:, :, None] & p_free[:, None, :]).double()
+                idx_d = (p_dof[:, :, None] * (3 * n) + p_dof[:, None, :]).reshape(-1)
+                h_dense.view(-1).index_add_(0, idx_d, h24_m.reshape(-1))
 
             h_sym = torch.empty_like(h_dense)
             _launch_wp(dc_symmetrize_dense_kernel, (3 * n, 3 * n), [h_dense, h_sym], dev)
@@ -1425,6 +1743,11 @@ class DynamicContactSAAMGSolver:
                 d_v[topo.clique_nodes[:, s]] = (
                     d_v[topo.clique_nodes[:, s]] + self.abd_extra_h12[:, 3 * s : 3 * s + 3, 3 * s : 3 * s + 3]
                 )
+        if has_abd_pairs and self.abd_pair_nodes is not None and self.abd_pair_h24 is not None:
+            m_p = int(self.abd_pair_nodes.shape[0])
+            h24_8 = self.abd_pair_h24.reshape(m_p, 8, 3, 8, 3)
+            for s in range(8):
+                d_v.index_add_(0, self.abd_pair_nodes[:, s], h24_8[:, s, :, s, :])
         d_tr = ((d_v[:, 0, 0] + d_v[:, 1, 1] + d_v[:, 2, 2]) / 3.0).clamp_min(1e-12)
         self.d_v = d_v
         self.d_v_inv = _inv3x3_batch(d_v + (1e-6 * d_tr)[:, None, None] * eye3[None])
@@ -1496,6 +1819,13 @@ class DynamicContactSAAMGSolver:
                     [self.e_u.contiguous(), self.e_v.contiguous(), self.e_k33.contiguous(), free_u8, h_dense],
                     dev,
                 )
+            if has_abd_pairs and self.abd_pair_nodes is not None and self.abd_pair_h24 is not None:
+                m_p = int(self.abd_pair_nodes.shape[0])
+                p_dof = (self.abd_pair_nodes[:, :, None] * 3 + torch.arange(3, device=dev)[None, None, :]).reshape(m_p, 24)
+                p_free = self.free_m[self.abd_pair_nodes, 0][:, :, None].expand(m_p, 8, 3).reshape(m_p, 24)
+                h24_m = self.abd_pair_h24 * (p_free[:, :, None] & p_free[:, None, :]).double()
+                idx_d = (p_dof[:, :, None] * (3 * n) + p_dof[:, None, :]).reshape(-1)
+                h_dense.view(-1).index_add_(0, idx_d, h24_m.reshape(-1))
             h_dense = 0.5 * (h_dense + h_dense.T)
             diag_3 = h_dense.diagonal().reshape(n, 3)
             blk_tr = (diag_3.abs().sum(dim=-1, keepdim=True) / 3.0).clamp_min(1e-12)
@@ -1512,32 +1842,124 @@ class DynamicContactSAAMGSolver:
             self.l_ac = torch.empty((0, 0), dtype=torch.float64, device=dev)
             return
 
-        # 2. Exact 12x12 ABD clique Cholesky factors (Primal-Dual Rigid Contact Torque Condensation!)
+        # 2. Exact 12x12 ABD clique Cholesky factors OR coupled (12*B, 12*B) articulated ABD chain Cholesky
         self.abd_l12: torch.Tensor | None = None
         if self.abd_h12 is not None and topo.num_cliques > 0:
-            d12 = self.abd_h12.clone()
+            b_clq = topo.num_cliques
+            d12_base = self.abd_h12.clone()
             for s in range(4):
                 n_s = topo.clique_nodes[:, s]
-                d12[:, 3 * s : 3 * s + 3, 3 * s : 3 * s + 3] += (
+                d12_base[:, 3 * s : 3 * s + 3, 3 * s : 3 * s + 3] += (
                     self.m_d[n_s, None, None] * eye3[None] + self.k_contact_rem[n_s]
                 )
             if self.joint_k.numel() > 0:
                 w4 = topo.joint_w5[:, :4]
                 ww = self.joint_k[:, None, None] * (w4[:, :, None] * w4[:, None, :])
                 j12 = torch.einsum("jkl,ab->jkalb", ww, eye3).reshape(-1, 12, 12)
-                d12.index_add_(0, topo.joint_cid, j12)
-            # Exact full 12x12 contact torque blocks (from both stencils and residual geometric/world terms!)
-            if self.abd_stencil_h12 is not None:
-                d12 = d12 + self.abd_stencil_h12
+                d12_base.index_add_(0, topo.joint_cid, j12)
             if self.abd_extra_h12 is not None:
-                d12 = d12 + self.abd_extra_h12
-            d12 = 0.5 * (d12 + d12.transpose(-1, -2))
-            d12_tr = d12.diagonal(dim1=-2, dim2=-1).abs().mean(dim=-1).clamp_min(1e-12)
-            eye12 = torch.eye(12, dtype=torch.float64, device=dev)[None]
-            d12 = d12 + (1e-6 * d12_tr)[:, None, None] * eye12
-            l12, info12 = torch.linalg.cholesky_ex(d12)
-            bad12 = info12 != 0
-            self.abd_l12 = torch.where(bad12[:, None, None], eye12.expand_as(l12), l12)
+                d12_base = d12_base + self.abd_extra_h12
+
+            # When multiple ABD bodies (2 <= B <= 16) have inter-body couplings (revolute/ball joints,
+            # limits, servos, or rigid-rigid contacts), factor the exact (12*B, 12*B) principal
+            # submatrix of H_surr_dyn so the entire articulated chain is inverted exactly in one smoother step!
+            use_abd_chain = (1 < b_clq <= 16) and (has_stencils or has_abd_pairs)
+            if use_abd_chain:
+                cached_map = topo.__dict__.get("_dc_clq_slot_map")
+                if cached_map is not None and cached_map[0].device == dev and int(cached_map[0].shape[0]) == n:
+                    node_to_clq, node_to_slot = cached_map
+                else:
+                    node_to_clq = torch.full((n,), -1, dtype=torch.long, device=dev)
+                    node_to_slot = torch.zeros((n,), dtype=torch.long, device=dev)
+                    node_to_clq[topo.clique_nodes] = torch.arange(b_clq, dtype=torch.long, device=dev)[:, None].expand(b_clq, 4)
+                    node_to_slot[topo.clique_nodes] = torch.arange(4, dtype=torch.long, device=dev)[None, :].expand(b_clq, 4)
+                    topo.__dict__["_dc_clq_slot_map"] = (node_to_clq, node_to_slot)
+
+                n_abd = 4 * b_clq
+                d_chain_4b = torch.zeros((n_abd * n_abd, 3, 3), dtype=torch.float64, device=dev)
+                # Diagonal per-body 12x12 blocks (base without stencils)
+                d12_44 = d12_base.reshape(b_clq, 4, 3, 4, 3).permute(0, 1, 3, 2, 4)  # (B, 4, 4, 3, 3)
+                ar_b = torch.arange(b_clq, dtype=torch.long, device=dev)[:, None, None] * 4
+                ar_4 = torch.arange(4, dtype=torch.long, device=dev)
+                row_b = ar_b + ar_4[None, :, None]
+                col_b = ar_b + ar_4[None, None, :]
+                d_chain_4b.index_add_(0, (row_b * n_abd + col_b).reshape(-1), d12_44.reshape(-1, 3, 3))
+
+                # All stencils touching ABD nodes (both intra-body and cross-body!)
+                if has_stencils and self.st_nodes is not None and self.st_weights is not None and self.st_k33 is not None:
+                    st_c = node_to_clq[self.st_nodes]
+                    st_s = node_to_slot[self.st_nodes]
+                    in_b = st_c >= 0
+                    w_abd = torch.where(in_b, self.st_weights, torch.zeros_like(self.st_weights))
+                    blk_id = st_c.clamp_min(0) * 4 + st_s  # (M_st, S)
+                    g_st = (w_abd[:, :, None, None, None] * w_abd[:, None, :, None, None]) * self.st_k33[:, None, None, :, :]
+                    idx_st = (blk_id[:, :, None] * n_abd + blk_id[:, None, :]).reshape(-1)
+                    d_chain_4b.index_add_(0, idx_st, g_st.reshape(-1, 3, 3))
+
+                # All pairwise 24x24 ABD blocks (JointLimit, JointPDServo, Prismatic, Distance)
+                if has_abd_pairs and self.abd_pair_nodes is not None and self.abd_pair_h24 is not None:
+                    m_p = int(self.abd_pair_nodes.shape[0])
+                    p_c = node_to_clq[self.abd_pair_nodes]
+                    p_s = node_to_slot[self.abd_pair_nodes]
+                    p_ok = p_c >= 0
+                    p_blk = p_c.clamp_min(0) * 4 + p_s  # (M_p, 8)
+                    h24_blk = self.abd_pair_h24.reshape(m_p, 8, 3, 8, 3).permute(0, 1, 3, 2, 4)
+                    mask_p = (p_ok[:, :, None] & p_ok[:, None, :]).double()[:, :, :, None, None]
+                    idx_p = (p_blk[:, :, None] * n_abd + p_blk[:, None, :]).reshape(-1)
+                    d_chain_4b.index_add_(0, idx_p, (h24_blk * mask_p).reshape(-1, 3, 3))
+
+                dim_c = 12 * b_clq
+                d_chain = d_chain_4b.reshape(n_abd, n_abd, 3, 3).permute(0, 2, 1, 3).reshape(dim_c, dim_c)
+                d_chain = 0.5 * (d_chain + d_chain.T)
+                clq_flat = topo.clique_nodes.reshape(-1)
+                free_abd = self.free_m[clq_flat, 0]
+                free_dof = free_abd[:, None].expand(n_abd, 3).reshape(dim_c)
+                d_chain = d_chain * (free_dof[:, None] & free_dof[None, :]).double()
+                diag_c = d_chain.diagonal().reshape(n_abd, 3)
+                blk_tr_c = (diag_c.abs().sum(dim=-1, keepdim=True) / 3.0).clamp_min(1e-12)
+                reg_c = torch.where(
+                    free_dof,
+                    (1e-6 * blk_tr_c).expand(n_abd, 3).reshape(dim_c),
+                    torch.ones(dim_c, dtype=torch.float64, device=dev),
+                )
+                d_chain.diagonal().add_(reg_c)
+                l_ch, info_ch = torch.linalg.cholesky_ex(d_chain)
+                eye_ch = torch.eye(dim_c, dtype=torch.float64, device=dev)
+                self.abd_chain_l = torch.where(info_ch != 0, eye_ch, l_ch).contiguous()
+                self.abd_chain_nodes_flat = clq_flat.contiguous()
+                if (dev.type != "cuda") or (not torch.cuda.is_current_stream_capturing()):
+                    self.abd_chain_inv = torch.cholesky_solve(eye_ch, self.abd_chain_l).contiguous()
+            else:
+                d12 = d12_base
+                if self.abd_stencil_h12 is not None:
+                    d12 = d12 + self.abd_stencil_h12
+                if has_abd_pairs and self.abd_pair_nodes is not None and self.abd_pair_h24 is not None:
+                    cached_map = topo.__dict__.get("_dc_clq_slot_map")
+                    if cached_map is not None and cached_map[0].device == dev and int(cached_map[0].shape[0]) == n:
+                        node_to_clq, node_to_slot = cached_map
+                    else:
+                        node_to_clq = torch.full((n,), -1, dtype=torch.long, device=dev)
+                        node_to_slot = torch.zeros((n,), dtype=torch.long, device=dev)
+                        node_to_clq[topo.clique_nodes] = torch.arange(b_clq, dtype=torch.long, device=dev)[:, None].expand(b_clq, 4)
+                        node_to_slot[topo.clique_nodes] = torch.arange(4, dtype=torch.long, device=dev)[None, :].expand(b_clq, 4)
+                        topo.__dict__["_dc_clq_slot_map"] = (node_to_clq, node_to_slot)
+                    m_p = int(self.abd_pair_nodes.shape[0])
+                    p_c = node_to_clq[self.abd_pair_nodes]
+                    p_s = node_to_slot[self.abd_pair_nodes]
+                    h24_blk = self.abd_pair_h24.reshape(m_p, 8, 3, 8, 3).permute(0, 1, 3, 2, 4)
+                    h_clq_flat = d12.reshape(b_clq, 4, 3, 4, 3).permute(0, 1, 3, 2, 4).reshape(b_clq * 16, 3, 3)
+                    same_p = (p_c[:, :, None] >= 0) & (p_c[:, :, None] == p_c[:, None, :])
+                    c_s = p_c[:, :, None].clamp_min(0)
+                    idx16 = (c_s * 16 + p_s[:, :, None] * 4 + p_s[:, None, :]).reshape(-1)
+                    h_clq_flat.index_add_(0, idx16, (h24_blk * same_p.double()[:, :, :, None, None]).reshape(-1, 3, 3))
+                    d12 = h_clq_flat.reshape(b_clq, 4, 4, 3, 3).permute(0, 1, 3, 2, 4).reshape(b_clq, 12, 12)
+                d12 = 0.5 * (d12 + d12.transpose(-1, -2))
+                d12_tr = d12.diagonal(dim1=-2, dim2=-1).abs().mean(dim=-1).clamp_min(1e-12)
+                eye12 = torch.eye(12, dtype=torch.float64, device=dev)[None]
+                d12 = d12 + (1e-6 * d12_tr)[:, None, None] * eye12
+                l12, info12 = torch.linalg.cholesky_ex(d12)
+                bad12 = info12 != 0
+                self.abd_l12 = torch.where(bad12[:, None, None], eye12.expand_as(l12), l12)
 
         # 3. StiffGIPC Stiffness-Norm Strength-of-Connection Dynamic Contact Re-Aggregation
         #    s_{i, c} = ||H_{i, c}||_F / sqrt(||H_{ii}||_F ||H_{cc}||_F) (strictly O(3)-invariant, zero syncs!)
@@ -1672,6 +2094,23 @@ class DynamicContactSAAMGSolver:
             a_blk.index_add_(0, cu * c_cnt + cv, cross_e)
             a_blk.index_add_(0, cv * c_cnt + cu, cross_e.transpose(-1, -2))
 
+        # 5g. Optional pairwise 24x24 ABD blocks (JointLimit, JointPDServo, Prismatic, Distance)
+        if has_abd_pairs and self.abd_pair_nodes is not None and self.abd_pair_h24 is not None:
+            m_p = int(self.abd_pair_nodes.shape[0])
+            b_p = self.b_i[self.abd_pair_nodes]  # (M_p, 8, 3, 6)
+            ba = b_p[:, :4].reshape(m_p, 12, 6)
+            bb = b_p[:, 4:].reshape(m_p, 12, 6)
+            ca = f2c[self.abd_pair_nodes[:, 0]]
+            cb = f2c[self.abd_pair_nodes[:, 4]]
+            haa = self.abd_pair_h24[:, :12, :12]
+            hab = self.abd_pair_h24[:, :12, 12:]
+            hba = self.abd_pair_h24[:, 12:, :12]
+            hbb = self.abd_pair_h24[:, 12:, 12:]
+            a_blk.index_add_(0, ca * c_cnt + ca, torch.bmm(ba.transpose(-1, -2), torch.bmm(haa, ba)))
+            a_blk.index_add_(0, cb * c_cnt + cb, torch.bmm(bb.transpose(-1, -2), torch.bmm(hbb, bb)))
+            a_blk.index_add_(0, ca * c_cnt + cb, torch.bmm(ba.transpose(-1, -2), torch.bmm(hab, bb)))
+            a_blk.index_add_(0, cb * c_cnt + ca, torch.bmm(bb.transpose(-1, -2), torch.bmm(hba, ba)))
+
         ac = a_blk.reshape(c_cnt, c_cnt, 6, 6).permute(0, 2, 1, 3).reshape(6 * c_cnt, 6 * c_cnt)
         ac = 0.5 * (ac + ac.T)
         # O(3)-equivariant isotropic 3x3-block trace regularization for both translation and rotation DOFs
@@ -1682,6 +2121,8 @@ class DynamicContactSAAMGSolver:
         l_ac, info_ac = torch.linalg.cholesky_ex(ac)
         eye_c = torch.eye(6 * c_cnt, dtype=torch.float64, device=dev)
         self.l_ac = torch.where(info_ac != 0, eye_c, l_ac)
+        if (dev.type != "cuda") or (not torch.cuda.is_current_stream_capturing()):
+            self.l_ac_inv = torch.cholesky_solve(eye_c, self.l_ac).contiguous()
 
     def _stiff_contact_reaggregate(
         self,
@@ -1834,12 +2275,27 @@ class DynamicContactSAAMGSolver:
             f_c = torch.bmm(self.e_k33, diff_c)
             y = y.index_add(0, self.e_u, f_c)
             y = y.index_add(0, self.e_v, -f_c)
+        if (
+            self.abd_pair_nodes is not None
+            and self.abd_pair_h24 is not None
+            and int(self.abd_pair_nodes.shape[0]) > 0
+        ):
+            m_p = int(self.abd_pair_nodes.shape[0])
+            x_p = x[self.abd_pair_nodes].reshape(m_p, 24, k_col)
+            y_p = torch.bmm(self.abd_pair_h24, x_p).reshape(m_p * 8, 3, k_col)
+            y = y.index_add(0, self.abd_pair_nodes.reshape(-1), y_p)
         return y.masked_fill(~self.free_m[:, :, None], 0.0)
 
     def block_smooth_batched(self, r: torch.Tensor) -> torch.Tensor:
-        """Exact 3x3 vertex + 12x12 ABD contact-torque Cholesky block smoother on (N, 3, K)."""
+        """Exact 3x3 vertex + 12x12 (or coupled 12B x 12B articulated chain) ABD Cholesky block smoother."""
         out = torch.bmm(self.d_v_inv, r)
-        if self.abd_l12 is not None and self.topo.num_cliques > 0:
+        if self.abd_chain_l is not None and self.abd_chain_nodes_flat is not None:
+            k_col = r.shape[-1]
+            dim_c = int(self.abd_chain_l.shape[0])
+            rc = r[self.abd_chain_nodes_flat].reshape(dim_c, k_col)
+            xc = torch.cholesky_solve(rc, self.abd_chain_l).reshape(dim_c // 3, 3, k_col)
+            out = out.index_copy(0, self.abd_chain_nodes_flat, xc)
+        elif self.abd_l12 is not None and self.topo.num_cliques > 0:
             k_col = r.shape[-1]
             rc = r[self.topo.clique_nodes].reshape(self.topo.num_cliques, 12, k_col)
             xc = torch.cholesky_solve(rc, self.abd_l12).reshape(self.topo.num_cliques * 4, 3, k_col)
@@ -2040,6 +2496,21 @@ class DynamicContactSAAMGSolver:
         l_ac_c = self.l_ac.contiguous()
         abd_l12_c = self.abd_l12.contiguous() if (self.abd_l12 is not None and topo.num_cliques > 0) else None
         work_clq = torch.empty((topo.num_cliques, 12, k_col), dtype=torch.float64, device=dev) if abd_l12_c is not None else None
+        has_pair = (
+            self.abd_pair_nodes is not None
+            and self.abd_pair_h24 is not None
+            and int(self.abd_pair_nodes.shape[0]) > 0
+        )
+        pair_n_c = self.abd_pair_nodes.contiguous() if has_pair and self.abd_pair_nodes is not None else None
+        pair_n_flat = pair_n_c.reshape(-1) if pair_n_c is not None else None
+        pair_h_c = self.abd_pair_h24.contiguous() if has_pair and self.abd_pair_h24 is not None else None
+        abd_chain_l_c = self.abd_chain_l
+        abd_chain_inv_c = self.abd_chain_inv
+        abd_chain_nf = self.abd_chain_nodes_flat
+        l_ac_inv_c = self.l_ac_inv
+        dim_chain = int(abd_chain_l_c.shape[0]) if abd_chain_l_c is not None else 0
+        rc_chain = torch.empty((dim_chain, k_col), dtype=torch.float64, device=dev) if dim_chain > 0 else None
+        xc_chain = torch.empty((dim_chain, k_col), dtype=torch.float64, device=dev) if dim_chain > 0 else None
 
         def _spmv_into(x_in: torch.Tensor, y_out: torch.Tensor) -> None:
             _launch_wp(dc_spmv_base_kernel, n, [x_in, free_u8, m_d_c, k_rem_c, k_col, y_out], dev)
@@ -2053,10 +2524,24 @@ class DynamicContactSAAMGSolver:
                 _launch_wp(dc_spmv_stencils_kernel, int(st_n_c.shape[0]), [x_in, free_u8, st_n_c, st_w_c, st_k_c, s_width, k_col, y_out], dev)
             if has_de and eu_c is not None and ev_c is not None and ek_c is not None:
                 _launch_wp(dc_spmv_edges_kernel, int(eu_c.shape[0]), [x_in, free_u8, eu_c, ev_c, ek_c, k_col, y_out], dev)
+            if has_pair and pair_n_c is not None and pair_n_flat is not None and pair_h_c is not None:
+                m_p = int(pair_n_c.shape[0])
+                x_p = (x_in * self.free_m[:, :, None].double())[pair_n_c].reshape(m_p, 24, k_col)
+                y_p = torch.bmm(pair_h_c, x_p).reshape(m_p * 8, 3, k_col)
+                y_out.index_add_(0, pair_n_flat, y_p)
+                y_out.masked_fill_(~self.free_m[:, :, None], 0.0)
 
         def _smooth_into(r_in: torch.Tensor, out_buf: torch.Tensor) -> None:
             _launch_wp(dc_block_smooth_nodes_kernel, n, [r_in, free_u8, d_v_inv_c, k_col, out_buf], dev)
-            if abd_l12_c is not None and clq_nodes_c is not None and work_clq is not None:
+            if abd_chain_l_c is not None and abd_chain_nf is not None and rc_chain is not None and xc_chain is not None:
+                rc_chain.copy_(r_in[abd_chain_nf].reshape(dim_chain, k_col))
+                if abd_chain_inv_c is not None:
+                    torch.mm(abd_chain_inv_c, rc_chain, out=xc_chain)
+                else:
+                    _launch_wp(dc_coarse_cholesky_solve_kernel, k_col, [rc_chain, abd_chain_l_c, dim_chain, xc_chain], dev)
+                out_buf.index_copy_(0, abd_chain_nf, xc_chain.reshape(dim_chain // 3, 3, k_col))
+                out_buf.masked_fill_(~self.free_m[:, :, None], 0.0)
+            elif abd_l12_c is not None and clq_nodes_c is not None and work_clq is not None:
                 _launch_wp(
                     dc_block_smooth_cliques_kernel,
                     topo.num_cliques,
@@ -2090,7 +2575,10 @@ class DynamicContactSAAMGSolver:
             _launch_wp(dc_axpy_sub_kernel, n, [r_in, ax_tmp, neg_one, k_col, res], dev)
             rc.zero_()
             _launch_wp(dc_restrict_kernel, n, [res, b_i_c, f2c_c, k_col, rc], dev)
-            _launch_wp(dc_coarse_cholesky_solve_kernel, k_col, [rc, l_ac_c, m_c, ec], dev)
+            if l_ac_inv_c is not None:
+                torch.mm(l_ac_inv_c, rc, out=ec)
+            else:
+                _launch_wp(dc_coarse_cholesky_solve_kernel, k_col, [rc, l_ac_c, m_c, ec], dev)
             _launch_wp(dc_prolong_add_kernel, n, [x0, ec, b_i_c, f2c_c, free_u8, k_col, x1], dev)
             _spmv_into(x1, ax_tmp)
             _launch_wp(dc_axpy_sub_kernel, n, [r_in, ax_tmp, neg_one, k_col, res], dev)
@@ -2671,6 +3159,8 @@ class DynamicContactNeuralRunner:
                             has_dyn = torch.ones((), dtype=torch.bool, device=gradient.device)
                         if contact_pack.abd_contact_h12 is not None and int(contact_pack.abd_contact_h12.shape[0]) > 0:
                             has_dyn = has_dyn | (contact_pack.abd_contact_h12.abs().amax() > 1e-12)
+                        if contact_pack.abd_pair_h24 is not None and int(contact_pack.abd_pair_h24.shape[0]) > 0:
+                            has_dyn = has_dyn | (contact_pack.abd_pair_h24.abs().amax() > 1e-12)
                     has_dyn_u8 = has_dyn.to(torch.uint8).reshape(1).contiguous()
 
                     _launch_wp(
@@ -2893,6 +3383,8 @@ class DynamicContactNeuralRunner:
                 has_dyn_contact = torch.ones((), dtype=torch.bool, device=true_raw_gradient.device)
             if contact_pack.abd_contact_h12 is not None and int(contact_pack.abd_contact_h12.shape[0]) > 0:
                 has_dyn_contact = has_dyn_contact | (contact_pack.abd_contact_h12.abs().amax() > 1e-12)
+            if contact_pack.abd_pair_h24 is not None and int(contact_pack.abd_pair_h24.shape[0]) > 0:
+                has_dyn_contact = has_dyn_contact | (contact_pack.abd_pair_h24.abs().amax() > 1e-12)
 
         pin_m = pinned[:, None]
         p_max = p_amg.detach().norm(dim=-1).amax()
@@ -3155,6 +3647,8 @@ __all__ = [
     "dynamic_contact_amg_train_step",
     "dynamic_contact_sa_amg_step",
     "empty_contact_pack",
+    "extract_abd_joint_contact_pack",
     "extract_cloth_ipc_contact_pack",
     "extract_surface_ipc_contact_pack",
+    "merge_contact_packs",
 ]

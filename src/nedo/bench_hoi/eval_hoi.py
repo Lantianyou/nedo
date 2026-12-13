@@ -26,8 +26,10 @@ from ..nn import build_graph as build_foundation_graph
 from ..nn.dynamic_contact_amg import (
     DynamicContactNeuralRunner,
     DynamicContactPack,
+    extract_abd_joint_contact_pack,
     extract_cloth_ipc_contact_pack,
     extract_surface_ipc_contact_pack,
+    merge_contact_packs,
 )
 from ..state import History
 from .certify import HOIRefCertificate, certify_hoi_scene
@@ -103,21 +105,35 @@ def _extract_problem_contact_pack(
     x_prev: torch.Tensor,
     ctx: Any,
 ) -> DynamicContactPack | None:
-    """Extract live dynamic contact stencils + 12x12 ABD blocks from any supported HOI/IPC problem."""
+    """Extract live dynamic contact stencils + 12x12/24x24 ABD blocks from any supported HOI/IPC problem."""
+    pack: DynamicContactPack | None = None
     if hasattr(problem, "extract_dynamic_contact_pack"):
-        return problem.extract_dynamic_contact_pack(x_cand, x_prev, ctx)
+        pack = problem.extract_dynamic_contact_pack(x_cand, x_prev, ctx)
+    else:
+        sys = getattr(problem, "system", None)
+        if sys is not None and getattr(sys, "surface_ipc_engine", None) is not None:
+            pack = extract_surface_ipc_contact_pack(
+                sys.surface_ipc_engine,
+                x_cand,
+                x_prev,
+                abd_contact_h12=getattr(sys, "last_abd_contact_hess12", None),
+                include_abd_h12=True,
+            )
+        elif hasattr(problem, "model") and getattr(ctx, "cloth_snapshot", None) is not None:
+            pack = extract_cloth_ipc_contact_pack(problem, x_cand, x_prev, ctx)
+
+    # For unified CoupledSystem scenes with articulated ABD joints/limits/servos, merge their exact
+    # stencils and coupled 12x12/24x24 PSD Hessians so ABD frame extraction & coarse/fine SA-AMG stay exact.
     sys = getattr(problem, "system", None)
-    if sys is not None and getattr(sys, "surface_ipc_engine", None) is not None:
-        return extract_surface_ipc_contact_pack(
-            sys.surface_ipc_engine,
-            x_cand,
-            x_prev,
-            abd_contact_h12=getattr(sys, "last_abd_contact_hess12", None),
-            include_abd_h12=True,
+    if sys is not None and getattr(sys, "abd", None) is not None and getattr(sys.abd, "joints", ()):
+        abd_slice = sys.slices["abd"].sl
+        joint_pack = extract_abd_joint_contact_pack(
+            sys.abd,
+            x_cand[abd_slice],
+            node_offset=int(abd_slice.start or 0),
         )
-    if hasattr(problem, "model") and getattr(ctx, "cloth_snapshot", None) is not None:
-        return extract_cloth_ipc_contact_pack(problem, x_cand, x_prev, ctx)
-    return None
+        pack = merge_contact_packs(pack, joint_pack)
+    return pack
 
 
 class _HOICudaGraphExecutor:
