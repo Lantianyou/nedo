@@ -11,7 +11,8 @@ evidence:
   - "FIXED (Phase 1): src/nedo/collision/joint.py BodyDAT.project() 重构为零 host-sync 纯 GPU 路径（移除所有 .any().item()/.tolist()/bool()），引入 FixedContactSlots + BodyDATGraph 单图捕获回放，Eager vs Graph 偏差 <= 1e-6 m"
   - "MEASURED (Phase 1, NVIDIA GB10): scripts/profile_hoi_step.py 输出完整 Phase-by-Phase 16.67ms 剖析表，实测 BodyDATGraph 相对 Eager DAT 加速 9.1x-13.1x"
   - "BUILT (Phase 1): src/nedo/nn/fused/batched_hoi.py 实现 CSR-gather 零原子竞争 BatchedHOIEngine（支持 fused_warp_ipc_dat 与 packed_gnn_dat 双路径），B=16 跨槽位与 B=1 偏差 0.00e+00 m（<= 1e-4 m 门禁）"
-  - "REMAINING (Phase 2): 待 PROB-001/PROB-002 合入后，在 RTX 4090 上将 FusedMultigridV2Engine / SA-AMG 内核扩展至批并行 (B, N) 段归约以冲刺全神经 B=16->64 @ 60Hz"
+  - "MEASURED (Phase 2, PR #34, RTX 4090, L2-MVP 4 scenes): K=8 全 4 场景 4/4 Stage-1 PASS 且 p50=8.11–13.70ms / p95=8.18–14.12ms (<=16.6ms 60Hz, 60.7x–99.8x vs eager); K=15 4/4 PASS 但 p50=15.45–26.75ms; B=16 fused_warp_ipc_dat 0.094ms"
+  - "REMAINING (Phase 3, Board msg_f2ce8f7c... 已解锁): PR #38 实测统一 CoupledSystem US-1/US-2 (408–490 节点) K=8 仍需 1,926–1,966 ms/step (amg=378–416ms, dat=393–671ms, line_search=230–356ms, eval_ipc=244–257ms, eval_non_ipc=153–312ms, gnn=122–125ms)；需在统一栈上实现 O(N+E) 融合加速及全神经 B=16->64 @ 60Hz"
 repro_probe:
   scene_id: "manip_cloth_pinch_lift, hoi_synth_1500, tier4_cloth_76k_60hz, perf_hoi_batched_16env"
   frames: [0, 20, 40, 60]

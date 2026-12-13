@@ -1,7 +1,7 @@
 id: PROB-001
 title: "CoupledSystem 缺乏双向动态刚柔表面 IPC、防旋转死锁刚体 DAT 与 12x12 接触力矩块"
 priority: P0
-status: verified
+status: promoted_to_guard
 milestone: M1
 bucket: physics_model
 secondary_buckets:

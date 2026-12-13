@@ -1,7 +1,7 @@
 id: PROB-002
 title: "静态图 SA-AMG 缺失动态接触跨体连通性，导致低 K 跨体抓取与旋转收敛滞后"
 priority: P0
-status: verified
+status: in_progress
 milestone: M0
 bucket: solver_numerics
 secondary_buckets:
