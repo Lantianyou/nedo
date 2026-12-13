@@ -437,16 +437,21 @@ def test_hoi_adapter_dynamic_contact_amg_gradient_flow_and_parity() -> None:
 
 @pytest.mark.cpu
 def test_hoi_soft_finger_cloth_covers_articulated_revolute_and_prismatic() -> None:
-    """soft_finger_cloth_pinch_release generates both 5-body articulated RevoluteJoint and 3-body prismatic variants."""
+    """soft_finger_cloth_pinch_release generates both 5-body articulated RevoluteJoint and 3-body prismatic variants
+    spanning compact and medium-res asymmetric double-layer cloth lattices."""
     sampler = HOICurriculumSampler(seed=202806, device="cpu", enable_rigid_dat=True)
     saw_articulated = False
     saw_prismatic = False
-    for idx in range(16):
+    saw_med_res = False
+    for idx in range(20):
         s = sampler.sample(idx, regime_override="soft_finger_cloth_pinch_release")
         sys = s.system
         assert sys.count_surface_intersections(sys.initial_positions) == 0
         assert sys.cloth_model is not None and sys.tet is not None and sys.abd is not None
         assert s.meta.cloth_layers == 2
+        assert s.meta.cloth_lattice is not None and s.meta.cloth_lattice not in _OOD_CLOTH_LATTICES
+        if s.meta.cloth_lattice[0] * s.meta.cloth_lattice[1] >= 56:
+            saw_med_res = True
         e0, g0, h0 = eval_hoi_system(sys, sys.initial_positions, sys.initial_positions, sys.initial_positions)
         assert e0 is not None and bool(torch.isfinite(e0))
         assert g0 is not None and bool(torch.isfinite(g0).all())
@@ -461,3 +466,4 @@ def test_hoi_soft_finger_cloth_covers_articulated_revolute_and_prismatic() -> No
             assert s.meta.num_links == 3
             assert len(s.target_schedule(0.15)) == 3
     assert saw_articulated and saw_prismatic, "Expected both articulated revolute and prismatic cloth-pinch variants"
+    assert saw_med_res, "Expected medium-resolution asymmetric double-layer cloth lattice coverage (>=56 verts/layer)"

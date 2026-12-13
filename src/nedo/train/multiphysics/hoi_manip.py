@@ -123,7 +123,8 @@ _HOI_BLOCK_TET_CELLS: tuple[tuple[int, int, int], ...] = (
     (2, 2, 1),
     (3, 1, 2),
 )
-# Compact double-layer cloth lattices strictly disjoint from exam/guard lattices (e.g. (21,5), (12,12), (10,10))
+# Procedural double-layer cloth lattices (compact to medium-res) strictly disjoint from exam/guard lattices
+# (e.g. (21,5), (12,12), (10,10), (16,16), and square benchmark meshes)
 _HOI_CLOTH_LATTICES: tuple[tuple[int, int], ...] = (
     (5, 5),
     (6, 5),
@@ -131,6 +132,11 @@ _HOI_CLOTH_LATTICES: tuple[tuple[int, int], ...] = (
     (6, 6),
     (7, 5),
     (5, 7),
+    (8, 7),
+    (7, 8),
+    (9, 7),
+    (7, 9),
+    (11, 7),
 )
 
 
@@ -2242,8 +2248,8 @@ class HOICurriculumSampler:
             has_ground=False,
         )
 
-        # ABD finger carriers + wrist stage (55% articulated 2-link RevoluteJoint fingers, 45% prismatic jaws)
-        use_articulated = bool(rng.random() < 0.55)
+        # ABD finger carriers + wrist stage (65% articulated 2-link RevoluteJoint fingers, 35% prismatic jaws)
+        use_articulated = bool(rng.random() < 0.65)
         efx = pad_lx * float(rng.uniform(0.95, 1.12))
         efy = float(rng.uniform(0.010, 0.016))
         efz = pad_lz * float(rng.uniform(0.95, 1.12))
