@@ -95,6 +95,7 @@ class JointBody:
                 if "hessian6" in inputs:
                     hess6 = inputs["hessian6"].clone()
                     add_cross_contact_block_hessian6(
+                        solver.model,
                         self.joint,
                         combined,
                         hess6,

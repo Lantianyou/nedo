@@ -1059,6 +1059,7 @@ def add_contact_hessian6(
 
 @torch.no_grad()
 def add_cross_contact_block_hessian6(
+    cloth_model,
     joint,
     combined: torch.Tensor,
     hess6: torch.Tensor,
@@ -1074,9 +1075,8 @@ def add_cross_contact_block_hessian6(
     pair_count = len(pairs.vertex_ids) + len(pairs.edge_a)
     if not pair_count or float(stiffness) <= 0.0:
         return hess6
-    model = joint.model
-    config = model.config
-    cache = _model_cache(model)
+    config = cloth_model.config
+    cache = _model_cache(cloth_model)
     r_eff = float(config.body_contact_radius if radius is None else radius)
     fric_smooth = float(config.friction_eps) * float(config.dt)
     mu = float(friction) if previous is not None else 0.0
