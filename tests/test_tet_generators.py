@@ -4,6 +4,7 @@ import time
 import unittest
 
 import numpy as np
+import pytest
 import torch
 
 from nedo.config import TetMaterial
@@ -696,7 +697,7 @@ class ModelCompatibilityTests(unittest.TestCase):
                     if sample.num_pins:
                         self.assertTrue(bool(torch.allclose(model.rest[model.pinned], sample.rest[sample.pin_mask])))
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    @pytest.mark.cuda
     def test_samples_build_on_cuda(self):
         benchmarks = build_crucible_tet_benchmarks("cuda")
         sample = benchmarks["hetero_stiff_10000x"]

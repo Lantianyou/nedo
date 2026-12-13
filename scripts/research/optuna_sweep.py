@@ -244,7 +244,7 @@ def _dry_run_objective(spec: SweepSpec, trial: optuna.Trial, cfg: GeneralistConf
     base_noise = int.from_bytes(digest[:4], "big") / float(1 << 32)
     # Mild smooth preference around sa_amg_nn_residual=0.35 and lr_max=1e-4 so TPE converges visibly.
     score = (
-        abs(cfg.sa_amg_nn_residual - 0.35) * 0.5
+        abs(cfg.to_network_config().sa_amg_nn_residual - 0.35) * 0.5
         + abs(math.log10(max(cfg.lr_max, 1e-8)) + 4.0) * 0.25
         + 0.1 * base_noise
     )

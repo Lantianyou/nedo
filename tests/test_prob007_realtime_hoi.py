@@ -82,9 +82,9 @@ def _tiny_v2_sa_amg_net(device: torch.device):
 
 
 @pytest.mark.parametrize("scene_id", L2_MVP_SCENE_IDS)
-def test_hoi_fused_engine_eval_and_pack_machine_parity(scene_id: str) -> None:
+def test_hoi_fused_engine_eval_and_pack_machine_parity(scene_id: str, device: torch.device) -> None:
     """Fused Warp FP64 HOIFusedPhysicsEngine matches autograd HOIBenchProblem to <1e-10 across all 4 scenes."""
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = device
     prob = build_hoi_scene(scene_id, device=dev)
     eng = HOIFusedPhysicsEngine(prob)
     assert eng.supports_problem
@@ -139,9 +139,11 @@ def test_hoi_fused_engine_eval_and_pack_machine_parity(scene_id: str) -> None:
 
 @pytest.mark.parametrize("reflect", [False, True])
 @pytest.mark.parametrize("scene_id", ["hoi_rigid_block_grasp_lift", "hoi_soft_pad_rigid_twist"])
-def test_dynamic_contact_surrogate_and_solver_o3_equivariance(scene_id: str, reflect: bool) -> None:
+def test_dynamic_contact_surrogate_and_solver_o3_equivariance(
+    scene_id: str, reflect: bool, device: torch.device
+) -> None:
     """Strict O(3) equivariance (both SO(3) and reflection) for fused surrogate + direct Cholesky (N<=16 & 16<N<=64)."""
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = device
     prob = build_hoi_scene(scene_id, device=dev)
     eng = HOIFusedPhysicsEngine(prob)
     ctrl = prob.control_at(15)
@@ -235,7 +237,7 @@ def test_dynamic_contact_surrogate_and_solver_o3_equivariance(scene_id: str, ref
             assert float((h12_b - h12_a_rot).norm().item() / max(float(h12_a_rot.norm().item()), 1.0)) < 1e-10
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA-Graph zero-sync test")
+@pytest.mark.cuda
 @pytest.mark.parametrize("scene_id", ["hoi_rigid_block_grasp_lift", "hoi_soft_pad_rigid_twist"])
 def test_hoi_cuda_graph_executor_zero_host_sync(scene_id: str) -> None:
     """_HOICudaGraphExecutor.run_frame executes with strictly ZERO CUDA host-device syncs and finite parity."""
@@ -276,9 +278,9 @@ def test_hoi_cuda_graph_executor_zero_host_sync(scene_id: str) -> None:
     assert max_diff_mm < 1.0, f"{scene_id}: CUDA graph vs eager diff = {max_diff_mm:.3f}mm"
 
 
-def test_cheating_viscous_grasp_canary_still_fails() -> None:
+def test_cheating_viscous_grasp_canary_still_fails(device: torch.device) -> None:
     """CheatingViscousGraspSolver must still be caught as unphysical (fails d'Alembert / lift canary)."""
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = device
     prob = build_hoi_scene("hoi_canary_low_fric_slip", device=dev, num_frames=12)
     cheat = CheatingViscousGraspSolver()
     cheat.reset_scene(prob)

@@ -24,7 +24,6 @@ def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a - b).abs().max() / denom)
 
 
-@pytest.mark.cpu
 def test_packed_rod_batch_matches_per_episode_eval() -> None:
     device = torch.device("cpu")
     sampler = RodCurriculumSampler(seed=123)
@@ -52,8 +51,6 @@ def test_packed_rod_batch_matches_per_episode_eval() -> None:
 
 @pytest.mark.cuda
 def test_packed_cloth_no_contact_batch_matches_per_episode_eval() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("Warp cloth energy requires CUDA")
     device = torch.device("cuda")
     sampler = ClothCurriculumSampler(seed=321, vert_range=(150, 400), max_verts=450)
     samples = [sampler.sample(i).to(device) for i in range(4)]
@@ -94,8 +91,6 @@ def test_packed_cloth_no_contact_batch_matches_per_episode_eval() -> None:
 
 @pytest.mark.cuda
 def test_packed_coupled_batch_matches_per_episode_eval() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("Warp coupled cloth/tet energy requires CUDA")
     device = torch.device("cuda")
     sampler = CoupledCurriculumSampler(
         seed=555, device=device, stiffness_span_range=(1e2, 1e6), coupling_stiffness_range=(1e2, 1e7),
@@ -127,8 +122,6 @@ def test_packed_coupled_batch_matches_per_episode_eval() -> None:
 
 @pytest.mark.cuda
 def test_fast_twin_amg_preserves_k4_atomic_cliques() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("Warp coupled eval requires CUDA")
     device = torch.device("cuda")
     sampler = CoupledCurriculumSampler(seed=99, device=device)
     sys = sampler.sample(0)

@@ -6,35 +6,66 @@ py := ".venv/bin/python"
 ruff := ".venv/bin/ruff"
 ty := ".venv/bin/ty"
 pytest := ".venv/bin/pytest"
+prek := ".venv/bin/prek"
 
 # List available recipes
 default:
     @just --list
 
-# Install repo git hooks (guards git commits / T3 worktrees; jj users enforce exam lock via `just verify-diff`)
+# Install prek git hooks from .pre-commit-config.yaml (pre-commit: exam lock, ruff, locks, repo lint; pre-push: + ty, CPU tests)
 install-hooks:
-    chmod +x scripts/hooks/pre-commit
-    git config core.hooksPath scripts/hooks
-    @echo "[hooks] installed core.hooksPath=scripts/hooks (note: jj skips git pre-commit hooks; run 'just verify-diff' before bookmarking/syncing)"
+    @if [ -x "{{prek}}" ]; then \
+        if [ -n "$(git config --get core.hooksPath || true)" ]; then git config --unset-all core.hooksPath; echo "[hooks] removed legacy core.hooksPath"; fi; \
+        {{prek}} install --hook-type pre-commit --hook-type pre-push; \
+        echo "[hooks] prek hooks installed (jj skips git hooks: run 'just jj-setup' once, then push with 'jj ship')"; \
+    elif command -v prek >/dev/null 2>&1; then \
+        if [ -n "$(git config --get core.hooksPath || true)" ]; then git config --unset-all core.hooksPath; echo "[hooks] removed legacy core.hooksPath"; fi; \
+        prek install --hook-type pre-commit --hook-type pre-push; \
+        echo "[hooks] prek hooks installed via PATH (jj skips git hooks: run 'just jj-setup' once, then push with 'jj ship')"; \
+    else \
+        chmod +x scripts/hooks/pre-commit; \
+        git config core.hooksPath scripts/hooks; \
+        echo "[hooks] prek not found; installed fallback core.hooksPath=scripts/hooks (run 'uv sync' to enable full prek pre-commit/pre-push hooks)"; \
+    fi
 
-# Fast local pre-flight check (lint + typecheck + exam locks + repo invariants + CPU tests)
+# Add repo-level jj alias `jj ship [jj git push args]`: runs `just pre-push`, then `jj git push` (jj skips git hooks)
+jj-setup:
+    jj --no-pager config set --repo aliases.ship '["util", "exec", "--", "bash", "-c", "cd \"$JJ_WORKSPACE_ROOT\" && just pre-push && jj git push \"$@\"", ""]'
+    @echo "[jj] alias installed: 'jj ship -b <bookmark>' == just pre-push && jj git push -b <bookmark>"
+
+# Pre-push gate (`jj ship`): prek pre-push stage in git checkouts, check-fast in non-colocated jj workspaces
+pre-push:
+    @if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then just ci-local; else just check-fast; fi
+
+# Run exactly what the GitHub Actions `cpu` job runs (all prek hooks at the pre-push stage over all files)
+ci-local:
+    {{prek}} run --all-files --hook-stage pre-push
+
+# Fast local pre-flight (same checks as `ci-local`, without prek/git: also works in jj workspaces)
 check-fast:
-    {{ruff}} check src tests examples scripts/cluster/*.py scripts/research/log_exp.py scripts/research/aim_sync.py scripts/research/optuna_sweep.py scripts/research/autoresearch.py scripts/research/autoresearch_worktree.py .auto/eval_lock.py .auto/repo_lint.py
+    {{ruff}} check .
     {{ty}} check
     {{py}} .auto/eval_lock.py --verify
     {{py}} .auto/repo_lint.py --check-docs
-    {{pytest}} -q tests/test_sa_amg_krylov.py
-    {{pytest}} -q -m cpu tests/test_harness_invariants.py tests/test_cluster_submit.py tests/test_research_queue.py tests/test_autobench.py tests/test_training_health.py tests/test_repo_invariants.py tests/test_config_and_specs.py tests/test_profiling.py tests/test_manifest_and_lineage.py tests/test_generalist_tyro_config.py tests/test_physics_invariants_hypothesis.py tests/test_bug_regressions_hypothesis.py tests/test_aim_sync.py tests/test_optuna_sweep.py tests/test_autoresearch.py
+    CUDA_VISIBLE_DEVICES= {{pytest}} -q -m "cpu and not slow"
 
-# Run CPU-only unit tests (no CUDA GPU required)
+# Run CPU unit tests with the GPU hidden (every test not marked `cuda`)
 test-cpu:
-    {{pytest}} -q -m cpu
+    CUDA_VISIBLE_DEVICES= {{pytest}} -q -m "cpu and not slow"
 
-# Run fast test suite (excludes >15s end-to-end / reference-generation tests)
+# Run fast GPU tests (`@pytest.mark.cuda` excluding `slow`; auto-skipped when no CUDA device is visible)
+test-gpu *args="":
+    {{pytest}} -q -m "cuda and not slow" {{args}}
+
+# Run all GPU tests including slow end-to-end / reference tests (`@pytest.mark.cuda`)
+test-gpu-all *args="":
+    {{pytest}} -q -m cuda {{args}}
+
+# Run fast test suite on all available devices (excludes >15s end-to-end / reference-generation tests)
 test-fast:
     {{pytest}} -q -m "not slow"
 
-# Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam lock, FD & canary suites)
+# Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam locks, CPU tests, then GPU tests when available)
 check:
     bash .auto/checks.sh
 
@@ -46,7 +77,7 @@ check-main-sync base="main":
 verify-diff base="main":
     {{py}} .auto/repo_lint.py --check-main-sync --base {{base}}
     @if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then \
-        TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --name-only src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256 || true)"; \
+        TOUCHED="$(jj --no-pager diff --from "fork_point({{base}} | @)" --to "@" --summary src/nedo/eval src/nedo/bench_v2 .auto/eval_v2_lock.sha256 .auto/bench_v2_lock.sha256 | awk '!($1 == "A" && $2 == ".auto/bench_v2_lock.sha256") { print $2 }' | sort -u || true)"; \
     else \
         TOUCHED="$( { git diff --name-only {{base}}...HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --name-only HEAD -- src/nedo/eval/ src/nedo/bench_v2/ .auto/eval_v2_lock.sha256; git diff --diff-filter=MD --name-only {{base}}...HEAD -- .auto/bench_v2_lock.sha256; git diff --diff-filter=MD --name-only HEAD -- .auto/bench_v2_lock.sha256; } | sort -u || true )"; \
     fi; \

@@ -127,6 +127,26 @@ def precond_grad_scalar(
     return out.to(grad.dtype)
 
 
+@torch.no_grad()
+def precond_grad_for_mode(
+    grad: torch.Tensor,
+    hess6: torch.Tensor | None,
+    loss_mode: str,
+    *,
+    pinned: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dispatch gradient preconditioning for ``global`` / scalar / 3x3 ``loss_mode`` values."""
+    if loss_mode == "global" or hess6 is None:
+        return grad
+    if loss_mode == "precond_h025":
+        return precond_grad_scalar(grad, hess6, 0.25, pinned=pinned)
+    if loss_mode == "precond_h050":
+        return precond_grad_scalar(grad, hess6, 0.50, pinned=pinned)
+    if loss_mode == "precond_3x3_h025":
+        return precond_grad_sym3x3(grad, hess6, 0.25, pinned=pinned)
+    return precond_grad_sym3x3(grad, hess6, 0.50, pinned=pinned)
+
+
 @dataclass
 class KrylovStepState:
     """Detached per-step Galerkin subspace quantities passed from ``prepare_step`` to ``combine_step``."""

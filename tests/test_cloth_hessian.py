@@ -3,6 +3,7 @@ import time
 import types
 import unittest
 
+import pytest
 import torch
 import warp as wp
 
@@ -125,7 +126,7 @@ def _cloth_contact_load_fd_kernel(
     stiffness_out[i] = _contact_stiffness_mode(dists[i], radius, stiffness, mode, barrier_eps, True)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "NeDO requires a CUDA GPU")
+@pytest.mark.cuda
 class TestClothHessian(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

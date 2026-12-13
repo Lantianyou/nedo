@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-import pytest
 import torch
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -58,7 +57,6 @@ def _make_spd_hess6(n: int, seed: int, log10_stiff_lo: float, log10_stiff_hi: fl
     return torch.stack((h[:, 0, 0], h[:, 1, 1], h[:, 2, 2], h[:, 0, 1], h[:, 0, 2], h[:, 1, 2]), dim=-1)
 
 
-@pytest.mark.cpu
 @_FAST_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=24),
@@ -121,7 +119,6 @@ def test_secant_channels_scale_and_so3_invariance(
     assert float((f0[:, 3:] - f_rot[:, 3:]).abs().max().item()) < 5e-4
 
 
-@pytest.mark.cpu
 @_FAST_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=32),
@@ -188,7 +185,6 @@ def test_momentum_conservation_invariants_and_packed_parity(
         assert float((u_packed - u_out[0]).abs().max().item()) < 1e-5
 
 
-@pytest.mark.cpu
 @_FAST_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=24),
@@ -218,7 +214,6 @@ def test_frame_boundary_never_latches_ext_force_seen(n: int, seed: int, jump_sca
     assert float((u_out - u_in).abs().max().item()) < 1e-6
 
 
-@pytest.mark.cpu
 @_FAST_SETTINGS
 @given(
     m=st.integers(min_value=2, max_value=8),
@@ -284,7 +279,6 @@ def test_krylov_wraparound_non_amplifying_and_bounded(
     assert grem_d <= g_d * (1.0 + 1e-6) + 1e-12
 
 
-@pytest.mark.cpu
 @_FAST_SETTINGS
 @given(
     young_modulus=st.floats(min_value=1e-2, max_value=1e9, allow_nan=False, allow_infinity=False),
@@ -302,7 +296,6 @@ def test_tet_material_lame_positivity(young_modulus: float, poisson_ratio: float
     assert math.isclose(lam_s - lam_r, mu_s, rel_tol=1e-9, abs_tol=1e-12)
 
 
-@pytest.mark.cpu
 @_FAST_SETTINGS
 @given(
     width=st.sampled_from([32, 64, 96, 128, 192]),

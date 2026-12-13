@@ -299,9 +299,10 @@ def test_rest_elastic_vs_contact_spike_secant_guard() -> None:
     assert bool(info_het["secant_f32_limited"].item())
 
 
+@pytest.mark.cuda
 def test_bounded_friction_hessian_psd_normal_orth_and_antilock() -> None:
-    # Build a small ClothIPC scene on CPU (or CUDA if available) and verify bounded friction Hessian
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Build a small ClothIPC scene on CUDA (Warp/Triton) and verify bounded friction Hessian
+    dev = torch.device("cuda")
     prob = build_scene("canary_mild_contact", device=dev)
     x0 = prob.initial_positions.clone()
     v0 = prob.initial_velocity.clone()

@@ -23,8 +23,6 @@ import submit
 import sweep
 import sweep_worker
 
-pytestmark = pytest.mark.cpu
-
 
 class FakeVercelBoard:
     """In-memory mock of the `vb --json` CLI subset used by `scripts/cluster/board.py`."""

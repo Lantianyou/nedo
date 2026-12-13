@@ -27,7 +27,6 @@ def _load_viz_module():
     return mod
 
 
-@pytest.mark.cpu
 def test_us1_and_us2_node_counts_zero_init_penetration_and_joints() -> None:
     us1 = build_story_dex_hand_inhand_reorient(device="cpu")
     assert 350 <= us1.num_nodes <= 480, f"US-1 node count {us1.num_nodes} outside [350, 480]"
@@ -59,7 +58,6 @@ def test_us1_and_us2_node_counts_zero_init_penetration_and_joints() -> None:
         assert isinstance(p, CoupledHOIBenchProblem)
 
 
-@pytest.mark.cpu
 def test_zero_initial_penetration_assertion_catches_overlap() -> None:
     prob = build_story_dex_hand_inhand_reorient(device="cpu", pad_cells=(1, 1, 1), num_frames=4)
     # Push free prism straight down into the tabletop so edge-triangle intersection occurs
@@ -71,7 +69,6 @@ def test_zero_initial_penetration_assertion_catches_overlap() -> None:
         prob.assert_zero_initial_penetration()
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("scene_kind", ["us1", "us2"])
 def test_energy_and_gradient_fd_consistency(scene_kind: str) -> None:
     if scene_kind == "us1":
@@ -126,7 +123,6 @@ def test_energy_and_gradient_fd_consistency(scene_kind: str) -> None:
     assert g_rel < 5e-3, f"{scene_kind} g32 vs g64 mismatch: rel={g_rel}"
 
 
-@pytest.mark.cpu
 def test_dynamic_contact_pack_extraction_invariants() -> None:
     prob = build_story_dex_hand_inhand_reorient(device="cpu", pad_cells=(1, 1, 1), num_frames=4)
     x0 = prob.initial_positions
@@ -146,7 +142,6 @@ def test_dynamic_contact_pack_extraction_invariants() -> None:
     assert pack.abd_contact_h12.shape == (prob.system.abd.num_bodies, 12, 12)  # type: ignore[union-attr]
 
 
-@pytest.mark.cpu
 def test_html_visualizer_export_smoke_zero_cdn(tmp_path: Path) -> None:
     viz = _load_viz_module()
     for name, prob in [

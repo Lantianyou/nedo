@@ -13,8 +13,6 @@ import pytest
 import torch
 from scripts.cluster import autobench, screen, submit
 
-pytestmark = pytest.mark.cpu
-
 
 def test_rollout_uses_full_free_travel_and_never_rejects_low_motion():
     problem = SimpleNamespace(

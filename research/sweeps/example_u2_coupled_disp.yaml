@@ -24,6 +24,9 @@ base_config:
   spectral_film: true
   secant_momentum: true
   conserve_momentum: true
+  # sa_amg_nn_residual (searched below) only acts inside the Krylov + SA-AMG solver wrapper; without
+  # krylov_dim > 0 the sweep tuned a no-op (NetworkConfig now rejects that combination).
+  krylov_dim: 28
   iter_budgets: "15,20,30"
 
 search_space:

@@ -268,7 +268,7 @@ def test_multigrid_optimizer_zero_retrain_and_autograd():
     assert has_grad
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA graph capture test")
+@pytest.mark.cuda
 def test_sa_amg_cuda_graph_capture():
     dev = torch.device("cuda")
     graph, x_rest, h6, m_diag, pinned = _make_coupled_toy(dev)
@@ -572,7 +572,7 @@ def test_sa_amg_f32_secant_precision_guard():
     assert torch.allclose(p_ext_asym, p_ext_w0, atol=1e-12, rtol=1e-12)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+@pytest.mark.cuda
 def test_sa_amg_f32_secant_precision_guard_fused_parity():
     """Verify eager vs FusedMultigridV2Engine parity under kappa_tr > 1e7 (symmetry-gated W=20 & valley filter)."""
     from nedo.nn.fused.v2 import FusedMultigridV2Engine
@@ -753,7 +753,7 @@ def test_contact_krylov_spd_cap_relaxation():
         assert u_3d_max <= 4.1e-4, f"expected non-planar 3D contact step <= 4*p_max (~4e-4), got {u_3d_max}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+@pytest.mark.cuda
 def test_contact_krylov_spd_cap_fused_parity():
     """Verify exact eager vs FusedMultigridV2Engine parity for relaxed SPD contact Krylov trust cap."""
     from nedo.nn.fused.v2 import FusedMultigridV2Engine
@@ -872,7 +872,7 @@ def test_edge_aligned_shell_delocking_so3_equivariant_and_spd():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused parity test")
+@pytest.mark.cuda
 def test_edge_aligned_shell_delocking_fused_parity():
     """Verify exact eager vs FusedMultigridV2Engine parity for co-rotational edge-aligned shell de-locking
     (both stale-rest Rodrigues transport and live positions, pinned and unpinned)."""
@@ -911,7 +911,7 @@ def test_edge_aligned_shell_delocking_fused_parity():
                     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused determinism test")
+@pytest.mark.cuda
 def test_fused_v2_deterministic_dot_reductions():
     """Verify bit-for-bit determinism across repeated multi-block GPU runs and sa_amg_surr_interval=2 default."""
     from nedo.nn.fused.v2 import FusedMultigridV2Engine
@@ -1015,11 +1015,11 @@ def _make_curved_rod_case(dev: torch.device, n: int = 20):
     return graph, x, h6, m_diag, pinned
 
 
-def test_rod_biharmonic_topology_spd_and_o3_equivariance():
+def test_rod_biharmonic_topology_spd_and_o3_equivariance(device: torch.device):
     """Verify pure local 1D-rod detection, strict SPD operator, and exact O(3) equivariance (incl. reflections)."""
     from nedo.nn.sa_amg import ExactCliqueTopology
 
-    dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    dev = device
     graph, x, h6, m_diag, pinned = _make_curved_rod_case(dev, n=20)
     topo = ExactCliqueTopology(graph, x, max_coarse=16)
     assert topo.num_rod_hinges == 18
@@ -1123,7 +1123,7 @@ def test_rod_biharmonic_topology_spd_and_o3_equivariance():
     assert float(rod_k_whip.abs().max().item()) == 0.0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused rod parity test")
+@pytest.mark.cuda
 def test_rod_biharmonic_fused_parity_and_cuda_graph():
     """Verify exact eager vs FusedMultigridV2Engine parity and CUDA-graph capture on 1D biharmonic rods."""
     from nedo.nn.fused.v2 import FusedMultigridV2Engine

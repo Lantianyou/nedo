@@ -1,5 +1,6 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import Any
 
 import torch
 
@@ -107,38 +108,18 @@ class History:
         )
 
     def detach(self) -> "History":
-        return History(
-            self.last_gradient.detach(),
-            self.last_update.detach(),
-            self.log_scale.detach(),
-            None if self.latent is None else self.latent.detach(),
-            None if self.positions is None else self.positions.detach(),
-            None if self.evec_init is None else self.evec_init.detach(),
-            None if self.evec_prev is None else self.evec_prev.detach(),
-            None if self.evec_valid is None else self.evec_valid.detach(),
-            None if self.ext_force_seen is None else self.ext_force_seen.detach(),
-            None if self.krylov_s is None else self.krylov_s.detach(),
-            None if self.krylov_y is None else self.krylov_y.detach(),
-            None if self.krylov_valid is None else self.krylov_valid.detach(),
-            None if self.krylov_ptr is None else self.krylov_ptr.detach(),
-        )
+        vals: dict[str, Any] = {
+            f.name: (None if (v := getattr(self, f.name)) is None else v.detach())
+            for f in fields(self)
+        }
+        return History(**vals)
 
     def clone(self) -> "History":
-        return History(
-            self.last_gradient.clone(),
-            self.last_update.clone(),
-            self.log_scale.clone(),
-            None if self.latent is None else self.latent.clone(),
-            None if self.positions is None else self.positions.clone(),
-            None if self.evec_init is None else self.evec_init.clone(),
-            None if self.evec_prev is None else self.evec_prev.clone(),
-            None if self.evec_valid is None else self.evec_valid.clone(),
-            None if self.ext_force_seen is None else self.ext_force_seen.clone(),
-            None if self.krylov_s is None else self.krylov_s.clone(),
-            None if self.krylov_y is None else self.krylov_y.clone(),
-            None if self.krylov_valid is None else self.krylov_valid.clone(),
-            None if self.krylov_ptr is None else self.krylov_ptr.clone(),
-        )
+        vals: dict[str, Any] = {
+            f.name: (None if (v := getattr(self, f.name)) is None else v.clone())
+            for f in fields(self)
+        }
+        return History(**vals)
 
 
 @dataclass(frozen=True)

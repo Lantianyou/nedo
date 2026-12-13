@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from nedo.checkpoint import (
     _MULTIGRID_CONFIG_KEYS,
+    CHECKPOINT_SCHEMA_VERSION,
     inference_weights,
     load_optimizer,
     save_checkpoint,
@@ -42,7 +43,6 @@ def _load_log_exp_module():
     return module
 
 
-@pytest.mark.cpu
 def test_network_config_validation_and_invariants() -> None:
     cfg = NetworkConfig(
         width=128,
@@ -80,7 +80,6 @@ def test_network_config_validation_and_invariants() -> None:
         NetworkConfig(unknown_knob=True)  # type: ignore[call-arg]
 
 
-@pytest.mark.cpu
 def test_physics_solver_and_material_validation() -> None:
     for model in ("cubic", "ipc", "ipc_cloth"):
         assert PhysicsConfig(contact_model=model).contact_model == model
@@ -130,7 +129,6 @@ def test_physics_solver_and_material_validation() -> None:
         Config(bogus=1)  # type: ignore[call-arg]
 
 
-@pytest.mark.cpu
 def test_train_config_validation() -> None:
     tc = TrainConfig()
     assert tc.unroll_steps == 1
@@ -160,7 +158,6 @@ def test_train_config_validation() -> None:
         TrainingConfig(not_a_field=1)  # type: ignore[call-arg]
 
 
-@pytest.mark.cpu
 def test_dataclass_protocol_compatibility_for_locked_eval() -> None:
     """Locked src/nedo/eval/cloth_suite.py relies on __dataclass_fields__, replace(), and asdict()."""
     for cls in (NetworkConfig, Material, TetMaterial, PhysicsConfig, SolverConfig, Config, DataConfig, TrainConfig, TrainingConfig):
@@ -189,7 +186,6 @@ def test_dataclass_protocol_compatibility_for_locked_eval() -> None:
     assert as_dict["solver"]["hessian_interval"] == 3
 
 
-@pytest.mark.cpu
 def test_all_repo_yaml_configs_load_cleanly() -> None:
     yaml_paths = sorted((REPO_ROOT / "configs").rglob("*.yaml"))
     assert len(yaml_paths) >= 4
@@ -203,8 +199,7 @@ def test_all_repo_yaml_configs_load_cleanly() -> None:
             assert isinstance(loaded, Config)
 
 
-@pytest.mark.cpu
-def test_checkpoint_multigrid_key_stripping_and_validation(tmp_path: Path) -> None:
+def test_checkpoint_canonical_config_and_validation(tmp_path: Path) -> None:
     # Dynamic derivation must track every NetworkConfig field beyond flat core keys.
     expected_mg_keys = set(NetworkConfig.__dataclass_fields__) - {"width", "depth", "initial_scale", "multigrid"}
     assert set(_MULTIGRID_CONFIG_KEYS) == expected_mg_keys
@@ -212,34 +207,23 @@ def test_checkpoint_multigrid_key_stripping_and_validation(tmp_path: Path) -> No
 
     dummy_state = {"w": torch.zeros(2, 2)}
 
-    # Flat checkpoint strips multigrid and all multigrid-only keys (including newer flags).
-    flat_ckpt = {
-        "network": dummy_state,
-        "config": {"network": dataclasses.asdict(NetworkConfig(width=64, depth=1, initial_scale=1e-4, multigrid=False))},
-    }
-    flat_inf = inference_weights(flat_ckpt)
-    assert set(flat_inf["config"]["network"]) == {"width", "depth", "initial_scale"}
-
-    # Multigrid checkpoint strips default newer flags and preserves non-default ones.
-    mg_cfg = NetworkConfig(
-        width=128,
-        multigrid=True,
-        coarsen_mode="stiffness_twin_amg",
-        krylov_dim=4,
-        rodrigues_coarse=True,
-        geom_features=False,  # default -> must be stripped
-    )
+    # Schema 4: inference_weights stores the complete canonical config, so changing a default can never change the
+    # meaning of a released checkpoint.
+    mg_cfg = NetworkConfig(width=128, multigrid=True, coarsen_mode="stiffness_twin_amg", krylov_dim=4,
+                           rodrigues_coarse=True)
     mg_ckpt = {"network": dummy_state, "config": {"network": dataclasses.asdict(mg_cfg)}}
     mg_inf = inference_weights(mg_ckpt)
-    mg_net_cfg = mg_inf["config"]["network"]
-    assert mg_net_cfg["multigrid"] is True
-    assert mg_net_cfg["coarsen_mode"] == "stiffness_twin_amg"
-    assert mg_net_cfg["krylov_dim"] == 4
-    assert mg_net_cfg["rodrigues_coarse"] is True
-    assert "geom_features" not in mg_net_cfg
-    assert "zero_dir_bias" not in mg_net_cfg
+    assert mg_inf["schema_version"] == CHECKPOINT_SCHEMA_VERSION
+    assert mg_inf["config"]["network"] == mg_cfg.canonical()
+    assert mg_inf["config"]["network"]["sa_amg_precond"] is True  # auto value resolved explicitly
+    assert set(mg_inf["config"]["network"]) == set(NetworkConfig.__dataclass_fields__)
 
-    # Corrupt enum value in checkpoint network config must be rejected by load_optimizer().
+    # Legacy (schema <= 3) partial dicts are read with the frozen legacy defaults.
+    flat_legacy = {"network": dummy_state, "config": {"network": {"width": 64, "depth": 1, "initial_scale": 1e-4}}}
+    assert inference_weights(flat_legacy)["config"]["network"] == NetworkConfig(width=64).canonical()
+
+    # Corrupt enum value in checkpoint network config must be rejected by load_optimizer(), even for flat networks
+    # that never read the field.
     bad_ckpt = tmp_path / "bad_enum.pt"
     save_checkpoint(
         bad_ckpt,
@@ -248,17 +232,25 @@ def test_checkpoint_multigrid_key_stripping_and_validation(tmp_path: Path) -> No
     with pytest.raises(ValidationError):
         load_optimizer(bad_ckpt, device="cpu")
 
-    # Unknown future keys in a valid bundled checkpoint are ignored cleanly on load.
+    # Unknown keys are rejected instead of silently dropped (a dropped behaviour flag would change the solver
+    # without failing the strict state_dict load).
     bundled = REPO_ROOT / "checkpoints" / "2026-12-05.pt"
     raw_bundled = torch.load(bundled, map_location="cpu", weights_only=True)
     raw_bundled["config"]["network"]["future_experimental_flag_v9"] = 123
-    compat_ckpt = tmp_path / "compat_future_key.pt"
-    save_checkpoint(compat_ckpt, raw_bundled)
-    loaded_net = load_optimizer(compat_ckpt, device="cpu", eval_mode=True)
-    assert loaded_net is not None
+    unknown_ckpt = tmp_path / "unknown_key.pt"
+    save_checkpoint(unknown_ckpt, raw_bundled)
+    with pytest.raises(ValueError, match="future_experimental_flag_v9"):
+        load_optimizer(unknown_ckpt, device="cpu", eval_mode=True)
+
+    # Checkpoints from a newer schema fail loudly.
+    raw_bundled = torch.load(bundled, map_location="cpu", weights_only=True)
+    raw_bundled["schema_version"] = CHECKPOINT_SCHEMA_VERSION + 1
+    future_ckpt = tmp_path / "future_schema.pt"
+    save_checkpoint(future_ckpt, raw_bundled)
+    with pytest.raises(ValueError, match="newer"):
+        load_optimizer(future_ckpt, device="cpu")
 
 
-@pytest.mark.cpu
 def test_log_exp_models_and_ledger_compatibility(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log_exp = _load_log_exp_module()
     ExperimentRow = log_exp.ExperimentRow

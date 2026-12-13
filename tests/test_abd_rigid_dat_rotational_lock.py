@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import math
 
-import pytest
 import torch
 
 from nedo.collision.dat import RigidConsistentDAT, count_surface_edge_triangle_intersections
@@ -112,7 +111,6 @@ def _build_narrow_slot_system(
     return sys, q0
 
 
-@pytest.mark.cpu
 def test_narrow_slot_rotation_avoids_zeno_deadlock() -> None:
     """Narrow-slot rotation probe: 0 penetration, 0 tunneling, ortho_err < 5e-3, disp_ratio in [0.70, 1.30]."""
     # Peg of length 0.10m, thickness 0.020m inside slot of half-gap 0.0155m (total height 0.031m).
@@ -209,7 +207,6 @@ def test_narrow_slot_rotation_avoids_zeno_deadlock() -> None:
     assert 0.70 <= angle_ratio <= 1.30, f"angle_ratio out of [0.70, 1.30]: {angle_ratio:.3f}"
 
 
-@pytest.mark.cpu
 def test_hard_wedged_slot_blocks_impossible_rotation_but_allows_slide() -> None:
     """When rotation is geometrically impossible in a tight slot, DAT allows sliding with 0 penetration."""
     # Peg thickness 0.020m, length 0.10m inside ultra-tight slot of half-gap 0.0108m (0.8mm clearance on each side).
@@ -253,7 +250,6 @@ def test_hard_wedged_slot_blocks_impossible_rotation_but_allows_slide() -> None:
     assert slid_x / 0.05 >= 0.70, f"feasible slide was locked when rotation was wedged: ratio={slid_x / 0.05:.3f}"
 
 
-@pytest.mark.cpu
 def test_coupled_abd_tet_rigid_dat_zero_penetration_and_zero_tearing() -> None:
     """RigidConsistentDAT handles mixed ABD rigid bodies + deformable Tet mesh without penetration or tearing."""
     # Fixed ABD box at y in [-0.05, 0.0], plus a free ABD block at y in [0.002, 0.042] and a deformable Tet beside it

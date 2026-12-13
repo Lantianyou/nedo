@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from ..config import NetworkConfig
 from .coarsening import MultigridMeshGraph, join_multigrid_graphs
 from .features import (
     INTERFACE_DIM,
@@ -21,17 +22,19 @@ from .network import LearnedOptimizer, MeshGraph, node_features, packed_node_fea
 OptimizerNetwork = LearnedOptimizer | MultigridOptimizer
 
 
-def build_optimizer(
-    width: int = 96,
-    depth: int = 1,
-    initial_scale: float = 1e-4,
-    *,
-    multigrid: bool = False,
-    **kwargs: Any,
-) -> OptimizerNetwork:
-    if multigrid:
-        return MultigridOptimizer(width=width, depth=depth, initial_scale=initial_scale, **kwargs)
-    return LearnedOptimizer(width=width, depth=depth, initial_scale=initial_scale)
+def build_optimizer(config: NetworkConfig | None = None, /, **overrides: Any) -> OptimizerNetwork:
+    """Build the optimizer network described by a validated :class:`NetworkConfig`.
+
+    ``build_optimizer(width=128, multigrid=True, ...)`` is shorthand for ``build_optimizer(NetworkConfig(...))``; all
+    defaults and cross-field rules live in ``NetworkConfig``.  Prefer presets: ``nedo.arch.network_from_preset``.
+    """
+    if config is None:
+        config = NetworkConfig(**overrides)
+    elif overrides:
+        raise TypeError("pass either a NetworkConfig or keyword overrides, not both")
+    if config.multigrid:
+        return MultigridOptimizer(config)
+    return LearnedOptimizer(width=config.width, depth=config.depth, initial_scale=config.initial_scale)
 
 
 def build_graph(

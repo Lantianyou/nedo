@@ -17,8 +17,7 @@ def test_train_config_clean_cloth_init_defaults() -> None:
     assert cfg_on.clean_cloth_min_clearance == 0.0025
 
 
-def test_tet_adapter_precond_h025_and_bptt_forward_backward() -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_tet_adapter_precond_h025_and_bptt_forward_backward(device: torch.device) -> None:
     net_cfg = NetworkConfig(
         width=32,
         depth=1,
@@ -74,8 +73,7 @@ def test_tet_adapter_precond_h025_and_bptt_forward_backward() -> None:
     assert stats["valid_frac"] > 0.0
 
 
-def test_krylov_newton_trust_and_secant_backtrack() -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_krylov_newton_trust_and_secant_backtrack(device: torch.device) -> None:
     net_cfg = NetworkConfig(
         width=32,
         depth=1,
@@ -227,9 +225,10 @@ def test_krylov_h_orthogonal_step_does_not_false_reset() -> None:
         krylov_ptr=ptr,
     )
     with torch.no_grad():
-        _, _, next_valid, _, _, _, _, _, _, _, is_fb = net._krylov_prepare_single_with_flag(
+        state = net._krylov_prepare_single_with_flag(
             g_cur, pinned, hist, positions=None, hessian6=h6,
         )
+    next_valid, is_fb = state.valid, state.is_frame_boundary
     assert not bool(is_fb.item())
     assert int(next_valid.sum().item()) == 4
 
@@ -310,9 +309,10 @@ def test_krylov_stale_secant_window_eviction_restores_spd_subspace() -> None:
         krylov_ptr=ptr,
     )
     with torch.no_grad():
-        _, _, next_valid, _, _, _, _, u_sub, _, _, is_fb = net._krylov_prepare_single_with_flag(
+        state = net._krylov_prepare_single_with_flag(
             g_cur, pinned, hist, positions=s_prev[0], hessian6=h6,
         )
+    next_valid, u_sub, is_fb = state.valid, state.u_sub, state.is_frame_boundary
     assert not bool(is_fb.item())
     # Stale slots 0..4 must be evicted, leaving exactly the 8 most recent fresh slots (5..12).
     assert int(next_valid.sum().item()) == 8

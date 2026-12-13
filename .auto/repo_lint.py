@@ -5,6 +5,8 @@ Replaces unstructured prose rules with deterministic, fast checks:
 1. SHA256 lock over ``src/nedo/bench_v2/*.py`` (complements ``.auto/eval_lock.py``).
 2. Schema & provenance validation for ``research/EXPERIMENTS.jsonl`` (no hand-transcribed rows).
 3. Cluster script hygiene (forbids ``rsync`` and GPU-polling sleep loops in ``scripts/cluster/``).
+   Test device hygiene (forbids ad-hoc ``cuda.is_available`` probes / hand-written ``pytest.mark.cpu``
+   in ``tests/`` outside ``tests/conftest.py``; GPU tests use ``@pytest.mark.cuda``).
 4. Optional ``--check-docs`` check: verifies relative Markdown links exist and forbids deleted root
    CLI invocations (``python infer.py``, ``python render.py``, ``python train.py``, ``python prepare_data.py``).
 """
@@ -26,6 +28,9 @@ BENCH_V2_LOCK = REPO_ROOT / ".auto" / "bench_v2_lock.sha256"
 BENCH_V2_DIR = REPO_ROOT / "src" / "nedo" / "bench_v2"
 LEDGER_PATH = REPO_ROOT / "research" / "EXPERIMENTS.jsonl"
 CLUSTER_DIR = REPO_ROOT / "scripts" / "cluster"
+TESTS_DIR = REPO_ROOT / "tests"
+TEST_CUDA_PROBE_RE = re.compile(r"\bcuda\.is_available\b|\bis_cuda_available\b")
+TEST_CPU_MARK_RE = re.compile(r"\bpytest\.mark\.cpu\b")
 AGENTS_MAX_BYTES = 2048
 RETIRED_BRANCH_NAMES: tuple[str, ...] = ("nedo/unified",)
 
@@ -104,6 +109,32 @@ def check_experiments_ledger(ledger_path: Path = LEDGER_PATH) -> list[str]:
             val = row.get(key)
             if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
                 errors.append(f"{ledger_path.name}:{lineno}: invalid non-negative int field '{key}'={val!r}")
+    return errors
+
+
+def check_test_device_markers(tests_dir: Path = TESTS_DIR) -> list[str]:
+    """Device selection in tests has one convention: ``@pytest.mark.cuda`` (see ``tests/conftest.py``).
+
+    Forbids ad-hoc CUDA probes (which silently turn GPU tests into skips/passes on CPU-only CI) and
+    hand-written ``pytest.mark.cpu`` (auto-applied to every non-``cuda`` test) outside ``tests/conftest.py``.
+    """
+    if not tests_dir.exists():
+        return []
+    errors: list[str] = []
+    for path in sorted(tests_dir.rglob("*.py")):
+        if path.name == "conftest.py" and path.parent == tests_dir:
+            continue
+        rel = path.relative_to(tests_dir.parent).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.strip().startswith("#"):
+                continue
+            if TEST_CUDA_PROBE_RE.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: ad-hoc CUDA probe in tests; mark the test @pytest.mark.cuda "
+                    "(or request the `device` fixture) instead"
+                )
+            if TEST_CPU_MARK_RE.search(line):
+                errors.append(f"{rel}:{lineno}: hand-written pytest.mark.cpu; `cpu` is auto-applied by tests/conftest.py")
     return errors
 
 
@@ -371,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_bench_v2_lock())
     errors.extend(check_experiments_ledger())
     errors.extend(check_cluster_scripts())
+    errors.extend(check_test_device_markers())
     errors.extend(check_cuda_graph_safety())
     errors.extend(check_agents_budget())
     errors.extend(check_retired_refs())
@@ -383,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster + cuda-graph AST + AGENTS budget + retired refs" + (
+    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster + test markers + cuda-graph AST + AGENTS budget + retired refs" + (
         " + docs" if args.check_docs else ""
     )
     print(f"[repo_lint] PASS ({scope})")

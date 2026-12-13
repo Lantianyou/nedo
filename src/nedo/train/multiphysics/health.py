@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,7 +28,7 @@ class FamilySignal:
     residual_bypassed: int = 0
     backward_bypassed: int = 0
 
-    def record(self, norm: float | None, contributes: bool, stats: dict[str, Any]) -> None:
+    def record(self, norm: float | None, contributes: bool, stats: Mapping[str, Any]) -> None:
         self.batches += 1
         if norm is None or not math.isfinite(norm):
             self.invalid += 1

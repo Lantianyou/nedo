@@ -15,7 +15,6 @@ Zero Data Leakage Contract:
 """
 from __future__ import annotations
 
-import hashlib
 import math
 from dataclasses import dataclass
 
@@ -25,6 +24,10 @@ import torch
 from nedo.config import Material, PhysicsConfig
 from nedo.data.cloth.curriculum import ProceduralClothSample, build_cloth_model
 from nedo.data.cloth.geometry import ClothGeometry, _grid_faces
+
+from ._sampling import derive_domain_seed as _derive_domain_seed
+from ._sampling import log_uniform as _log_uniform
+from ._sampling import random_so3_np as _random_so3_np
 
 PROC_CLOTH_BUCKLING_SEED_DOMAIN = "nedo_proc_cloth_buckling_v1"
 
@@ -41,27 +44,7 @@ _EXCLUDED_LATTICES: frozenset[tuple[int, int]] = frozenset({(21, 5), (5, 21)})
 
 def _derive_buckling_seed(base_seed: int, index: int) -> int:
     """Domain-separated 64-bit seed disjoint from evaluation/guard seed spaces."""
-    payload = f"{PROC_CLOTH_BUCKLING_SEED_DOMAIN}:{int(base_seed)}:{int(index)}".encode()
-    digest = hashlib.blake2b(payload, digest_size=8).digest()
-    return int.from_bytes(digest, byteorder="little", signed=False)
-
-
-def _log_uniform(rng: np.random.Generator, low: float, high: float) -> float:
-    if high <= low:
-        return float(low)
-    return float(math.exp(rng.uniform(math.log(low), math.log(high))))
-
-
-def _random_so3_np(rng: np.random.Generator) -> np.ndarray:
-    """Sample a uniform proper 3D rotation matrix Q in SO(3) with det(Q) == +1."""
-    a = rng.standard_normal((3, 3))
-    q, r = np.linalg.qr(a)
-    d = np.sign(np.diag(r))
-    d[d == 0.0] = 1.0
-    q = q * d[None, :]
-    if np.linalg.det(q) < 0.0:
-        q[:, 0] *= -1.0
-    return q.astype(np.float64)
+    return _derive_domain_seed(PROC_CLOTH_BUCKLING_SEED_DOMAIN, base_seed, index)
 
 
 def _schedule_s(frame: int, total_frames: int, kind: str) -> float:

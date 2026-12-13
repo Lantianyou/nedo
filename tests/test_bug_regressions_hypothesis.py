@@ -139,7 +139,6 @@ def _make_3d_lattice_graph(nx: int, ny: int, nz: int):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     raw_log_scale=st.floats(min_value=-200.0, max_value=200.0, allow_nan=False, allow_infinity=False),
@@ -164,7 +163,6 @@ def test_prop_step_scale_fp32_underflow_and_clamp_bounds(raw_log_scale: float, m
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=24),
@@ -245,7 +243,6 @@ def test_prop_momentum_dg_noise_floor_and_real_external_force_latch(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     m=st.integers(min_value=2, max_value=6),
@@ -320,7 +317,6 @@ def test_prop_krylov_empty_buffer_no_cross_frame_leak_and_wraparound(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     nv=st.integers(min_value=8, max_value=20),
@@ -382,7 +378,6 @@ def test_prop_krylov_spd_galerkin_descends_and_scale_invariant(nv: int, seed: in
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=24),
@@ -444,7 +439,6 @@ def test_prop_krylov_trust_and_backtrack_frame_boundary_and_retraction(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     n=st.integers(min_value=3, max_value=20),
@@ -462,7 +456,6 @@ def test_prop_sa_amg_1d_rod_never_misclassified_as_planar_shell(n: int, seed: in
     assert not bool(topo.has_normal_space.any())
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     nx=st.integers(min_value=3, max_value=5),
@@ -497,7 +490,6 @@ def test_prop_sa_amg_2d_planar_shell_o3_normal_and_3d_solid_non_planar(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     seed=st.integers(min_value=0, max_value=10_000),
@@ -556,7 +548,6 @@ def test_prop_edge_aligned_shell_delocking_spd_so3_and_transverse_softening(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     stretch_mult=st.floats(min_value=1.25, max_value=4.0, allow_nan=False, allow_infinity=False),
@@ -594,7 +585,6 @@ def test_prop_extreme_contrast_planar_barrier_never_false_triggers(
     assert not bool(ca_ext.item()), "Extreme contrast kappa_tr > 1e7 must suppress planar_barrier false trigger"
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     seed=st.integers(min_value=0, max_value=10_000),
@@ -652,7 +642,6 @@ def test_prop_extreme_contrast_symmetry_gated_lbfgs_safety(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     seed=st.integers(min_value=0, max_value=10_000),
@@ -712,7 +701,6 @@ def test_prop_cloth_friction_hessian_spd_tangential_fd_and_o3(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     seed=st.integers(min_value=0, max_value=10_000),
@@ -737,7 +725,6 @@ def test_prop_psd_safeguard3x3_preserves_rank1_rank2_under_o3(seed: int, log10_k
     assert float(ev_indef.min().item()) >= -1e-9 * k
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     seed=st.integers(min_value=0, max_value=10_000),
@@ -764,7 +751,6 @@ def test_prop_spd_project_12x12_psd_and_o3_equivariant(seed: int, log10_k: float
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @pytest.mark.parametrize("scene_id", L2_MVP_SCENE_IDS)
 def test_prop_hoi_bench_adjacency_exact_cliques_and_zero_spurious_balljoints(scene_id: str) -> None:
     """Commit f4bb445 (PR #29): HOIBenchProblem.adjacency contains strictly structural edges — zero spurious BallJoints."""
@@ -788,7 +774,6 @@ def test_prop_hoi_bench_adjacency_exact_cliques_and_zero_spurious_balljoints(sce
             assert int(topo.joint_v.numel()) == 0, f"{scene_id}: pure-ABD scene must have zero BallJoints"
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     scene_id=st.sampled_from(["hoi_peg_in_hole_compliant", "hoi_canary_low_fric_slip"]),
@@ -824,7 +809,6 @@ def test_prop_hoi_fixed_lag_energy_matches_grad_fd(scene_id: str, seed: int) -> 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=24),
@@ -875,7 +859,6 @@ def test_prop_powell_damped_secant_preserves_spd_and_rescues_indefinite(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     n=st.integers(min_value=4, max_value=24),
@@ -918,7 +901,6 @@ def test_prop_cyclic_jacobi_eigh3x3_and_krylov_cotrain_precond_finiteness(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     val=st.floats(min_value=-3.0, max_value=3.0, allow_nan=False, allow_infinity=False),
@@ -985,7 +967,6 @@ def test_prop_abd_unilateral_limit_and_huber_servo_convexity_and_fd(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     d_ratio=st.floats(min_value=0.05, max_value=1.5, allow_nan=False, allow_infinity=False),
@@ -1037,7 +1018,6 @@ def test_prop_surface_ipc_barrier_and_friction_potential_c2_convexity_and_fd(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     inc_nonlin=st.floats(min_value=2.0, max_value=20.0, allow_nan=False, allow_infinity=False),
@@ -1128,7 +1108,6 @@ def test_prop_tiered_pareto_gate_blocks_seesaw_and_allows_valid_wins(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.cpu
 @_PROP_SETTINGS
 @given(
     seed=st.integers(min_value=0, max_value=10_000),

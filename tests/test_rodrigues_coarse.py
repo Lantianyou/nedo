@@ -366,7 +366,6 @@ def test_zero_dir_bias_parity() -> None:
         assert float((ls2.log_scale - ls_p).abs().max()) < 1e-5, "log_scale single vs packed mismatch"
 
 
-@pytest.mark.cpu
 def test_multiaxis_n3l_latch() -> None:
     """Bilateral multi-axis world constraints latch permanently; 1-axis ground contact does not."""
     from nedo.nn.multigrid import MultigridOptimizer
@@ -389,7 +388,6 @@ def test_multiaxis_n3l_latch() -> None:
     assert ext3 is not None and bool(ext3.all()), f"3-axis world joint must latch: {ext3}"
 
 
-@pytest.mark.cpu
 def test_n3l_latch_rejects_tiny_noise_and_preserves_free_axis_conservation() -> None:
     """Tiny ~1e-5 noise when dP_abs is slightly above 1e-6 must never latch or break free-axis conservation."""
     pinned = torch.zeros(4, dtype=torch.bool)
@@ -450,7 +448,6 @@ def test_n3l_latch_rejects_tiny_noise_and_preserves_free_axis_conservation() -> 
     )
 
 
-@pytest.mark.cpu
 def test_n3l_latch_world_joint_persistence_and_frame_boundary_gating() -> None:
     """Real multi-axis world joints latch persistently; is_frame_boundary=True prevents false latching."""
     pinned = torch.zeros(4, dtype=torch.bool)
@@ -606,10 +603,9 @@ def test_krylov_subspace_quadratic_convergence_and_frame_reset() -> None:
         )
 
 
+@pytest.mark.cuda
 def test_krylov_cuda_graph_capture() -> None:
     """MultigridOptimizer with krylov_dim=16 captures and replays inside CUDA Graph without cuSOLVER errors."""
-    if not torch.cuda.is_available():
-        return
     from nedo.nn.multigrid import MultigridOptimizer
 
     device = torch.device("cuda")
@@ -648,11 +644,10 @@ def test_krylov_cuda_graph_capture() -> None:
     assert bool(torch.isfinite(out_u).all()) and out_h.krylov_s is not None
 
 
-def test_krylov_pre_residual_and_dmetric_cuda_graph() -> None:
+def test_krylov_pre_residual_and_dmetric_cuda_graph(device: torch.device) -> None:
     """Pre-Krylov residual feedback keeps true raw_gradient in History and captures inside CUDA Graph."""
     from nedo.nn.multigrid import MultigridOptimizer
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(23)
     V = 5
     edges = torch.tensor([[i, i + 1] for i in range(V - 1)] + [[i + 1, i] for i in range(V - 1)], dtype=torch.long).t()

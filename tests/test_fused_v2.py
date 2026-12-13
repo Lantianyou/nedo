@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import unittest
 
+import pytest
 import torch
 
 from examples.scenes import _cuboid_tets
@@ -135,7 +136,7 @@ class TestFusedV2SupportsCPU(unittest.TestCase):
             self.assertFalse(FusedMultigridOptimizer.supports(_v2_network(dev, **unsupported)), unsupported)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required for fused Triton V2 tests")
+@pytest.mark.cuda
 class TestFusedV2CUDA(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

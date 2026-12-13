@@ -11,7 +11,6 @@ import torch
 from nedo import profile as nedo_profile
 
 
-@pytest.mark.cpu
 def test_default_disabled_and_configure_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
     """Profiling defaults to disabled and configure() round-trips cleanly across modes."""
     prev_enabled = nedo_profile.ENABLED
@@ -54,7 +53,6 @@ def test_default_disabled_and_configure_roundtrip(monkeypatch: pytest.MonkeyPatc
         nedo_profile.USE_TORCH_RECORD = prev_torch
 
 
-@pytest.mark.cpu
 def test_trace_context_none_is_noop() -> None:
     """trace_context(None) and non-zero rank without profile_all_ranks do not enable profiling."""
     nedo_profile.configure("off")
@@ -70,7 +68,6 @@ def test_trace_context_none_is_noop() -> None:
     assert nedo_profile.ENABLED is False
 
 
-@pytest.mark.cpu
 def test_trace_context_cpu_exports_and_restores_state(tmp_path: Path) -> None:
     """trace_context writes gzipped Chrome trace + summary table and restores previous mode."""
     nedo_profile.configure("off")
@@ -112,7 +109,6 @@ def test_trace_context_cpu_exports_and_restores_state(tmp_path: Path) -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("mode", ["nvtx", "torch"])
 def test_cuda_graph_capture_safety(mode: str) -> None:
     """push/pop and nvtx_range inside torch.cuda.graph() capture and replay cleanly in nvtx and torch modes."""

@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-import pytest
 import yaml
 
 from nedo.train.multiphysics.config import load_generalist_yaml
@@ -21,7 +20,6 @@ def _load_optuna_sweep():
     return module
 
 
-@pytest.mark.cpu
 def test_example_sweep_spec_dry_run_status_and_export(tmp_path: Path) -> None:
     mod = _load_optuna_sweep()
     example_spec = REPO_ROOT / "research" / "sweeps" / "example_u2_coupled_disp.yaml"
@@ -69,7 +67,6 @@ def test_example_sweep_spec_dry_run_status_and_export(tmp_path: Path) -> None:
     assert 1.0 <= weights["tet"] <= 2.0
 
 
-@pytest.mark.cpu
 def test_multi_objective_pareto_and_bench_objective_extraction(tmp_path: Path) -> None:
     mod = _load_optuna_sweep()
     spec_path = tmp_path / "multi.yaml"
@@ -79,6 +76,8 @@ def test_multi_objective_pareto_and_bench_objective_extraction(tmp_path: Path) -
                 "study_name": "pareto_smoke",
                 "objective_mode": "multi",
                 "checkpoints": [500, 1000],
+                # sa_amg_nn_residual is only live when the Krylov/SA-AMG solver wrapper is on.
+                "base_config": {"arch": "frontier_v3"},
                 "search_space": {
                     "sa_amg_nn_residual": {"type": "float", "low": 0.1, "high": 0.5},
                     "lr_max": {"type": "float", "low": 5e-5, "high": 2e-4, "log": True},

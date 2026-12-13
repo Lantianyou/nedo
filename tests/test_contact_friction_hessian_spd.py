@@ -91,7 +91,6 @@ def _make_oblique_normals() -> torch.Tensor:
     return raw / raw.norm(dim=-1, keepdim=True)
 
 
-@pytest.mark.cpu
 def test_friction_hessian_f64_finite_difference_all_regimes() -> None:
     """Verify exact Float64 FD match (< 1e-6 rel error) across stick, transition, and slip."""
     eps = 2.5e-4
@@ -131,7 +130,6 @@ def test_friction_hessian_f64_finite_difference_all_regimes() -> None:
             assert rel_err < 1e-6, f"normal#{idx} u={u}: rel_err={rel_err:.3e}"
 
 
-@pytest.mark.cpu
 def test_friction_hessian_f64_eigenvalues_spd_and_continuity() -> None:
     """Verify exact closed-form eigenvalues, strict PSD (>= 0), and C^2 continuity at d = eps."""
     eps = 1.6666667e-4
@@ -182,7 +180,6 @@ def test_friction_hessian_f64_eigenvalues_spd_and_continuity() -> None:
     assert float(h_zero.abs().max()) == 0.0
 
 
-@pytest.mark.cpu
 def test_friction_hessian_o3_equivariance() -> None:
     """Verify exact O(3) equivariance H(R r, R n) = R H(r, n) R^T for rotations and reflections."""
     gen = torch.Generator().manual_seed(42)
@@ -217,7 +214,7 @@ def _grid_mesh(n: int, h: float, device: torch.device) -> tuple[torch.Tensor, to
     return rest, faces
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp cloth_hessian kernels")
+@pytest.mark.cuda
 def test_gpu_cloth_hessian_body_and_cloth_friction_matches_analytic_and_spd() -> None:
     """Verify Warp body-contact and cloth-pair friction Hessians match float64 reference & stay SPD."""
     device = torch.device("cuda:0")
@@ -370,7 +367,7 @@ def test_gpu_cloth_hessian_body_and_cloth_friction_matches_analytic_and_spd() ->
     assert float(min_eigenvalue(h_vt_fric).min()) > 0.0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp cloth_hessian kernels")
+@pytest.mark.cuda
 def test_gpu_packed_cloth_hessian_with_friction_matches_single() -> None:
     """Verify ``cloth_block_hessian6_packed`` matches per-episode blocks with active friction."""
     device = torch.device("cuda:0")
