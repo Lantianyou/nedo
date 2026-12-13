@@ -330,6 +330,80 @@ def extract_surface_ipc_contact_pack(
 
     x64 = x_global.detach().to(dtype=torch.float64)
     dev = x64.device
+
+    # Zero-recomputation fast-path: reuse exact 8-slot contact stencils already emitted by Warp eval_all
+    cp_cache = getattr(ipc_engine, "_last_cp_cache", None)
+    if (
+        cp_cache is not None
+        and candidates is None
+        and friction_lag is None
+        and x_lag_global is None
+        and float(friction_hess_scale) == 1.0
+        and (friction_hess_cap_ratio is None or float(friction_hess_cap_ratio) <= 0.0)
+    ):
+        c_x, c_xp, c_nodes, c_weights, c_k33 = cp_cache
+        x_prev64 = None if x_prev_global is None else x_prev_global.detach().to(device=dev, dtype=torch.float64)
+        mu_f = float(ipc_engine.config.friction)
+        xp_match = (
+            (mu_f <= 0.0)
+            or (c_xp is None and x_prev64 is None)
+            or (
+                c_xp is not None
+                and x_prev64 is not None
+                and c_xp.device == dev
+                and c_xp.shape == x_prev64.shape
+                and bool(torch.equal(c_xp, x_prev64))
+            )
+        )
+        if c_x.device == dev and c_x.shape == x64.shape and bool(torch.equal(c_x, x64)) and xp_match:
+            st_nodes = c_nodes
+            st_weights = c_weights
+            st_k33 = _psd_safeguard3x3(c_k33) if st_nodes.shape[0] > 0 else c_k33
+            st_valid = torch.ones((st_nodes.shape[0],), dtype=torch.bool, device=dev)
+            if max_stencils is not None:
+                cap = int(max_stencils)
+                cur = int(st_nodes.shape[0])
+                if cur > cap:
+                    scores = (st_k33 * st_k33).sum(dim=(-1, -2))
+                    _, top_idx = torch.topk(scores, k=cap, largest=True, sorted=False)
+                    st_nodes = st_nodes[top_idx]
+                    st_weights = st_weights[top_idx]
+                    st_k33 = st_k33[top_idx]
+                    st_valid = st_valid[top_idx]
+                elif cur < cap:
+                    pad = cap - cur
+                    st_nodes = torch.cat((st_nodes, torch.zeros((pad, 8), dtype=torch.long, device=dev)), dim=0)
+                    st_weights = torch.cat((st_weights, torch.zeros((pad, 8), dtype=torch.float64, device=dev)), dim=0)
+                    st_k33 = torch.cat((st_k33, torch.zeros((pad, 3, 3), dtype=torch.float64, device=dev)), dim=0)
+                    st_valid = torch.cat((st_valid, torch.zeros((pad,), dtype=torch.bool, device=dev)), dim=0)
+            abd_h12_out: torch.Tensor | None = None
+            abd_nidx: torch.Tensor | None = None
+            if include_abd_h12 and ipc_engine.num_abd_bodies > 0:
+                b_cnt = int(ipc_engine.num_abd_bodies)
+                off = int(ipc_engine.abd_offset)
+                four = torch.arange(4, device=dev, dtype=torch.long)
+                abd_nidx = off + torch.arange(b_cnt, device=dev, dtype=torch.long)[:, None] * 4 + four[None, :]
+                if abd_contact_h12 is not None:
+                    abd_h12_out = abd_contact_h12.detach().to(device=dev, dtype=torch.float64)
+                else:
+                    ct = ipc_engine.eval_all(
+                        x64,
+                        x_prev64,
+                        need_grad=False,
+                        need_hess=True,
+                        project_spd=True,
+                    )
+                    abd_h12_out = ct.abd_hess12
+            return DynamicContactPack(
+                stencil_nodes=st_nodes,
+                stencil_weights=st_weights,
+                stencil_k33=st_k33,
+                stencil_valid=st_valid,
+                abd_contact_h12=abd_h12_out,
+                abd_node_indices=abd_nidx,
+                max_blocks_per_stencil=4,
+            )
+
     x_surf = ipc_engine.embed_surface(x64)
     vt_v, vt_f, ee_a, ee_b = (
         ipc_engine.detect_candidates(x_surf) if candidates is None else candidates

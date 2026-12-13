@@ -1054,6 +1054,26 @@ class UnifiedSurfaceIPC:
         self.face_areas_f64 = f_areas
         self.edge_lengths_f64 = e_lens
 
+        # GPU Warp acceleration workspace & per-frame friction-lag / contact-pack caches
+        self.use_warp: bool = True
+        self._warp_ws = None
+        self._lag_cache_x64: torch.Tensor | None = None
+        self._lag_cache_state_f64: FrictionLagState | None = None
+        self._last_cp_cache: tuple[
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ] | None = None
+
+    def _get_warp_workspace(self):
+        if self._warp_ws is None:
+            from ...nn.fused.surface_ipc_kernels import SurfaceIPCWarpWorkspace
+
+            self._warp_ws = SurfaceIPCWarpWorkspace(self)
+        return self._warp_ws
+
     def embed_surface(self, x_global: torch.Tensor) -> torch.Tensor:
         """Differentiably embed unified global node positions ``x_global (N, 3)`` to surface ``(V_s, 3)``."""
         if self.num_surface_verts == 0:
@@ -1076,6 +1096,8 @@ class UnifiedSurfaceIPC:
         """
         dev = x_surf.device
         rad = float(self.config.d_hat * self.config.broadphase_pad if search_radius is None else search_radius)
+        if self.use_warp and dev.type == "cuda" and self.device.type == "cuda":
+            return self._get_warp_workspace().detect_candidates(x_surf, rad)
         empty = torch.empty(0, dtype=torch.int64, device=dev)
         nv = self.num_surface_verts
         nf = int(self.faces.shape[0])
@@ -1213,19 +1235,41 @@ class UnifiedSurfaceIPC:
         """Build detached lagged contact basis (loads, normals, barycentric weights) at ``x_lag_global``."""
         dt = x_lag_global.dtype
         dev = x_lag_global.device
-        x_surf = self.embed_surface(x_lag_global)
+
+        # Fast per-frame cache hit (x_lag == x_prev is constant across all K iters & line-search trials!)
+        x_lag_f64: torch.Tensor | None = None
+        if candidates is None:
+            x_lag_f64 = x_lag_global.detach().to(device=dev, dtype=torch.float64)
+            if (
+                self._lag_cache_x64 is not None
+                and self._lag_cache_state_f64 is not None
+                and self._lag_cache_x64.device == dev
+                and self._lag_cache_x64.shape == x_lag_f64.shape
+                and bool(torch.equal(self._lag_cache_x64, x_lag_f64))
+            ):
+                st = self._lag_cache_state_f64
+                if dt == torch.float64:
+                    return st
+                return FrictionLagState(
+                    st.vt_stencil_verts, st.vt_weights.to(dtype=dt), st.vt_normals.to(dtype=dt), st.vt_loads.to(dtype=dt),
+                    st.ee_stencil_verts, st.ee_weights.to(dtype=dt), st.ee_normals.to(dtype=dt), st.ee_loads.to(dtype=dt),
+                )
+
+        comp_dt = torch.float64 if (candidates is None and x_lag_f64 is not None) else dt
+        x_use = x_lag_f64 if (candidates is None and x_lag_f64 is not None) else x_lag_global
+        x_surf = self.embed_surface(x_use)
         vt_v, vt_f, ee_a, ee_b = (
             self.detect_candidates(x_surf) if candidates is None else candidates
         )
-        w_vt, w_ee, eps_x = self._pair_weights(vt_v, vt_f, ee_a, ee_b, dt, dev)
+        w_vt, w_ee, eps_x = self._pair_weights(vt_v, vt_f, ee_a, ee_b, comp_dt, dev)
         d_hat = float(self.config.d_hat)
         stiff = float(self.config.stiffness)
         b_eps = float(self.config.barrier_eps)
 
         empty_i4 = torch.empty((0, 4), dtype=torch.int64, device=dev)
-        empty_f4 = torch.empty((0, 4), dtype=dt, device=dev)
-        empty_f3 = torch.empty((0, 3), dtype=dt, device=dev)
-        empty_f1 = torch.empty((0,), dtype=dt, device=dev)
+        empty_f4 = torch.empty((0, 4), dtype=comp_dt, device=dev)
+        empty_f3 = torch.empty((0, 3), dtype=comp_dt, device=dev)
+        empty_f1 = torch.empty((0,), dtype=comp_dt, device=dev)
 
         vt_sv, vt_w, vt_n, vt_l = empty_i4, empty_f4, empty_f3, empty_f1
         if vt_v.numel() > 0:
@@ -1240,7 +1284,7 @@ class UnifiedSurfaceIPC:
                 _phi, dphi, _d2phi = ipc_barrier_derivatives(d_a, d_hat, stiff, b_eps)
                 loads = (-w_vt[act] * dphi).clamp_min(0.0)
                 vt_sv = sv[act]
-                vt_w = torch.cat((torch.ones((d_a.shape[0], 1), dtype=dt, device=dev), -bary[act]), dim=-1)
+                vt_w = torch.cat((torch.ones((d_a.shape[0], 1), dtype=comp_dt, device=dev), -bary[act]), dim=-1)
                 vt_n = r[act] / d_a.unsqueeze(-1)
                 vt_l = loads
 
@@ -1271,7 +1315,16 @@ class UnifiedSurfaceIPC:
                 ee_n = r[act] / d_a.unsqueeze(-1)
                 ee_l = loads
 
-        return FrictionLagState(vt_sv, vt_w, vt_n, vt_l, ee_sv, ee_w, ee_n, ee_l)
+        state = FrictionLagState(vt_sv, vt_w, vt_n, vt_l, ee_sv, ee_w, ee_n, ee_l)
+        if candidates is None and x_lag_f64 is not None:
+            self._lag_cache_x64 = x_lag_f64.clone()
+            self._lag_cache_state_f64 = state
+            if dt != torch.float64:
+                return FrictionLagState(
+                    vt_sv, vt_w.to(dtype=dt), vt_n.to(dtype=dt), vt_l.to(dtype=dt),
+                    ee_sv, ee_w.to(dtype=dt), ee_n.to(dtype=dt), ee_l.to(dtype=dt),
+                )
+        return state
 
     def _scatter_stencils(
         self,
@@ -1422,6 +1475,91 @@ class UnifiedSurfaceIPC:
         """Evaluate exact two-way C^2 VT+EE IPC (+ smooth friction) energy, grad, hess6 & 12x12 ABD blocks."""
         dt = x_global.dtype
         dev = x_global.device
+
+        # Fused GPU Warp fast-path (exact float64 geometry/barrier/Schur-Hessian + zero-cuSOLVER PSD + fused scatter)
+        if self.use_warp and dev.type == "cuda" and self.device.type == "cuda" and (not need_full_hess):
+            ws = self._get_warp_workspace()
+            x64 = x_global.detach().to(device=dev, dtype=torch.float64)
+            x_surf64 = self.embed_surface(x64)
+            mu = float(self.config.friction)
+            eps_u = float(self.config.friction_eps) * self.dt
+
+            lag_state: FrictionLagState | None = None
+            disp_surf64: torch.Tensor | None = None
+            x_prev64: torch.Tensor | None = None
+            if mu > 0.0 and x_prev_global is not None:
+                x_prev64 = x_prev_global.detach().to(device=dev, dtype=torch.float64)
+                lag_state = friction_lag
+                if lag_state is None:
+                    x_lag = x_prev64 if x_lag_global is None else x_lag_global.detach().to(device=dev, dtype=torch.float64)
+                    lag_state = self.build_friction_lag(x_lag, candidates=candidates)
+                disp_surf64 = x_surf64 - self.embed_surface(x_prev64)
+
+            if (not need_grad) and (not need_hess):
+                e64 = ws.eval_energy_only(
+                    x_surf64, disp_surf64, lag_state, mu, eps_u, candidates=candidates
+                )
+                return SurfaceContactTerms(
+                    energy=e64.to(dtype=dt),
+                    grad=None,
+                    hess6=None,
+                    abd_hess12=None,
+                    active_edges=torch.empty((2, 0), dtype=torch.int64, device=dev),
+                    active_vt_count=0,
+                    active_ee_count=0,
+                    full_hessian=None,
+                )
+
+            want_cp = (
+                need_hess
+                and candidates is None
+                and friction_lag is None
+                and x_lag_global is None
+            )
+            e64, g64, h64, abd12_64, active_edges, n_vt, n_ee, cp_tuple = ws.eval_full(
+                x_surf64,
+                disp_surf64,
+                lag_state,
+                mu=mu,
+                eps_u=eps_u,
+                need_grad=need_grad,
+                need_hess=need_hess,
+                project_spd=project_spd,
+                spd_eps=float(self.config.spd_eps),
+                fast_f32_spd=False,
+                want_contact_pack=want_cp,
+                candidates=candidates,
+            )
+
+            # Vectorized ABD diagonal 3x3 blocks from exact assembled abd_hess12 -> hess6
+            if h64 is not None and abd12_64 is not None and self.num_abd_bodies > 0:
+                b_cnt = self.num_abd_bodies
+                h12_43 = abd12_64.reshape(b_cnt, 4, 3, 4, 3)
+                # diagonal(dim1=1, dim2=3) -> (B, 3, 3, 4) -> permute(0, 3, 1, 2) -> (B, 4, 3, 3)
+                diag_blk = torch.diagonal(h12_43, dim1=1, dim2=3).permute(0, 3, 1, 2).reshape(b_cnt * 4, 3, 3)
+                sl_abd = slice(self.abd_offset, self.abd_offset + b_cnt * 4)
+                h64[sl_abd] = h64[sl_abd] + pack_sym3x3(diag_blk)
+
+            if want_cp and cp_tuple is not None:
+                self._last_cp_cache = (
+                    x64.clone(),
+                    None if x_prev64 is None else x_prev64.clone(),
+                    cp_tuple[0],
+                    cp_tuple[1],
+                    cp_tuple[2],
+                )
+
+            return SurfaceContactTerms(
+                energy=e64.to(dtype=dt),
+                grad=None if g64 is None else g64.to(dtype=dt),
+                hess6=None if h64 is None else h64.to(dtype=dt),
+                abd_hess12=None if abd12_64 is None else abd12_64.to(dtype=dt),
+                active_edges=active_edges,
+                active_vt_count=n_vt,
+                active_ee_count=n_ee,
+                full_hessian=None,
+            )
+
         x_surf = self.embed_surface(x_global)
 
         energy = x_global.new_zeros(())
