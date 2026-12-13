@@ -676,3 +676,68 @@ def test_unified_solver_cuda_real_scenes_and_hoi() -> None:
     loss_bd.total.backward()
     grad_tot = sum(p.grad.abs().sum().item() for p in net.parameters() if p.grad is not None)
     assert math.isfinite(grad_tot) and grad_tot > 0.0
+
+
+@pytest.mark.cuda
+def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
+    from nedo.config import Material, PhysicsConfig, SolverConfig, TetMaterial
+    from nedo.model import ModelBuilder, TetModelBuilder
+    from nedo.vnext import FoundationSolverOracle, adaptive_max_coarse
+
+    assert adaptive_max_coarse(128) == 16
+    assert adaptive_max_coarse(2048) == 16
+    assert adaptive_max_coarse(12146) == 64
+
+    dev = torch.device("cuda")
+    torch.manual_seed(23)
+    # 1. Cloth FoundationSolverOracle (with MM friction majorizer)
+    xs = torch.linspace(0.0, 0.4, 5, device=dev)
+    gx, gz = torch.meshgrid(xs, xs, indexing="ij")
+    pos = torch.stack((gx.reshape(-1), torch.zeros(25, device=dev), gz.reshape(-1)), dim=-1)
+    tri_list = []
+    for r in range(4):
+        for c in range(4):
+            i0 = r * 5 + c
+            tri_list.append([i0, i0 + 1, i0 + 6])
+            tri_list.append([i0, i0 + 6, i0 + 5])
+    faces = torch.tensor(tri_list, dtype=torch.long, device=dev)
+    pin = torch.zeros(len(pos), dtype=torch.bool, device=dev)
+    pin[:5] = True
+    c_model = ModelBuilder(pos, faces, pinned=pin).build(
+        Material(friction=0.8, cloth_friction=0.8),
+        PhysicsConfig(dt=1.0 / 300.0, gravity=9.81, body_contact_stiffness=0.0, cloth_contact_stiffness=0.0),
+    )
+    c_oracle = FoundationSolverOracle(c_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
+    net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev)
+    cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True)
+    solver = UnifiedSolver(net, cfg)
+    phys_c = c_oracle.make_physics_state(pos.clone(), torch.zeros_like(pos))
+    opt_c = OptimizerState.zeros(c_oracle.num_nodes, 8, dev)
+    res_c = solver.solve_frame(c_oracle, phys_c, opt_c, SolverBudget(K=3), record_trace=True)
+    assert not res_c.telemetry.exploded
+    net.zero_grad()
+    loss_c = solver.compute_frame_loss(res_c, c_oracle.pinned)
+    assert loss_c.total is not None and bool(torch.isfinite(loss_c.total))
+    loss_c.total.backward()
+    assert sum(p.grad.abs().sum().item() for p in net.parameters() if p.grad is not None) > 0.0
+
+    # 2. Scrambled/inverted Tet FoundationSolverOracle
+    rest_t = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+        device=dev,
+    )
+    tets = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device=dev)
+    t_model = TetModelBuilder(rest_t, tets).build(
+        TetMaterial(young_modulus=1e4, poisson_ratio=0.35, density=1000.0),
+        PhysicsConfig(dt=1.0 / 300.0, gravity=0.0, body_contact_stiffness=0.0, cloth_contact_stiffness=0.0),
+    )
+    t_oracle = FoundationSolverOracle(t_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
+    x_inv = rest_t.clone()
+    x_inv[3, 2] = -1.0  # inverted tet (det(F) < 0)
+    phys_t = t_oracle.make_physics_state(x_inv, torch.zeros_like(x_inv))
+    e_init_t = t_oracle.evaluate_lagged_energy(phys_t, phys_t.x)
+    opt_t = OptimizerState.zeros(t_oracle.num_nodes, 8, dev)
+    res_t = solver.solve_frame(t_oracle, phys_t, opt_t, SolverBudget(K=3), record_trace=True)
+    assert not res_t.telemetry.exploded
+    assert t_oracle.evaluate_lagged_energy(res_t.phys, res_t.phys.x) <= e_init_t + 1e-6

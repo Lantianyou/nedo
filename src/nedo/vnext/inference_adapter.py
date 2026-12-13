@@ -23,6 +23,7 @@ from .kernels import (
 )
 from .metric import build_local_metric_f64
 from .network import NPCOv2Net
+from .oracle import adaptive_max_coarse
 from .state import OptimizerState
 from .subspace import SurrogateAnchoredSecantOp, solve_subspace_2d_num, solve_subspace_4d_anchored
 from .vcycle import HonestAMGBundle, apply_learned_spd_vcycle, build_honest_amg_bundle
@@ -191,11 +192,13 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._frame_count: int = 0
         self._iter_in_frame: int = 0
         self._max_step_cap: float = float(self.cfg.step_cap_smooth)
+        self._explicit_step_cap: bool = False
 
     def configure_step_cap(self, max_step: float) -> None:
-        """Set per-iteration max displacement cap (e.g. `0.5 * dat_gamma * query_radius` on DAT scenes)."""
+        """Set per-iteration max displacement cap (e.g. `max(0.01, 2 * dat_gamma * query_radius)`)."""
         if max_step > 0.0:
             self._max_step_cap = float(max_step)
+            self._explicit_step_cap = True
 
     def build_graph(
         self,
@@ -222,6 +225,9 @@ class NPCOv2OptimizerAdapter(nn.Module):
         n_nodes = int(pos0.shape[0])
         dev = pos0.device
         self._rest_positions = pos0
+        if not self._explicit_step_cap:
+            bbox_diag = float((pos0.amax(dim=0) - pos0.amin(dim=0)).norm().item())
+            self._max_step_cap = max(float(self.cfg.step_cap_smooth), 0.5 * bbox_diag)
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._opt_state = OptimizerState.zeros(n_nodes, self.latent_dim, dev)
         self._secant_b0s = []
@@ -335,7 +341,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
             self._rest_positions,
             h6_f32,
             inert,
-            max_coarse=16,
+            max_coarse=adaptive_max_coarse(n_nodes),
             is_cold_start=False,
         )
         sa_state.step_in_frame.fill_(self._iter_in_frame)

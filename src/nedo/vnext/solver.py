@@ -20,7 +20,7 @@ from ..bench_v2.solvers import StepOutcome, _DATTracker, _sync
 from .config import NPCOv2Config, SolverBudget
 from .metric import build_local_metric_f64
 from .network import ProposalNetwork
-from .oracle import BenchProblemOracle, PhysicsOracle
+from .oracle import BenchProblemOracle, PhysicsOracle, adaptive_max_coarse
 from .safety import (
     apply_dat_boundary,
     compute_npco_w1_loss,
@@ -173,7 +173,7 @@ class UnifiedSolver:
             oracle.rest_positions,
             h6_f32,
             oracle.inertia_diag,
-            max_coarse=16,
+            max_coarse=adaptive_max_coarse(oracle.num_nodes),
             is_cold_start=False,
         )
         sa_state.step_in_frame.fill_(iter_idx)
