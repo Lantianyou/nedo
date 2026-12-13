@@ -19,7 +19,7 @@ from ..bench_v2.problem import BenchProblem, FrameControl, StepContext
 from ..bench_v2.solvers import StepOutcome, _DATTracker, _sync
 from .config import NPCOv2Config, SolverBudget
 from .metric import build_local_metric_f64
-from .network import ProposalNetwork
+from .network import ProposalNetwork, clip_proposals_to_vcycle
 from .oracle import BenchProblemOracle, PhysicsOracle, adaptive_max_coarse
 from .safety import (
     apply_dat_boundary,
@@ -235,6 +235,9 @@ class UnifiedSolver:
                 )
             else:
                 assert z_fine is not None and z_coarse is not None
+                z_fine, z_coarse = clip_proposals_to_vcycle(
+                    z_fine, z_coarse, p_vcycle, pinned, clip_mult=cfg.proposal_vcycle_clip,
+                )
                 w_d_eff = cfg.w_d_train if record_trace else cfg.w_d_eval
                 w_c_eff = cfg.w_c_train if record_trace else cfg.w_c_eval
                 sub_out = solve_subspace_4d_anchored(

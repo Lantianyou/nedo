@@ -438,6 +438,45 @@ def test_secant_subspace_theorem1_zero_init_and_eval_ritz_optimality() -> None:
     assert _quad(out_4d.p_f64) <= _quad(out_2d.p_f64) + 1e-10
 
 
+def test_clip_proposals_to_vcycle_homogeneous_and_outlier_safe() -> None:
+    from nedo.vnext import clip_proposals_to_vcycle
+
+    torch.manual_seed(31)
+    n = 32
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[0] = True
+    p_vc = torch.randn((n, 3), dtype=torch.float64) * 0.1
+    p_vc[0] = 0.0
+    z_f = p_vc.clone()
+    z_c = p_vc.clone() * 0.5
+    # Inject a 100x outlier spike on vertex 1 (like low-stiffness boundary vertex under high contrast)
+    z_f[1] = torch.tensor([18.0, 0.0, 0.0], dtype=torch.float64)
+    z_c[1] = torch.tensor([9.0, 0.0, 0.0], dtype=torch.float64)
+
+    zf_c, zc_c = clip_proposals_to_vcycle(z_f, z_c, p_vc, pinned, clip_mult=3.0)
+    # Outlier spike is smoothly bounded below 3 * sqrt(||p_vc_1||^2 + (0.25*rms)^2)
+    assert float(zf_c[1].norm().item()) < 1.0
+    assert float(zc_c[1].norm().item()) < 1.0
+    # Well-scaled vertices remain nearly untouched (>94%)
+    assert float(zf_c[5].norm().item() / z_f[5].norm().clamp_min(1e-12).item()) > 0.94
+    assert float(zf_c[0].norm().item()) == 0.0
+
+    # Exact degree-1 homogeneity under arbitrary positive scaling alpha > 0
+    alpha = 7.3
+    zf_s, zc_s = clip_proposals_to_vcycle(alpha * z_f, alpha * z_c, alpha * p_vc, pinned, clip_mult=3.0)
+    assert torch.allclose(zf_s, alpha * zf_c, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(zc_s, alpha * zc_c, atol=1e-12, rtol=1e-12)
+
+    # Smooth gradients flow back through clipped proposals
+    z_f_req = z_f.detach().clone().requires_grad_(True)
+    z_c_req = z_c.detach().clone().requires_grad_(True)
+    zf_g, zc_g = clip_proposals_to_vcycle(z_f_req, z_c_req, p_vc, pinned, clip_mult=3.0)
+    (zf_g.pow(2).sum() + zc_g.pow(2).sum()).backward()
+    assert z_f_req.grad is not None and torch.isfinite(z_f_req.grad).all()
+    assert z_c_req.grad is not None and torch.isfinite(z_c_req.grad).all()
+    assert float(z_f_req.grad[2:].norm().item()) > 1e-6
+
+
 # ---------------------------------------------------------------------------
 # 4. Safety Gate: Continuous 1D Quad/Cubic LS & Winning-Plane Tangent DAT
 # ---------------------------------------------------------------------------

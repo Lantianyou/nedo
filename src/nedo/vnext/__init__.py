@@ -16,7 +16,15 @@ from .kernels import (
     update_escalation_predicate_gpu,
 )
 from .metric import LocalMetric64, apply_3x3_f64, build_local_metric_f64, free_rms_f64, unpack_sym3x3_f64
-from .network import LegacyV6NetworkAdapter, ModelEMA, NPCOv2Net, NPCOv2Proposal, ProposalNetwork, count_parameters
+from .network import (
+    LegacyV6NetworkAdapter,
+    ModelEMA,
+    NPCOv2Net,
+    NPCOv2Proposal,
+    ProposalNetwork,
+    clip_proposals_to_vcycle,
+    count_parameters,
+)
 from .oracle import (
     BenchProblemOracle,
     CoupledSystemOracle,
@@ -108,6 +116,7 @@ __all__ = [
     "build_honest_amg_bundle",
     "build_local_metric_f64",
     "build_local_metric_f64_fused",
+    "clip_proposals_to_vcycle",
     "compute_npco_w1_loss",
     "count_parameters",
     "extract_winning_body_normals_fused",

@@ -22,7 +22,7 @@ from .kernels import (
     solve_subspace_4d_fused,
 )
 from .metric import build_local_metric_f64
-from .network import NPCOv2Net
+from .network import NPCOv2Net, clip_proposals_to_vcycle
 from .oracle import adaptive_max_coarse
 from .state import OptimizerState
 from .subspace import SurrogateAnchoredSecantOp, solve_subspace_2d_num, solve_subspace_4d_anchored
@@ -94,10 +94,13 @@ class _CapturedCoreGraph:
             omega_v = prop.omega_v if model.use_learned_vcycle else None
             s_c = prop.s_c if model.use_learned_vcycle else None
             p_vc = apply_learned_spd_vcycle(amg_bundle, -self.g_buf, omega_v=omega_v, s_c=s_c)
+            z_f, z_c = clip_proposals_to_vcycle(
+                prop.z_fine, prop.z_coarse, p_vc, pin_b, clip_mult=cfg.proposal_vcycle_clip,
+            )
             v_det = torch.stack(
                 (
-                    prop.z_fine.masked_fill(pin_m, 0.0),
-                    prop.z_coarse.masked_fill(pin_m, 0.0),
+                    z_f,
+                    z_c,
                     p_vc.masked_fill(pin_m, 0.0),
                     self.last_step_buf.masked_fill(pin_m, 0.0),
                 ),
@@ -440,11 +443,14 @@ class NPCOv2OptimizerAdapter(nn.Module):
             omega_v = proposal.omega_v if self.model.use_learned_vcycle else None
             s_c = proposal.s_c if self.model.use_learned_vcycle else None
             p_vcycle = apply_learned_spd_vcycle(amg_bundle, -g_f64, omega_v=omega_v, s_c=s_c)
+            z_f, z_c = clip_proposals_to_vcycle(
+                proposal.z_fine, proposal.z_coarse, p_vcycle, pin_b, clip_mult=cfg.proposal_vcycle_clip,
+            )
             next_latent = proposal.next_latent
             v_det = torch.stack(
                 (
-                    proposal.z_fine.masked_fill(pin_m, 0.0),
-                    proposal.z_coarse.masked_fill(pin_m, 0.0),
+                    z_f,
+                    z_c,
                     p_vcycle.masked_fill(pin_m, 0.0),
                     opt.last_step.masked_fill(pin_m, 0.0),
                 ),

@@ -30,6 +30,10 @@ class NPCOv2Config:
     w_d_eval: float = 0.35
     w_c_eval: float = 0.15
     subspace_reg_eps: float = 1e-6
+    # Degree-1 homogeneous per-vertex soft norm bound anchored to p_vcycle (train == eval).
+    # Prevents global-RMS gradient scaling (s_g) from emitting outlier spikes on low-stiffness
+    # vertices under extreme stiffness contrast (inverted tets, stitched multi-layer garments).
+    proposal_vcycle_clip: float = 3.0
 
     # Safety Gate: DAT + Continuous 1D Line Search + Fixed-Lag Friction
     ls_mode: LSMode = "continuous_quad_cubic"
