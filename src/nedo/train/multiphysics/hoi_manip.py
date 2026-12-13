@@ -99,7 +99,7 @@ HOI_REGIMES: tuple[str, ...] = (
     "multi_finger_articulated_manip",
     "soft_finger_cloth_pinch_release",
 )
-HOI_REGIME_PROBS: tuple[float, ...] = (0.16, 0.16, 0.14, 0.10, 0.24, 0.20)
+HOI_REGIME_PROBS: tuple[float, ...] = (0.14, 0.14, 0.12, 0.08, 0.24, 0.28)
 HOI_DT_CHOICES: tuple[float, ...] = (1.0 / 60.0, 1.0 / 60.0, 1.0 / 45.0, 1.0 / 30.0)
 HOI_VALID_LOSS_MODES: tuple[str, ...] = (
     "global",
@@ -2242,7 +2242,8 @@ class HOICurriculumSampler:
             has_ground=False,
         )
 
-        # ABD finger carriers (Body 1 bottom, Body 2 top) + wrist stage (Body 0 strictly past +x edge)
+        # ABD finger carriers + wrist stage (55% articulated 2-link RevoluteJoint fingers, 45% prismatic jaws)
+        use_articulated = bool(rng.random() < 0.55)
         efx = pad_lx * float(rng.uniform(0.95, 1.12))
         efy = float(rng.uniform(0.010, 0.016))
         efz = pad_lz * float(rng.uniform(0.95, 1.12))
@@ -2252,28 +2253,57 @@ class HOICurriculumSampler:
         ewx = float(rng.uniform(0.014, 0.022))
         ewy = (y_f_top - y_f_bot) + efy
         ewz = max(efz, pad_lz) * float(rng.uniform(0.95, 1.15))
-        x_wrist = max(0.5 * lx, x_pinch + 0.5 * max(efx, pad_lx)) + clr + 0.5 * ewx
 
-        centers_loc = np.array(
-            [
-                [x_wrist, 0.5 * layer_gap, z_pinch],  # 0: wrist lift/fold stage
-                [x_pinch, y_f_bot, z_pinch],          # 1: bottom finger backing
-                [x_pinch, y_f_top, z_pinch],          # 2: top finger backing
-            ],
-            dtype=np.float64,
-        )
-        extents_list = [(ewx, ewy, ewz), (efx, efy, efz), (efx, efy, efz)]
+        if use_articulated:
+            j_gap = max(2.2 * d_hat, float(rng.uniform(0.004, 0.007)))
+            epx = float(rng.uniform(0.018, 0.030))
+            epy = efy * float(rng.uniform(0.88, 1.08))
+            epz = efz * float(rng.uniform(0.88, 1.08))
+            x_prox = x_pinch + 0.5 * efx + j_gap + 0.5 * epx
+            x_wrist = max(0.5 * lx + clr, x_prox + 0.5 * epx + j_gap) + 0.5 * ewx
+            centers_loc = np.array(
+                [
+                    [x_wrist, 0.5 * layer_gap, z_pinch],  # 0: wrist lift/fold stage
+                    [x_prox, y_f_bot, z_pinch],           # 1: bottom proximal phalanx
+                    [x_pinch, y_f_bot, z_pinch],          # 2: bottom distal phalanx (pad backing)
+                    [x_prox, y_f_top, z_pinch],           # 3: top proximal phalanx
+                    [x_pinch, y_f_top, z_pinch],          # 4: top distal phalanx (pad backing)
+                ],
+                dtype=np.float64,
+            )
+            extents_list = [(ewx, ewy, ewz), (epx, epy, epz), (efx, efy, efz), (epx, epy, epz), (efx, efy, efz)]
+            m_prox = _log_uniform(rng, 0.05, 0.18)
+            m_dist = _log_uniform(rng, 0.04, 0.16)
+            masses_arr = np.array(
+                [_log_uniform(rng, 0.20, 0.80), m_prox, m_dist, m_prox, m_dist],
+                dtype=np.float64,
+            )
+            bot_dist_body, top_dist_body = 2, 4
+        else:
+            x_wrist = max(0.5 * lx, x_pinch + 0.5 * max(efx, pad_lx)) + clr + 0.5 * ewx
+            centers_loc = np.array(
+                [
+                    [x_wrist, 0.5 * layer_gap, z_pinch],  # 0: wrist lift/fold stage
+                    [x_pinch, y_f_bot, z_pinch],          # 1: bottom finger backing
+                    [x_pinch, y_f_top, z_pinch],          # 2: top finger backing
+                ],
+                dtype=np.float64,
+            )
+            extents_list = [(ewx, ewy, ewz), (efx, efy, efz), (efx, efy, efz)]
+            masses_arr = np.array(
+                [_log_uniform(rng, 0.20, 0.80), _log_uniform(rng, 0.06, 0.25), _log_uniform(rng, 0.06, 0.25)],
+                dtype=np.float64,
+            )
+            bot_dist_body, top_dist_body = 1, 2
+
+        n_abd_bodies = len(extents_list)
         extents_arr = np.asarray(extents_list, dtype=np.float64)
         lengths_arr = np.maximum(0.5 * extents_arr.max(axis=1), 0.015)
-        masses_arr = np.array(
-            [_log_uniform(rng, 0.20, 0.80), _log_uniform(rng, 0.06, 0.25), _log_uniform(rng, 0.06, 0.25)],
-            dtype=np.float64,
-        )
 
         centers_w = centers_loc @ q_rot.T
-        rots_w = np.broadcast_to(q_rot[None, :, :], (3, 3, 3)).copy()
+        rots_w = np.broadcast_to(q_rot[None, :, :], (n_abd_bodies, 3, 3)).copy()
         q0 = _abd_nodes_from_poses(centers_w, rots_w, lengths_arr, dev)
-        pinned = torch.zeros(12, dtype=torch.bool, device=dev)
+        pinned = torch.zeros(4 * n_abd_bodies, dtype=torch.bool, device=dev)
 
         k_joint = _log_uniform(rng, 2.0e4, 1.5e5)
         k_lim = _log_uniform(rng, 1.5e4, 8.0e4)
@@ -2315,39 +2345,106 @@ class HOICurriculumSampler:
         kd_vals.append(kd_l)
         tau_vals.append(tau_l)
 
-        # Opposing pinch fingers (Body 1 moves +y, Body 2 moves -y relative to Body 0)
-        for j_idx, sign in ((1, +1.0), (2, -1.0)):
-            rel_b = centers_loc[j_idx] - centers_loc[0]
-            j_f = PrismaticJoint(
-                body_a=[j_idx],
-                local_a=[[0.0, 0.0, 0.0]],
-                axis_a=[[0.0, sign, 0.0]],
-                stiffness=k_joint,
-                stiffness_rot=k_joint,
-                body_b=[0],
-                local_b=[rel_b.tolist()],
-                axis_b=[[0.0, sign, 0.0]],
-                dtype=torch.float32,
-                device=dev,
-            )
-            lim_f = JointLimit.for_prismatic(
-                j_f,
-                lower=-float(rng.uniform(0.010, 0.020)),
-                upper=float(rng.uniform(0.014, 0.032)),
-                stiffness=k_lim,
-                barrier="cubic",
-            )
-            kp_f = _log_uniform(rng, 1.2e2, 1.6e3)
-            kd_f = _log_uniform(rng, 1.5, 20.0)
-            tau_f = _log_uniform(rng, 2.0, 14.0)
-            srv_f = JointPDServo.for_prismatic(j_f, target=0.0, kp=kp_f, kd=kd_f, prev_stroke=0.0, dt=dt, tau_max=tau_f)
-            joints.extend([j_f, lim_f, srv_f])
-            joint_types.append("PrismaticJoint")
-            kp_vals.append(kp_f)
-            kd_vals.append(kd_f)
-            tau_vals.append(tau_f)
+        if use_articulated:
+            # Two articulated 2-link RevoluteJoint opposing fingers (MCP + DIP per finger):
+            # Bottom finger axis=(0,0,-1) & top finger axis=(0,0,+1) so theta_mcp > 0 closes symmetrically onto cloth.
+            mcp_x = 0.5 * (x_prox + 0.5 * epx + x_wrist - 0.5 * ewx)
+            dip_x = 0.5 * (x_pinch + 0.5 * efx + x_prox - 0.5 * epx)
+            for prox_b, dist_b, y_f, az in ((1, 2, y_f_bot, -1.0), (3, 4, y_f_top, +1.0)):
+                hinge_mcp = np.array([mcp_x, y_f, z_pinch], dtype=np.float64)
+                hinge_dip = np.array([dip_x, y_f, z_pinch], dtype=np.float64)
+                ax_z = [0.0, 0.0, az]
+                j_mcp = RevoluteJoint(
+                    body_a=[prox_b],
+                    local_a=[(hinge_mcp - centers_loc[prox_b]).tolist()],
+                    axis_a=[ax_z],
+                    stiffness=k_joint,
+                    stiffness_axis=0.75 * k_joint,
+                    body_b=[0],
+                    local_b=[(hinge_mcp - centers_loc[0]).tolist()],
+                    axis_b=[ax_z],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                lim_mcp = JointLimit.for_revolute(
+                    j_mcp,
+                    lower=-float(rng.uniform(0.35, 0.55)),
+                    upper=float(rng.uniform(0.28, 0.52)),
+                    stiffness=k_lim,
+                    barrier="cubic",
+                )
+                kp_m = _log_uniform(rng, 20.0, 140.0)
+                kd_m = _log_uniform(rng, 0.4, 3.5)
+                tau_m = _log_uniform(rng, 1.2, 7.0)
+                srv_mcp = JointPDServo.for_revolute(j_mcp, target=0.0, kp=kp_m, kd=kd_m, prev_angle=0.0, dt=dt, tau_max=tau_m)
+                joints.extend([j_mcp, lim_mcp, srv_mcp])
+                joint_types.append("RevoluteJoint")
+                kp_vals.append(kp_m)
+                kd_vals.append(kd_m)
+                tau_vals.append(tau_m)
 
-        kappa = torch.full((3,), _log_uniform(rng, 5.0e5, 6.0e6), dtype=torch.float32, device=dev)
+                j_dip = RevoluteJoint(
+                    body_a=[dist_b],
+                    local_a=[(hinge_dip - centers_loc[dist_b]).tolist()],
+                    axis_a=[ax_z],
+                    stiffness=k_joint,
+                    stiffness_axis=0.75 * k_joint,
+                    body_b=[prox_b],
+                    local_b=[(hinge_dip - centers_loc[prox_b]).tolist()],
+                    axis_b=[ax_z],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                lim_dip = JointLimit.for_revolute(
+                    j_dip,
+                    lower=-float(rng.uniform(0.35, 0.55)),
+                    upper=float(rng.uniform(0.25, 0.45)),
+                    stiffness=k_lim,
+                    barrier="cubic",
+                )
+                kp_d = _log_uniform(rng, 16.0, 110.0)
+                kd_d = _log_uniform(rng, 0.3, 2.8)
+                tau_d = _log_uniform(rng, 0.9, 5.5)
+                srv_dip = JointPDServo.for_revolute(j_dip, target=0.0, kp=kp_d, kd=kd_d, prev_angle=0.0, dt=dt, tau_max=tau_d)
+                joints.extend([j_dip, lim_dip, srv_dip])
+                joint_types.append("RevoluteJoint")
+                kp_vals.append(kp_d)
+                kd_vals.append(kd_d)
+                tau_vals.append(tau_d)
+        else:
+            # Opposing prismatic pinch fingers (Body 1 moves +y, Body 2 moves -y relative to Body 0)
+            for j_idx, sign in ((1, +1.0), (2, -1.0)):
+                rel_b = centers_loc[j_idx] - centers_loc[0]
+                j_f = PrismaticJoint(
+                    body_a=[j_idx],
+                    local_a=[[0.0, 0.0, 0.0]],
+                    axis_a=[[0.0, sign, 0.0]],
+                    stiffness=k_joint,
+                    stiffness_rot=k_joint,
+                    body_b=[0],
+                    local_b=[rel_b.tolist()],
+                    axis_b=[[0.0, sign, 0.0]],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                lim_f = JointLimit.for_prismatic(
+                    j_f,
+                    lower=-float(rng.uniform(0.010, 0.020)),
+                    upper=float(rng.uniform(0.014, 0.032)),
+                    stiffness=k_lim,
+                    barrier="cubic",
+                )
+                kp_f = _log_uniform(rng, 1.2e2, 1.6e3)
+                kd_f = _log_uniform(rng, 1.5, 20.0)
+                tau_f = _log_uniform(rng, 2.0, 14.0)
+                srv_f = JointPDServo.for_prismatic(j_f, target=0.0, kp=kp_f, kd=kd_f, prev_stroke=0.0, dt=dt, tau_max=tau_f)
+                joints.extend([j_f, lim_f, srv_f])
+                joint_types.append("PrismaticJoint")
+                kp_vals.append(kp_f)
+                kd_vals.append(kd_f)
+                tau_vals.append(tau_f)
+
+        kappa = torch.full((n_abd_bodies,), _log_uniform(rng, 5.0e5, 6.0e6), dtype=torch.float32, device=dev)
         abd = ABDSystem(
             lengths=torch.as_tensor(lengths_arr, dtype=torch.float32, device=dev),
             masses=torch.as_tensor(masses_arr, dtype=torch.float32, device=dev),
@@ -2361,16 +2458,16 @@ class HOICurriculumSampler:
             device=dev,
         )
 
-        # Bond outer y-faces of bottom & top Tet pads to ABD fingers 1 & 2
-        abd_node_count = 12
+        # Bond outer y-faces of bottom & top Tet pads to distal ABD finger carriers
+        abd_node_count = 4 * n_abd_bodies
         back_b_idx = ids_pb[:, 0, :].reshape(-1)   # iy == 0 (bottom face of bottom pad)
         back_t_idx = ids_pt[:, -1, :].reshape(-1)  # iy == ny (top face of top pad)
-        local_a_b = v_pb[back_b_idx] - centers_loc[1][None, :]
-        local_a_t = v_pt[back_t_idx] - centers_loc[2][None, :]
+        local_a_b = v_pb[back_b_idx] - centers_loc[bot_dist_body][None, :]
+        local_a_t = v_pt[back_t_idx] - centers_loc[top_dist_body][None, :]
         bv_body = torch.cat(
             (
-                torch.full((len(back_b_idx),), 1, dtype=torch.int64, device=dev),
-                torch.full((len(back_t_idx),), 2, dtype=torch.int64, device=dev),
+                torch.full((len(back_b_idx),), bot_dist_body, dtype=torch.int64, device=dev),
+                torch.full((len(back_t_idx),), top_dist_body, dtype=torch.int64, device=dev),
             ),
             dim=0,
         )
@@ -2415,34 +2512,58 @@ class HOICurriculumSampler:
             enable_rigid_dat=self.enable_rigid_dat,
             dat_query_radius=dat_q_rad,
             dat_gamma=self.dat_gamma,
-            combination="hoi_soft_finger_cloth",
+            combination="hoi_soft_finger_cloth_art" if use_articulated else "hoi_soft_finger_cloth",
         )
         self._assert_zero_init_penetration(system, "soft_finger_cloth_pinch_release")
 
         # 3-phase pinch -> lift/fold -> release & retract schedule
-        pinch_goal = clr + 0.5 * layer_gap + float(rng.uniform(0.001, 0.004))
-        retract_goal = -float(rng.uniform(0.003, 0.007))
         fold_goal = float(rng.uniform(0.022, min(0.055, fold_hi * 0.90)))
         t_pinch = float(rng.uniform(0.10, 0.20))
         t_fold = float(rng.uniform(0.18, 0.34))
         t_release = float(rng.uniform(0.12, 0.22))
 
-        def target_schedule(t: float) -> list[tuple[float, float]]:
-            s_p = min(1.0, max(0.0, t / max(t_pinch, 1e-4)))
-            s_p = s_p * s_p * (3.0 - 2.0 * s_p)
-            s_f = min(1.0, max(0.0, (t - 0.80 * t_pinch) / max(t_fold, 1e-4)))
-            s_f = s_f * s_f * (3.0 - 2.0 * s_f)
-            s_rel = min(1.0, max(0.0, (t - 0.80 * t_pinch - t_fold) / max(t_release, 1e-4)))
-            s_rel = s_rel * s_rel * (3.0 - 2.0 * s_rel)
-            finger_stroke = (1.0 - s_rel) * (s_p * pinch_goal) + s_rel * retract_goal
-            return [(s_f * fold_goal, 0.0), (finger_stroke, 0.0), (finger_stroke, 0.0)]
+        if use_articulated:
+            mcp_close = float(rng.uniform(0.16, 0.30))
+            mcp_open = -float(rng.uniform(0.22, 0.42))
+            dip_ratio = -float(rng.uniform(0.60, 0.85))
+            dip_open = -float(rng.uniform(0.06, 0.16))
+
+            def target_schedule(t: float) -> list[tuple[float, float]]:
+                s_p = min(1.0, max(0.0, t / max(t_pinch, 1e-4)))
+                s_p = s_p * s_p * (3.0 - 2.0 * s_p)
+                s_f = min(1.0, max(0.0, (t - 0.80 * t_pinch) / max(t_fold, 1e-4)))
+                s_f = s_f * s_f * (3.0 - 2.0 * s_f)
+                s_rel = min(1.0, max(0.0, (t - 0.80 * t_pinch - t_fold) / max(t_release, 1e-4)))
+                s_rel = s_rel * s_rel * (3.0 - 2.0 * s_rel)
+                th_mcp = (1.0 - s_rel) * (s_p * mcp_close) + s_rel * mcp_open
+                th_dip = (1.0 - s_rel) * (s_p * mcp_close * dip_ratio) + s_rel * dip_open
+                return [
+                    (s_f * fold_goal, 0.0),
+                    (th_mcp, 0.0),
+                    (th_dip, 0.0),
+                    (th_mcp, 0.0),
+                    (th_dip, 0.0),
+                ]
+        else:
+            pinch_goal = clr + 0.5 * layer_gap + float(rng.uniform(0.001, 0.004))
+            retract_goal = -float(rng.uniform(0.003, 0.007))
+
+            def target_schedule(t: float) -> list[tuple[float, float]]:
+                s_p = min(1.0, max(0.0, t / max(t_pinch, 1e-4)))
+                s_p = s_p * s_p * (3.0 - 2.0 * s_p)
+                s_f = min(1.0, max(0.0, (t - 0.80 * t_pinch) / max(t_fold, 1e-4)))
+                s_f = s_f * s_f * (3.0 - 2.0 * s_f)
+                s_rel = min(1.0, max(0.0, (t - 0.80 * t_pinch - t_fold) / max(t_release, 1e-4)))
+                s_rel = s_rel * s_rel * (3.0 - 2.0 * s_rel)
+                finger_stroke = (1.0 - s_rel) * (s_p * pinch_goal) + s_rel * retract_goal
+                return [(s_f * fold_goal, 0.0), (finger_stroke, 0.0), (finger_stroke, 0.0)]
 
         return self._finalize_sample(
             system=system,
             target_schedule=target_schedule,
             derived_seed=derived_seed,
             regime="soft_finger_cloth_pinch_release",
-            num_links=3,
+            num_links=n_abd_bodies,
             joint_types=tuple(joint_types),
             mu=mu,
             mu_band=mu_band,

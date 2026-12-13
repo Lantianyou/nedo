@@ -433,3 +433,31 @@ def test_hoi_adapter_dynamic_contact_amg_gradient_flow_and_parity() -> None:
 
     for ep in adapter.episodes:
         assert ep.sample.system.count_surface_intersections(ep.positions) == 0
+
+
+@pytest.mark.cpu
+def test_hoi_soft_finger_cloth_covers_articulated_revolute_and_prismatic() -> None:
+    """soft_finger_cloth_pinch_release generates both 5-body articulated RevoluteJoint and 3-body prismatic variants."""
+    sampler = HOICurriculumSampler(seed=202806, device="cpu", enable_rigid_dat=True)
+    saw_articulated = False
+    saw_prismatic = False
+    for idx in range(16):
+        s = sampler.sample(idx, regime_override="soft_finger_cloth_pinch_release")
+        sys = s.system
+        assert sys.count_surface_intersections(sys.initial_positions) == 0
+        assert sys.cloth_model is not None and sys.tet is not None and sys.abd is not None
+        assert s.meta.cloth_layers == 2
+        e0, g0, h0 = eval_hoi_system(sys, sys.initial_positions, sys.initial_positions, sys.initial_positions)
+        assert e0 is not None and bool(torch.isfinite(e0))
+        assert g0 is not None and bool(torch.isfinite(g0).all())
+        assert h0 is not None and float(torch.linalg.eigvalsh(unpack_sym3x3(h0)).min().item()) > 0.0
+        if "RevoluteJoint" in s.meta.joint_types:
+            saw_articulated = True
+            assert s.meta.num_links == 5
+            assert s.meta.joint_types.count("RevoluteJoint") == 4
+            assert len(s.target_schedule(0.15)) == 5
+        else:
+            saw_prismatic = True
+            assert s.meta.num_links == 3
+            assert len(s.target_schedule(0.15)) == 3
+    assert saw_articulated and saw_prismatic, "Expected both articulated revolute and prismatic cloth-pinch variants"
