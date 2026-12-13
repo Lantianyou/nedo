@@ -10,7 +10,7 @@ NeDO is a public repository (`Lantianyou/nedo`) with **zero cloud GPU budget**. 
 | --- | --- | --- | --- | --- |
 | `cpu` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `ubuntu-latest` (free) | `push` (`main`), `pull_request`, `workflow_dispatch`, nightly `schedule` | `prek run --all-files --hook-stage pre-push` (`ruff`, `eval_lock`, `repo_lint --check-docs`, `ty`, `CUDA_VISIBLE_DEVICES= pytest -q -m "cpu and not slow"`) |
 | `exam-lock` | [`.github/workflows/exam-lock.yml`](../.github/workflows/exam-lock.yml) | `ubuntu-latest` (free) | `pull_request` (`opened`, `synchronize`, `reopened`, `labeled`, `unlabeled`) | Fails if PR diff touches `src/nedo/eval/`, `src/nedo/bench_v2/`, or `.auto/*_lock.sha256` unless maintainer adds label `exam-edit-approved` |
-| `gpu` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `[self-hosted, linux, ARM64, gpu]` | Only trusted events (after `cpu` passes) | `pytest -q -m "cuda and not slow"` (`-m cuda` on nightly schedule or `workflow_dispatch` with `slow=true`) |
+| `gpu` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `[self-hosted, linux, ARM64, gpu]` | Trusted events after `cpu` passes when `vars.ENABLE_GPU_CI == 'true'` (or `workflow_dispatch` with `run_gpu=true`) | `pytest -q -m "cuda and not slow"` (`-m cuda` on nightly schedule or `workflow_dispatch` with `slow=true`) |
 
 ### `uv.lock` cross-platform note (`ubuntu-latest` x86_64)
 
@@ -105,6 +105,14 @@ Register an **unprivileged** dedicated service user (never run the runner as `ro
    ```
 
    `ci.yml` stores the `uv` package cache persistently in `$RUNNER_TOOL_CACHE/uv-cache` (outside the per-job workspace) so `uv sync --frozen` reuses cached wheels across runs without polluting the main repo `.venv`.
+
+5. Enable automatic GPU CI runs once the runner is online (or disable it when taking the runner offline so runs do not sit queued for 24 h):
+
+   ```bash
+   gh variable set ENABLE_GPU_CI --body true --repo Lantianyou/nedo
+   # Disable again when the runner is offline:
+   gh variable set ENABLE_GPU_CI --body false --repo Lantianyou/nedo
+   ```
 
 ---
 
