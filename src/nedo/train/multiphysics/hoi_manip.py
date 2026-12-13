@@ -443,7 +443,9 @@ def eval_hoi_system(
 
     if system.abd is not None:
         sl = system.slices["abd"].sl
-        res = system.abd.energy_grad_hess(x[sl], inertial[sl], need_hess=need_hess, spd_eps=1e-6)
+        res = system.abd.energy_grad_hess(
+            x[sl].double(), inertial[sl].double(), need_grad=need_grad, need_hess=need_hess, spd_eps=1e-6
+        )
         if total_e is not None:
             total_e = total_e + res.energy.to(torch.float32)
         if grad is not None:

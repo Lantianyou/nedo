@@ -696,7 +696,7 @@ class CoupledHOIBenchProblem(BenchProblem):
         ):
             t_ipc0 = time.perf_counter()
             ct = sys.surface_ipc_engine.eval_all(
-                x, current, need_grad=need_grad, need_hess=need_hess, project_spd=True, want_active_edges=False,
+                x, current, need_grad=need_grad, need_hess=need_hess, need_edges=False, project_spd=True,
             )
             if total_e is not None:
                 total_e = total_e + ct.energy.to(torch.float32)
@@ -833,7 +833,7 @@ class CoupledHOIBenchProblem(BenchProblem):
         if prof is not None and self._sync_profile:
             _sync(self.device)
         t0 = time.perf_counter()
-        res = self.system.project_dat(x_proposed, x_current, need_min_def=False)
+        res = self.system.project_dat(x_proposed, x_current)
         if prof is not None:
             if self._sync_profile:
                 _sync(self.device)
@@ -1057,11 +1057,12 @@ def profile_dynamic_contact_step(
     orig_amg_fn = _dc_amg.dynamic_contact_sa_amg_step
 
     def _timed_amg_step(*args: Any, **kwargs: Any) -> Any:
-        if problem.device.type == "cuda":
+        is_cap = problem.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if problem.device.type == "cuda" and (not is_cap):
             _sync(problem.device)
         ta0 = time.perf_counter()
         res = orig_amg_fn(*args, **kwargs)
-        if problem.device.type == "cuda":
+        if problem.device.type == "cuda" and (not is_cap):
             _sync(problem.device)
         stats.add("amg_ms", (time.perf_counter() - ta0) * 1000.0)
         return res

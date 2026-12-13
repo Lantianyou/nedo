@@ -29,8 +29,6 @@ from ..bench_v2.solvers import StepOutcome, _init_candidate
 from ..physics.abd.math import solve_sym3x3_blocks
 from .dynamic_contact_amg import (
     DynamicContactPack,
-    _equilibrated_cholesky_inv_cuda,
-    _inv3x3_batch,
     _permute_abd_h12_to_cliques,
     _psd_safeguard3x3,
     extract_abd_joint_contact_pack,
@@ -38,7 +36,25 @@ from .dynamic_contact_amg import (
     merge_contact_packs,
 )
 from .network import MeshGraph
-from .sa_amg import ExactCliqueTopology, SAAMGStateCache
+from .sa_amg import ExactCliqueTopology, SAAMGStateCache, _inv3x3_batch
+
+
+def _equilibrated_cholesky_inv_cuda(
+    mat64: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Symmetric Jacobi-equilibrated FP32 Cholesky inverse for compact SPD matrices on CUDA."""
+    dim = int(mat64.shape[0])
+    dev = mat64.device
+    diag = mat64.diagonal().abs().clamp_min(1e-30)
+    inv_sqrt = diag.rsqrt()
+    eq32 = (mat64 * inv_sqrt[:, None] * inv_sqrt[None, :]).float()
+    l32, info32 = torch.linalg.cholesky_ex(eq32)
+    eye32 = torch.eye(dim, dtype=torch.float32, device=dev)
+    l_safe = torch.where(info32 != 0, eye32, l32)
+    inv_eq = torch.cholesky_solve(eye32, l_safe).double()
+    inv_mat = inv_eq * inv_sqrt[:, None] * inv_sqrt[None, :]
+    inv_mat = 0.5 * (inv_mat + inv_mat.T)
+    return l_safe, inv_mat, inv_sqrt, info32
 
 
 def _sync(device: torch.device) -> None:

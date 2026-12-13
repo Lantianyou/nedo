@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 
@@ -185,6 +186,9 @@ class ABDSystem:
         )
         self._batched_joints_key: tuple[torch.dtype, torch.device] | None = None
         self._batched_joints: dict | None = None
+        self._warp_ws_key: tuple[torch.device, int] | None = None
+        self._warp_ws: Any | None = None
+        self.use_warp: bool = True
 
     # -- properties ----------------------------------------------------------------------------
     @property
@@ -195,9 +199,32 @@ class ABDSystem:
         out = _convert(self, dtype, device)
         out._batched_joints_key = None
         out._batched_joints = None
+        out._warp_ws_key = None
+        out._warp_ws = None
+        out.use_warp = self.use_warp
         if out.surface_mesh is not None:
             out.surface_mesh = out.surface_mesh.to(dtype=dtype, device=device)
         return out
+
+    def _get_warp_workspace(self, q: torch.Tensor) -> tuple[Any, dict] | tuple[None, None]:
+        """Lazily build persistent GPU Warp workspace for body + batched revolute/limit/servo potentials."""
+        if (not self.use_warp) or q.device.type != "cuda":
+            return None, None
+        len_v = _float_like(self.lengths, q)
+        pack = self._get_batched_joints(q, len_v) if self.joints else {"rev": None, "lim": None, "srv": None, "other": ()}
+        key = (q.device, len(self.joints))
+        if self._warp_ws is not None and self._warp_ws_key == key:
+            return self._warp_ws, pack
+        from .abd_kernels import ABDWarpWorkspace
+
+        # Build workspace with FP64 packed geometry (independent of q.dtype)
+        q64_dummy = q.detach().to(dtype=torch.float64)
+        len64 = _float_like(self.lengths, q64_dummy)
+        pack64 = self._get_batched_joints(q64_dummy, len64) if self.joints else {"rev": None, "lim": None, "srv": None, "other": ()}
+        ws = ABDWarpWorkspace(self, pack64, q.device)
+        self._warp_ws = ws
+        self._warp_ws_key = key
+        return ws, pack64
 
     def _get_batched_joints(self, q: torch.Tensor, len_v: torch.Tensor) -> dict:
         """Lazily pack homogeneous body-body RevoluteJoint / JointLimit / JointPDServo into batched tensors."""
@@ -241,7 +268,7 @@ class ABDSystem:
         pack: dict = {"rev": None, "lim": None, "srv": None, "other": tuple(other)}
 
         # 1. Stacked body-body RevoluteJoints (both ball anchor & axis alignment in 1 batched quadratic!)
-        if len(rev_objs) >= 2:
+        if len(rev_objs) >= 1:
             ba_parts, bb_parts, k_parts, wa_parts, wb_parts = [], [], [], [], []
             for rj in rev_objs:
                 ba = rj.body_a.to(device=dev)
@@ -280,7 +307,7 @@ class ABDSystem:
             pack["other"] = tuple(rev_objs) + pack["other"]
 
         # 2. Batched body-body revolute cubic JointLimits (100% static geometry & weights!)
-        if len(lim_objs) >= 2:
+        if len(lim_objs) >= 1:
             ba_l = torch.cat([j.body_a.to(device=dev) for j in lim_objs], dim=0)
             bb_l = torch.cat([j.body_b.to(device=dev) for j in lim_objs if j.body_b is not None], dim=0)
             fa_l = torch.cat([j.frame_a.to(dtype=dt, device=dev) for j in lim_objs], dim=0)
@@ -329,7 +356,7 @@ class ABDSystem:
             pack["other"] = tuple(lim_objs) + pack["other"]
 
         # 3. Batched body-body revolute JointPDServos (static geometry, live target/prev sync!)
-        if len(srv_objs) >= 2 and srv_dt_ref is not None:
+        if len(srv_objs) >= 1 and srv_dt_ref is not None:
             ba_s = torch.cat([j.body_a.to(device=dev) for j in srv_objs], dim=0)
             bb_s = torch.cat([j.body_b.to(device=dev) for j in srv_objs if j.body_b is not None], dim=0)
             fa_s = torch.cat([j.frame_a.to(dtype=dt, device=dev) for j in srv_objs], dim=0)
@@ -407,8 +434,38 @@ class ABDSystem:
         spd_eps: float | None = None,
     ) -> ABDTerms:
         b = self.num_bodies
-        len_v = _float_like(self.lengths, q)
         want_gh = need_grad or need_hess
+
+        # Fused zero-host-sync GPU Warp fast-path (replaces ~400 tiny PyTorch ops with 4-5 Warp launches!)
+        if (
+            self.use_warp
+            and q.is_cuda
+            and (not q.requires_grad)
+            and (not inertial.requires_grad)
+            and x_vertices is None
+            and (not (self.ground_k > 0.0 and self.contact_body_ids.numel() > 0))
+        ):
+            ws, pack_w = self._get_warp_workspace(q)
+            if ws is not None and pack_w is not None and (not pack_w["other"]):
+                srv_p = pack_w["srv"]
+                if srv_p is None or ws.sync_live_servos(srv_p):
+                    if pack_w["lim"] is not None:
+                        for lj in pack_w["lim"][0]:
+                            _cache_q(lj, q)
+                    if srv_p is not None:
+                        for sj in srv_p["objs"]:
+                            _cache_q(sj, q)
+                    e_w, g_w, h_w = ws.eval_all(
+                        q,
+                        inertial,
+                        need_grad=need_grad,
+                        need_hess=need_hess,
+                        spd_eps=spd_eps,
+                        emit_h24=need_hess,
+                    )
+                    return ABDTerms(e_w, g_w, h_w, None)
+
+        len_v = _float_like(self.lengths, q)
 
         if want_gh:
             terms = ortho_energy_grad_hess(

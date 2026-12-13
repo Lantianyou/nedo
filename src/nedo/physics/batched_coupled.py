@@ -26,11 +26,10 @@ import torch
 from ..energy.tet_hessian import HeterogeneousTetSystem
 from ..model import Model
 from ..nn.dynamic_contact_amg import (
-    _inv3x3_batch,
     extract_abd_joint_contact_pack,
 )
 from ..nn.hybrid_abd_gnn import ContactEdgeEquivariantGNN
-from ..nn.sa_amg import ExactCliqueTopology, SAAMGStateCache
+from ..nn.sa_amg import ExactCliqueTopology, SAAMGStateCache, _inv3x3_batch
 from ..physics.abd import (
     ABDSystem,
     BallJoint,

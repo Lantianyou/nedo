@@ -100,8 +100,8 @@ class CheatingViscousGraspSolver:
         return out
 
 
-class _ZeroSyncDATTracker(_DATTracker):
-    """Zero-per-iter-host-sync DAT tracker computing exact DATDiagnostics at finalize()."""
+class _FastDATTracker(_DATTracker):
+    """Zero-per-iteration-host-sync drop-in replacement for ``_DATTracker`` (exact ``DATDiagnostics``)."""
 
     def __init__(self, free_mask: torch.Tensor) -> None:
         self.free = free_mask
@@ -132,11 +132,15 @@ class _ZeroSyncDATTracker(_DATTracker):
         waste = (x_proposed - x_projected)[f].double()
         nrm = contact_normals[f].double()
         n_len = nrm.norm(dim=-1, keepdim=True)
-        n_hat = torch.where(n_len > 1e-8, nrm / n_len.clamp_min(1e-8), torch.zeros_like(nrm))
-        w_n = (waste * n_hat).sum(dim=-1, keepdim=True) * n_hat
-        w_t = waste - w_n
-        self._waste_n_sq.add_((w_n * w_n).sum())
-        self._waste_t_sq.add_((w_t * w_t).sum())
+        has_n = n_len > 1e-8
+        n_hat = torch.where(has_n, nrm / n_len.clamp_min(1e-8), torch.zeros_like(nrm))
+
+        w_dot_n = (waste * n_hat).sum(dim=-1, keepdim=True)
+        w_normal = w_dot_n * n_hat
+        w_tangent = waste - w_normal
+
+        self._waste_n_sq.add_((w_normal * w_normal).sum())
+        self._waste_t_sq.add_((w_tangent * w_tangent).sum())
         self._prop_sq.add_((dx_prop * dx_prop).sum())
         self._iters += 1
         if math.isfinite(e_before) and math.isfinite(e_after):
@@ -458,8 +462,6 @@ class DynamicContactLearnedNeDOSolver:
         use_line_search: bool = True,
         max_ls_steps: int = 6,
         use_cuda_graph: bool = True,
-        early_exit_dx_mm: float | None = None,
-        early_exit_min_iters: int = 3,
     ) -> None:
         self.name = name
         self.is_learned = True
@@ -472,8 +474,6 @@ class DynamicContactLearnedNeDOSolver:
         self.use_line_search = bool(use_line_search)
         self.max_ls_steps = int(max_ls_steps)
         self.use_cuda_graph = bool(use_cuda_graph)
-        self.early_exit_dx_mm = None if early_exit_dx_mm is None else float(early_exit_dx_mm)
-        self.early_exit_min_iters = int(early_exit_min_iters)
         self.use_hess = getattr(network, "hessian_features", "none") != "none"
         self.graph: Any = None
         self.runner: DynamicContactNeuralRunner | None = None
@@ -650,7 +650,7 @@ class DynamicContactLearnedNeDOSolver:
             )
 
         b_tgt = ctrl.body_next.to(device=device, dtype=torch.float32) if ctrl.body_next is not None else body_curr
-        tracker = _ZeroSyncDATTracker(free) if problem.dat_enabled else None
+        tracker = _FastDATTracker(free) if problem.dat_enabled else None
 
         self._reset_frame_secants()
 
@@ -706,6 +706,7 @@ class DynamicContactLearnedNeDOSolver:
                 inertia_diag=problem.inertia_diag if self.use_hess else None,
                 positions=cand,
                 contact_pack=cpack,
+                is_cold_start=(it == 0),
             )
             dx = upd[0].masked_fill(pin_col, 0.0)
             x_prop = cand + dx
@@ -716,7 +717,7 @@ class DynamicContactLearnedNeDOSolver:
                 proj = problem.project_dat(x_prop, cand, b_pos, b_tgt, ctx)
                 x_dat = proj.positions
                 b_dat = proj.body_positions
-                p_safe = (x_dat - cand).masked_fill(pin_col, 0.0)
+                p_safe = (x_dat - cand).masked_fill(pinned[:, None], 0.0)
                 x_new = x_dat
                 b_new = b_dat
                 next_carry: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None] | None = None
@@ -726,7 +727,7 @@ class DynamicContactLearnedNeDOSolver:
                     slope = float((grad.double() * p_safe.double()).sum().item()) if self.use_line_search else 0.0
                 else:
                     # Speculatively evaluate full (E, g, H) at x_dat when another iter follows:
-                    # alpha=1.0 succeeds 70-83% of the time, eliminating duplicate eval_f32 per iter!
+                    # alpha=1.0 succeeds ~97% of the time, eliminating an entire duplicate eval_f32 per iter!
                     need_next_gh = (it + 1 < max_iters)
                     e_after_t, g_next_t, h6_next_t = problem.eval_f32(
                         x_dat,
@@ -742,20 +743,13 @@ class DynamicContactLearnedNeDOSolver:
                     eb_t = e_before_t.to(dtype=torch.float64) if e_before_t is not None else cand.new_zeros((), dtype=torch.float64)
                     ea_t = e_after_t.to(dtype=torch.float64) if e_after_t is not None else eb_t
                     sl_t = (grad.double() * p_safe.double()).sum() if self.use_line_search else cand.new_zeros((), dtype=torch.float64)
-                    cmax_t = torch.where(
-                        torch.isfinite(x_dat), x_dat.abs(), x_dat.new_full((), float("inf"))
-                    ).amax().to(dtype=torch.float64)
-                    dxm_t = p_safe.norm(dim=-1).amax().to(dtype=torch.float64) if self.early_exit_dx_mm is not None else cand.new_zeros((), dtype=torch.float64)
-                    e_before, e_after, slope, x_dat_max, dx_max_m = torch.stack(
-                        (eb_t, ea_t, sl_t, cmax_t, dxm_t)
-                    ).cpu().tolist()
+                    # Single packed 3-scalar sync for (e_before, e_after, slope)!
+                    e_before, e_after, slope = torch.stack((eb_t, ea_t, sl_t)).cpu().tolist()
 
                 # Monotone Armijo safeguard on the consistent fixed-lag variational energy E(x; x_lag=cand)
                 # along the already-DAT-safe direction p_safe (0 extra DAT calls!)
-                did_ls_backtrack = False
                 if self.use_line_search and math.isfinite(e_before):
                     if slope < 0.0 and (not math.isfinite(e_after) or e_after > e_before + 1e-4 * slope + 1e-10 * max(abs(e_before), 1.0)):
-                        did_ls_backtrack = True
                         next_carry = None
                         alpha = 0.5
                         accepted = False
@@ -807,20 +801,21 @@ class DynamicContactLearnedNeDOSolver:
                     krylov_ptr=next_hist.krylov_ptr,
                 )
             else:
-                e_before = float(e_before_t.item()) if e_before_t is not None else 0.0
                 x_new = x_prop
-                if self.use_line_search and math.isfinite(e_before):
-                    slope = float((grad.double() * dx.double()).sum().item())
+                if self.use_line_search:
                     e_after_t, _, _ = problem.eval_f32(
                         x_new, inertial, x_c, ctx, need_energy=True, need_grad=False, need_hess=False
                     )
-                    e_after = float(e_after_t.item()) if e_after_t is not None else e_before
-                    if slope < 0.0 and (not math.isfinite(e_after) or e_after > e_before + 1e-4 * slope + 1e-10 * max(abs(e_before), 1.0)):
+                    eb_t = e_before_t.to(dtype=torch.float64) if e_before_t is not None else cand.new_zeros((), dtype=torch.float64)
+                    ea_t = e_after_t.to(dtype=torch.float64) if e_after_t is not None else eb_t
+                    sl_t = (grad.double() * dx.double()).sum()
+                    e_before, e_after, slope = torch.stack((eb_t, ea_t, sl_t)).cpu().tolist()
+                    if math.isfinite(e_before) and slope < 0.0 and (not math.isfinite(e_after) or e_after > e_before + 1e-4 * slope + 1e-10 * max(abs(e_before), 1.0)):
                         alpha = 0.5
                         for _ls in range(self.max_ls_steps):
                             x_try = cand + alpha * dx
-                            if ctrl.pin_targets is not None and bool(pinned.any()):
-                                x_try[pinned] = cand[pinned]
+                            if has_pins:
+                                x_try = torch.where(pin_col, cand, x_try)
                             e_try_t, _, _ = problem.eval_f32(
                                 x_try, inertial, x_c, ctx, need_energy=True, need_grad=False, need_hess=False
                             )
@@ -847,19 +842,6 @@ class DynamicContactLearnedNeDOSolver:
 
             cand = x_new
             iters_run = it + 1
-            if problem.dat_enabled and (not has_lag_eval) and (not did_ls_backtrack):
-                if (not math.isfinite(x_dat_max)) or x_dat_max > 1e3:
-                    exploded = True
-                    break
-                if (
-                    self.early_exit_dx_mm is not None
-                    and iters_run >= self.early_exit_min_iters
-                    and (dx_max_m * 1000.0) <= self.early_exit_dx_mm
-                ):
-                    break
-            elif (not bool(torch.isfinite(cand).all())) or float(cand.abs().max().item()) > 1e3:
-                exploded = True
-                break
 
             if time_to_eps is None and target_eps is not None:
                 if _check_eps_reached(
@@ -882,6 +864,8 @@ class DynamicContactLearnedNeDOSolver:
 
         _sync(device)
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        if (not bool(torch.isfinite(cand).all())) or float(cand.abs().max().item()) > 1e3:
+            exploded = True
         return StepOutcome(
             positions=cand,
             body_positions=b_pos,

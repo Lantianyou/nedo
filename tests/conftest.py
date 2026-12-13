@@ -68,3 +68,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 def device(request: pytest.FixtureRequest) -> torch.device:
     """Parametrize a test over CPU and CUDA; the CUDA variant carries the ``cuda`` marker."""
     return torch.device(request.param)
+
+
+@pytest.fixture
+def cuda_device() -> torch.device:
+    """Return the active CUDA device for ``@pytest.mark.cuda`` tests."""
+    return torch.device("cuda:0")

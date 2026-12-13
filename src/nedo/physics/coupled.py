@@ -624,10 +624,8 @@ class CoupledSystem:
                             num_warps=4,
                         )
                     break
-
-        # CUDA Graph cache for fixed-topology non-IPC potentials (ABD + Tet + Cloth + Rod + Couplings)
         self.use_non_ipc_cuda_graph: bool = True
-        self._non_ipc_graph_cache: dict[Any, dict[str, Any]] = {}
+        self._non_ipc_graph_cache: dict[tuple[bool, bool, bool, int, int], dict[str, Any]] = {}
 
     def _build_unified_surface_ipc(
         self,
@@ -799,20 +797,13 @@ class CoupledSystem:
         return terms.abd_hess12
 
     @torch.no_grad()
-    def project_dat(
-        self,
-        proposed: torch.Tensor,
-        current: torch.Tensor,
-        *,
-        need_min_def: bool = True,
-    ) -> RigidDATResult:
+    def project_dat(self, proposed: torch.Tensor, current: torch.Tensor) -> RigidDATResult:
         """Project proposed unified positions through rigid-body consistent anti-rotational-lock DAT."""
         if self.rigid_dat is None:
             raise ValueError("CoupledSystem has enable_rigid_dat=False; pass enable_rigid_dat=True")
         return self.rigid_dat.project(
             proposed.detach().to(device=self.device),
             current.detach().to(device=self.device),
-            need_min_def=need_min_def,
         )
 
     @torch.no_grad()
@@ -831,6 +822,7 @@ class CoupledSystem:
             self_contact=ipc.config.self_contact,
         )
 
+    @torch.no_grad()
     def _eval_non_ipc_body(
         self,
         x: torch.Tensor,
@@ -849,7 +841,7 @@ class CoupledSystem:
         if self.abd is not None:
             sl = self.slices["abd"].sl
             res = self.abd.energy_grad_hess(
-                x[sl], inertial[sl], need_grad=need_grad, need_hess=need_hess, spd_eps=1e-6
+                x[sl].double(), inertial[sl].double(), need_grad=need_grad, need_hess=need_hess, spd_eps=1e-6
             )
             if total_e is not None:
                 total_e = total_e + res.energy.to(torch.float32)
@@ -1045,78 +1037,94 @@ class CoupledSystem:
         inertial = inertial.detach().to(device=self.device, dtype=torch.float32)
         current = current.detach().to(device=self.device, dtype=torch.float32)
 
-        use_cg = (
+        can_graph = (
             self.device.type == "cuda"
             and self.use_non_ipc_cuda_graph
             and (not torch.cuda.is_current_stream_capturing())
         )
-        if use_cg:
-            servo_ptrs = (
-                tuple(
-                    (
-                        int(j.target.data_ptr()),
-                        int(j.target_vel.data_ptr()),
-                        0 if j.prev_coord is None else int(j.prev_coord.data_ptr()),
-                    )
-                    for j in self.abd.joints
-                    if hasattr(j, "target") and hasattr(j, "prev_coord")
-                )
-                if self.abd is not None
-                else ()
+        abd_ws: Any = None
+        srv_has_prev = 0
+        if can_graph and self.abd is not None:
+            if (not self.abd.use_warp) or (self.abd.ground_k > 0.0 and self.abd.contact_body_ids.numel() > 0):
+                can_graph = False
+            else:
+                sl_abd = self.slices["abd"].sl
+                ws_c, pack_w = self.abd._get_warp_workspace(x[sl_abd])
+                if ws_c is None or pack_w is None or pack_w["other"]:
+                    can_graph = False
+                else:
+                    srv_p = pack_w["srv"]
+                    if srv_p is not None and (not ws_c.sync_live_servos(srv_p)):
+                        can_graph = False
+                    else:
+                        abd_ws = ws_c
+                        srv_has_prev = int(getattr(ws_c, "_srv_has_prev", 0))
+
+        if can_graph:
+            gkey = (
+                bool(need_energy),
+                bool(need_grad),
+                bool(need_hess),
+                srv_has_prev,
+                0 if abd_ws is None else id(abd_ws),
             )
-            gkey = (need_energy, need_grad, need_hess, servo_ptrs)
             plan = self._non_ipc_graph_cache.get(gkey)
             if plan is None:
-                if len(self._non_ipc_graph_cache) >= 8:
+                if len(self._non_ipc_graph_cache) >= 12:
                     self._non_ipc_graph_cache.clear()
-                bx = x.clone().contiguous()
-                bi = inertial.clone().contiguous()
-                bc = current.clone().contiguous()
-                # Warmup eagerly once so lazy caches (batched joints, Warp/Triton JIT) are populated
-                e_w, g_w, h_w = self._eval_non_ipc_body(
-                    bx, bi, bc, need_energy=need_energy, need_grad=need_grad, need_hess=need_hess
-                )
-                be = torch.empty_like(e_w) if e_w is not None else None
-                bg = torch.empty_like(g_w) if g_w is not None else None
-                bh = torch.empty_like(h_w) if h_w is not None else None
-
-                side = torch.cuda.Stream(device=self.device)
-                side.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.stream(side):
-                    eo, go, ho = self._eval_non_ipc_body(
-                        bx, bi, bc, need_energy=need_energy, need_grad=need_grad, need_hess=need_hess
+                x_buf = x.clone().contiguous()
+                i_buf = inertial.clone().contiguous()
+                c_buf = current.clone().contiguous()
+                side_stream = torch.cuda.Stream(device=self.device)
+                side_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side_stream):
+                    self._eval_non_ipc_body(
+                        x_buf, i_buf, c_buf,
+                        need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
                     )
-                    if be is not None and eo is not None:
-                        be.copy_(eo)
-                    if bg is not None and go is not None:
-                        bg.copy_(go)
-                    if bh is not None and ho is not None:
-                        bh.copy_(ho)
                 cg = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(cg, stream=side):
-                    eo, go, ho = self._eval_non_ipc_body(
-                        bx, bi, bc, need_energy=need_energy, need_grad=need_grad, need_hess=need_hess
+                with torch.cuda.graph(cg, stream=side_stream):
+                    e_cap, g_cap, h_cap = self._eval_non_ipc_body(
+                        x_buf, i_buf, c_buf,
+                        need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
                     )
-                    if be is not None and eo is not None:
-                        be.copy_(eo)
-                    if bg is not None and go is not None:
-                        bg.copy_(go)
-                    if bh is not None and ho is not None:
-                        bh.copy_(ho)
-                torch.cuda.current_stream(self.device).wait_stream(side)
-                plan = {"graph": cg, "bx": bx, "bi": bi, "bc": bc, "be": be, "bg": bg, "bh": bh}
+                torch.cuda.current_stream(self.device).wait_stream(side_stream)
+                plan = {
+                    "graph": cg,
+                    "x_buf": x_buf,
+                    "i_buf": i_buf,
+                    "c_buf": c_buf,
+                    "e_out": e_cap,
+                    "g_out": g_cap,
+                    "h_out": h_cap,
+                    "i_key": (inertial.data_ptr(), inertial._version),
+                    "c_key": (current.data_ptr(), current._version),
+                    "i_ref": inertial,
+                    "c_ref": current,
+                }
                 self._non_ipc_graph_cache[gkey] = plan
             else:
-                plan["bx"].copy_(x)
-                plan["bi"].copy_(inertial)
-                plan["bc"].copy_(current)
-                plan["graph"].replay()
-            total_e = plan["be"].clone() if plan["be"] is not None else None
-            grad = plan["bg"].clone() if plan["bg"] is not None else None
-            hess6 = plan["bh"].clone() if plan["bh"] is not None else None
+                plan["x_buf"].copy_(x)
+                ik = (inertial.data_ptr(), inertial._version)
+                if plan["i_key"] != ik:
+                    plan["i_buf"].copy_(inertial)
+                    plan["i_key"] = ik
+                    plan["i_ref"] = inertial
+                ck = (current.data_ptr(), current._version)
+                if plan["c_key"] != ck:
+                    plan["c_buf"].copy_(current)
+                    plan["c_key"] = ck
+                    plan["c_ref"] = current
+            plan["graph"].replay()
+            if abd_ws is not None and need_hess:
+                abd_ws.mark_h24_cached(x[self.slices["abd"].sl])
+            total_e = None if plan["e_out"] is None else plan["e_out"].clone()
+            grad = None if plan["g_out"] is None else plan["g_out"].clone()
+            hess6 = None if plan["h_out"] is None else plan["h_out"].clone()
         else:
             total_e, grad, hess6 = self._eval_non_ipc_body(
-                x, inertial, current, need_energy=need_energy, need_grad=need_grad, need_hess=need_hess
+                x, inertial, current,
+                need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
             )
 
         # Unified two-way C^2 VT+EE surface IPC + smooth Coulomb friction (opt-in)
@@ -1130,8 +1138,8 @@ class CoupledSystem:
                 current,
                 need_grad=need_grad,
                 need_hess=need_hess,
+                need_edges=False,
                 project_spd=True,
-                want_active_edges=False,
             )
             if total_e is not None:
                 total_e = total_e + ct.energy.to(torch.float32)
