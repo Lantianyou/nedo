@@ -72,6 +72,8 @@ class JointBody:
             state.previous_velocity = state.velocity.clone()
         state.inertial, init_target = solver.predict(state, control)
         state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
+        if self.config.refresh_interval is None and bool(self.joint.needs_refresh_tensor[0]):
+            self.joint.detect(self.joint.pack(state.candidate, self.positions))
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
         if hasattr(solver.network, "on_new_frame"):
@@ -121,6 +123,8 @@ class JointBody:
             state.candidate, self.positions = self.joint.project(
                 candidate, self.positions, proposed, target, current=combined,
             )
+            if self.config.refresh_interval is None and bool(self.joint.needs_refresh_tensor[0]):
+                self.joint.detect(self.joint.pack(state.candidate, self.positions))
             body_dirty = self.joint.last_body_moved
             state.collision_snapshot = self.joint.cloth_snapshot
             state.history = History(
