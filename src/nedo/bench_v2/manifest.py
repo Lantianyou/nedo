@@ -836,7 +836,7 @@ CORE_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 1500.0, "friction": 0.30},
         kinematic_fn="table_cloth_fold_drag",
         snapshot_frames=(0, 25, 50, 75, 100, 125),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="manip_thin_scoop",
@@ -852,7 +852,7 @@ CORE_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 2000.0, "friction": 0.25},
         kinematic_fn="beveled_blade_table_scoop",
         snapshot_frames=(0, 20, 40, 60, 80, 100),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="manip_adversarial_poke",
@@ -868,7 +868,7 @@ CORE_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 2500.0, "friction": 0.20},
         kinematic_fn="rl_jitter_probe_poke",
         snapshot_frames=(0, 20, 40, 60, 80, 100),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="manip_overconstrain_jam",
@@ -884,7 +884,7 @@ CORE_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 2500.0, "friction": 0.35},
         kinematic_fn="gripper_near_limit_overpress_release",
         snapshot_frames=(0, 20, 40, 60, 80, 100),
-        implemented=False,
+        implemented=True,
     ),
 )
 
@@ -905,7 +905,7 @@ HOLDOUT_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"gravity": 9.81, "band_young": [1e3, 1e10, 1e4, 1e9, 1e5, 1e8, 1e3, 1e10], "tet_nu": 0.44},
         kinematic_fn="cantilever_pinned_left_rot90",
         snapshot_frames=(0, 30, 60, 120, 180, 240, 290),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="holdout_bilateral_pinch_5layer",
@@ -921,7 +921,7 @@ HOLDOUT_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 1.5e4, "friction": 0.30},
         kinematic_fn="bilateral_plate_pinch_rot90",
         snapshot_frames=(0, 30, 60, 120, 180, 240, 290),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="holdout_narrow_slide_long",
@@ -937,7 +937,7 @@ HOLDOUT_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 1.5e4, "pull_speed": 0.70},
         kinematic_fn="narrow_slot_tangential_pull_rot90",
         snapshot_frames=(0, 30, 60, 120, 180, 240, 290),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="holdout_rod_cross_dense",
@@ -953,7 +953,7 @@ HOLDOUT_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"k_stretch": 5e5, "k_bend": 0.2, "d_hat": 0.002, "contact_k": 2.5e4},
         kinematic_fn="orthogonal_taut_rod_cross_sweep_rot90",
         snapshot_frames=(0, 30, 60, 120, 180, 240, 290),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="holdout_sheet_insert_hires",
@@ -969,7 +969,7 @@ HOLDOUT_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 2e4, "friction": 0.25},
         kinematic_fn="angled_chamfer_slot_insert_rot90",
         snapshot_frames=(0, 30, 60, 120, 180, 240, 290),
-        implemented=False,
+        implemented=True,
     ),
     SceneManifest(
         scene_id="holdout_adversarial_poke_hires",
@@ -985,7 +985,7 @@ HOLDOUT_SCENE_MANIFESTS: tuple[SceneManifest, ...] = (
         material_params={"d_hat": 0.002, "contact_k": 2.5e4, "friction": 0.25},
         kinematic_fn="rl_jitter_probe_poke_rot90",
         snapshot_frames=(0, 30, 60, 120, 180, 240, 290),
-        implemented=False,
+        implemented=True,
     ),
 )
 

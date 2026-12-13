@@ -27,6 +27,8 @@ from .gates import GM_FLOOR, HARD_GATE_THRESHOLDS, _geomean
 from .manifest import TIER1_GROUPS, UNIFIED_CORE_SCENE_IDS
 from .scenes_tier1_extra import EXTENDED_STRESS_SCENE_IDS, TIER1_EXTRA_SCENE_IDS
 from .scenes_tier2_manip import TIER2_MANIP_WAVE1_SCENE_IDS
+from .scenes_tier2_wave2 import TIER2_MANIP_WAVE2_SCENE_IDS
+from .scenes_tier3_holdout import TIER3_HOLDOUT_SCENE_IDS
 
 EXTENDED_WAVE1_SCENE_IDS: tuple[str, ...] = (
     *TIER1_EXTRA_SCENE_IDS,
@@ -34,7 +36,11 @@ EXTENDED_WAVE1_SCENE_IDS: tuple[str, ...] = (
     *EXTENDED_STRESS_SCENE_IDS,
 )
 
+EXTENDED_WAVE2_SCENE_IDS: tuple[str, ...] = TIER2_MANIP_WAVE2_SCENE_IDS
+HOLDOUT_SEALED_SCENE_IDS: tuple[str, ...] = TIER3_HOLDOUT_SCENE_IDS
+
 EXTENDED_GROUPS: tuple[str, ...] = (*TIER1_GROUPS, "manip", "stress_scale")
+SCORECARD_GROUPS: tuple[str, ...] = (*EXTENDED_GROUPS, "holdout")
 
 ORIGINAL_NEDO_NAME = "original_nedo_2026_12_05"
 ORIGINAL_NEDO_DEFAULT_CKPT = "checkpoints/2026-12-05.pt"
@@ -132,7 +138,7 @@ def _check_scene_stage1(pa: dict[str, Any], pb: dict[str, Any] | None) -> tuple[
                 viols.append(
                     f"proto_b_pen={pb.get('total_penetrations', 0)}/tun={pb.get('total_tunneling', 0)}"
                 )
-        if pb.get("tier", 0) in (1, 2):
+        if pb.get("tier", 0) in (1, 2, 3):
             dr = float(pb.get("disp_ratio", 1.0))
             if (not math.isfinite(dr)) or dr < HARD_GATE_THRESHOLDS["disp_ratio_min"] or dr > HARD_GATE_THRESHOLDS["disp_ratio_max"]:
                 viols.append(f"disp_ratio={dr:.3f}")
@@ -262,8 +268,8 @@ def build_ratchet_scorecard(
     gain_orig: dict[str, float] = {}
     parity_new: dict[str, float] = {}
 
-    for grp in EXTENDED_GROUPS:
-        g_rows = [r for r in rows if r.tier in (1, 2) and r.group == grp]
+    for grp in SCORECARD_GROUPS:
+        g_rows = [r for r in rows if r.tier in (1, 2, 3) and r.group == grp]
         if not g_rows:
             continue
         gm_mod[grp] = _geomean([r.gap_model for r in g_rows])
@@ -368,7 +374,7 @@ def render_scorecard_markdown(sc: RatchetScorecard) -> str:
     lines.append("## 1. Per-Group Geometric Mean Comparison (Original NeDO vs NeDO V2 vs PCG vs Newton)")
     lines.append("| Group | Orig NeDO | NeDO V2 | PCG | Newton | V2 Gain vs Orig | V2 / Newton |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
-    for grp in EXTENDED_GROUPS:
+    for grp in SCORECARD_GROUPS:
         if grp not in sc.group_gm_model:
             continue
         lines.append(
@@ -402,9 +408,12 @@ def render_scorecard_markdown(sc: RatchetScorecard) -> str:
 __all__ = [
     "EXTENDED_GROUPS",
     "EXTENDED_WAVE1_SCENE_IDS",
+    "EXTENDED_WAVE2_SCENE_IDS",
+    "HOLDOUT_SEALED_SCENE_IDS",
     "ORIGINAL_NEDO_DEFAULT_CKPT",
     "ORIGINAL_NEDO_NAME",
     "PROMOTION_THRESHOLDS",
+    "SCORECARD_GROUPS",
     "UNIFIED_CORE_SCENE_IDS",
     "PromotionVerdict",
     "RatchetScorecard",

@@ -33,12 +33,17 @@ from .scenes_tier1_extra import (
     TIER1_EXTRA_SCENE_IDS,
 )
 from .scenes_tier2_manip import TIER2_MANIP_WAVE1_SCENE_IDS
+from .scenes_tier2_wave2 import TIER2_MANIP_WAVE2_SCENE_IDS
+from .scenes_tier3_holdout import TIER3_HOLDOUT_SCENE_IDS
 from .scorecard import (
     EXTENDED_GROUPS,
     EXTENDED_WAVE1_SCENE_IDS,
+    EXTENDED_WAVE2_SCENE_IDS,
+    HOLDOUT_SEALED_SCENE_IDS,
     ORIGINAL_NEDO_DEFAULT_CKPT,
     ORIGINAL_NEDO_NAME,
     PROMOTION_THRESHOLDS,
+    SCORECARD_GROUPS,
     PromotionVerdict,
     RatchetScorecard,
     SceneScoreRow,
@@ -55,14 +60,19 @@ __all__ = [
     "EXTENDED_STRESS_MANIFESTS",
     "EXTENDED_STRESS_SCENE_IDS",
     "EXTENDED_WAVE1_SCENE_IDS",
+    "EXTENDED_WAVE2_SCENE_IDS",
     "HOLDOUT_SCENE_MANIFESTS",
+    "HOLDOUT_SEALED_SCENE_IDS",
     "ORIGINAL_NEDO_DEFAULT_CKPT",
     "ORIGINAL_NEDO_NAME",
     "PROMOTION_THRESHOLDS",
+    "SCORECARD_GROUPS",
     "STRESS_AXES",
     "TIER1_EXTRA_SCENE_IDS",
     "TIER1_GROUPS",
     "TIER2_MANIP_WAVE1_SCENE_IDS",
+    "TIER2_MANIP_WAVE2_SCENE_IDS",
+    "TIER3_HOLDOUT_SCENE_IDS",
     "UNIFIED_CORE_SCENE_IDS",
     "PromotionVerdict",
     "RatchetScorecard",
