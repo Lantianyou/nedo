@@ -633,7 +633,7 @@ def _print_daemon_status(st: dict[str, Any]) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    if not getattr(args, "ssh", False) and os.environ.get("NEDOD_DISABLE") != "1":
+    if not getattr(args, "ssh", False) and os.environ.get("NEDOD_DISABLE") != "1" and daemon_healthy(DEFAULT_CONTROL_URL):
         try:
             st = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/status", timeout=2.0)
             nodes = st.get("nodes", {})

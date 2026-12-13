@@ -177,6 +177,9 @@ def http_post_json(url: str, body: dict[str, Any], *, timeout: float = 15.0) -> 
 
 
 def daemon_healthy(base_url: str = DEFAULT_CONTROL_URL, *, timeout: float = 1.5) -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("NEDOD_TEST_ALLOW_LIVE") != "1":
+        if "127.0.0.1" not in base_url and "localhost" not in base_url:
+            return False
     try:
         res = http_get_json(f"{base_url.rstrip('/')}/health", timeout=timeout)
         return bool(res.get("ok"))
