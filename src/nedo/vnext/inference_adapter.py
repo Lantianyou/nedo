@@ -30,6 +30,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
     geom_features: bool = True
     multigrid: bool = True
     supports_solver_cuda_graph: bool = False
+    use_armijo_safeguard: bool = True
 
     def __init__(
         self,
@@ -51,6 +52,12 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._cached_bundle: HonestAMGBundle | None = None
         self._cached_sa_state: object | None = None
         self._iter_in_frame: int = 0
+        self._max_step_cap: float = float(self.cfg.step_cap_smooth)
+
+    def configure_step_cap(self, max_step: float) -> None:
+        """Set per-iteration max displacement cap (e.g. `0.5 * dat_gamma * query_radius` on DAT scenes)."""
+        if max_step > 0.0:
+            self._max_step_cap = float(max_step)
 
     def build_graph(
         self,
@@ -256,7 +263,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
         # Strict descent & finite safeguard
         if (not bool(torch.isfinite(dx_f64).all())) or float((dx_f64 * g_f64).sum().item()) >= 0.0:
             dx_f64 = p_vcycle.masked_fill(pin_m, 0.0)
-        dx_f64 = self._cap_step(dx_f64, cfg.step_cap_smooth).masked_fill(pin_m, 0.0)
+        dx_f64 = self._cap_step(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
 
         opt.last_grad = g_f64.detach()
         opt.last_step = dx_f64.detach()

@@ -119,6 +119,8 @@ class Solver:
                 self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
             else:
                 self.max_log_scale = None
+            if hasattr(self.network, "configure_step_cap"):
+                self.network.configure_step_cap(0.5 * self.dat.gamma * self.dat.query_radius)
         else:
             self.dat = None
             self.max_log_scale = None
@@ -487,6 +489,69 @@ class Solver:
                 cloth_stiffness=cloth_stiffness,
             )
             update, history = self.network_update(inputs)
+            if bool(getattr(self.network, "use_armijo_safeguard", False)) and not self.network.training:
+                current = state.candidate.detach()
+                e_before_t, _ = self.energy.evaluate(
+                    current,
+                    state.inertial,
+                    state.positions,
+                    state.body_contact,
+                    cloth_pairs=state.collision_snapshot.contacts,
+                    cloth_stiffness=cloth_stiffness,
+                    body_stiffness=body_stiffness,
+                )
+                e_before = float(e_before_t.item())
+                tol_e = 1e-10 * max(abs(e_before), 1.0)
+                dx_raw = update[0]
+                cand1 = self._truncate(state, self.constrain(current + dx_raw, control))
+                p_safe = cand1 - current
+                alpha = 1.0
+                best_res: StepResult | None = None
+                for _ls in range(6):
+                    cand_prop = cand1 if _ls == 0 else self.constrain(current + alpha * p_safe, control)
+                    e_try_t, terms_try = self.energy.evaluate(
+                        cand_prop,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                    e_try = float(e_try_t.item())
+                    if math.isfinite(e_try) and e_try <= e_before + tol_e:
+                        next_history = History(
+                            history.last_gradient.clone(),
+                            (cand_prop - current)[None],
+                            self.clamp_log_scale(history.log_scale).clone(),
+                            None if history.latent is None else history.latent.clone(),
+                            positions=current[None].detach().clone(),
+                        )
+                        best_res = StepResult(cand_prop, next_history, e_try_t, terms_try if compute_energy else {})
+                        break
+                    alpha *= 0.5
+                if best_res is not None:
+                    return best_res
+                # Reject uphill step cleanly without corrupting state
+                rej_terms = {}
+                if compute_energy:
+                    _, rej_terms = self.energy.evaluate(
+                        current,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                zero_hist = History(
+                    history.last_gradient.clone(),
+                    torch.zeros_like(update),
+                    self.clamp_log_scale(history.log_scale).clone(),
+                    None if history.latent is None else history.latent.clone(),
+                    positions=current[None].detach().clone(),
+                )
+                return StepResult(current, zero_hist, e_before_t, rej_terms)
             return self.evaluate_update(
                 state,
                 control,
