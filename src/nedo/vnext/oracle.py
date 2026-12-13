@@ -25,7 +25,12 @@ from ..bench_v2.problem import (
 from ..bench_v2.solvers import _init_candidate
 from ..nn import build_graph as build_foundation_graph
 from ..nn.coarsening import MultigridMeshGraph
-from ..nn.dynamic_contact_amg import DynamicContactPack
+from ..nn.dynamic_contact_amg import (
+    DynamicContactPack,
+    extract_abd_joint_contact_pack,
+    extract_surface_ipc_contact_pack,
+    merge_contact_packs,
+)
 from ..nn.sa_amg import SAAMGStateCache
 from .state import OracleEval, PhysicsState, ProjectionResult
 
@@ -636,7 +641,7 @@ class CoupledSystemOracle:
 
     @property
     def dat_enabled(self) -> bool:
-        return False
+        return getattr(self.system, "rigid_dat", None) is not None
 
     @property
     def moving_body(self) -> bool:
@@ -717,11 +722,31 @@ class CoupledSystemOracle:
         e_val = float(self.system.energy_f64(x_f64.detach().double(), phys.inertial, phys.x_prev).item()) if hasattr(
             self.system, "energy_f64"
         ) else float(e32.item())
+
+        cpack: DynamicContactPack | None = None
+        ipc_eng = getattr(self.system, "surface_ipc_engine", None)
+        if ipc_eng is not None:
+            abd_h12 = getattr(self.system, "last_abd_contact_hess12", None)
+            cpack = extract_surface_ipc_contact_pack(
+                ipc_eng,
+                x32,
+                c32,
+                x_lag_global=phys.x_lag.detach().float() if phys.x_lag is not None else None,
+                abd_contact_h12=abd_h12,
+            )
+        abd_sys = getattr(self.system, "abd", None)
+        slices = getattr(self.system, "slices", None)
+        if abd_sys is not None and isinstance(slices, dict) and "abd" in slices:
+            sl_abd = slices["abd"].sl
+            abd_offset = int(sl_abd.start or 0)
+            jpack = extract_abd_joint_contact_pack(abd_sys, x32[sl_abd], node_offset=abd_offset)
+            cpack = merge_contact_packs(cpack, jpack)
+
         return OracleEval(
             energy=e_val,
             grad_f64=g32.detach().double().masked_fill(self.pinned[:, None], 0.0),
             hess6_f32=h6.detach().float(),
-            contact_pack=None,
+            contact_pack=cpack,
         )
 
     @torch.no_grad()
@@ -755,7 +780,26 @@ class CoupledSystemOracle:
         advance_body: bool = False,
     ) -> ProjectionResult:
         del advance_body
-        xp = torch.where(self.pinned[:, None], x_base_f64.detach().double(), x_prop_f64.detach().double())
+        x0 = x_base_f64.detach().double()
+        xp = torch.where(self.pinned[:, None], x0, x_prop_f64.detach().double())
+        if getattr(self.system, "rigid_dat", None) is not None:
+            res = self.system.project_dat(xp.float(), x0.float())
+            xd = res.positions.detach().double()
+            if bool(self.pinned.any()):
+                xd = torch.where(self.pinned[:, None], x0, xd)
+            waste = xp - xd
+            w_len = waste.norm(dim=-1, keepdim=True)
+            clipped = w_len.squeeze(-1) > 1e-7
+            n_clip = torch.where(w_len > 1e-12, waste / w_len.clamp_min(1e-12), torch.zeros_like(waste))
+            return ProjectionResult(
+                x_dat_f64=xd,
+                body_positions=phys.body_pos,
+                needs_refresh=False,
+                clipped_mask=clipped,
+                avg_normals_f64=n_clip,
+                win_normals_f64=n_clip,
+                clip_normals_f64=n_clip,
+            )
         zeros = torch.zeros_like(xp)
         return ProjectionResult(
             x_dat_f64=xp,

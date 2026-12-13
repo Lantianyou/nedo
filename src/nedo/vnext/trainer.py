@@ -55,6 +55,7 @@ class TrainingEpisode:
     name: str
     oracle: PhysicsOracle
     make_state: Callable[[], PhysicsState]
+    on_complete: Callable[[PhysicsState, bool], None] | None = None
 
 
 class EpisodePool:
@@ -164,6 +165,9 @@ class NPCOv2Trainer:
             t0_acc_tot += res.telemetry.tier0_accepts
             t0_all_tot += res.telemetry.tier0_accepts + res.telemetry.tier0_rejects
             esc_tot += res.telemetry.tier1_escalations
+
+            if ep.on_complete is not None:
+                ep.on_complete(res.phys, res.telemetry.exploded)
 
             if res.telemetry.exploded:
                 continue
