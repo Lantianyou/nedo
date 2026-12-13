@@ -4,6 +4,7 @@ from __future__ import annotations
 from .checkpoint import NPCO_V2_SCHEMA_VERSION, load_npco_v2_checkpoint, save_npco_v2_checkpoint
 from .config import DATJacMode, DATNormalMode, GraphDispatchMode, LSMode, NPCOv2Config, SolverBudget, SubspaceMode
 from .cuda_graph import CaptureReport, TieredGraphDispatcher, supports_cuda_conditional_graph
+from .inference_adapter import NPCOv2OptimizerAdapter
 from .kernels import (
     EscalationPredicateState,
     LocalMetricWorkspace,
@@ -71,6 +72,7 @@ __all__ = [
     "NPCOv2BenchSolver",
     "NPCOv2Config",
     "NPCOv2Net",
+    "NPCOv2OptimizerAdapter",
     "NPCOv2Proposal",
     "NPCOv2TrainConfig",
     "NPCOv2Trainer",

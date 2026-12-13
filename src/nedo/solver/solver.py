@@ -279,6 +279,8 @@ class Solver:
                 self.init_dat_candidate(state, target)
             state.iteration = 0
             self.invalidate_hessian()
+            if hasattr(self.network, "on_new_frame"):
+                self.network.on_new_frame(state.positions)
             if state.history is None:
                 state.history = self.network.initial_history(state.positions[None])
         finally:
@@ -530,6 +532,7 @@ class Solver:
             use_graph = (
                 self.config.cuda_graph
                 and not self.network.training
+                and bool(getattr(self.network, "supports_solver_cuda_graph", True))
             )
             if use_graph:
                 from .graph import ITER_INDEX
@@ -631,6 +634,7 @@ class Solver:
                 len(controls) > 1
                 and self.config.cuda_graph
                 and not self.network.training
+                and bool(getattr(self.network, "supports_solver_cuda_graph", True))
             )
             if use_graph:
                 self.inference_network()

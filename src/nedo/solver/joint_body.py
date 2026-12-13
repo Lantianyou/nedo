@@ -72,6 +72,8 @@ class JointBody:
         state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
+        if hasattr(solver.network, "on_new_frame"):
+            solver.network.on_new_frame(state.positions)
         if state.history is None:
             state.history = solver.network.initial_history(state.positions[None])
 
