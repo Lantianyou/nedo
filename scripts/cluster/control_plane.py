@@ -219,6 +219,7 @@ class ControlPlaneStore:
         self._write_lock = threading.RLock()
         self._vm_cache: dict[str, Any] = {}
         self._vm_cache_ts = 0.0
+        self._profile_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -537,6 +538,32 @@ class ControlPlaneStore:
     # Content-Addressed Bench Submission + Work-Stealing Queue
     # ------------------------------------------------------------------
 
+    def _resolve_profile(self, checkout_dir: str, profile: str) -> dict[str, Any]:
+        """Resolve `PROFILES[profile]` inside `checkout_dir` once and cache in RAM."""
+        key = (checkout_dir, profile)
+        if key in self._profile_cache:
+            return self._profile_cache[key]
+        helper = (
+            "import json, sys; "
+            "from nedo.bench_v2.unified import PROFILES, DEFAULT_REF_CACHE, DEFAULT_EXTENDED_REF_CACHE, "
+            "DEFAULT_BASELINES_CACHE, DEFAULT_EXTENDED_BASELINES_CACHE; "
+            "p = PROFILES[sys.argv[1]]; ext = bool(p.get('extended', False)); "
+            "print(json.dumps({"
+            "'scene_ids': list(p['scenes']), 'ks': list(p['ks']), 'stage': int(p['stage']), "
+            "'is_extended': ext, "
+            "'ref_cache': str(p.get('ref_cache', DEFAULT_EXTENDED_REF_CACHE if ext else DEFAULT_REF_CACHE)), "
+            "'baselines_cache': str(p.get('baselines_cache', DEFAULT_EXTENDED_BASELINES_CACHE if ext else DEFAULT_BASELINES_CACHE))"
+            "}))"
+        )
+        py = REMOTE_PYTHON if Path(REMOTE_PYTHON).exists() else sys.executable
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(checkout_dir) / "src")
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        out = subprocess.check_output([py, "-c", helper, profile], env=env, text=True, timeout=30)
+        resolved = json.loads(out.strip().splitlines()[-1])
+        self._profile_cache[key] = resolved
+        return resolved
+
     def submit_bench(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Submit a parallel scene-level benchmark with content-addressed caching."""
         name = str(payload["name"])
@@ -544,12 +571,21 @@ class ControlPlaneStore:
         checkout_dir = str(payload["checkout_dir"])
         ckpt = payload.get("ckpt")
         out_dir = str(payload.get("out_dir") or f"/data/shared/runs/unified/bench/{name}_{profile}")
-        scene_ids = list(payload["scene_ids"])
-        ks = [int(k) for k in payload["ks"]]
-        stage = int(payload["stage"])
-        ref_cache = str(payload["ref_cache"])
-        baselines_cache = str(payload["baselines_cache"])
-        is_extended = bool(payload.get("is_extended", False))
+        if "scene_ids" not in payload or not payload["scene_ids"]:
+            prof_meta = self._resolve_profile(checkout_dir, profile)
+            scene_ids = list(prof_meta["scene_ids"])
+            ks = [int(k) for k in payload.get("ks", prof_meta["ks"])]
+            stage = int(payload.get("stage", prof_meta["stage"]))
+            ref_cache = str(payload.get("ref_cache", prof_meta["ref_cache"]))
+            baselines_cache = str(payload.get("baselines_cache", prof_meta["baselines_cache"]))
+            is_extended = bool(payload.get("is_extended", prof_meta["is_extended"]))
+        else:
+            scene_ids = list(payload["scene_ids"])
+            ks = [int(k) for k in payload["ks"]]
+            stage = int(payload["stage"])
+            ref_cache = str(payload["ref_cache"])
+            baselines_cache = str(payload["baselines_cache"])
+            is_extended = bool(payload.get("is_extended", False))
         use_fused = bool(payload.get("use_fused", True))
         rollout_frames = payload.get("rollout_frames")
         anchor_ckpt = payload.get("anchor_ckpt")
