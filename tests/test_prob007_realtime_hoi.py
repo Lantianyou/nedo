@@ -460,3 +460,64 @@ def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother() -> None:
     x_exp = torch.einsum("ab,nbk->nak", q_mat, x_sol)
     o3_err = float((x_rot - x_exp).norm().item() / x_exp.norm().clamp_min(1e-12).item())
     assert o3_err < 1e-4, f"O(3) equivariance error {o3_err}"
+
+    # Verify strict O(N+E) path (never dense Cholesky bypass for N > 64) and repeated CUDA-graph replay parity
+    assert solver._l_dense is None and solver._l_dense_f32 is None
+    rhs2 = torch.randn((80, 3, 2), dtype=torch.float64, device=dev)
+    rhs2[:4] = 0.0
+    x_sol2 = solver.solve_batched(rhs2, n_cg=12)
+    rel_res2 = (solver.spmv_batched(x_sol2) - rhs2).norm(dim=(0, 1)) / rhs2.norm(dim=(0, 1)).clamp_min(1e-12)
+    assert float(rel_res2.max().item()) < 1e-6, f"CUDA-graph replay PCG residual too high: {rel_res2}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dc_spd_project_dense_and_revolute_subspace_parity() -> None:
+    """Verify zero-cuSOLVER Warp D x D PSD projection and 9-DOF revolute subspace parity to 1e-12."""
+    from nedo.nn.dynamic_contact_amg import extract_abd_joint_contact_pack
+    from nedo.nn.fused.dynamic_contact_kernels import dc_spd_project_dense_warp
+    from nedo.physics.abd.joints import RevoluteJoint, spd_project_dense
+    from nedo.physics.abd.servo import JointLimit, JointPDServo
+    from nedo.physics.abd.system import ABDSystem
+
+    dev = torch.device("cuda")
+    torch.manual_seed(7)
+    for dim in (9, 12, 24):
+        mat = torch.randn(6, dim, dim, dtype=torch.float64, device=dev)
+        mat = 0.5 * (mat + mat.transpose(-1, -2)) * 1e4
+        mat[0].zero_()
+        mat[1] = mat[1] @ mat[1].T
+        ref = spd_project_dense(mat, 0.0)
+        got = dc_spd_project_dense_warp(mat)
+        rel = float((ref - got).abs().max().item() / ref.abs().max().clamp_min(1e-12).item())
+        assert rel < 1e-11, f"dc_spd_project_dense_warp D={dim} mismatch {rel}"
+
+    # 3-body revolute chain with limits + PD servos: verify batched 9-DOF subspace == exact 24x24 eigh
+    q0 = torch.zeros((12, 3), dtype=torch.float64, device=dev)
+    for b in range(3):
+        c = torch.tensor([0.05 * b, 0.0, 0.0], dtype=torch.float64, device=dev)
+        q0[4 * b] = c
+        q0[4 * b + 1] = c + torch.tensor([0.04, 0.0, 0.0], dtype=torch.float64, device=dev)
+        q0[4 * b + 2] = c + torch.tensor([0.0, 0.04, 0.0], dtype=torch.float64, device=dev)
+        q0[4 * b + 3] = c + torch.tensor([0.0, 0.0, 0.04], dtype=torch.float64, device=dev)
+    j0 = RevoluteJoint([1], [[-0.025, 0.0, 0.0]], [[0.0, 0.0, 1.0]], 4e4, stiffness_axis=3e4,
+                       body_b=[0], local_b=[[0.025, 0.0, 0.0]], axis_b=[[0.0, 0.0, 1.0]], device=dev)
+    j1 = RevoluteJoint([2], [[-0.025, 0.0, 0.0]], [[0.0, 0.0, 1.0]], 4e4, stiffness_axis=3e4,
+                       body_b=[1], local_b=[[0.025, 0.0, 0.0]], axis_b=[[0.0, 0.0, 1.0]], device=dev)
+    lim0 = JointLimit.for_revolute(j0, lower=-0.2, upper=0.2, stiffness=1e4)
+    lim1 = JointLimit.for_revolute(j1, lower=-0.2, upper=0.2, stiffness=1e4)
+    srv0 = JointPDServo.for_revolute(j0, target=0.35, kp=60.0, kd=1.0, prev_angle=0.0, dt=1.0 / 60.0, tau_max=3.0)
+    srv1 = JointPDServo.for_revolute(j1, target=-0.30, kp=50.0, kd=1.0, prev_angle=0.0, dt=1.0 / 60.0, tau_max=3.0)
+    abd = ABDSystem(
+        lengths=torch.full((3,), 0.04, dtype=torch.float64, device=dev),
+        masses=torch.full((3,), 0.05, dtype=torch.float64, device=dev),
+        extents=torch.full((3, 3), 0.04, dtype=torch.float64, device=dev),
+        kappa=torch.full((3,), 1e6, dtype=torch.float64, device=dev),
+        joints=[j0, lim0, srv0, j1, lim1, srv1],
+    )
+    q_pert = q0 + 0.008 * torch.randn_like(q0)
+    pack = extract_abd_joint_contact_pack(abd, q_pert, node_offset=0)
+    assert pack is not None and pack.abd_pair_h24 is not None
+    refs = [j.coupled_hessian(q_pert, abd.lengths, project_psd=True, _validate=False) for j in (lim0, lim1, srv0, srv1)]
+    ref_cat = torch.cat(refs, dim=0)
+    rel_j = float((pack.abd_pair_h24 - ref_cat).abs().max().item() / ref_cat.abs().max().clamp_min(1e-12).item())
+    assert rel_j < 1e-11, f"Batched 9-DOF revolute PSD projection mismatch {rel_j}"
