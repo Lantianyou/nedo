@@ -313,6 +313,16 @@ class BenchProblemOracle:
             gam = float(problem.manifest.material_params.get("dat_gamma", 0.85))
             self._step_cap_contact = max(0.02, 0.5 * gam * q_r)
 
+        self._hoi_fused: Any = None
+        self._hoi_cpack: DynamicContactPack | None = None
+        self._hoi_lag_x: torch.Tensor | None = None
+        eng_fn = getattr(problem, "get_fused_engine", None)
+        if self._dev.type == "cuda" and callable(eng_fn):
+            eng = eng_fn()
+            if eng is not None and bool(getattr(eng, "supports_problem", False)):
+                self._hoi_fused = eng
+                self._hoi_cpack = eng.build_static_contact_pack()
+
     @property
     def num_nodes(self) -> int:
         return int(self.problem.num_nodes)
@@ -384,6 +394,44 @@ class BenchProblemOracle:
             else b_cur
         )
         cand32, b_pos = _init_candidate(self.problem, x_c32, inertial32, b_cur, ctrl, ctx, tracker)
+        if (
+            self.problem.dat_enabled
+            and b_cur is not None
+            and b_tgt is not None
+            and float((b_tgt - b_cur).abs().max().item()) > 1e-7
+        ):
+            # Advance (inertial, body_target) jointly like reference.py so moving rigid pinchers/plates
+            # co-move with the cloth's inertial velocity instead of slamming stationary cloth with 1.15x push.
+            x_prop = inertial32.clone()
+            if ctrl.pin_targets is not None and bool(self.problem.pinned.any()):
+                x_prop[self.problem.pinned] = ctrl.pin_targets.to(device=self._dev, dtype=torch.float32)
+            x_cur = x_c32.clone()
+            b_pos = b_cur.clone()
+            for _ in range(8):
+                proj = self.problem.project_dat(x_prop, x_cur, b_pos, b_tgt, ctx)
+                x_cur = proj.positions.float()
+                if ctrl.pin_targets is not None and bool(self.problem.pinned.any()):
+                    x_pin = x_cur.clone()
+                    x_pin[self.problem.pinned] = ctrl.pin_targets.to(device=self._dev, dtype=torch.float32)
+                    if self.problem.audit_penetrations(x_c32, x_pin, b_cur, proj.body_positions).total_violations == 0:
+                        x_cur = x_pin
+                if proj.body_positions is not None:
+                    b_pos = proj.body_positions.float()
+                if tracker is not None and proj.needs_refresh:
+                    tracker.refreshes += 1
+                if (not proj.needs_refresh) and float((b_tgt - b_pos).abs().max().item()) < 1e-6:
+                    break
+            if ctx is not None and ctx.body_dat is not None and b_pos is not None:
+                ctx.body_dat.detect(ctx.body_dat.pack(x_cur, b_pos))
+                ctx.collision_snapshot = ctx.body_dat.cloth_snapshot
+                ctx.cross_pairs = ctx.body_dat.cross_pairs
+                ctx.body_curr = b_pos
+                if ctx.body_prev is not None:
+                    q_fn = getattr(self.problem, "_query_body_contact", None)
+                    if callable(q_fn):
+                        ctx.body_contact = q_fn(x_cur, b_pos, ctx.body_prev, ctx, refit=True)
+            cand32 = x_cur
+        self._hoi_lag_x = None
         x64 = cand32.detach().double()
         pin_tgt = (
             ctrl.pin_targets.detach().to(device=self._dev, dtype=torch.float64)
@@ -425,6 +473,17 @@ class BenchProblemOracle:
             return moved
         return False
 
+    def _hoi_targets64(self, phys: PhysicsState) -> torch.Tensor:
+        ctx = phys.ctx
+        if ctx is not None and ctx.body_curr is not None:
+            return ctx.body_curr.detach().to(device=self._dev, dtype=torch.float64).contiguous()
+        if phys.body_target is not None:
+            return phys.body_target.detach().to(device=self._dev, dtype=torch.float64).contiguous()
+        fn = getattr(self.problem, "_servo_target_fn", None)
+        if callable(fn):
+            return fn(self.problem.dt).detach().to(device=self._dev, dtype=torch.float64).contiguous()
+        return torch.zeros((1, 7), dtype=torch.float64, device=self._dev)
+
     @torch.no_grad()
     def evaluate(
         self,
@@ -439,6 +498,20 @@ class BenchProblemOracle:
         c64 = phys.x_prev
         ctx = phys.ctx
         xl = phys.x_lag if x_lag is None else x_lag.detach().to(device=self._dev, dtype=torch.float64)
+
+        # Exact FP64 Warp fast path for HOIBenchProblem (~50-100x faster than eager PyTorch autograd)
+        if self._hoi_fused is not None and (xl is None or float((x64 - xl).abs().max().item()) <= 1e-14):
+            targets64 = self._hoi_targets64(phys)
+            e64, g64_buf, _h6_64, _g32, h6_32 = self._hoi_fused.eval_and_pack(
+                x64.contiguous(), i64.contiguous(), c64.contiguous(), targets64
+            )
+            self._hoi_lag_x = x64.clone()
+            return OracleEval(
+                energy=float(e64.item()),
+                grad_f64=g64_buf.detach().clone(),
+                hess6_f32=h6_32.detach().clone(),
+                contact_pack=self._hoi_cpack,
+            )
 
         diff_fn = getattr(self.problem, "_eval_energy_f64_differentiable", None)
         if callable(diff_fn):
@@ -488,6 +561,17 @@ class BenchProblemOracle:
         c64 = phys.x_prev
         ctx = phys.ctx
         xl = phys.x_lag if x_lag is None else x_lag.detach().to(device=self._dev, dtype=torch.float64)
+
+        if (
+            self._hoi_fused is not None
+            and self._hoi_lag_x is not None
+            and xl is not None
+            and float((xl - self._hoi_lag_x).abs().max().item()) <= 1e-14
+        ):
+            targets64 = self._hoi_targets64(phys)
+            return self._hoi_fused.eval_lagged_energy_single_f64(
+                x64.contiguous(), i64.contiguous(), c64.contiguous(), targets64
+            )
 
         eval_lagged_fn = getattr(self.problem, "eval_lagged_energy_f64", None)
         if callable(eval_lagged_fn) and xl is not None:
