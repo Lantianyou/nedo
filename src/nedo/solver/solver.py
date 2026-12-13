@@ -184,9 +184,12 @@ class Solver:
             state.collision_snapshot = self.detect(projected)
             self.contact_refreshes += 1
             self.invalidate_hessian()
+            self._armijo_energy_cache = None
         return projected
 
     def inference_network(self):
+        if not bool(getattr(self.network, "supports_solver_cuda_graph", True)):
+            return self.network
         version = (
             id(self.network),
             id(self.graph),
@@ -281,6 +284,7 @@ class Solver:
                 self.init_dat_candidate(state, target)
             state.iteration = 0
             self.invalidate_hessian()
+            self._armijo_energy_cache = None
             if hasattr(self.network, "on_new_frame"):
                 self.network.on_new_frame(state.positions)
             if state.history is None:
@@ -491,19 +495,37 @@ class Solver:
             update, history = self.network_update(inputs)
             if bool(getattr(self.network, "use_armijo_safeguard", False)) and not self.network.training:
                 current = state.candidate.detach()
-                e_before_t, _ = self.energy.evaluate(
-                    current,
-                    state.inertial,
-                    state.positions,
-                    state.body_contact,
-                    cloth_pairs=state.collision_snapshot.contacts,
-                    cloth_stiffness=cloth_stiffness,
-                    body_stiffness=body_stiffness,
-                )
-                e_before = float(e_before_t.item())
+                cached_e = getattr(self, "_armijo_energy_cache", None)
+                if cached_e is not None:
+                    e_before_t, e_before = cached_e
+                else:
+                    e_before_t, _ = self.energy.evaluate(
+                        current,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                    e_before = float(e_before_t.item())
                 tol_e = 1e-10 * max(abs(e_before), 1.0)
                 dx_raw = update[0]
+                refreshes_before = self.contact_refreshes
                 cand1 = self._truncate(state, self.constrain(current + dx_raw, control))
+                if self.contact_refreshes != refreshes_before:
+                    # Contact snapshot changed during DAT refresh: re-evaluate e_before under new contacts
+                    e_before_t, _ = self.energy.evaluate(
+                        current,
+                        state.inertial,
+                        state.positions,
+                        state.body_contact,
+                        cloth_pairs=state.collision_snapshot.contacts,
+                        cloth_stiffness=cloth_stiffness,
+                        body_stiffness=body_stiffness,
+                    )
+                    e_before = float(e_before_t.item())
+                    tol_e = 1e-10 * max(abs(e_before), 1.0)
                 p_safe = cand1 - current
                 alpha = 1.0
                 best_res: StepResult | None = None
@@ -520,6 +542,7 @@ class Solver:
                     )
                     e_try = float(e_try_t.item())
                     if math.isfinite(e_try) and e_try <= e_before + tol_e:
+                        self._armijo_energy_cache = (e_try_t, e_try)
                         next_history = History(
                             history.last_gradient.clone(),
                             (cand_prop - current)[None],
@@ -532,6 +555,7 @@ class Solver:
                     alpha *= 0.5
                 if best_res is not None:
                     return best_res
+                self._armijo_energy_cache = (e_before_t, e_before)
                 # Reject uphill step cleanly without corrupting state
                 rej_terms = {}
                 if compute_energy:

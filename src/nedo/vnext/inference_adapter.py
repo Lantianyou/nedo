@@ -15,11 +15,138 @@ from ..nn.coarsening import MultigridMeshGraph
 from ..nn.sa_amg import SAAMGStateCache
 from ..state import History
 from .config import NPCOv2Config
+from .kernels import (
+    LocalMetricWorkspace,
+    Secant4DFusedWorkspace,
+    build_local_metric_f64_fused,
+    solve_subspace_4d_fused,
+)
 from .metric import build_local_metric_f64
 from .network import NPCOv2Net
 from .state import OptimizerState
 from .subspace import SurrogateAnchoredSecantOp, solve_subspace_2d_num, solve_subspace_4d_anchored
 from .vcycle import HonestAMGBundle, apply_learned_spd_vcycle, build_honest_amg_bundle
+
+
+class _CapturedCoreGraph:
+    """Static-shape CUDA Graph capturing metric + GNN + learned V-cycle + B0@V + B0-4D subspace."""
+
+    def __init__(
+        self,
+        model: NPCOv2Net,
+        cfg: NPCOv2Config,
+        graph: MultigridMeshGraph,
+        amg_bundle: HonestAMGBundle,
+        k_rest_tr: torch.Tensor,
+        pin_b: torch.Tensor,
+        pin_u8: torch.Tensor,
+        free_idx: torch.Tensor,
+        deg: torch.Tensor,
+        n_nodes: int,
+        latent_dim: int,
+        device: torch.device,
+    ) -> None:
+        self.device = device
+        self.n_nodes = n_nodes
+        self.g_buf = torch.zeros((n_nodes, 3), dtype=torch.float64, device=device)
+        self.h6_buf = torch.zeros((n_nodes, 6), dtype=torch.float32, device=device)
+        self.h6_buf[:, :3] = 1.0
+        self.inert_buf = torch.ones((n_nodes,), dtype=torch.float32, device=device)
+        self.last_grad_buf = torch.zeros((n_nodes, 3), dtype=torch.float64, device=device)
+        self.last_step_buf = torch.zeros((n_nodes, 3), dtype=torch.float64, device=device)
+        self.latent_buf = torch.zeros((n_nodes, latent_dim), dtype=torch.float32, device=device)
+
+        self.metric_ws = LocalMetricWorkspace.alloc(n_nodes, device)
+        self.sec4_ws = Secant4DFusedWorkspace.alloc(n_nodes, device)
+        pin_m = pin_b[:, None]
+        opt_view = OptimizerState(
+            latent=self.latent_buf,
+            last_grad=self.last_grad_buf,
+            last_step=self.last_step_buf,
+            has_prev_grad=False,
+        )
+
+        def _body() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            metric = build_local_metric_f64_fused(
+                self.h6_buf,
+                self.inert_buf,
+                pinned=pin_b,
+                reg_rel=cfg.metric_reg_rel,
+                eps=cfg.metric_eps,
+                workspace=self.metric_ws,
+            )
+            prop = model.forward(
+                self.g_buf,
+                metric,
+                self.inert_buf,
+                k_rest_tr,
+                graph,
+                pin_b,
+                deg,
+                opt_view,
+                amg_bundle,
+                free_idx=free_idx,
+            )
+            omega_v = prop.omega_v if model.use_learned_vcycle else None
+            s_c = prop.s_c if model.use_learned_vcycle else None
+            p_vc = apply_learned_spd_vcycle(amg_bundle, -self.g_buf, omega_v=omega_v, s_c=s_c)
+            v_det = torch.stack(
+                (
+                    prop.z_fine.masked_fill(pin_m, 0.0),
+                    prop.z_coarse.masked_fill(pin_m, 0.0),
+                    p_vc.masked_fill(pin_m, 0.0),
+                    self.last_step_buf.masked_fill(pin_m, 0.0),
+                ),
+                dim=-1,
+            ).contiguous()
+            b0v = amg_bundle.solver.spmv_batched(v_det)
+            p_b0, _ = solve_subspace_4d_fused(
+                v_det,
+                b0v,
+                self.g_buf,
+                pin_u8,
+                w_d=cfg.w_d_eval,
+                w_c=cfg.w_c_eval,
+                reg_eps=cfg.subspace_reg_eps,
+                workspace=self.sec4_ws,
+            )
+            return p_b0, p_vc, v_det, b0v, prop.next_latent
+
+        # Warmup on a dedicated non-default stream before capture
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream), torch.no_grad():
+            for _ in range(2):
+                _body()
+        torch.cuda.current_stream(device).wait_stream(stream)
+
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=stream), torch.no_grad():
+            out_p_b0, out_p_vc, out_v_det, out_b0v, out_next_lat = _body()
+        self.out_p_b0 = out_p_b0
+        self.out_p_vc = out_p_vc
+        self.out_v_det = out_v_det
+        self.out_b0v = out_b0v
+        self.out_next_lat = out_next_lat
+
+    @torch.no_grad()
+    def run(
+        self,
+        g_f64: torch.Tensor,
+        h6_f32: torch.Tensor,
+        inert_f32: torch.Tensor,
+        last_grad: torch.Tensor,
+        last_step: torch.Tensor,
+        latent: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self.g_buf.copy_(g_f64)
+        self.h6_buf.copy_(h6_f32)
+        self.inert_buf.copy_(inert_f32)
+        self.last_grad_buf.copy_(last_grad)
+        self.last_step_buf.copy_(last_step)
+        self.latent_buf.copy_(latent)
+        self.graph.replay()
+        return self.out_p_b0, self.out_p_vc, self.out_v_det, self.out_b0v, self.out_next_lat
 
 
 class NPCOv2OptimizerAdapter(nn.Module):
@@ -37,20 +164,30 @@ class NPCOv2OptimizerAdapter(nn.Module):
         model: NPCOv2Net,
         cfg: NPCOv2Config | None = None,
         *,
-        amg_refresh_interval: int = 5,
+        amg_refresh_interval: int = 15,
+        amg_frame_refresh: int = 10,
+        use_cuda_graph: bool = True,
     ) -> None:
         super().__init__()
         self.model = model
         self.cfg = cfg if cfg is not None else NPCOv2Config()
         self.amg_refresh_interval = max(1, int(amg_refresh_interval))
+        self.amg_frame_refresh = max(1, int(amg_frame_refresh))
+        self.use_cuda_graph = bool(use_cuda_graph)
         self.latent_dim = int(model.latent_dim)
 
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._rest_positions: torch.Tensor | None = None
         self._deg_cache: tuple[int, torch.Tensor] | None = None
+        self._pin_cache: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None = None
         self._opt_state: OptimizerState | None = None
+        self._secant_b0s: list[torch.Tensor] = []
         self._cached_bundle: HonestAMGBundle | None = None
-        self._cached_sa_state: object | None = None
+        self._cached_extreme_cond: bool = False
+        self._core_graph: _CapturedCoreGraph | None = None
+        self._core_graph_failed: bool = False
+        self._sec4_ws: Secant4DFusedWorkspace | None = None
+        self._frame_count: int = 0
         self._iter_in_frame: int = 0
         self._max_step_cap: float = float(self.cfg.step_cap_smooth)
 
@@ -86,8 +223,14 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._rest_positions = pos0
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._opt_state = OptimizerState.zeros(n_nodes, self.latent_dim, dev)
+        self._secant_b0s = []
         self._cached_bundle = None
-        self._cached_sa_state = None
+        self._cached_extreme_cond = False
+        self._core_graph = None
+        self._core_graph_failed = False
+        self._sec4_ws = Secant4DFusedWorkspace.alloc(n_nodes, dev) if dev.type == "cuda" else None
+        self._pin_cache = None
+        self._frame_count = 0
         self._iter_in_frame = 0
         zeros = torch.zeros_like(positions)
         log_scale = torch.zeros((positions.shape[0], n_nodes, 1), dtype=positions.dtype, device=dev)
@@ -102,7 +245,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
     def on_new_frame(self, positions: torch.Tensor | None = None) -> None:
         del positions
         self._iter_in_frame = 0
-        self._cached_bundle = None
+        self._frame_count += 1
+        self._secant_b0s = []
         if self._opt_state is not None:
             self._opt_state.on_new_frame(keep_latent=False)
         for st in self._sa_cache._by_graph.values():
@@ -117,14 +261,27 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._deg_cache = (gid, deg)
         return deg
 
+    def _pinned_meta(
+        self, pinned: torch.Tensor, dev: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        pid = id(pinned)
+        if self._pin_cache is not None and self._pin_cache[0] == pid and self._pin_cache[1].device == dev:
+            _, pin_b, pin_u8, free_idx, has_free = self._pin_cache
+            return pin_b, pin_u8, free_idx, has_free
+        pin_b = pinned.to(device=dev, dtype=torch.bool)
+        pin_u8 = pin_b.to(dtype=torch.uint8)
+        free_idx = torch.nonzero(~pin_b, as_tuple=False).squeeze(-1)
+        has_free = int(free_idx.numel()) > 0
+        self._pin_cache = (pid, pin_b, pin_u8, free_idx, has_free)
+        return pin_b, pin_u8, free_idx, has_free
+
     @staticmethod
-    def _cap_step(dx: torch.Tensor, cap: float) -> torch.Tensor:
+    def _cap_step_tensor(dx: torch.Tensor, cap: float) -> torch.Tensor:
         if cap <= 0.0:
             return dx
-        peak = float(dx.detach().norm(dim=-1).amax().item())
-        if peak > cap and peak > 1e-18:
-            return dx * (cap / peak)
-        return dx
+        peak = dx.norm(dim=-1).amax().clamp_min(1e-18)
+        scale = torch.clamp(cap / peak, max=1.0)
+        return dx * scale
 
     @torch.no_grad()
     def forward(
@@ -142,12 +299,15 @@ class NPCOv2OptimizerAdapter(nn.Module):
         g32 = gradient[0].detach()
         dev = g32.device
         n_nodes = int(g32.shape[0])
-        pin_b = pinned.to(device=dev, dtype=torch.bool)
+        pin_b, pin_u8, free_idx, has_free = self._pinned_meta(pinned, dev)
         pin_m = pin_b[:, None]
-        free = ~pin_b
 
         if self._opt_state is None or int(self._opt_state.latent.shape[0]) != n_nodes:
             self._opt_state = OptimizerState.zeros(n_nodes, self.latent_dim, dev)
+            self._secant_b0s = []
+            self._cached_bundle = None
+            self._core_graph = None
+            self._sec4_ws = Secant4DFusedWorkspace.alloc(n_nodes, dev) if dev.type == "cuda" else None
         opt = self._opt_state
 
         cand = positions.detach() if positions is not None else (
@@ -167,35 +327,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
             else inertia_diag.detach().float()
         )
 
-        g_f64 = g32.double().masked_fill(pin_m, 0.0)
-        if not bool(torch.isfinite(g_f64).all()):
-            zero_upd = torch.zeros_like(gradient)
-            return zero_upd, history
-
-        # Record secant pair from previous iteration's ACTUAL (post-DAT) step
-        if self._iter_in_frame > 0 and opt.has_prev_grad:
-            s_prev = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
-            if float(s_prev.norm().item()) > 1e-14:
-                y_prev = g_f64 - opt.last_grad
-                SurrogateAnchoredSecantOp.append_pair(
-                    opt.secant_s, opt.secant_y, s_prev, y_prev, pin_b, max_mem=cfg.secant_mem,
-                )
-
-        use_fused = bool(cfg.use_fused_kernels and dev.type == "cuda")
-        metric = build_local_metric_f64(
-            h6_f32,
-            inert,
-            pinned=pin_b,
-            reg_rel=cfg.metric_reg_rel,
-            eps=cfg.metric_eps,
-            use_fused=use_fused,
-        )
-
-        extreme_cond = False
-        if bool(free.any()):
-            h_tr_f = metric.h_trace[free].clamp_min(1e-12)
-            stiff_ratio = float((h_tr_f.amax() / h_tr_f.amin().clamp_min(1e-12)).item())
-            extreme_cond = stiff_ratio > float(cfg.extreme_cond_thresh)
+        g_f64 = torch.nan_to_num(g32.double(), nan=0.0, posinf=0.0, neginf=0.0).masked_fill(pin_m, 0.0)
 
         sa_state = self._sa_cache.get_or_build(
             graph,
@@ -207,46 +339,149 @@ class NPCOv2OptimizerAdapter(nn.Module):
         )
         sa_state.step_in_frame.fill_(self._iter_in_frame)
 
+        # Cross-frame AMG reuse for large garment/tet meshes; per-frame refresh on tiny (<512) meshes
+        frame_period = self.amg_frame_refresh if n_nodes >= 512 else 1
         need_amg = (
             self._cached_bundle is None
-            or (self._iter_in_frame % self.amg_refresh_interval == 0)
+            or (self._iter_in_frame == 0 and (self._frame_count % frame_period == 0))
+            or (self._iter_in_frame > 0 and (self._iter_in_frame % self.amg_refresh_interval == 0))
         )
         if need_amg:
             amg_bundle = build_honest_amg_bundle(h6_f32, inert, pin_b, sa_state, cand, contact_pack=None)
             self._cached_bundle = amg_bundle
+            self._core_graph = None
+            self._secant_b0s = []
+            if has_free:
+                h_tr_diag = (h6_f32[:, 0] + h6_f32[:, 1] + h6_f32[:, 2]).double().index_select(0, free_idx).clamp_min(1e-12)
+                stiff_ratio = float((h_tr_diag.amax() / h_tr_diag.amin().clamp_min(1e-12)).item())
+                self._cached_extreme_cond = stiff_ratio > float(cfg.extreme_cond_thresh)
+            else:
+                self._cached_extreme_cond = False
         else:
             amg_bundle = self._cached_bundle
             assert amg_bundle is not None
 
-        deg = self._vertex_degree(graph, dev)
-        proposal = self.model.forward(
-            g_f64,
-            metric,
-            inert,
-            sa_state.k_rest_tr,
-            graph,
-            pin_b,
-            deg,
-            opt,
-            amg_bundle,
-            live_positions=cand,
-            hessian6=h6_f32,
-        )
-        omega_v = proposal.omega_v if self.model.use_learned_vcycle else None
-        s_c = proposal.s_c if self.model.use_learned_vcycle else None
-        p_vcycle = apply_learned_spd_vcycle(amg_bundle, -g_f64, omega_v=omega_v, s_c=s_c)
+        # Record secant pair from previous iteration's ACTUAL (post-DAT) step & cache B_0 @ s_prev
+        if self._iter_in_frame > 0 and opt.has_prev_grad and not self._cached_extreme_cond:
+            s_prev = history.last_update[0].detach().double().masked_fill(pin_m, 0.0)
+            y_prev = g_f64 - opt.last_grad
+            appended = SurrogateAnchoredSecantOp.append_pair(
+                opt.secant_s, opt.secant_y, s_prev, y_prev, pin_b, max_mem=cfg.secant_mem,
+            )
+            if appended:
+                b0s = amg_bundle.solver.spmv_batched(opt.secant_s[-1].unsqueeze(-1)).squeeze(-1)
+                self._secant_b0s.append(b0s)
+                while len(self._secant_b0s) > len(opt.secant_s):
+                    self._secant_b0s.pop(0)
 
-        secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
-        if extreme_cond:
+        deg = self._vertex_degree(graph, dev)
+        use_fused = bool(cfg.use_fused_kernels and dev.type == "cuda")
+        used_graph = False
+
+        if use_fused and self.use_cuda_graph and not self._core_graph_failed:
+            if self._core_graph is None:
+                try:
+                    self._core_graph = _CapturedCoreGraph(
+                        self.model,
+                        cfg,
+                        graph,
+                        amg_bundle,
+                        sa_state.k_rest_tr,
+                        pin_b,
+                        pin_u8,
+                        free_idx,
+                        deg,
+                        n_nodes,
+                        self.latent_dim,
+                        dev,
+                    )
+                except RuntimeError:
+                    self._core_graph = None
+                    self._core_graph_failed = True
+            if self._core_graph is not None:
+                p_b0, p_vcycle, v_det, b0v, next_latent = self._core_graph.run(
+                    g_f64, h6_f32, inert, opt.last_grad, opt.last_step, opt.latent,
+                )
+                used_graph = True
+
+        if not used_graph:
+            metric = build_local_metric_f64(
+                h6_f32,
+                inert,
+                pinned=pin_b,
+                reg_rel=cfg.metric_reg_rel,
+                eps=cfg.metric_eps,
+                use_fused=use_fused,
+            )
+            proposal = self.model.forward(
+                g_f64,
+                metric,
+                inert,
+                sa_state.k_rest_tr,
+                graph,
+                pin_b,
+                deg,
+                opt,
+                amg_bundle,
+                live_positions=cand,
+                hessian6=h6_f32,
+                free_idx=free_idx,
+            )
+            omega_v = proposal.omega_v if self.model.use_learned_vcycle else None
+            s_c = proposal.s_c if self.model.use_learned_vcycle else None
+            p_vcycle = apply_learned_spd_vcycle(amg_bundle, -g_f64, omega_v=omega_v, s_c=s_c)
+            next_latent = proposal.next_latent
+            v_det = torch.stack(
+                (
+                    proposal.z_fine.masked_fill(pin_m, 0.0),
+                    proposal.z_coarse.masked_fill(pin_m, 0.0),
+                    p_vcycle.masked_fill(pin_m, 0.0),
+                    opt.last_step.masked_fill(pin_m, 0.0),
+                ),
+                dim=-1,
+            ).contiguous()
+            b0v = amg_bundle.solver.spmv_batched(v_det)
+            p_b0 = None
+
+        if self._cached_extreme_cond:
+            secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
             secant_op.prepare_iter([], [], solver=amg_bundle.solver)
             sub_out = solve_subspace_2d_num(
                 p_vcycle, opt.last_step, g_f64, pin_b, secant_op, reg_eps=cfg.subspace_reg_eps,
             )
+            dx_f64 = sub_out.p_f64
+        elif len(opt.secant_s) == 0 and p_b0 is not None:
+            dx_f64 = p_b0
+        elif use_fused and self._sec4_ws is not None:
+            secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
+            secant_op.prepare_iter(
+                opt.secant_s,
+                opt.secant_y,
+                solver=amg_bundle.solver,
+                b0s_list=self._secant_b0s if len(self._secant_b0s) == len(opt.secant_s) else None,
+            )
+            bv_det = secant_op.apply_batched(v_det, precomputed_b0v=b0v)
+            dx_f64, _ = solve_subspace_4d_fused(
+                v_det,
+                bv_det,
+                g_f64,
+                pin_u8,
+                w_d=cfg.w_d_eval,
+                w_c=cfg.w_c_eval,
+                reg_eps=cfg.subspace_reg_eps,
+                workspace=self._sec4_ws,
+            )
         else:
-            secant_op.prepare_iter(opt.secant_s, opt.secant_y, solver=amg_bundle.solver)
+            secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
+            secant_op.prepare_iter(
+                opt.secant_s,
+                opt.secant_y,
+                solver=amg_bundle.solver,
+                b0s_list=self._secant_b0s if len(self._secant_b0s) == len(opt.secant_s) else None,
+            )
             sub_out = solve_subspace_4d_anchored(
-                proposal.z_fine,
-                proposal.z_coarse,
+                v_det[:, :, 0],
+                v_det[:, :, 1],
                 p_vcycle,
                 opt.last_step,
                 g_f64,
@@ -257,18 +492,21 @@ class NPCOv2OptimizerAdapter(nn.Module):
                 reg_eps=cfg.subspace_reg_eps,
                 compute_critics=False,
                 use_fused=use_fused,
+                return_coeffs_cpu=False,
+                precomputed_b0v=b0v,
             )
+            dx_f64 = sub_out.p_f64
 
-        dx_f64 = sub_out.p_f64.masked_fill(pin_m, 0.0)
-        # Strict descent & finite safeguard
-        if (not bool(torch.isfinite(dx_f64).all())) or float((dx_f64 * g_f64).sum().item()) >= 0.0:
-            dx_f64 = p_vcycle.masked_fill(pin_m, 0.0)
-        dx_f64 = self._cap_step(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
+        dx_f64 = dx_f64.masked_fill(pin_m, 0.0)
+        # Zero-sync on-device strict descent & finite safeguard + step cap
+        ok_step = torch.isfinite(dx_f64).all() & ((dx_f64 * g_f64).sum() < 0.0)
+        dx_f64 = torch.where(ok_step, dx_f64, p_vcycle.masked_fill(pin_m, 0.0))
+        dx_f64 = self._cap_step_tensor(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
 
-        opt.last_grad = g_f64.detach()
-        opt.last_step = dx_f64.detach()
+        opt.last_grad = g_f64.detach().clone()
+        opt.last_step = dx_f64.detach().clone()
         opt.has_prev_grad = True
-        opt.latent = proposal.next_latent.detach()
+        opt.latent = next_latent.detach().clone()
         self._iter_in_frame += 1
 
         upd = dx_f64.to(dtype=g32.dtype)[None]

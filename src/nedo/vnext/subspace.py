@@ -75,6 +75,7 @@ class SurrogateAnchoredSecantOp:
         solver: DynamicContactSAAMGSolver | None = None,
         b0_3x3: torch.Tensor | None = None,
         pinned: torch.Tensor | None = None,
+        b0s_list: list[torch.Tensor] | None = None,
     ) -> None:
         """Anchor compact BFGS on `solver.spmv_batched` (preferred) or `b0_3x3` (standalone fallback)."""
         if solver is None and (b0_3x3 is None or pinned is None):
@@ -99,7 +100,10 @@ class SurrogateAnchoredSecantOp:
             return
 
         S_stack = torch.stack(s_list[:m], dim=-1)  # (N, 3, m)
-        B0S_stack = self._apply_b0_batched(S_stack)
+        if b0s_list is not None and len(b0s_list) >= m:
+            B0S_stack = torch.stack(b0s_list[:m], dim=-1)
+        else:
+            B0S_stack = self._apply_b0_batched(S_stack)
         Y_stack = torch.stack(y_list[:m], dim=-1)
 
         # Fit newest k = m..1 pairs; drop oldest if 2k x 2k middle matrix M is ill-conditioned
@@ -138,11 +142,11 @@ class SurrogateAnchoredSecantOp:
                 continue
 
     @torch.no_grad()
-    def apply_batched(self, V: torch.Tensor) -> torch.Tensor:
+    def apply_batched(self, V: torch.Tensor, *, precomputed_b0v: torch.Tensor | None = None) -> torch.Tensor:
         """Apply SPD `B_k` to batched vectors `V (N, 3, K) -> (N, 3, K)` float64 (0 FD-HVPs)."""
         assert self._free_m is not None
         V64 = V.detach().double().masked_fill(~self._free_m[:, :, None], 0.0)
-        B0V = self._apply_b0_batched(V64)
+        B0V = precomputed_b0v if precomputed_b0v is not None else self._apply_b0_batched(V64)
         if self._M_inv is None or self._B0S is None or self._Y is None:
             return B0V
         k_col = int(V64.shape[-1])
@@ -157,8 +161,7 @@ class SurrogateAnchoredSecantOp:
         v_bv = (V64 * out).sum(dim=(0, 1))
         v_b0v = (V64 * B0V).sum(dim=(0, 1))
         bad = (~torch.isfinite(out).all(dim=(0, 1))) | (v_bv <= 1e-6 * v_b0v.clamp_min(0.0))
-        if bool(bad.any()):
-            out = torch.where(bad[None, None, :], B0V, out)
+        out = torch.where(bad[None, None, :], B0V, out)
         return out
 
 
@@ -241,6 +244,8 @@ def solve_subspace_4d_anchored(
     reg_eps: float = 1e-6,
     compute_critics: bool = False,
     use_fused: bool = True,
+    return_coeffs_cpu: bool = True,
+    precomputed_b0v: torch.Tensor | None = None,
 ) -> SubspaceSolveOutput:
     """0-HVP 4D Scale-Anchored Secant Micro-Subspace `[z_fine, z_coarse, p_vcycle, s_prev]`.
 
@@ -253,7 +258,7 @@ def solve_subspace_4d_anchored(
 
     with torch.no_grad():
         V_det = torch.stack([v.detach().double().masked_fill(pin_m, 0.0) for v in basis_v], dim=-1)
-        BV_det = secant_op.apply_batched(V_det)
+        BV_det = secant_op.apply_batched(V_det, precomputed_b0v=precomputed_b0v)
 
     # Zero-cuSOLVER, block-reduced Triton + Warp fast path on CUDA inference (no autograd needed)
     needs_grad = compute_critics or any(v.requires_grad for v in basis_v)
@@ -269,9 +274,10 @@ def solve_subspace_4d_anchored(
             w_c=w_c,
             reg_eps=reg_eps,
         )
+        coeffs_list = [float(ci) for ci in coeffs_t.detach().cpu().tolist()] if return_coeffs_cpu else []
         return SubspaceSolveOutput(
             p_f64=p_fused,
-            coeffs=[float(ci) for ci in coeffs_t.detach().cpu().tolist()],
+            coeffs=coeffs_list,
             q_nn_norm=None,
             q_vc_norm=None,
         )
