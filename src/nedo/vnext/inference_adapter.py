@@ -255,6 +255,12 @@ class NPCOv2OptimizerAdapter(nn.Module):
             positions=positions.detach().clone(),
         )
 
+    def invalidate_amg(self) -> None:
+        """Force fresh AMG bundle & secant history after an external contact-topology refresh."""
+        self._cached_bundle = None
+        self._core_graph = None
+        self._secant_b0s = []
+
     def on_new_frame(self, positions: torch.Tensor | None = None) -> None:
         del positions
         self._iter_in_frame = 0

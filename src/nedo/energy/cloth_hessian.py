@@ -508,8 +508,10 @@ def _cloth_pair_contact_blocks_kernel(
                         bxz += fxz
                         byz += fyz
                 for corner in range(4):
-                    w2 = weights[corner] * weights[corner]
-                    _atomic_add_sym6(hess6, ids[corner], w2 * bxx, w2 * byy, w2 * bzz, w2 * bxy, w2 * bxz, w2 * byz)
+                    cid = ids[corner]
+                    if cid >= 0 and cid < hess6.shape[0]:
+                        w2 = weights[corner] * weights[corner]
+                        _atomic_add_sym6(hess6, cid, w2 * bxx, w2 * byy, w2 * bzz, w2 * bxy, w2 * bxz, w2 * byz)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1052,6 +1054,67 @@ def add_contact_hessian6(
                         mode, barrier_eps, counts_wp, hess6,
                     ], device=device,
                 )
+    return hess6
+
+
+@torch.no_grad()
+def add_cross_contact_block_hessian6(
+    joint,
+    combined: torch.Tensor,
+    hess6: torch.Tensor,
+    stiffness: float,
+    *,
+    previous: torch.Tensor | None = None,
+    radius: float | None = None,
+    friction: float = 0.0,
+    friction_majorizer: bool = False,
+) -> torch.Tensor:
+    """Add cloth-body ``cross_contact`` VT/EE normal + friction 3x3 blocks into cloth ``hess6`` in-place."""
+    pairs = joint.cross_pairs
+    pair_count = len(pairs.vertex_ids) + len(pairs.edge_a)
+    if not pair_count or float(stiffness) <= 0.0:
+        return hess6
+    model = joint.model
+    config = model.config
+    cache = _model_cache(model)
+    r_eff = float(config.body_contact_radius if radius is None else radius)
+    fric_smooth = float(config.friction_eps) * float(config.dt)
+    mu = float(friction) if previous is not None else 0.0
+    mode = CONTACT_MODEL_IDS[config.contact_model]
+    barrier_eps = float(config.barrier_eps)
+    x_f32 = combined.detach().to(torch.float32).contiguous()
+    cur_wp = (
+        cache.topology.empty_vec3
+        if previous is None
+        else from_torch(previous.detach().to(torch.float32).contiguous(), dtype=wp.vec3)
+    )
+    fric_maj = 1 if friction_majorizer else 0
+    with wp.ScopedStream(warp_stream(hess6.device), sync_enter=False, sync_exit=False):
+        cache.launcher.launch(
+            _cloth_pair_contact_blocks_kernel,
+            pair_count,
+            inputs=[
+                (x_f32, wp.vec3),
+                cur_wp,
+                joint.faces_wp,
+                joint.edges_wp,
+                pairs.vertex_ids,
+                pairs.face_ids,
+                pairs.edge_a,
+                pairs.edge_b,
+                r_eff,
+                float(stiffness),
+                mu,
+                fric_smooth,
+                fric_maj,
+                float(joint.solver_config.edge_eps),
+                mode,
+                barrier_eps,
+                cache.topology.empty_counts,
+                hess6,
+            ],
+            device=str(hess6.device),
+        )
     return hess6
 
 

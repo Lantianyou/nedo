@@ -4,6 +4,7 @@ import torch
 
 from ..collision.joint import BodyDAT
 from ..energy import cross_contact, scalar_terms
+from ..energy.cloth_hessian import add_cross_contact_block_hessian6
 from ..state import History
 
 
@@ -91,6 +92,19 @@ class JointBody:
             if self.config.pair_contact_stiffness:
                 combined = self.joint.pack(candidate, self.positions)
                 self._pressure(candidate, previous, gradient=True, current=combined, out=inputs["gradient"][0])
+                if "hessian6" in inputs:
+                    hess6 = inputs["hessian6"].clone()
+                    add_cross_contact_block_hessian6(
+                        self.joint,
+                        combined,
+                        hess6,
+                        self.config.pair_contact_stiffness,
+                        previous=previous,
+                        radius=self.config.pair_contact_radius,
+                        friction=solver.model.material.friction,
+                        friction_majorizer=bool(getattr(solver.network, "use_friction_majorizer", False)),
+                    )
+                    inputs["hessian6"] = hess6
             update, history = network(**inputs)
             proposed = candidate + update[0]
             if bool(getattr(solver.network, "use_armijo_safeguard", False)) and not solver.network.training:
@@ -104,27 +118,48 @@ class JointBody:
                     e_base += float(self._pressure(candidate, previous, gradient=False, current=combined).item())
                 tol_e = 1e-10 * max(abs(e_base), 1.0)
                 dx_raw = update[0]
-                alpha = 1.0
+                g0_flat = inputs["gradient"][0]
+                x_try1 = candidate + dx_raw
+                e1_t, _ = solver.energy.evaluate(
+                    x_try1, state.inertial, state.positions,
+                    state.body_contact, cloth_pairs=state.collision_snapshot.contacts,
+                )
+                e1 = float(e1_t.item())
+                if self.config.pair_contact_stiffness:
+                    e1 += float(self._pressure(x_try1, previous, gradient=False).item())
                 accepted_prop = candidate
-                for _ls in range(6):
-                    x_try = candidate + alpha * dx_raw
-                    e_try_t, _ = solver.energy.evaluate(
-                        x_try, state.inertial, state.positions,
-                        state.body_contact, cloth_pairs=state.collision_snapshot.contacts,
-                    )
-                    e_try = float(e_try_t.item())
-                    if self.config.pair_contact_stiffness:
-                        e_try += float(self._pressure(x_try, previous, gradient=False).item())
-                    if math.isfinite(e_try) and e_try <= e_base + tol_e:
-                        accepted_prop = x_try
-                        break
-                    alpha *= 0.5
+                if math.isfinite(e1) and e1 <= e_base + tol_e:
+                    accepted_prop = x_try1
+                else:
+                    trials: list[float] = []
+                    dg = float((dx_raw.double() * g0_flat.double()).sum().item())
+                    if dg < -1e-15 and math.isfinite(e1):
+                        denom = 2.0 * (e1 - e_base - dg)
+                        if denom > 1e-15:
+                            a_q = -dg / denom
+                            if 0.02 < a_q < 0.95:
+                                trials.append(a_q)
+                    trials.extend((0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125))
+                    for alpha in trials:
+                        x_try = candidate + alpha * dx_raw
+                        e_try_t, _ = solver.energy.evaluate(
+                            x_try, state.inertial, state.positions,
+                            state.body_contact, cloth_pairs=state.collision_snapshot.contacts,
+                        )
+                        e_try = float(e_try_t.item())
+                        if self.config.pair_contact_stiffness:
+                            e_try += float(self._pressure(x_try, previous, gradient=False).item())
+                        if math.isfinite(e_try) and e_try <= e_base + tol_e:
+                            accepted_prop = x_try
+                            break
                 proposed = accepted_prop
             state.candidate, self.positions = self.joint.project(
                 candidate, self.positions, proposed, target, current=combined,
             )
             if self.config.refresh_interval is None and bool(self.joint.needs_refresh_tensor[0]):
                 self.joint.detect(self.joint.pack(state.candidate, self.positions))
+                if hasattr(solver.network, "invalidate_amg"):
+                    solver.network.invalidate_amg()
             body_dirty = self.joint.last_body_moved
             state.collision_snapshot = self.joint.cloth_snapshot
             state.history = History(
