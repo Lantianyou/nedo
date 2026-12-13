@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import warp as wp
 
@@ -815,6 +816,7 @@ class RigidConsistentDAT:
         max_reproject_passes: int = 3,
         max_substep_angle: float = 0.08,
         enable_reprojection: bool = True,
+        use_warp: bool = True,
     ) -> None:
         self.surface_ipc = surface_ipc
         self.abd_extents = None if abd_extents is None else abd_extents.detach().to(dtype=torch.float64)
@@ -824,9 +826,19 @@ class RigidConsistentDAT:
         self.max_reproject_passes = max(0, int(max_reproject_passes))
         self.max_substep_angle = float(max_substep_angle)
         self.enable_reprojection = bool(enable_reprojection)
+        self.use_warp = bool(use_warp)
+        self._warp_ws = None
 
-        # Precompute per-body radius of gyration for kinetic-energy 6-DOF QP metric
+        # Precompute deformable surface indices once (eliminates per-call .nonzero() host syncs)
+        dev = surface_ipc.device
+        def_mask = ~surface_ipc._is_abd_vert.to(device=dev)
+        self._def_s = def_mask.nonzero().flatten().contiguous()
+        self._def_g = surface_ipc.surface_global_nodes.to(device=dev)[self._def_s].contiguous()
+        self._has_deform = int(self._def_s.numel()) > 0
+
+        # Precompute per-body radius of gyration & static metadata for kinetic-energy 6-DOF QP metric
         nb = int(surface_ipc.num_abd_bodies)
+        off = int(surface_ipc.abd_offset)
         if nb > 0:
             if self.abd_extents is not None and self.abd_extents.shape[0] == nb:
                 # Box inertia radius of gyration sqrt((wx^2 + wy^2 + wz^2) / 18)
@@ -834,9 +846,66 @@ class RigidConsistentDAT:
             elif surface_ipc.abd_lengths is not None:
                 self._radii_gyr = surface_ipc.abd_lengths.detach().to(dtype=torch.float64) * 0.5
             else:
-                self._radii_gyr = torch.ones(nb, dtype=torch.float64, device=surface_ipc.device)
+                self._radii_gyr = torch.ones(nb, dtype=torch.float64, device=dev)
+            self._radii_gyr_np = self._radii_gyr.detach().cpu().numpy()
+            self._lengths_np = (
+                surface_ipc.abd_lengths.detach().to(dtype=torch.float64).cpu().numpy()
+                if surface_ipc.abd_lengths is not None
+                else np.ones(nb, dtype=np.float64)
+            )
+            if self.pinned is not None:
+                pin_abd = self.pinned[off : off + 4 * nb].reshape(nb, 4).any(dim=1)
+                self._pinned_body_np = pin_abd.detach().cpu().numpy()
+            else:
+                self._pinned_body_np = np.zeros(nb, dtype=bool)
         else:
-            self._radii_gyr = torch.empty(0, dtype=torch.float64, device=surface_ipc.device)
+            self._radii_gyr = torch.empty(0, dtype=torch.float64, device=dev)
+            self._radii_gyr_np = np.empty(0, dtype=np.float64)
+            self._lengths_np = np.empty(0, dtype=np.float64)
+            self._pinned_body_np = np.empty(0, dtype=bool)
+
+    def _get_warp_workspace(self):
+        if self._warp_ws is None:
+            from .rigid_dat_kernels import RigidDATWarpWorkspace
+
+            self._warp_ws = RigidDATWarpWorkspace(self.surface_ipc)
+        return self._warp_ws
+
+    def _compute_pass_truncation_warp(
+        self,
+        x_cur_global: torch.Tensor,
+        x_prop_global: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+        """GPU Warp BVH exact float64 separating-plane DAT pass (zero per-hit host syncs)."""
+        ipc = self.surface_ipc
+        nv = ipc.num_surface_verts
+        nb = ipc.num_abd_bodies
+        dev = x_cur_global.device
+        if nv == 0:
+            return (
+                torch.ones(0, dtype=torch.float64, device=dev),
+                torch.ones(nb, dtype=torch.float64, device=dev),
+                {},
+            )
+
+        x_cur_s = ipc.embed_surface(x_cur_global)
+        x_prop_s = ipc.embed_surface(x_prop_global)
+        ws = self._get_warp_workspace()
+        vert_fracs, body_fracs, n_planes, out_bid, out_vid, out_n, out_t = ws.compute_pass(
+            x_cur_s, x_prop_s, self.gamma
+        )
+
+        blocking_planes: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        if n_planes > 0:
+            bids_np = out_bid[:n_planes].cpu().numpy()
+            vids_np = out_vid[:n_planes].cpu().numpy()
+            ns_np = out_n[:n_planes].cpu().numpy()
+            ts_np = out_t[:n_planes].cpu().numpy()
+            for bid in np.unique(bids_np):
+                mask = bids_np == bid
+                blocking_planes[int(bid)] = (vids_np[mask], ns_np[mask], ts_np[mask])
+
+        return vert_fracs, body_fracs, blocking_planes
 
     def _compute_pass_truncation(
         self,
@@ -1138,6 +1207,8 @@ class RigidConsistentDAT:
         x_prop: torch.Tensor,
         vert_fracs: torch.Tensor,
         body_fracs: torch.Tensor,
+        *,
+        need_min_def: bool = True,
     ) -> tuple[torch.Tensor, float]:
         """Advance ABD bodies by uniform ``body_fracs[b]`` and deformable vertices by ``vert_fracs[v]``."""
         ipc = self.surface_ipc
@@ -1145,23 +1216,23 @@ class RigidConsistentDAT:
         nb = ipc.num_abd_bodies
         off = ipc.abd_offset
         if nb > 0:
-            for b in range(nb):
-                tb = float(body_fracs[b].item())
-                sl = slice(off + 4 * b, off + 4 * b + 4)
-                out[sl] = x_cur[sl] + tb * (x_prop[sl] - x_cur[sl])
+            sl = slice(off, off + 4 * nb)
+            tb = body_fracs.repeat_interleave(4).unsqueeze(-1)
+            out[sl] = x_cur[sl] + tb * (x_prop[sl] - x_cur[sl])
 
-        # Apply per-vertex fractions to deformable surface vertices
+        # Apply per-vertex fractions to deformable surface vertices (zero .nonzero() syncs)
         min_def_frac = 1.0
-        def_mask = ~ipc._is_abd_vert.to(device=x_cur.device)
-        if bool(def_mask.any()):
-            def_s = def_mask.nonzero().flatten()
-            def_g = ipc.surface_global_nodes.to(device=x_cur.device)[def_s]
+        if self._has_deform:
+            dev = x_cur.device
+            def_s = self._def_s if self._def_s.device == dev else self._def_s.to(device=dev)
+            def_g = self._def_g if self._def_g.device == dev else self._def_g.to(device=dev)
             f_def = vert_fracs[def_s]
-            min_def_frac = float(f_def.min().item())
+            if need_min_def:
+                min_def_frac = float(f_def.min().item())
             out[def_g] = x_cur[def_g] + f_def.unsqueeze(-1) * (x_prop[def_g] - x_cur[def_g])
 
         if self.pinned is not None:
-            pin = self.pinned.to(device=x_cur.device)
+            pin = self.pinned if self.pinned.device == x_cur.device else self.pinned.to(device=x_cur.device)
             out[pin] = x_prop[pin]
         return out, min_def_frac
 
@@ -1185,143 +1256,172 @@ class RigidConsistentDAT:
         ipc = self.surface_ipc
         nb = ipc.num_abd_bodies
         off = ipc.abd_offset
+        run_warp = self.use_warp and (dev.type == "cuda")
 
         # Pass 1: exact rigid-body consistent separating-plane truncation
-        vert_fracs, body_fracs_p1, blocking = self._compute_pass_truncation(x_cur, x_prop)
-        x_state, min_def_frac = self._apply_consistent_fractions(x_cur, x_prop, vert_fracs, body_fracs_p1)
+        def _pt_blocking_to_np(
+            bt: dict[int, list[tuple[int, torch.Tensor, float]]],
+        ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+            out_b: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            for bid, plist in bt.items():
+                if not plist:
+                    continue
+                vids_arr = np.fromiter((e[0] for e in plist), dtype=np.int32, count=len(plist))
+                ns_arr = np.stack([e[1].detach().cpu().numpy() for e in plist], axis=0).astype(np.float64, copy=False)
+                ts_arr = np.fromiter((e[2] for e in plist), dtype=np.float64, count=len(plist))
+                out_b[bid] = (vids_arr, ns_arr, ts_arr)
+            return out_b
+
+        if run_warp:
+            vert_fracs, body_fracs_p1, blocking_np = self._compute_pass_truncation_warp(x_cur, x_prop)
+        else:
+            vert_fracs, body_fracs_p1, blocking_t = self._compute_pass_truncation(x_cur, x_prop)
+            blocking_np = _pt_blocking_to_np(blocking_t)
+        x_state, min_def_frac = self._apply_consistent_fractions(
+            x_cur, x_prop, vert_fracs, body_fracs_p1, need_min_def=True
+        )
 
         reproj_passes = 0
         reproj_bodies_set: set[int] = set()
 
-        if self.enable_reprojection and nb > 0 and self.max_reproject_passes > 0:
-            lengths = ipc.abd_lengths.to(device=dev, dtype=torch.float64)
-            pinned_g = (
-                self.pinned.to(device=dev)
-                if self.pinned is not None
-                else torch.zeros(ipc.num_global_nodes, dtype=torch.bool, device=dev)
+        if self.enable_reprojection and nb > 0 and self.max_reproject_passes > 0 and blocking_np:
+            from .rigid_dat_kernels import (
+                polar_rotation_np,
+                project_halfspaces_pgs_np,
+                rodrigues_so3_np,
+                so3_log_np,
             )
-            def _filter_binding(
-                planes_dict: dict[int, list[tuple[int, torch.Tensor, float]]],
-                fracs: torch.Tensor,
+
+            bf_p1_np = body_fracs_p1.detach().cpu().numpy()
+            pinned_body_np = self._pinned_body_np
+            lengths_np = self._lengths_np
+            radii_gyr_np = self._radii_gyr_np
+
+            def _filter_binding_np(
+                planes_dict: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
+                fracs_np: np.ndarray,
                 margin: float = 0.05,
-            ) -> dict[int, list[tuple[int, torch.Tensor, float]]]:
-                filtered: dict[int, list[tuple[int, torch.Tensor, float]]] = {}
-                for bid, plist in planes_dict.items():
-                    t_b = float(fracs[bid].item())
+            ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+                filtered: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+                for bid, (vids_a, ns_a, ts_a) in planes_dict.items():
+                    if pinned_body_np[bid]:
+                        continue
+                    t_b = float(fracs_np[bid])
                     if t_b >= 1.0 - 1e-5:
                         continue
                     cutoff = min(1.0 - 1e-5, t_b + margin)
-                    kept = [entry for entry in plist if entry[2] <= cutoff]
-                    if kept:
-                        filtered[bid] = kept
+                    keep = ts_a <= cutoff
+                    if np.any(keep):
+                        filtered[bid] = (vids_a[keep], ns_a[keep])
                 return filtered
 
-            cur_blocking = _filter_binding(blocking, body_fracs_p1)
+            cur_blocking = _filter_binding_np(blocking_np, bf_p1_np)
 
-            for _pass_idx in range(self.max_reproject_passes):
-                # Identify free ABD bodies that were truncated in Pass 1 and still have remaining motion
-                cand_prop = x_state.clone()
-                any_candidate = False
-                x_state_surf = ipc.embed_surface(x_state)
+            if cur_blocking:
+                sl_abd = slice(off, off + 4 * nb)
+                q_prop_abd_np = x_prop[sl_abd].detach().cpu().numpy().reshape(nb, 4, 3)
 
-                for b in range(nb):
-                    sl = slice(off + 4 * b, off + 4 * b + 4)
-                    if bool(pinned_g[sl].any().item()):
-                        continue
-                    if float(body_fracs_p1[b].item()) >= 1.0 - 1e-5:
-                        continue
-                    planes_b = cur_blocking.get(b)
-                    if not planes_b:
-                        continue
+                for _pass_idx in range(self.max_reproject_passes):
+                    active_bids = [
+                        b for b in sorted(cur_blocking.keys())
+                        if (not pinned_body_np[b]) and (bf_p1_np[b] < 1.0 - 1e-5) and cur_blocking[b][0].size > 0
+                    ]
+                    if not active_bids:
+                        break
 
-                    q_now = x_state[sl]      # (4, 3)
-                    q_tgt = x_prop[sl]       # (4, 3)
-                    dq_rem = q_tgt - q_now
-                    if float(dq_rem.norm().item()) < 1e-10:
-                        continue
+                    q_state_abd_np = x_state[sl_abd].detach().cpu().numpy().reshape(nb, 4, 3)
+                    x_state_surf_np = ipc.embed_surface(x_state).detach().cpu().numpy()
 
-                    # Extract remaining 6-DOF rigid twist (dt_rem, domega_rem)
-                    dt_rem = q_tgt[0] - q_now[0]
-                    lb = float(lengths[b].item())
-                    a_now = (q_now[1:] - q_now[0:1]).T / lb
-                    a_tgt = (q_tgt[1:] - q_tgt[0:1]).T / lb
-                    r_now = _polar_rotation(a_now)
-                    r_tgt = _polar_rotation(a_tgt)
-                    domega_rem = _so3_log(r_tgt @ r_now.T)
+                    q_cand_abd_np = q_state_abd_np.copy()
+                    any_candidate = False
 
-                    xi_rem = torch.cat((dt_rem, domega_rem), dim=0)  # (6,)
+                    for b in active_bids:
+                        vids_b, n_arr = cur_blocking[b]
+                        q_now = q_state_abd_np[b]  # (4, 3)
+                        q_tgt = q_prop_abd_np[b]   # (4, 3)
+                        dq_rem = q_tgt - q_now
+                        if float(np.linalg.norm(dq_rem)) < 1e-10:
+                            continue
 
-                    # Build active contact wrench half-space constraints a_j^T xi >= 0
-                    a_rows = []
-                    active_pairs_b = []
-                    p_com = q_now[0]
-                    for vid, n_safe, _t_v in planes_b:
-                        r_j = x_state_surf[vid] - p_com
-                        torque_j = torch.linalg.cross(r_j, n_safe)
-                        a_rows.append(torch.cat((n_safe, torque_j), dim=0))
-                        active_pairs_b.append((r_j, n_safe))
-                    if not a_rows:
-                        continue
-                    a_mat = torch.stack(a_rows, dim=0)  # (M, 6)
-                    rho_b = float(self._radii_gyr[b].item())
-                    # Use contact-pivot rotational priority metric rho_eff = 4 * max(rho_b, max_j ||r_j||)
-                    # so a single-wall contact accommodates rotation via compliant COM pivot shift rather
-                    # than killing rotation; opposing walls in a wedged slot still strictly block rotation.
-                    max_r = max((float(r_j.norm().item()) for r_j, _ in active_pairs_b), default=rho_b)
-                    rho_pivot = 4.0 * max(rho_b, max_r)
-                    xi_proj = _project_halfspaces_pgs(xi_rem, a_mat, rho_pivot)
+                        dt_rem = q_tgt[0] - q_now[0]
+                        lb = float(lengths_np[b])
+                        a_now = (q_now[1:] - q_now[0:1]).T / lb
+                        a_tgt = (q_tgt[1:] - q_tgt[0:1]).T / lb
+                        r_now = polar_rotation_np(a_now)
+                        r_tgt = polar_rotation_np(a_tgt)
+                        domega_rem = so3_log_np(r_tgt @ r_now.T)
+                        xi_rem = np.concatenate((dt_rem, domega_rem), axis=0)
 
-                    dt_star = xi_proj[:3]
-                    dw_star = xi_proj[3:]
-                    # Cap single-pass angle to preserve SO(3) orthogonality under linear DAT lerp
-                    ang = float(dw_star.norm().item())
-                    if ang > self.max_substep_angle:
-                        scale_a = self.max_substep_angle / ang
-                        dt_star = dt_star * scale_a
-                        dw_star = dw_star * scale_a
+                        p_com = q_now[0]
+                        r_arr = x_state_surf_np[vids_b] - p_com[None, :]
+                        torque_arr = np.cross(r_arr, n_arr)
+                        a_mat = np.concatenate((n_arr, torque_arr), axis=1)  # (M, 6)
 
-                    # Skip negligible re-projection steps
-                    if float(dt_star.norm().item()) + rho_b * float(dw_star.norm().item()) < 1e-10:
-                        continue
+                        rho_b = float(radii_gyr_np[b])
+                        max_r = float(np.linalg.norm(r_arr, axis=1).max()) if r_arr.shape[0] > 0 else rho_b
+                        rho_pivot = 4.0 * max(rho_b, max_r)
+                        xi_proj = project_halfspaces_pgs_np(xi_rem, a_mat, rho_pivot)
 
-                    # Exact SO(3) Rodrigues update (zero orthogonality drift!)
-                    # Halve if finite-rotation curvature would dip into any active blocking half-space
-                    r_step = _rodrigues_so3(dw_star)
-                    for _half in range(3):
-                        worst_dn = 0.0
-                        for r_j, n_safe in active_pairs_b:
-                            disp_j = dt_star + (r_step @ r_j - r_j)
-                            dn = float(torch.dot(n_safe, disp_j).item())
-                            if dn < worst_dn:
-                                worst_dn = dn
-                        if worst_dn >= -1e-7:
-                            break
-                        dt_star = dt_star * 0.5
-                        dw_star = dw_star * 0.5
-                        r_step = _rodrigues_so3(dw_star)
+                        dt_star = xi_proj[:3]
+                        dw_star = xi_proj[3:]
+                        ang = float(np.linalg.norm(dw_star))
+                        if ang > self.max_substep_angle:
+                            scale_a = self.max_substep_angle / ang
+                            dt_star = dt_star * scale_a
+                            dw_star = dw_star * scale_a
 
-                    q_cand = q_now.clone()
-                    q_cand[0] = q_now[0] + dt_star
-                    # Rotate local basis vectors (q_k - q_0) by exact R(dw_star)
-                    q_cand[1:] = q_cand[0:1] + (q_now[1:] - q_now[0:1]) @ r_step.T
-                    cand_prop[sl] = q_cand
-                    any_candidate = True
-                    reproj_bodies_set.add(b)
+                        if float(np.linalg.norm(dt_star)) + rho_b * float(np.linalg.norm(dw_star)) < 1e-10:
+                            continue
 
-                if not any_candidate:
-                    break
+                        r_step = rodrigues_so3_np(dw_star)
+                        for _half in range(3):
+                            disp = dt_star[None, :] + (r_arr @ r_step.T - r_arr)
+                            worst_dn = float(np.einsum("ij,ij->i", n_arr, disp).min())
+                            if worst_dn >= -1e-7:
+                                break
+                            dt_star = dt_star * 0.5
+                            dw_star = dw_star * 0.5
+                            r_step = rodrigues_so3_np(dw_star)
 
-                # Re-certify the re-projected proposal with exact separating-plane DAT!
-                vf_next, bf_next, next_blocking = self._compute_pass_truncation(x_state, cand_prop)
-                x_next, _ = self._apply_consistent_fractions(x_state, cand_prop, vf_next, bf_next)
-                moved = float((x_next - x_state).norm().item())
-                x_state = x_next
-                reproj_passes += 1
-                # Merge only truly binding planes from this pass so distant oblique pairs never lock sliding
-                for bid, pl in _filter_binding(next_blocking, bf_next).items():
-                    cur_blocking.setdefault(bid, []).extend(pl)
-                if moved < 1e-10:
-                    break
+                        q_cand = np.empty((4, 3), dtype=np.float64)
+                        q_cand[0] = q_now[0] + dt_star
+                        q_cand[1:] = q_cand[0:1] + (q_now[1:] - q_now[0:1]) @ r_step.T
+                        q_cand_abd_np[b] = q_cand
+                        any_candidate = True
+                        reproj_bodies_set.add(b)
+
+                    if not any_candidate:
+                        break
+
+                    cand_prop = x_state.clone()
+                    cand_prop[sl_abd] = torch.from_numpy(q_cand_abd_np.reshape(4 * nb, 3)).to(
+                        device=dev, dtype=torch.float64
+                    )
+
+                    if run_warp:
+                        vf_next, bf_next, next_blocking_np = self._compute_pass_truncation_warp(x_state, cand_prop)
+                    else:
+                        vf_next, bf_next, next_blocking_t = self._compute_pass_truncation(x_state, cand_prop)
+                        next_blocking_np = _pt_blocking_to_np(next_blocking_t)
+                    x_next, _ = self._apply_consistent_fractions(
+                        x_state, cand_prop, vf_next, bf_next, need_min_def=False
+                    )
+                    moved = float((x_next - x_state).norm().item())
+                    x_state = x_next
+                    reproj_passes += 1
+                    if moved < 1e-10:
+                        break
+                    if next_blocking_np:
+                        bf_next_np = bf_next.detach().cpu().numpy()
+                        for bid, (nv_a, nn_a) in _filter_binding_np(next_blocking_np, bf_next_np).items():
+                            if bid in cur_blocking:
+                                pv_a, pn_a = cur_blocking[bid]
+                                cur_blocking[bid] = (
+                                    np.concatenate((pv_a, nv_a), axis=0),
+                                    np.concatenate((pn_a, nn_a), axis=0),
+                                )
+                            else:
+                                cur_blocking[bid] = (nv_a, nn_a)
 
         return RigidDATResult(
             positions=x_state.to(dtype=orig_dtype),
