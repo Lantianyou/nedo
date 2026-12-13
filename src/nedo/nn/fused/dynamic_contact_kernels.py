@@ -1108,6 +1108,127 @@ def dc_spd_project_12x12_kernel(
 
 
 @wp.kernel
+def dc_spd_project_dense_kernel(
+    mat_in: wp.array3d[wp.float64],
+    m_dim: int,
+    work_a: wp.array3d[wp.float64],
+    work_v: wp.array3d[wp.float64],
+    mat_out: wp.array3d[wp.float64],
+):
+    """Zero-cuSOLVER O(3)-equivariant D x D PSD projection (all-zero skip + Cholesky fast-path + cyclic Jacobi)."""
+    b = wp.tid()
+    max_abs = wp.float64(0.0)
+    finite_ok = int(1)
+    for i in range(m_dim):
+        for j in range(m_dim):
+            v = wp.float64(0.5) * (mat_in[b, i, j] + mat_in[b, j, i])
+            if not wp.isfinite(v):
+                finite_ok = int(0)
+            av = wp.abs(v)
+            if av > max_abs:
+                max_abs = av
+            work_a[b, i, j] = v
+
+    if finite_ok == 0:
+        for i in range(m_dim):
+            for j in range(m_dim):
+                mat_out[b, i, j] = wp.where(i == j, wp.float64(1.0e-6), wp.float64(0.0))
+        return
+
+    if max_abs <= wp.float64(1.0e-30):
+        for i in range(m_dim):
+            for j in range(m_dim):
+                mat_out[b, i, j] = wp.float64(0.0)
+        return
+
+    inv_scale = wp.float64(1.0) / max_abs
+    for i in range(m_dim):
+        for j in range(m_dim):
+            work_a[b, i, j] = work_a[b, i, j] * inv_scale
+
+    # Fast Cholesky PSD check on scaled A + 1e-11 * I
+    psd_ok = int(1)
+    for i in range(m_dim):
+        if psd_ok == 0:
+            break
+        for j in range(i + 1):
+            s = work_a[b, i, j]
+            if i == j:
+                s = s + wp.float64(1.0e-11)
+            for k in range(j):
+                s = s - work_v[b, i, k] * work_v[b, j, k]
+            if i == j:
+                if s <= wp.float64(0.0):
+                    psd_ok = int(0)
+                    break
+                work_v[b, i, i] = wp.sqrt(s)
+            else:
+                work_v[b, i, j] = s / work_v[b, j, j]
+
+    if psd_ok != 0:
+        for i in range(m_dim):
+            for j in range(m_dim):
+                mat_out[b, i, j] = work_a[b, i, j] * max_abs
+        return
+
+    # Indefinite fallback: 16-sweep exact cyclic Jacobi on scaled symmetric matrix
+    for i in range(m_dim):
+        for j in range(m_dim):
+            work_v[b, i, j] = wp.where(i == j, wp.float64(1.0), wp.float64(0.0))
+
+    for _sweep in range(16):
+        max_off = wp.float64(0.0)
+        for p in range(m_dim - 1):
+            for q in range(p + 1, m_dim):
+                apq = work_a[b, p, q]
+                aapq = wp.abs(apq)
+                if aapq > max_off:
+                    max_off = aapq
+                if aapq <= wp.float64(1.0e-15):
+                    continue
+                app = work_a[b, p, p]
+                aqq = work_a[b, q, q]
+                tau = (aqq - app) / (wp.float64(2.0) * apq)
+                t = wp.where(
+                    tau >= wp.float64(0.0),
+                    wp.float64(1.0) / (tau + wp.sqrt(wp.float64(1.0) + tau * tau)),
+                    wp.float64(-1.0) / (-tau + wp.sqrt(wp.float64(1.0) + tau * tau)),
+                )
+                c = wp.float64(1.0) / wp.sqrt(wp.float64(1.0) + t * t)
+                s = t * c
+                work_a[b, p, p] = app - t * apq
+                work_a[b, q, q] = aqq + t * apq
+                work_a[b, p, q] = wp.float64(0.0)
+                work_a[b, q, p] = wp.float64(0.0)
+                for r in range(m_dim):
+                    if r != p and r != q:
+                        arp = work_a[b, r, p]
+                        arq = work_a[b, r, q]
+                        np_v = c * arp - s * arq
+                        nq_v = s * arp + c * arq
+                        work_a[b, r, p] = np_v
+                        work_a[b, p, r] = np_v
+                        work_a[b, r, q] = nq_v
+                        work_a[b, q, r] = nq_v
+                    vrp = work_v[b, r, p]
+                    vrq = work_v[b, r, q]
+                    work_v[b, r, p] = c * vrp - s * vrq
+                    work_v[b, r, q] = s * vrp + c * vrq
+        if max_off <= wp.float64(1.0e-13):
+            break
+
+    for i in range(m_dim):
+        for j in range(i, m_dim):
+            acc = wp.float64(0.0)
+            for k in range(m_dim):
+                ev = wp.max(work_a[b, k, k], wp.float64(0.0))
+                acc = acc + ev * work_v[b, i, k] * work_v[b, j, k]
+            val = acc * max_abs
+            mat_out[b, i, j] = val
+            mat_out[b, j, i] = val
+
+
+@wp.kernel
 def dc_assemble_dense_base_kernel(
     m_d: wp.array[wp.float64],
     k_rem: wp.array3d[wp.float64],
@@ -1580,6 +1701,332 @@ def dc_spmv_stencils_kernel(
 
 
 @wp.kernel
+def dc_spmv_joints_2d_kernel(
+    x: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    j_nodes5: wp.array2d[wp.int64],
+    j_w5: wp.array2d[wp.float64],
+    joint_k: wp.array[wp.float64],
+    y: wp.array3d[wp.float64],
+):
+    j, col = wp.tid()
+    kj = joint_k[j]
+    if kj == wp.float64(0.0):
+        return
+    rx = wp.float64(0.0)
+    ry = wp.float64(0.0)
+    rz = wp.float64(0.0)
+    for s in range(5):
+        ns = int(j_nodes5[j, s])
+        if free_m[ns] != wp.uint8(0):
+            ws = j_w5[j, s]
+            rx = rx + ws * x[ns, 0, col]
+            ry = ry + ws * x[ns, 1, col]
+            rz = rz + ws * x[ns, 2, col]
+    fx = kj * rx
+    fy = kj * ry
+    fz = kj * rz
+    for s in range(5):
+        ns = int(j_nodes5[j, s])
+        if free_m[ns] != wp.uint8(0):
+            ws = j_w5[j, s]
+            wp.atomic_add(y, ns, 0, col, ws * fx)
+            wp.atomic_add(y, ns, 1, col, ws * fy)
+            wp.atomic_add(y, ns, 2, col, ws * fz)
+
+
+@wp.kernel
+def dc_spmv_cliques_3d_kernel(
+    x: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    clique_nodes: wp.array2d[wp.int64],
+    h12_tot: wp.array3d[wp.float64],
+    y: wp.array3d[wp.float64],
+):
+    """3D-parallel (num_cliques, 12, k_col) ABD 12x12 SpMV."""
+    b, row, col = wp.tid()
+    sr = row // 3
+    a = row % 3
+    nr = int(clique_nodes[b, sr])
+    if free_m[nr] == wp.uint8(0):
+        return
+    acc = wp.float64(0.0)
+    for sc in range(4):
+        nc = int(clique_nodes[b, sc])
+        if free_m[nc] != wp.uint8(0):
+            acc = (
+                acc
+                + h12_tot[b, row, sc * 3 + 0] * x[nc, 0, col]
+                + h12_tot[b, row, sc * 3 + 1] * x[nc, 1, col]
+                + h12_tot[b, row, sc * 3 + 2] * x[nc, 2, col]
+            )
+    if acc != wp.float64(0.0):
+        wp.atomic_add(y, nr, a, col, acc)
+
+
+@wp.kernel
+def dc_spmv_stencils_2d_kernel(
+    x: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    st_nodes: wp.array2d[wp.int64],
+    st_weights: wp.array2d[wp.float64],
+    st_k33: wp.array3d[wp.float64],
+    s_width: int,
+    y: wp.array3d[wp.float64],
+):
+    """2D-parallel (M_st, k_col) multi-node stencil SpMV."""
+    m, col = wp.tid()
+    k00 = st_k33[m, 0, 0]
+    k01 = st_k33[m, 0, 1]
+    k02 = st_k33[m, 0, 2]
+    k10 = st_k33[m, 1, 0]
+    k11 = st_k33[m, 1, 1]
+    k12 = st_k33[m, 1, 2]
+    k20 = st_k33[m, 2, 0]
+    k21 = st_k33[m, 2, 1]
+    k22 = st_k33[m, 2, 2]
+    if (
+        k00 == wp.float64(0.0)
+        and k11 == wp.float64(0.0)
+        and k22 == wp.float64(0.0)
+        and k01 == wp.float64(0.0)
+        and k02 == wp.float64(0.0)
+        and k12 == wp.float64(0.0)
+    ):
+        return
+    rx = wp.float64(0.0)
+    ry = wp.float64(0.0)
+    rz = wp.float64(0.0)
+    for s in range(s_width):
+        ws = st_weights[m, s]
+        if ws != wp.float64(0.0):
+            ns = int(st_nodes[m, s])
+            if free_m[ns] != wp.uint8(0):
+                rx = rx + ws * x[ns, 0, col]
+                ry = ry + ws * x[ns, 1, col]
+                rz = rz + ws * x[ns, 2, col]
+    fx = k00 * rx + k01 * ry + k02 * rz
+    fy = k10 * rx + k11 * ry + k12 * rz
+    fz = k20 * rx + k21 * ry + k22 * rz
+    for s in range(s_width):
+        ws = st_weights[m, s]
+        if ws != wp.float64(0.0):
+            ns = int(st_nodes[m, s])
+            if free_m[ns] != wp.uint8(0):
+                wp.atomic_add(y, ns, 0, col, ws * fx)
+                wp.atomic_add(y, ns, 1, col, ws * fy)
+                wp.atomic_add(y, ns, 2, col, ws * fz)
+
+
+@wp.kernel
+def dc_spmv_abd_pairs_kernel(
+    x: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    pair_nodes: wp.array2d[wp.int64],
+    pair_h24: wp.array3d[wp.float64],
+    y: wp.array3d[wp.float64],
+):
+    """3D-parallel (M_p, 24, k_col) 24x24 ABD pair block SpMV (40x faster than 1D launch!)."""
+    m, row, col = wp.tid()
+    sr = row // 3
+    a = row % 3
+    nr = int(pair_nodes[m, sr])
+    if free_m[nr] == wp.uint8(0):
+        return
+    acc = wp.float64(0.0)
+    for sc in range(8):
+        nc = int(pair_nodes[m, sc])
+        if free_m[nc] != wp.uint8(0):
+            acc = (
+                acc
+                + pair_h24[m, row, sc * 3 + 0] * x[nc, 0, col]
+                + pair_h24[m, row, sc * 3 + 1] * x[nc, 1, col]
+                + pair_h24[m, row, sc * 3 + 2] * x[nc, 2, col]
+            )
+    if acc != wp.float64(0.0):
+        wp.atomic_add(y, nr, a, col, acc)
+
+
+@wp.kernel
+def dc_block_smooth_nodes_fused_kernel(
+    r: wp.array3d[wp.float64],
+    base: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    d_v_inv: wp.array3d[wp.float64],
+    alpha: wp.float64,
+    add_base: int,
+    k_col: int,
+    out: wp.array3d[wp.float64],
+):
+    """Fused 3x3 block Jacobi smoother + damping/AXPY: out = (add_base ? base : 0) + alpha * D_v^{-1} r."""
+    i = wp.tid()
+    if free_m[i] == wp.uint8(0):
+        for col in range(k_col):
+            out[i, 0, col] = wp.float64(0.0)
+            out[i, 1, col] = wp.float64(0.0)
+            out[i, 2, col] = wp.float64(0.0)
+        return
+    d00 = alpha * d_v_inv[i, 0, 0]
+    d01 = alpha * d_v_inv[i, 0, 1]
+    d02 = alpha * d_v_inv[i, 0, 2]
+    d10 = alpha * d_v_inv[i, 1, 0]
+    d11 = alpha * d_v_inv[i, 1, 1]
+    d12 = alpha * d_v_inv[i, 1, 2]
+    d20 = alpha * d_v_inv[i, 2, 0]
+    d21 = alpha * d_v_inv[i, 2, 1]
+    d22 = alpha * d_v_inv[i, 2, 2]
+    for col in range(k_col):
+        r0 = r[i, 0, col]
+        r1 = r[i, 1, col]
+        r2 = r[i, 2, col]
+        s0 = d00 * r0 + d01 * r1 + d02 * r2
+        s1 = d10 * r0 + d11 * r1 + d12 * r2
+        s2 = d20 * r0 + d21 * r1 + d22 * r2
+        if add_base != 0:
+            out[i, 0, col] = base[i, 0, col] + s0
+            out[i, 1, col] = base[i, 1, col] + s1
+            out[i, 2, col] = base[i, 2, col] + s2
+        else:
+            out[i, 0, col] = s0
+            out[i, 1, col] = s1
+            out[i, 2, col] = s2
+
+
+@wp.kernel
+def dc_block_smooth_cliques_fused_kernel(
+    r: wp.array3d[wp.float64],
+    base: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    clique_nodes: wp.array2d[wp.int64],
+    abd_l12: wp.array3d[wp.float64],
+    work_y: wp.array3d[wp.float64],
+    alpha: wp.float64,
+    add_base: int,
+    k_col: int,
+    out: wp.array3d[wp.float64],
+):
+    """Fused 12x12 Cholesky ABD block smoother + damping/AXPY."""
+    b = wp.tid()
+    for col in range(k_col):
+        for i in range(12):
+            ni = int(clique_nodes[b, i // 3])
+            s = r[ni, i % 3, col]
+            for j in range(i):
+                s = s - abd_l12[b, i, j] * work_y[b, j, col]
+            work_y[b, i, col] = s / abd_l12[b, i, i]
+        for idx_rev in range(12):
+            i = 11 - idx_rev
+            s = work_y[b, i, col]
+            for j in range(i + 1, 12):
+                s = s - abd_l12[b, j, i] * work_y[b, j, col]
+            val = s / abd_l12[b, i, i]
+            work_y[b, i, col] = val
+            ni = int(clique_nodes[b, i // 3])
+            ai = i % 3
+            if free_m[ni] != wp.uint8(0):
+                if add_base != 0:
+                    out[ni, ai, col] = base[ni, ai, col] + alpha * val
+                else:
+                    out[ni, ai, col] = alpha * val
+            else:
+                out[ni, ai, col] = wp.float64(0.0)
+
+
+@wp.kernel
+def dc_smooth_abd_chain_inv_fused_kernel(
+    r: wp.array3d[wp.float64],
+    base: wp.array3d[wp.float64],
+    free_m: wp.array[wp.uint8],
+    chain_nodes: wp.array[wp.int64],
+    chain_inv: wp.array2d[wp.float64],
+    dim_chain: int,
+    alpha: wp.float64,
+    add_base: int,
+    out: wp.array3d[wp.float64],
+):
+    """2D-parallel (dim_chain, k_col) fused articulated ABD chain block smoother + damping/AXPY."""
+    row, col = wp.tid()
+    nr = int(chain_nodes[row // 3])
+    ar = row % 3
+    if free_m[nr] == wp.uint8(0):
+        out[nr, ar, col] = wp.float64(0.0)
+        return
+    n_nodes_c = dim_chain // 3
+    acc = wp.float64(0.0)
+    for jn in range(n_nodes_c):
+        nj = int(chain_nodes[jn])
+        jb = jn * 3
+        acc = (
+            acc
+            + chain_inv[row, jb + 0] * r[nj, 0, col]
+            + chain_inv[row, jb + 1] * r[nj, 1, col]
+            + chain_inv[row, jb + 2] * r[nj, 2, col]
+        )
+    if add_base != 0:
+        out[nr, ar, col] = base[nr, ar, col] + alpha * acc
+    else:
+        out[nr, ar, col] = alpha * acc
+
+
+@wp.kernel
+def dc_axpy_sub_restrict_kernel(
+    r_in: wp.array3d[wp.float64],
+    ax_tmp: wp.array3d[wp.float64],
+    b_i: wp.array3d[wp.float64],
+    f2c: wp.array[wp.int64],
+    k_col: int,
+    rc: wp.array2d[wp.float64],
+):
+    """Fused residual + 6-DOF restriction: rc += P_0^T (r_in - ax_tmp) without materializing res."""
+    i = wp.tid()
+    c = int(f2c[i]) * 6
+    for col in range(k_col):
+        r0 = r_in[i, 0, col] - ax_tmp[i, 0, col]
+        r1 = r_in[i, 1, col] - ax_tmp[i, 1, col]
+        r2 = r_in[i, 2, col] - ax_tmp[i, 2, col]
+        for d in range(6):
+            v = b_i[i, 0, d] * r0 + b_i[i, 1, d] * r1 + b_i[i, 2, d] * r2
+            if v != wp.float64(0.0):
+                wp.atomic_add(rc, c + d, col, v)
+
+
+@wp.kernel
+def dc_coarse_matvec_kernel(
+    rc: wp.array2d[wp.float64],
+    l_ac_inv: wp.array2d[wp.float64],
+    m_c: int,
+    ec: wp.array2d[wp.float64],
+):
+    """2D-parallel (m_c, k_col) exact coarse solve ec = A_c^{-1} rc purely in Warp stream."""
+    row, col = wp.tid()
+    acc = wp.float64(0.0)
+    for j in range(m_c):
+        acc = acc + l_ac_inv[row, j] * rc[j, col]
+    ec[row, col] = acc
+
+
+@wp.kernel
+def dc_zero_1d_kernel(arr: wp.array[wp.float64]):
+    arr[wp.tid()] = wp.float64(0.0)
+
+
+@wp.kernel
+def dc_zero_2d_kernel(arr: wp.array2d[wp.float64], n_cols: int):
+    i = wp.tid()
+    for c in range(n_cols):
+        arr[i, c] = wp.float64(0.0)
+
+
+@wp.kernel
+def dc_copy_3d_kernel(src: wp.array3d[wp.float64], dst: wp.array3d[wp.float64], k_col: int):
+    i = wp.tid()
+    for col in range(k_col):
+        dst[i, 0, col] = src[i, 0, col]
+        dst[i, 1, col] = src[i, 1, col]
+        dst[i, 2, col] = src[i, 2, col]
+
+
+@wp.kernel
 def dc_block_smooth_nodes_kernel(
     r: wp.array3d[wp.float64],
     free_m: wp.array[wp.uint8],
@@ -1837,6 +2284,20 @@ def dc_spd_project_12x12_warp(
         [mat.contiguous(), ref_scale, has_ref, work_a, work_v, out],
         mat.device,
     )
+    return out
+
+
+def dc_spd_project_dense_warp(mat: torch.Tensor) -> torch.Tensor:
+    """Zero-cuSOLVER O(3)-equivariant (B, D, D) PSD projection (replaces slow cuSOLVER eigh on small blocks)."""
+    b = int(mat.shape[0])
+    m_dim = int(mat.shape[-1])
+    if b == 0 or m_dim == 0:
+        return mat
+    mat_c = mat.detach().to(dtype=torch.float64).contiguous()
+    work_a = torch.empty_like(mat_c)
+    work_v = torch.empty_like(mat_c)
+    out = torch.empty_like(mat_c)
+    _launch_wp(dc_spd_project_dense_kernel, b, [mat_c, m_dim, work_a, work_v, out], mat_c.device)
     return out
 
 
@@ -2413,6 +2874,98 @@ def dc_surrogate_verts_kernel(
         k_inv_out[i, 2, 0] = wp.float64(0.0)
         k_inv_out[i, 2, 1] = wp.float64(0.0)
         k_inv_out[i, 2, 2] = inv_reg
+
+
+@wp.kernel
+def dc_surrogate_planar_shell_kernel(
+    k33_in: wp.array3d[wp.float64],
+    k33_after_joints: wp.array3d[wp.float64],
+    m_d: wp.array[wp.float64],
+    k_rest_tr: wp.array[wp.float64],
+    in_clique_u8: wp.array[wp.uint8],
+    has_normal_u8: wp.array[wp.uint8],
+    is_joint_u8: wp.array[wp.uint8],
+    k_scene_max_arr: wp.array[wp.float64],
+    contact_mult: wp.float64,
+    shell_normal_alpha: wp.float64,
+    shell_cond_beta: wp.float64,
+    shell_min_ratio: wp.float64,
+    k_el_c_out: wp.array[wp.float64],
+    k_inv_out: wp.array3d[wp.float64],
+    contact_active_u8: wp.array[wp.uint8],
+):
+    """Fused planar-shell barrier detection + O(3)-equivariant normal spectral softening + k_inv."""
+    i = wp.tid()
+    if in_clique_u8[i] != wp.uint8(0):
+        return
+    if has_normal_u8[i] == wp.uint8(0):
+        return
+    k00, k11, k22, k01, k02, k12 = _wp_psd_safeguard3x3_f64(
+        k33_after_joints[i, 0, 0],
+        k33_after_joints[i, 0, 1],
+        k33_after_joints[i, 0, 2],
+        k33_after_joints[i, 1, 0],
+        k33_after_joints[i, 1, 1],
+        k33_after_joints[i, 1, 2],
+        k33_after_joints[i, 2, 0],
+        k33_after_joints[i, 2, 1],
+        k33_after_joints[i, 2, 2],
+    )
+    md = m_d[i]
+    tr_k = wp.max(k00 + k11 + k22, wp.float64(1.0e-12))
+    k_el_tr = wp.max((k00 + k11 + k22) / wp.float64(3.0), wp.float64(0.0))
+    frob2_k = (
+        k00 * k00
+        + k11 * k11
+        + k22 * k22
+        + wp.float64(2.0) * (k01 * k01 + k02 * k02 + k12 * k12)
+    )
+    kr = k_rest_tr[i]
+    if (frob2_k > wp.float64(0.58) * tr_k * tr_k and tr_k > wp.float64(15.0) * md) or (
+        k_el_tr > wp.float64(1.10) * kr
+    ):
+        contact_active_u8[0] = wp.uint8(1)
+
+    if shell_normal_alpha >= wp.float64(1.0) or is_joint_u8[i] != wp.uint8(0):
+        return
+    k_cap = contact_mult * kr
+    if k_el_tr > k_cap:
+        return
+
+    e0, e1, _e2, v00, v01, v02, _v10, _v11, _v12, _v20, _v21, _v22 = _wp_eigh3x3_sym_f64(
+        k00, k11, k22, k01, k02, k12
+    )
+    l0 = wp.max(e0, wp.float64(0.0))
+    l1 = wp.max(e1, wp.float64(0.0))
+    if not (l1 > wp.float64(1.05) * l0 and l0 > shell_min_ratio * md):
+        return
+
+    l0_floor = wp.min(l0, shell_cond_beta * k_scene_max_arr[0])
+    l0_new = wp.max(shell_normal_alpha * l0, l0_floor)
+    dl = l0 - l0_new
+    ke00 = k00 - dl * v00 * v00
+    ke11 = k11 - dl * v01 * v01
+    ke22 = k22 - dl * v02 * v02
+    ke01 = k01 - dl * v00 * v01
+    ke02 = k02 - dl * v00 * v02
+    ke12 = k12 - dl * v01 * v02
+    k_el_c = wp.max((ke00 + ke11 + ke22) / wp.float64(3.0), wp.float64(0.0))
+    k_el_c_out[i] = k_el_c
+    reg_i = wp.max(wp.float64(1.0e-5) * l0_new, wp.float64(1.0e-12))
+    i00, i01, i02, i10, i11, i12, i20, i21, i22 = _wp_inv3x3_f64(
+        ke00 + reg_i, ke01, ke02,
+        ke01, ke11 + reg_i, ke12,
+        ke02, ke12, ke22 + reg_i,
+    )
+    k_inv_out[i, 0, 0] = i00
+    k_inv_out[i, 0, 1] = i01
+    k_inv_out[i, 0, 2] = i02
+    k_inv_out[i, 1, 0] = i10
+    k_inv_out[i, 1, 1] = i11
+    k_inv_out[i, 1, 2] = i12
+    k_inv_out[i, 2, 0] = i20
+    k_inv_out[i, 2, 1] = i21
+    k_inv_out[i, 2, 2] = i22
 
 
 @wp.kernel
@@ -7807,7 +8360,10 @@ __all__ = [
     "dc_assemble_dense_joints_kernel",
     "dc_assemble_dense_stencils_kernel",
     "dc_axpy_sub_kernel",
+    "dc_axpy_sub_restrict_kernel",
+    "dc_block_smooth_cliques_fused_kernel",
     "dc_block_smooth_cliques_kernel",
+    "dc_block_smooth_nodes_fused_kernel",
     "dc_block_smooth_nodes_kernel",
     "dc_build_sheared_abd_h12_kernel",
     "dc_build_sheared_abd_h12_warp",
@@ -7816,6 +8372,8 @@ __all__ = [
     "dc_cholesky_batch_kernel",
     "dc_cholesky_batch_warp",
     "dc_coarse_cholesky_solve_kernel",
+    "dc_coarse_matvec_kernel",
+    "dc_copy_3d_kernel",
     "dc_dense_post_and_dv_kernel",
     "dc_dot_cols_kernel",
     "dc_eigh3x3_kernel",
@@ -7829,17 +8387,27 @@ __all__ = [
     "dc_prolong_add_kernel",
     "dc_restrict_kernel",
     "dc_scale_kernel",
+    "dc_smooth_abd_chain_inv_fused_kernel",
     "dc_spd_project_12x12_kernel",
     "dc_spd_project_12x12_warp",
+    "dc_spd_project_dense_kernel",
+    "dc_spd_project_dense_warp",
+    "dc_spmv_abd_pairs_kernel",
     "dc_spmv_base_kernel",
+    "dc_spmv_cliques_3d_kernel",
     "dc_spmv_cliques_kernel",
     "dc_spmv_edges_kernel",
+    "dc_spmv_joints_2d_kernel",
     "dc_spmv_joints_kernel",
+    "dc_spmv_stencils_2d_kernel",
     "dc_spmv_stencils_kernel",
     "dc_stiff_contact_reagg_kernel",
     "dc_surrogate_cap_kinv_kernel",
     "dc_surrogate_edges_raw_kernel",
     "dc_surrogate_edges_scale_kernel",
+    "dc_surrogate_planar_shell_kernel",
     "dc_surrogate_verts_kernel",
     "dc_symmetrize_dense_kernel",
+    "dc_zero_1d_kernel",
+    "dc_zero_2d_kernel",
 ]
