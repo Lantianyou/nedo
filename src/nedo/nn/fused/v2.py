@@ -17,6 +17,7 @@ from ..sa_amg import (
     _build_sheared_abd_h12,
     _skew,
     _spd_safeguard3x3,
+    apply_rod_biharmonic_surrogate,
 )
 from .common import build_padded_soa_table, pack_bias, pack_graph_block, pack_norm, pack_weight
 from .jacobi import jacobi_eigh_triton, spd_cholesky_inv_f64
@@ -926,17 +927,31 @@ class FusedMultigridV2Engine:
         stride_k = (sa_f_pad + 1) * 3
         b_cnt = int(topo.num_cliques)
         j_cnt = int(topo.joint_v.numel())
+        r_cnt = int(topo.num_rod_hinges)
+        if r_cnt > 0:
+            rod_nodes5_i32 = torch.stack(
+                (topo.rod_u, topo.rod_v, topo.rod_w, topo.rod_v, topo.rod_v), dim=1,
+            ).to(torch.int32).contiguous()
+            rod_w5 = torch.tensor(
+                [1.0, -2.0, 1.0, 0.0, 0.0], dtype=torch.float64, device=device,
+            ).unsqueeze(0).expand(r_cnt, 5).contiguous()
+            rod_edge_mask_s = (topo.rod_v_mask[u_e_sorted] | topo.rod_v_mask[v_e_sorted]).contiguous()
+        else:
+            rod_nodes5_i32 = torch.zeros((1, 5), dtype=torch.int32, device=device)
+            rod_w5 = torch.zeros((1, 5), dtype=torch.float64, device=device)
+            rod_edge_mask_s = torch.zeros(e_cnt, dtype=torch.bool, device=device)
 
         flag_run_gnn = torch.ones(1, dtype=torch.int32, device=device)
         flag_run_krylov = torch.zeros(1, dtype=torch.int32, device=device)
         flag_run_sa = torch.ones(1, dtype=torch.int32, device=device)
         flag_rebuild_surr = torch.ones(1, dtype=torch.int32, device=device)
-        # Small/medium planar thin shells (N <= 512) use exact float64 PCG so 50x edge-aligned
-        # de-locking never loses conditioning digits in float32; large shells (N > 512) and
-        # full-rank non-planar meshes keep fast float32 PCG.
+        # Small/medium planar thin shells (N <= 512) and 1D biharmonic rods use exact float64 PCG so
+        # high-contrast de-locking and 4th-order (+1, -2, +1) stencils never lose conditioning digits
+        # in float32; large shells (N > 512) and full-rank non-planar meshes keep fast float32 PCG.
         use_f32_pcg = (
             (b_cnt == 0)
             and (j_cnt == 0)
+            and (r_cnt == 0)
             and ((not topo.any_planar) or (n > 512))
             and (not self._exact_parity_mode)
         )
@@ -963,8 +978,10 @@ class FusedMultigridV2Engine:
             rc_stripes=rc_stripes,
             num_cliques=b_cnt,
             num_joints=j_cnt,
+            num_rod_hinges=r_cnt,
             has_joints=j_cnt > 0,
             has_cliques=b_cnt > 0,
+            has_rod_hinges=r_cnt > 0,
             use_f32_pcg=use_f32_pcg,
             any_planar=True,  # Always check has_normal_u8 so in-place geometry updates never invalidate CUDA graphs
             # Static topology GPU arrays
@@ -973,6 +990,12 @@ class FusedMultigridV2Engine:
             sa_bdeg=sa_bdeg,
             u_e=u_e_sorted.to(torch.int32).contiguous(),
             v_e=v_e_sorted.to(torch.int32).contiguous(),
+            u_e_i64=u_e_sorted.contiguous(),
+            v_e_i64=v_e_sorted.contiguous(),
+            rod_edge_mask=rod_edge_mask_s,
+            rod_nodes5_i32=rod_nodes5_i32,
+            rod_w5=rod_w5,
+            rod_k=torch.zeros(max(r_cnt, 1), dtype=torch.float64, device=device),
             f2c=topo.f2c_top.to(torch.int32).contiguous(),
             block_cmask=block_cmask_t,
             edge_same_cmask=edge_same_cmask_t,
@@ -1984,7 +2007,7 @@ class FusedMultigridV2Engine:
             and wp.is_conditional_graph_supported()
         )
         ws = self._wp_capture_stream
-        surr_interval = 1 if (b.has_cliques or b.has_joints) else self.sa_amg_surr_interval
+        surr_interval = 1 if (b.has_cliques or b.has_joints or b.has_rod_hinges) else self.sa_amg_surr_interval
 
         if use_wp_if:
             # 1. Lightweight contact/branch gate (always runs; ~0.015 ms)
@@ -2061,7 +2084,7 @@ class FusedMultigridV2Engine:
         n = self.vertices
         sa_grid = (b.sa_parts,)
         c_grid = (triton.cdiv(b.m_c, 16),)
-        if (not b.has_joints) and (not b.has_cliques):
+        if (not b.has_joints) and (not b.has_cliques) and (not b.has_rod_hinges):
             sa_spmv_restrict_fused_kernel[sa_grid](
                 r_buf, x0_buf, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, io.pinned,
                 b.r_live, b.f2c, b.block_cmask, b.rc_buf,
@@ -2078,6 +2101,11 @@ class FusedMultigridV2Engine:
                 sa_spmv_joints_kernel[(b.num_joints,)](
                     x0_buf, b.ax_pcg, b.joint_nodes5_i32, b.joint_w5, b.joint_k, io.pinned,
                     b.num_joints, b.stride_k, K=b.k_cols, num_warps=1,
+                )
+            if b.has_rod_hinges:
+                sa_spmv_joints_kernel[(b.num_rod_hinges,)](
+                    x0_buf, b.ax_pcg, b.rod_nodes5_i32, b.rod_w5, b.rod_k, io.pinned,
+                    b.num_rod_hinges, b.stride_k, K=b.k_cols, num_warps=1,
                 )
             if b.has_cliques:
                 sa_spmv_cliques_kernel[(b.num_cliques,)](
@@ -2098,7 +2126,7 @@ class FusedMultigridV2Engine:
             n, b.stride_k, K=b.k_cols, ROWS=b.sa_bm, PCG_F32=b.use_f32_pcg, num_warps=4,
         )
 
-        if (not b.has_joints) and (not b.has_cliques):
+        if (not b.has_joints) and (not b.has_cliques) and (not b.has_rod_hinges):
             sa_spmv_postsmooth_rz_fused_kernel[sa_grid](
                 r_buf, b.x1_pcg, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.d_v_inv6,
                 io.pinned, z_out, rz_out, n, b.sa_f_pad, b.n_e, b.stride_k, 0.67, b.sa_parts,
@@ -2114,6 +2142,11 @@ class FusedMultigridV2Engine:
                 sa_spmv_joints_kernel[(b.num_joints,)](
                     b.x1_pcg, b.ax_pcg, b.joint_nodes5_i32, b.joint_w5, b.joint_k, io.pinned,
                     b.num_joints, b.stride_k, K=b.k_cols, num_warps=1,
+                )
+            if b.has_rod_hinges:
+                sa_spmv_joints_kernel[(b.num_rod_hinges,)](
+                    b.x1_pcg, b.ax_pcg, b.rod_nodes5_i32, b.rod_w5, b.rod_k, io.pinned,
+                    b.num_rod_hinges, b.stride_k, K=b.k_cols, num_warps=1,
                 )
             if b.has_cliques:
                 sa_spmv_cliques_kernel[(b.num_cliques,)](
@@ -2266,8 +2299,8 @@ class FusedMultigridV2Engine:
                 n, parts, shell_alpha, 1e-3, 1000.0, 1000.0,
                 PARTS=partsp, ROWS=rows, num_warps=4,
             )
-        # Extra diagonal blocks + ABD 12x12 inverse + joint Galerkin blocks (only when B > 0 or J > 0)
-        if b.has_joints or b.has_cliques:
+        # Extra diagonal blocks + ABD 12x12 inverse + joint/rod Galerkin blocks (only when B > 0, J > 0, or R > 0)
+        if b.has_joints or b.has_cliques or b.has_rod_hinges:
             b.dv_extra6.zero_()
             if b.has_joints:
                 jk = b.joint_k
@@ -2336,12 +2369,74 @@ class FusedMultigridV2Engine:
                 EDGE_DELOCK=(b.any_planar and has_pos_ref), num_warps=4,
             )
 
+        if b.has_rod_hinges:
+            if has_pos_ref and b.n_e > 0:
+                w_old = unpack_sym3x3(b.w_e6[: b.n_e].double())
+                k_el33 = unpack_sym3x3(b.k_el6)
+                kc_old = unpack_sym3x3(b.k_contact6.double())
+                w_new, kc_new, rk_rod = apply_rod_biharmonic_surrogate(
+                    k_el33, w_old, kc_old, pos_src[0], b.u_e_i64, b.v_e_i64,
+                    topo.rod_u, topo.rod_v, topo.rod_w, topo.rod_h_div, topo.rod_deg_v,
+                    b.rod_edge_mask, topo.rod_node_mask,
+                    eigh3_fn=self._triton_eigh3x3,
+                )
+                w_new6 = torch.stack((
+                    w_new[:, 0, 0], w_new[:, 1, 1], w_new[:, 2, 2],
+                    w_new[:, 0, 1], w_new[:, 0, 2], w_new[:, 1, 2],
+                ), dim=-1)
+                kc_new6 = torch.stack((
+                    kc_new[:, 0, 0], kc_new[:, 1, 1], kc_new[:, 2, 2],
+                    kc_new[:, 0, 1], kc_new[:, 0, 2], kc_new[:, 1, 2],
+                ), dim=-1)
+                b.w_e6[: b.n_e].copy_(w_new6.to(b.w_e6.dtype))
+                b.k_contact6.copy_(kc_new6.to(b.k_contact6.dtype))
+                b.rod_k.copy_(rk_rod)
+
+                rk_d6 = torch.zeros((b.num_rod_hinges, 6), dtype=torch.float64, device=self.device)
+                rk_d6[:, :3] = rk_rod[:, None]
+                b.dv_extra6.index_add_(0, topo.rod_u, rk_d6)
+                b.dv_extra6.index_add_(0, topo.rod_v, 4.0 * rk_d6)
+                b.dv_extra6.index_add_(0, topo.rod_w, rk_d6)
+
+                free_d = (io.pinned == 0).double()
+                b_all = torch.zeros((n, 3, 6), dtype=torch.float64, device=self.device)
+                b_all[:, :, :3] = eye3[None]
+                b_all[:, :, 3:] = -_skew(b.r_live)
+                b_all = b_all * free_d[:, None, None]
+
+                dw = w_new - w_old
+                bu = b_all[b.u_e_i64]
+                bv = b_all[b.v_e_i64]
+                cu = topo.f2c_top[b.u_e_i64]
+                cv = topo.f2c_top[b.v_e_i64]
+                dwbu = torch.bmm(dw, bu)
+                dwbv = torch.bmm(dw, bv)
+                b.a_blk.index_add_(0, cu * b.c_cnt + cu, torch.bmm(bu.transpose(-1, -2), dwbu))
+                b.a_blk.index_add_(0, cv * b.c_cnt + cv, torch.bmm(bv.transpose(-1, -2), dwbv))
+                cross_dw = -torch.bmm(bu.transpose(-1, -2), dwbv)
+                b.a_blk.index_add_(0, cu * b.c_cnt + cv, cross_dw)
+                b.a_blk.index_add_(0, cv * b.c_cnt + cu, cross_dw.transpose(-1, -2))
+
+                rod_nodes = (topo.rod_u, topo.rod_v, topo.rod_w)
+                rod_wts = (1.0, -2.0, 1.0)
+                for na, wa in zip(rod_nodes, rod_wts):
+                    ca = topo.f2c_top[na]
+                    ba = b_all[na]
+                    for nb, wb in zip(rod_nodes, rod_wts):
+                        cb = topo.f2c_top[nb]
+                        bb = b_all[nb]
+                        b.a_blk.index_add_(
+                            0, ca * b.c_cnt + cb, (wa * wb * rk_rod)[:, None, None] * torch.bmm(ba.transpose(-1, -2), bb),
+                        )
+            else:
+                b.rod_k.zero_()
+
         sa_surr_dv_inv_ac_diag_kernel[sa_grid](
             b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, b.dv_extra6,
             b.in_clique_u8, b.has_normal_u8, b.is_joint_u8,
             b.r_live, io.pinned, b.f2c, b.block_cmask, b.d_v_inv6, b.d_soft, b.a_blk,
             n, b.n_e, b.sa_f_pad, b.c_cnt,
-            BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques), HAS_DSOFT=(b.k_cols > 2),
+            BM=b.sa_bm, HAS_EXTRA_DV=(b.has_joints or b.has_cliques or b.has_rod_hinges), HAS_DSOFT=(b.k_cols > 2),
             PCG_F32=b.use_f32_pcg, num_warps=4,
         )
         sa_ac_sym_reg_kernel[(triton.cdiv(b.m_c, 16),)](
@@ -2402,9 +2497,9 @@ class FusedMultigridV2Engine:
             K=b.k_cols, ROWS=b.sa_bm, num_warps=4,
         )
 
-        n_cg = self.sa_amg_n_cg if (b.has_cliques or b.has_joints) else self.sa_amg_n_cg_elastic
+        n_cg = self.sa_amg_n_cg if (b.has_cliques or b.has_joints or b.has_rod_hinges) else self.sa_amg_n_cg_elastic
         for cg_i in range(n_cg):
-            if (not b.has_joints) and (not b.has_cliques):
+            if (not b.has_joints) and (not b.has_cliques) and (not b.has_rod_hinges):
                 sa_cg_spmv_pap_fused_kernel[sa_grid](
                     b.p_pcg, b.sa_nbr, b.sa_eid, b.sa_bdeg, b.w_e6, io.inertia_diag, b.k_contact6, io.pinned,
                     b.ap_pcg, b.pap_parts, n, b.sa_f_pad, b.n_e, b.stride_k, b.sa_parts,
@@ -2419,6 +2514,11 @@ class FusedMultigridV2Engine:
                     sa_spmv_joints_kernel[(b.num_joints,)](
                         b.p_pcg, b.ap_pcg, b.joint_nodes5_i32, b.joint_w5, b.joint_k, io.pinned,
                         b.num_joints, b.stride_k, K=b.k_cols, num_warps=1,
+                    )
+                if b.has_rod_hinges:
+                    sa_spmv_joints_kernel[(b.num_rod_hinges,)](
+                        b.p_pcg, b.ap_pcg, b.rod_nodes5_i32, b.rod_w5, b.rod_k, io.pinned,
+                        b.num_rod_hinges, b.stride_k, K=b.k_cols, num_warps=1,
                     )
                 if b.has_cliques:
                     sa_spmv_cliques_kernel[(b.num_cliques,)](

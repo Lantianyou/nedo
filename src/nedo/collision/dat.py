@@ -890,59 +890,245 @@ class RigidConsistentDAT:
                         body_fracs[bid] = t
                     blocking_planes.setdefault(bid, []).append((vid, normal.clone(), t))
 
-        # Exact VT separating planes
-        for k in range(int(vt_v.shape[0])):
-            v = int(vt_v[k].item())
-            f_idx = int(vt_f[k].item())
-            t0, t1, t2 = int(faces[f_idx, 0].item()), int(faces[f_idx, 1].item()), int(faces[f_idx, 2].item())
-            dv, dt0, dt1, dt2 = dx_s[v], dx_s[t0], dx_s[t1], dx_s[t2]
-            if (float(torch.dot(dv, dv).item()) == 0.0
-                    and float(torch.dot(dt0, dt0).item()) == 0.0
-                    and float(torch.dot(dt1, dt1).item()) == 0.0
-                    and float(torch.dot(dt2, dt2).item()) == 0.0):
-                continue
-            pv, p0, p1, p2 = x_cur_s[v], x_cur_s[t0], x_cur_s[t1], x_cur_s[t2]
-            # Fast swept-AABB check
-            lo_v = torch.minimum(pv, pv + dv)
-            hi_v = torch.maximum(pv, pv + dv)
-            lo_f = torch.minimum(torch.minimum(p0, p0 + dt0),
-                                 torch.minimum(torch.minimum(p1, p1 + dt1), torch.minimum(p2, p2 + dt2)))
-            hi_f = torch.maximum(torch.maximum(p0, p0 + dt0),
-                                 torch.maximum(torch.maximum(p1, p1 + dt1), torch.maximum(p2, p2 + dt2)))
-            if bool(((hi_v < lo_f - 1e-4) | (hi_f < lo_v - 1e-4)).any().item()):
-                continue
-            valid, normal, plane, eps = _vt_division_plane_pt(pv, dv, p0, dt0, p1, dt1, p2, dt2)
-            if valid:
-                _record_clip(v, pv, dv, normal, plane, eps)
-                _record_clip(t0, p0, dt0, -normal, plane, eps)
-                _record_clip(t1, p1, dt1, -normal, plane, eps)
-                _record_clip(t2, p2, dt2, -normal, plane, eps)
+        # Exact VT separating planes (vectorized batch fast-path + scalar fallback for degenerate pairs)
+        if vt_v.numel() > 0:
+            from ..physics.abd.surface_ipc import _classify_vt
 
-        # Exact EE separating planes
-        for k in range(int(ee_a.shape[0])):
-            ea = int(ee_a[k].item())
-            eb = int(ee_b[k].item())
-            a0, a1 = int(edges[ea, 0].item()), int(edges[ea, 1].item())
-            b0, b1 = int(edges[eb, 0].item()), int(edges[eb, 1].item())
-            da0, da1, db0, db1 = dx_s[a0], dx_s[a1], dx_s[b0], dx_s[b1]
-            if (float(torch.dot(da0, da0).item()) == 0.0
-                    and float(torch.dot(da1, da1).item()) == 0.0
-                    and float(torch.dot(db0, db0).item()) == 0.0
-                    and float(torch.dot(db1, db1).item()) == 0.0):
-                continue
-            pa0, pa1, pb0, pb1 = x_cur_s[a0], x_cur_s[a1], x_cur_s[b0], x_cur_s[b1]
-            lo_a = torch.minimum(torch.minimum(pa0, pa0 + da0), torch.minimum(pa1, pa1 + da1))
-            hi_a = torch.maximum(torch.maximum(pa0, pa0 + da0), torch.maximum(pa1, pa1 + da1))
-            lo_b = torch.minimum(torch.minimum(pb0, pb0 + db0), torch.minimum(pb1, pb1 + db1))
-            hi_b = torch.maximum(torch.maximum(pb0, pb0 + db0), torch.maximum(pb1, pb1 + db1))
-            if bool(((hi_a < lo_b - 1e-4) | (hi_b < lo_a - 1e-4)).any().item()):
-                continue
-            valid, normal, plane, eps = _ee_division_plane_pt(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
-            if valid:
-                _record_clip(a0, pa0, da0, normal, plane, eps)
-                _record_clip(a1, pa1, da1, normal, plane, eps)
-                _record_clip(b0, pb0, db0, -normal, plane, eps)
-                _record_clip(b1, pb1, db1, -normal, plane, eps)
+            t0_i, t1_i, t2_i = faces[vt_f, 0], faces[vt_f, 1], faces[vt_f, 2]
+            dv_b, dt0_b, dt1_b, dt2_b = dx_s[vt_v], dx_s[t0_i], dx_s[t1_i], dx_s[t2_i]
+            moving = (
+                (dv_b * dv_b).sum(dim=-1)
+                + (dt0_b * dt0_b).sum(dim=-1)
+                + (dt1_b * dt1_b).sum(dim=-1)
+                + (dt2_b * dt2_b).sum(dim=-1)
+            ) > 0.0
+            if bool(moving.any()):
+                v_m = vt_v[moving]
+                t0_m, t1_m, t2_m = t0_i[moving], t1_i[moving], t2_i[moving]
+                pv_m, p0_m, p1_m, p2_m = x_cur_s[v_m], x_cur_s[t0_m], x_cur_s[t1_m], x_cur_s[t2_m]
+                dv_m, dt0_m, dt1_m, dt2_m = dv_b[moving], dt0_b[moving], dt1_b[moving], dt2_b[moving]
+                lo_v = torch.minimum(pv_m, pv_m + dv_m)
+                hi_v = torch.maximum(pv_m, pv_m + dv_m)
+                lo_f = torch.minimum(
+                    torch.minimum(p0_m, p0_m + dt0_m),
+                    torch.minimum(torch.minimum(p1_m, p1_m + dt1_m), torch.minimum(p2_m, p2_m + dt2_m)),
+                )
+                hi_f = torch.maximum(
+                    torch.maximum(p0_m, p0_m + dt0_m),
+                    torch.maximum(torch.maximum(p1_m, p1_m + dt1_m), torch.maximum(p2_m, p2_m + dt2_m)),
+                )
+                ov = ~((hi_v < lo_f - 1e-4) | (hi_f < lo_v - 1e-4)).any(dim=-1)
+                if bool(ov.any()):
+                    v_a, t0_a, t1_a, t2_a = v_m[ov], t0_m[ov], t1_m[ov], t2_m[ov]
+                    pv_a, p0_a, p1_a, p2_a = pv_m[ov], p0_m[ov], p1_m[ov], p2_m[ov]
+                    dv_a, dt0_a, dt1_a, dt2_a = dv_m[ov], dt0_m[ov], dt1_m[ov], dt2_m[ov]
+
+                    _reg, _bary, r_sep, _d2 = _classify_vt(pv_a, p0_a, p1_a, p2_a)
+                    r_len = r_sep.norm(dim=-1)
+                    n_pos = r_sep / r_len.clamp_min(1e-30).unsqueeze(-1)
+                    # Check +n_pos and -n_pos separation between {pv} and {p0, p1, p2}
+                    tri_pts = torch.stack((p0_a, p1_a, p2_a), dim=1)  # (K, 3, 3)
+                    origin = p0_a
+                    pos_p = ((pv_a - origin) * n_pos).sum(dim=-1)
+                    neg_p = ((tri_pts - origin.unsqueeze(1)) * n_pos.unsqueeze(1)).sum(dim=-1)
+                    neg_max_p, neg_idx_p = neg_p.max(dim=-1)
+                    gap_p = pos_p - neg_max_p
+                    ok_p = (r_len > 1e-12) & (gap_p > 0.0)
+
+                    pos_m = -pos_p
+                    neg_m = -neg_p
+                    neg_max_m, neg_idx_m = neg_m.max(dim=-1)
+                    gap_m = pos_m - neg_max_m
+                    ok_m = (~ok_p) & (r_len > 1e-12) & (gap_m > 0.0)
+
+                    best_n = torch.where(ok_p.unsqueeze(-1), n_pos, -n_pos)
+                    best_gap = torch.where(ok_p, gap_p, torch.where(ok_m, gap_m, torch.zeros_like(gap_p)))
+                    best_idx = torch.where(ok_p, neg_idx_p, neg_idx_m)
+                    ar_k = torch.arange(v_a.shape[0], device=dev)
+                    best_sup = tri_pts[ar_k, best_idx]
+
+                    scale = torch.maximum(
+                        torch.ones_like(best_gap),
+                        torch.stack((pv_a, p0_a, p1_a, p2_a), dim=1).abs().amax(dim=(1, 2)),
+                    )
+                    eps_v = (4.0 * 1.1920929e-7 * scale).clamp_min(1.0e-6)
+                    fast_ok = (ok_p | ok_m) & (best_gap >= 2.0 * eps_v)
+
+                    if bool(fast_ok.any()):
+                        n_f = best_n[fast_ok]
+                        gap_f = best_gap[fast_ok]
+                        sup_f = best_sup[fast_ok]
+                        eps_f = eps_v[fast_ok]
+                        pv_f, p0_f, p1_f, p2_f = pv_a[fast_ok], p0_a[fast_ok], p1_a[fast_ok], p2_a[fast_ok]
+                        dv_f, dt0_f, dt1_f, dt2_f = dv_a[fast_ok], dt0_a[fast_ok], dt1_a[fast_ok], dt2_a[fast_ok]
+                        v_f, t0_f, t1_f, t2_f = v_a[fast_ok], t0_a[fast_ok], t1_a[fast_ok], t2_a[fast_ok]
+
+                        v_app = (-(n_f * dv_f).sum(dim=-1)).clamp_min(0.0)
+                        t_app = torch.maximum(
+                            torch.maximum((n_f * dt0_f).sum(dim=-1), (n_f * dt1_f).sum(dim=-1)),
+                            (n_f * dt2_f).sum(dim=-1),
+                        ).clamp_min(0.0)
+                        tot = v_app + t_app
+                        ratio = torch.where(tot > 0.0, t_app / tot.clamp_min(1e-30), torch.full_like(tot, 0.5))
+                        lo_r = (eps_f / gap_f).clamp_min(0.05)
+                        ratio = torch.minimum(1.0 - lo_r, torch.maximum(lo_r, ratio))
+                        plane_f = sup_f + (ratio * gap_f).unsqueeze(-1) * n_f
+
+                        def _vec_trunc(p_t: torch.Tensor, dp_t: torch.Tensor, n_t: torch.Tensor) -> torch.Tensor:
+                            s0 = ((p_t - plane_f) * n_t).sum(dim=-1) - eps_f
+                            s1 = s0 + (dp_t * n_t).sum(dim=-1)
+                            t_neg = torch.where(s1 >= s0, torch.ones_like(s0), torch.zeros_like(s0))
+                            t_cross = (gamma * s0 / (s0 - s1).clamp_min(1e-30)).clamp(0.0, 1.0)
+                            return torch.where(s0 < 0.0, t_neg, torch.where(s1 >= 0.0, torch.ones_like(s0), t_cross))
+
+                        for vids_c, p_c, dp_c, n_c in (
+                            (v_f, pv_f, dv_f, n_f),
+                            (t0_f, p0_f, dt0_f, -n_f),
+                            (t1_f, p1_f, dt1_f, -n_f),
+                            (t2_f, p2_f, dt2_f, -n_f),
+                        ):
+                            tc = _vec_trunc(p_c, dp_c, n_c)
+                            hit = tc < 1.0
+                            if bool(hit.any()):
+                                hit_idx = hit.nonzero().flatten()
+                                for h_i in hit_idx.tolist():
+                                    vid_h = int(vids_c[h_i].item())
+                                    th = float(tc[h_i].item())
+                                    if th < float(vert_fracs[vid_h].item()):
+                                        vert_fracs[vid_h] = th
+                                    bid_h = int(v_body[vid_h].item())
+                                    if bid_h >= 0:
+                                        if th < float(body_fracs[bid_h].item()):
+                                            body_fracs[bid_h] = th
+                                        blocking_planes.setdefault(bid_h, []).append((vid_h, n_c[h_i].clone(), th))
+
+                    # Exact scalar fallback for any rare near-touching / degenerate pairs
+                    if bool((~fast_ok).any()):
+                        for idx_fb in (~fast_ok).nonzero().flatten().tolist():
+                            valid, normal, plane, eps = _vt_division_plane_pt(
+                                pv_a[idx_fb], dv_a[idx_fb], p0_a[idx_fb], dt0_a[idx_fb],
+                                p1_a[idx_fb], dt1_a[idx_fb], p2_a[idx_fb], dt2_a[idx_fb],
+                            )
+                            if valid:
+                                _record_clip(int(v_a[idx_fb].item()), pv_a[idx_fb], dv_a[idx_fb], normal, plane, eps)
+                                _record_clip(int(t0_a[idx_fb].item()), p0_a[idx_fb], dt0_a[idx_fb], -normal, plane, eps)
+                                _record_clip(int(t1_a[idx_fb].item()), p1_a[idx_fb], dt1_a[idx_fb], -normal, plane, eps)
+                                _record_clip(int(t2_a[idx_fb].item()), p2_a[idx_fb], dt2_a[idx_fb], -normal, plane, eps)
+
+        # Exact EE separating planes (vectorized batch fast-path + scalar fallback for degenerate pairs)
+        if ee_a.numel() > 0:
+            from ..physics.abd.surface_ipc import _classify_ee
+
+            a0_i, a1_i = edges[ee_a, 0], edges[ee_a, 1]
+            b0_i, b1_i = edges[ee_b, 0], edges[ee_b, 1]
+            da0_b, da1_b, db0_b, db1_b = dx_s[a0_i], dx_s[a1_i], dx_s[b0_i], dx_s[b1_i]
+            moving = (
+                (da0_b * da0_b).sum(dim=-1)
+                + (da1_b * da1_b).sum(dim=-1)
+                + (db0_b * db0_b).sum(dim=-1)
+                + (db1_b * db1_b).sum(dim=-1)
+            ) > 0.0
+            if bool(moving.any()):
+                a0_m, a1_m, b0_m, b1_m = a0_i[moving], a1_i[moving], b0_i[moving], b1_i[moving]
+                pa0_m, pa1_m, pb0_m, pb1_m = x_cur_s[a0_m], x_cur_s[a1_m], x_cur_s[b0_m], x_cur_s[b1_m]
+                da0_m, da1_m, db0_m, db1_m = da0_b[moving], da1_b[moving], db0_b[moving], db1_b[moving]
+                lo_a = torch.minimum(torch.minimum(pa0_m, pa0_m + da0_m), torch.minimum(pa1_m, pa1_m + da1_m))
+                hi_a = torch.maximum(torch.maximum(pa0_m, pa0_m + da0_m), torch.maximum(pa1_m, pa1_m + da1_m))
+                lo_b = torch.minimum(torch.minimum(pb0_m, pb0_m + db0_m), torch.minimum(pb1_m, pb1_m + db1_m))
+                hi_b = torch.maximum(torch.maximum(pb0_m, pb0_m + db0_m), torch.maximum(pb1_m, pb1_m + db1_m))
+                ov = ~((hi_a < lo_b - 1e-4) | (hi_b < lo_a - 1e-4)).any(dim=-1)
+                if bool(ov.any()):
+                    a0_a, a1_a, b0_a, b1_a = a0_m[ov], a1_m[ov], b0_m[ov], b1_m[ov]
+                    pa0_a, pa1_a, pb0_a, pb1_a = pa0_m[ov], pa1_m[ov], pb0_m[ov], pb1_m[ov]
+                    da0_a, da1_a, db0_a, db1_a = da0_m[ov], da1_m[ov], db0_m[ov], db1_m[ov]
+
+                    _reg, _s, _t, r_sep, _d2 = _classify_ee(pa0_a, pa1_a, pb0_a, pb1_a)
+                    r_len = r_sep.norm(dim=-1)
+                    n_pos = r_sep / r_len.clamp_min(1e-30).unsqueeze(-1)
+                    pos_pts = torch.stack((pa0_a, pa1_a), dim=1)  # (K, 2, 3)
+                    neg_pts = torch.stack((pb0_a, pb1_a), dim=1)  # (K, 2, 3)
+                    origin = pb0_a
+                    pos_p = ((pos_pts - origin.unsqueeze(1)) * n_pos.unsqueeze(1)).sum(dim=-1)
+                    neg_p = ((neg_pts - origin.unsqueeze(1)) * n_pos.unsqueeze(1)).sum(dim=-1)
+                    pos_min_p = pos_p.min(dim=-1).values
+                    neg_max_p, neg_idx_p = neg_p.max(dim=-1)
+                    gap_p = pos_min_p - neg_max_p
+                    ok_p = (r_len > 1e-12) & (gap_p > 0.0)
+
+                    pos_min_m = (-pos_p).min(dim=-1).values
+                    neg_max_m, neg_idx_m = (-neg_p).max(dim=-1)
+                    gap_m = pos_min_m - neg_max_m
+                    ok_m = (~ok_p) & (r_len > 1e-12) & (gap_m > 0.0)
+
+                    best_n = torch.where(ok_p.unsqueeze(-1), n_pos, -n_pos)
+                    best_gap = torch.where(ok_p, gap_p, torch.where(ok_m, gap_m, torch.zeros_like(gap_p)))
+                    best_idx = torch.where(ok_p, neg_idx_p, neg_idx_m)
+                    ar_k = torch.arange(a0_a.shape[0], device=dev)
+                    best_sup = neg_pts[ar_k, best_idx]
+
+                    scale = torch.maximum(
+                        torch.ones_like(best_gap),
+                        torch.stack((pa0_a, pa1_a, pb0_a, pb1_a), dim=1).abs().amax(dim=(1, 2)),
+                    )
+                    eps_v = (4.0 * 1.1920929e-7 * scale).clamp_min(1.0e-6)
+                    fast_ok = (ok_p | ok_m) & (best_gap >= 2.0 * eps_v)
+
+                    if bool(fast_ok.any()):
+                        n_f = best_n[fast_ok]
+                        gap_f = best_gap[fast_ok]
+                        sup_f = best_sup[fast_ok]
+                        eps_f = eps_v[fast_ok]
+                        pa0_f, pa1_f, pb0_f, pb1_f = pa0_a[fast_ok], pa1_a[fast_ok], pb0_a[fast_ok], pb1_a[fast_ok]
+                        da0_f, da1_f, db0_f, db1_f = da0_a[fast_ok], da1_a[fast_ok], db0_a[fast_ok], db1_a[fast_ok]
+                        a0_f, a1_f, b0_f, b1_f = a0_a[fast_ok], a1_a[fast_ok], b0_a[fast_ok], b1_a[fast_ok]
+
+                        a_app = torch.maximum(-(n_f * da0_f).sum(dim=-1), -(n_f * da1_f).sum(dim=-1)).clamp_min(0.0)
+                        b_app = torch.maximum((n_f * db0_f).sum(dim=-1), (n_f * db1_f).sum(dim=-1)).clamp_min(0.0)
+                        tot = a_app + b_app
+                        ratio = torch.where(tot > 0.0, b_app / tot.clamp_min(1e-30), torch.full_like(tot, 0.5))
+                        lo_r = (eps_f / gap_f).clamp_min(0.05)
+                        ratio = torch.minimum(1.0 - lo_r, torch.maximum(lo_r, ratio))
+                        plane_f = sup_f + (ratio * gap_f).unsqueeze(-1) * n_f
+
+                        def _vec_trunc_ee(p_t: torch.Tensor, dp_t: torch.Tensor, n_t: torch.Tensor) -> torch.Tensor:
+                            s0 = ((p_t - plane_f) * n_t).sum(dim=-1) - eps_f
+                            s1 = s0 + (dp_t * n_t).sum(dim=-1)
+                            t_neg = torch.where(s1 >= s0, torch.ones_like(s0), torch.zeros_like(s0))
+                            t_cross = (gamma * s0 / (s0 - s1).clamp_min(1e-30)).clamp(0.0, 1.0)
+                            return torch.where(s0 < 0.0, t_neg, torch.where(s1 >= 0.0, torch.ones_like(s0), t_cross))
+
+                        for vids_c, p_c, dp_c, n_c in (
+                            (a0_f, pa0_f, da0_f, n_f),
+                            (a1_f, pa1_f, da1_f, n_f),
+                            (b0_f, pb0_f, db0_f, -n_f),
+                            (b1_f, pb1_f, db1_f, -n_f),
+                        ):
+                            tc = _vec_trunc_ee(p_c, dp_c, n_c)
+                            hit = tc < 1.0
+                            if bool(hit.any()):
+                                hit_idx = hit.nonzero().flatten()
+                                for h_i in hit_idx.tolist():
+                                    vid_h = int(vids_c[h_i].item())
+                                    th = float(tc[h_i].item())
+                                    if th < float(vert_fracs[vid_h].item()):
+                                        vert_fracs[vid_h] = th
+                                    bid_h = int(v_body[vid_h].item())
+                                    if bid_h >= 0:
+                                        if th < float(body_fracs[bid_h].item()):
+                                            body_fracs[bid_h] = th
+                                        blocking_planes.setdefault(bid_h, []).append((vid_h, n_c[h_i].clone(), th))
+
+                    if bool((~fast_ok).any()):
+                        for idx_fb in (~fast_ok).nonzero().flatten().tolist():
+                            valid, normal, plane, eps = _ee_division_plane_pt(
+                                pa0_a[idx_fb], da0_a[idx_fb], pa1_a[idx_fb], da1_a[idx_fb],
+                                pb0_a[idx_fb], db0_a[idx_fb], pb1_a[idx_fb], db1_a[idx_fb],
+                            )
+                            if valid:
+                                _record_clip(int(a0_a[idx_fb].item()), pa0_a[idx_fb], da0_a[idx_fb], normal, plane, eps)
+                                _record_clip(int(a1_a[idx_fb].item()), pa1_a[idx_fb], da1_a[idx_fb], normal, plane, eps)
+                                _record_clip(int(b0_a[idx_fb].item()), pb0_a[idx_fb], db0_a[idx_fb], -normal, plane, eps)
+                                _record_clip(int(b1_a[idx_fb].item()), pb1_a[idx_fb], db1_a[idx_fb], -normal, plane, eps)
 
         return vert_fracs, body_fracs, blocking_planes
 
