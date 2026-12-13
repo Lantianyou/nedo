@@ -429,7 +429,6 @@ def test_hoi_adapter_dynamic_contact_amg_gradient_flow_and_parity() -> None:
         assert ep.sample.system.count_surface_intersections(ep.positions) == 0
 
 
-@pytest.mark.cpu
 def test_hoi_soft_finger_cloth_covers_articulated_revolute_and_prismatic() -> None:
     """soft_finger_cloth_pinch_release generates both 5-body articulated RevoluteJoint and 3-body prismatic variants
     spanning compact and medium-res asymmetric double-layer cloth lattices."""

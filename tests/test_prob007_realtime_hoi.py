@@ -301,7 +301,7 @@ def test_cheating_viscous_grasp_canary_still_fails(device: torch.device) -> None
     assert abs(y1 - y0) < 0.05  # confirms cheat solver executes and produces synthetic freeze behavior
 
 
-def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother() -> None:
+def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother(device: torch.device) -> None:
     """Verify articulated multi-link ABD chains:
     1. ExactCliqueTopology detects 2-body and 4-body chains with ZERO fake ABD-to-ABD ball-joint welds
        while preserving genuine soft-vertex BodyVertexCouplings.
@@ -325,7 +325,7 @@ def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother() -> None:
         abd_graph_edges,
     )
 
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = device
 
     def _build_chain(n_bodies: int, extra_soft_verts: int = 0):
         centers = torch.stack(
@@ -472,8 +472,8 @@ def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother() -> None:
     assert float(rel_res2.max().item()) < 1e-6, f"CUDA-graph replay PCG residual too high: {rel_res2}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_dc_spd_project_dense_and_revolute_subspace_parity() -> None:
+@pytest.mark.cuda
+def test_dc_spd_project_dense_and_revolute_subspace_parity(cuda_device: torch.device) -> None:
     """Verify zero-cuSOLVER Warp D x D PSD projection and 9-DOF revolute subspace parity to 1e-12."""
     from nedo.nn.dynamic_contact_amg import extract_abd_joint_contact_pack
     from nedo.nn.fused.dynamic_contact_kernels import dc_spd_project_dense_warp
@@ -481,7 +481,7 @@ def test_dc_spd_project_dense_and_revolute_subspace_parity() -> None:
     from nedo.physics.abd.servo import JointLimit, JointPDServo
     from nedo.physics.abd.system import ABDSystem
 
-    dev = torch.device("cuda")
+    dev = cuda_device
     torch.manual_seed(7)
     for dim in (9, 12, 24):
         mat = torch.randn(6, dim, dim, dtype=torch.float64, device=dev)

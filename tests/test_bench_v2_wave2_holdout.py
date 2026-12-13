@@ -36,8 +36,6 @@ from nedo.bench_v2.unified import (
     main as unified_main,
 )
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
 # Full 64-char bit-identical SHA256 regression lock for ALL 23 existing scenes (13 Core + 10 Wave-1 Extended)
 LOCKED_23_EXISTING_SPEC_SHA256: dict[str, str] = {
     # Floor 1: 13 Locked Core Scenes
@@ -68,7 +66,6 @@ LOCKED_23_EXISTING_SPEC_SHA256: dict[str, str] = {
 }
 
 
-@pytest.mark.cpu
 def test_existing_23_scenes_and_profiles_bit_identical() -> None:
     """Strict orthogonality lock: all 23 existing scenes & legacy profiles must remain bit-identical."""
     assert len(CORE_SCENE_MANIFESTS) == 25
@@ -98,7 +95,6 @@ def test_existing_23_scenes_and_profiles_bit_identical() -> None:
     assert DEFAULT_HOLDOUT_REF_CACHE == Path("/data/shared/ref_caches/bench_v2_holdout_sealed")
 
 
-@pytest.mark.cpu
 def test_wave2_and_tier3_manifests_and_sealed_holdout_gate() -> None:
     assert len(TIER2_MANIP_WAVE2_SCENE_IDS) == 4
     assert len(TIER3_HOLDOUT_SCENE_IDS) == 6
@@ -132,7 +128,6 @@ def test_wave2_and_tier3_manifests_and_sealed_holdout_gate() -> None:
         unified_main(["--profile", "holdout_sealed", "--include-classical"])
 
 
-@pytest.mark.cpu
 def test_scorecard_supports_wave2_and_tier3_holdout_groups() -> None:
     def _mk_pa(sid: str, tier: int, grp: str, gap: float, dat: bool) -> dict:
         return {
@@ -224,16 +219,16 @@ def test_scorecard_supports_wave2_and_tier3_holdout_groups() -> None:
     assert any("disp_ratio" in v for v in bad_row.violations)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp cloth kernels require CUDA")
-def test_wave2_and_tier3_determinism_init_pen_and_f32_f64_parity() -> None:
+@pytest.mark.cuda
+def test_wave2_and_tier3_determinism_init_pen_and_f32_f64_parity(cuda_device: torch.device) -> None:
     """Verify deterministic build, init_penetrations==0, and exact f32/f64 parity on all 10 new scenes."""
     all_new: list[tuple[str, bool]] = [
         *((sid, False) for sid in TIER2_MANIP_WAVE2_SCENE_IDS),
         *((sid, True) for sid in TIER3_HOLDOUT_SCENE_IDS),
     ]
     for sid, allow_ho in all_new:
-        prob = build_scene(sid, device=DEVICE, allow_holdout=allow_ho)
-        prob2 = build_scene(sid, device=DEVICE, allow_holdout=allow_ho)
+        prob = build_scene(sid, device=cuda_device, allow_holdout=allow_ho)
+        prob2 = build_scene(sid, device=cuda_device, allow_holdout=allow_ho)
 
         # Deterministic construction
         assert torch.equal(prob.initial_positions, prob2.initial_positions), f"{sid}: non-deterministic x0"
@@ -269,8 +264,8 @@ def test_wave2_and_tier3_determinism_init_pen_and_f32_f64_parity() -> None:
         inertial = prob.predict(x, v, ctrl)
         ctx = prob.prepare_step(x, b, ctrl)
 
-        gen = torch.Generator(device=DEVICE).manual_seed(321)
-        x_pert = x + 1e-4 * torch.randn(x.shape, generator=gen, device=DEVICE, dtype=torch.float32)
+        gen = torch.Generator(device=cuda_device).manual_seed(321)
+        x_pert = x + 1e-4 * torch.randn(x.shape, generator=gen, device=cuda_device, dtype=torch.float32)
         if bool(prob.pinned.any()):
             x_pert[prob.pinned] = x[prob.pinned]
 
@@ -285,8 +280,8 @@ def test_wave2_and_tier3_determinism_init_pen_and_f32_f64_parity() -> None:
         assert g_diff < 2e-2, f"{sid}: f32/f64 grad mismatch {g_diff:.3e}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp cloth kernels require CUDA")
-def test_wave2_and_tier3_short_f64_certification(tmp_path: Path) -> None:
+@pytest.mark.cuda
+def test_wave2_and_tier3_short_f64_certification(tmp_path: Path, cuda_device: torch.device) -> None:
     """Verify Float64 DampedNewtonCCD certifies all 4 Wave-2 scenes and all 6 Tier-3 scenes (short horizon)."""
     cache_dir = tmp_path / "wave2_ho_refs"
     all_new: list[tuple[str, bool]] = [
@@ -294,7 +289,7 @@ def test_wave2_and_tier3_short_f64_certification(tmp_path: Path) -> None:
         *((sid, True) for sid in TIER3_HOLDOUT_SCENE_IDS),
     ]
     for sid, allow_ho in all_new:
-        prob = build_scene(sid, device=DEVICE, allow_holdout=allow_ho)
+        prob = build_scene(sid, device=cuda_device, allow_holdout=allow_ho)
         ref = load_or_build_reference(prob, cache_dir, num_frames=2)
         cert = ref["certificate"]
         assert cert["init_penetrations"] == 0, f"{sid}: {cert}"
