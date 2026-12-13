@@ -12,7 +12,8 @@ evidence:
   - "MEASURED (Phase 1, NVIDIA GB10): scripts/profile_hoi_step.py 输出完整 Phase-by-Phase 16.67ms 剖析表，实测 BodyDATGraph 相对 Eager DAT 加速 9.1x-13.1x"
   - "BUILT (Phase 1): src/nedo/nn/fused/batched_hoi.py 实现 CSR-gather 零原子竞争 BatchedHOIEngine（支持 fused_warp_ipc_dat 与 packed_gnn_dat 双路径），B=16 跨槽位与 B=1 偏差 0.00e+00 m（<= 1e-4 m 门禁）"
   - "MEASURED (Phase 2, PR #34, RTX 4090, L2-MVP 4 scenes): K=8 全 4 场景 4/4 Stage-1 PASS 且 p50=8.11–13.70ms / p95=8.18–14.12ms (<=16.6ms 60Hz, 60.7x–99.8x vs eager); K=15 4/4 PASS 但 p50=15.45–26.75ms; B=16 fused_warp_ipc_dat 0.094ms"
-  - "REMAINING (Phase 3, Board msg_f2ce8f7c... 已解锁): PR #38 实测统一 CoupledSystem US-1/US-2 (408–490 节点) K=8 仍需 1,926–1,966 ms/step (amg=378–416ms, dat=393–671ms, line_search=230–356ms, eval_ipc=244–257ms, eval_non_ipc=153–312ms, gnn=122–125ms)；需在统一栈上实现 O(N+E) 融合加速及全神经 B=16->64 @ 60Hz"
+  - "MEASURED (Phase 3a, PR #44 2e0271b, RTX 4090): 严格 O(N+E) (dense_cutoff=64) 3D/2D 并行 CUDA-graphed DynamicContactSAAMG + 批处理 9-DOF 关节 PSD 投影 + 任意 N 融合 Triton V2 将 amg_pcg_warp (12 CG, 3 RHS) 由 42.2–42.6 ms/iter 压至 2.60–2.66 ms/iter（US-2 HiRes N=1,402 为 3.34 ms/iter，线性缩放），extract_abd_joint_contact_pack 399.7->33.5 ms/frame；US-1 (408n, 72f, K=8) amg 419->96.4ms, gnn 124->39.9ms, mean_step 2,686->1,916ms；US-2 (490n, 72f, K=8) amg 483->100.9ms, gnn 134->40.4ms, mean_step 5,137->3,120ms"
+  - "REMAINING (Phase 3b, Board PROB-007 与 Phase 3 均已 ready): PR #44 后 amg+gnn 仅占总单步耗时 4.5%–7.1%，剩余 85%–90% 集中在 RigidConsistentDAT (603–2,121 ms)、line_search (258–456 ms)、eval_ipc (245–277 ms) 与 eval_non_ipc (160–316 ms)，以及全神经 B=16->64 @ 60Hz；Solver 分支 t3/solver-coupled-warp-dat-ipc 正在推进 GPU Warp RigidConsistentDAT 与 UnifiedSurfaceIPC"
 repro_probe:
   scene_id: "manip_cloth_pinch_lift, hoi_synth_1500, tier4_cloth_76k_60hz, perf_hoi_batched_16env"
   frames: [0, 20, 40, 60]

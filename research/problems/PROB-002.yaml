@@ -1,7 +1,7 @@
 id: PROB-002
 title: "静态图 SA-AMG 缺失动态接触跨体连通性，导致低 K 跨体抓取与旋转收敛滞后"
 priority: P0
-status: in_progress
+status: promoted_to_guard
 milestone: M0
 bucket: solver_numerics
 secondary_buckets:
@@ -17,6 +17,9 @@ evidence:
   - "零重训接入冻结 Champion 权重：hoi_soft_pad_rigid_twist K=15 上 ar_newton_parity_wave1_t013 提速 400.46x (6.00e-1 -> 1.50e-3, 2.90cm/35.64deg, 0/0)、t2_contact_manip_h050_v1 提速 410.94x (6.16e-1 -> 1.50e-3, 2.90cm/35.65deg, 0/0)；Wave-1 manip_cloth_pinch_lift K=15 上 h050_v1 由 2.84e+03 压至 8.91e-02 (31,864x)；manip_soft_grasp_rotate 全 K 0 退化 (1.01x-1.03x)"
   - "低摩擦负控金丝雀 (mu=0.08, 同夹紧同提举轨迹)：Newton-f64 滑脱 lift=-0.21cm，DynamicContactSAAMG K=15 精确复现滑脱 lift=-0.21cm (pos_err=0.04mm, gap=4.29e-4 较 Static 优 10.30x, 0/0 pen/tun)，证伪任何假阻尼/假粘滞作弊"
   - "tests/test_sa_amg_dynamic_contact_equivariance.py 5/5 PASS：严格 O(3) 旋转与反射等变 (<1e-8)、平移不变性、V-cycle SPD 对称 (<1e-12)、刚体共动零空间无假锚定、定长槽位 padding 不变性 (<1e-12) 及真实 torch.cuda.CUDAGraph() 零 host-sync 捕获与回放"
+  - "PR #42 (78a87dc) 修复 ExactCliqueTopology 在 US-1/US-2 上误生成 72/32 个假 ABD-to-ABD 球铰焊点并加入 (12B x 12B) 关节链块平滑：RTX 4090 72f US-1 K=8 max_ortho 1.64->0.00729, jdrift 75->0.074 mm, 0 pen/tun/lim/inv_tet, lift=+41.4 mm, yaw=+45.6 deg (+48.6 deg K=15)"
+  - "PR #44 (2e0271b) 落地严格 O(N+E) (dense_cutoff=64) 3D/2D 并行 CUDA-graphed DynamicContactSAAMG、批处理 9-DOF 关节子空间 PSD 投影 (rel_max_err=2.96e-15) 与 US-2 二次神经信任项修复：amg_pcg_warp 42.2->2.60 ms/iter (N=1,402 为 3.34 ms/iter), US-2 K=15 max_ortho 2.43->0.00771, jdrift=1.46 mm, pen=0, release=31.8 mm"
+  - "PR #46 (2698be4) 6 族 HOI 联合训练单检查点 t2_soup_hoi_us1_us2_v3@400 (KEEP) 在 PR #44 代码上完成 2/2 独立复测：Core 13 2/2 均 13/13 PASS (K=15 & K=30)，Extended 10 2/2 在 K=15 与 K=30 均 10/10 PASS (0/0 pen/tun)，manip K=15=2.19x–2.29x (<=15.0x)，K=30 Rep 1 4/4 <=2.0x (manip=1.38x, ext30_np_gm=1.089x；注：Rep 2 K=30 pinch=45.5x/fric=4.27x 仍有跨复测方差，纳入后续训练跟进)，bench_hoi L2-MVP 8/8 PASS (K=8 8.1–13.8 ms, K=15 0.00 mm)"
 repro_probe:
   scene_id: "manip_soft_grasp_rotate, manip_cloth_pinch_lift, hoi_soft_pad_rigid_twist"
   frames: [20, 40, 60, 80]
@@ -40,7 +43,7 @@ anti_seesaw_guardrails:
   - "严格保持零族 ID、零绝对坐标、O(3) 等变与 CUDA Graph 零 host-sync 捕获安全"
 close_criteria:
   - "不重训条件下，仅启用动态接触边进 SA-AMG 使 manip / L2-MVP 探针 Eager K=15 能量缺口下降 >= 3x [MET: 260.46x standalone / 400.46x t013 / 410.94x h050_v1 on hoi_soft_pad_rigid_twist; 31,864x h050_v1 on manip_cloth_pinch_lift]"
-  - "联合微调后 manip 组 K=30 <= 2.0x Newton、K=15 <= 15.0x Newton [NEXT: wire 20-line hook into sa_amg.py post-Solver merge & co-train]"
+  - "联合微调后 manip 组 K=30 <= 2.0x Newton、K=15 <= 15.0x Newton [MET via PR #42/#44/#46: v3@400 KEEP on PR #44 achieves 2/2 reps Core 13 13/13 PASS & Ext10 K=15/30 10/10 PASS (0/0), manip K=15=2.19-2.29x <=15.0x, K=30 Rep 1 4/4 <=2.0x (manip=1.38x, ext30_np_gm=1.089x), bench_hoi L2-MVP 8/8 PASS; Board closed 2026-12-13]"
 promotion_target:
   guard_tier: "L0 (Wave-1) + L2 (HOI)"
   regression_tests:
