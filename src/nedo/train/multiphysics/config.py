@@ -496,6 +496,14 @@ class GeneralistConfig:
     grad_asinh_scale: float = 1.0
     eq_family_grad: bool = False
     """Equalize L2 norm of per-family gradients before sum."""
+    family_schedule: Literal["all", "ddp_shard", "stratified"] = "all"
+    """Multi-family scheduling mode: 'all' (every family on every rank), 'ddp_shard' (exact cost-balanced family-parallel DDP across ranks), or 'stratified' (round-robin subset of `family_subsample` families per step)."""
+    family_subsample: int = 0
+    """Number of families per step when `family_schedule='stratified'` (0 = all families)."""
+    family_rebalance_every: int = 25
+    """Steps between dynamic online LPT rebalancing of family shards in `family_schedule='ddp_shard'`."""
+    hoi_joint_pack_refresh: int = 2
+    """Refresh interval (in unroll sub-steps) for ABD joint SA-AMG preconditioner packs in `hoi_manip` (1 = every sub-step)."""
     lr_max: float = 1e-4
     lr_min: float = 1e-6
     warmup: int = 500

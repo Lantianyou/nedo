@@ -2663,6 +2663,8 @@ class _HOIEpisode:
     budget: int
     horizon: int
     amg_cache: SAAMGStateCache | None = None
+    cached_start_eval: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
+    cached_joint_pack: DynamicContactPack | None = None
 
 
 class HOIManipFamilyAdapter:
@@ -2699,6 +2701,7 @@ class HOIManipFamilyAdapter:
         iteration_budgets: tuple[int, ...] = (10, 15, 25),
         max_verts: int = 0,
         sync_k_steps: bool = True,
+        joint_pack_refresh: int = 2,
     ) -> None:
         if pool_size < 1 or batch_size < 1 or unroll_steps < 1:
             raise ValueError("pool_size, batch_size, and unroll_steps must be positive")
@@ -2713,6 +2716,7 @@ class HOIManipFamilyAdapter:
         self.max_verts = int(max_verts)
         self.unroll_steps = int(unroll_steps)
         self.sync_k_steps = bool(sync_k_steps)
+        self.joint_pack_refresh = max(1, int(joint_pack_refresh))
         self.grad_norm_mode = grad_norm_mode
         self.grad_asinh_scale = float(grad_asinh_scale)
         self.loss_mode = loss_mode
@@ -2892,7 +2896,33 @@ class HOIManipFamilyAdapter:
             return precond_grad_for_mode(g_in, h6_in, self.loss_mode, pinned=pinned)
 
         with torch.no_grad():
-            e_start, grad, hess6 = self._eval_group(group, sizes, cand, need_hess=need_any_hess)
+            # Reuse cached k=0 evaluation for continuing episodes whose candidate did not reset/advance frame.
+            e_list_0: list[torch.Tensor] = []
+            g_list_0: list[torch.Tensor] = []
+            h_list_0: list[torch.Tensor] = []
+            off_0 = 0
+            for ep, sz in zip(group, sizes):
+                x_sl = cand[off_0 : off_0 + sz]
+                off_0 += sz
+                ce = ep.cached_start_eval
+                if ce is not None and (not need_any_hess or ce[2] is not None):
+                    e_i, g_i, h_i = ce
+                    ep.cached_start_eval = None
+                else:
+                    e_i, g_i, h_i = eval_hoi_system(
+                        ep.sample.system,
+                        x_sl, ep.inertial, ep.positions,
+                        need_energy=True, need_grad=True, need_hess=need_any_hess,
+                    )
+                assert e_i is not None and g_i is not None
+                e_list_0.append(e_i.reshape(()))
+                g_list_0.append(g_i)
+                if need_any_hess:
+                    assert h_i is not None
+                    h_list_0.append(h_i)
+            e_start = torch.stack(e_list_0, dim=0)
+            grad = torch.cat(g_list_0, dim=0)
+            hess6 = torch.cat(h_list_0, dim=0) if need_any_hess else None
 
         e_prev = e_start
         monotone_hits_t = torch.zeros((), dtype=torch.int64, device=self.device)
@@ -2975,13 +3005,20 @@ class HOIManipFamilyAdapter:
                             include_abd_h12=True,
                         )
                     if sys_e.abd is not None and getattr(sys_e.abd, "joints", ()):
-                        abd_sl = sys_e.slices["abd"].sl
-                        joint_pack_e = extract_abd_joint_contact_pack(
-                            sys_e.abd,
-                            c_sl[abd_sl],
-                            node_offset=int(abd_sl.start or 0),
+                        refresh_j = (
+                            ep.cached_joint_pack is None
+                            or k == 0
+                            or (ep.iteration + k == 0)
+                            or (k % self.joint_pack_refresh == 0)
                         )
-                        cpack_e = merge_contact_packs(cpack_e, joint_pack_e)
+                        if refresh_j:
+                            abd_sl = sys_e.slices["abd"].sl
+                            ep.cached_joint_pack = extract_abd_joint_contact_pack(
+                                sys_e.abd,
+                                c_sl[abd_sl],
+                                node_offset=int(abd_sl.start or 0),
+                            )
+                        cpack_e = merge_contact_packs(cpack_e, ep.cached_joint_pack)
                     if krylov_ring is not None:
                         s_e, y_e, v_e, ptr_e = krylov_ring.extract_episode_state(ep_idx, sz)
                     else:
@@ -3033,6 +3070,8 @@ class HOIManipFamilyAdapter:
             u_after: torch.Tensor | None = None
             u_grad: torch.Tensor | None = None
 
+            prop_det: torch.Tensor | None = None
+            dnorm_max_ep: list[bool] | None = None
             if self.use_rigid_dat:
                 with torch.no_grad():
                     prop_det = proposed.detach()
@@ -3067,7 +3106,9 @@ class HOIManipFamilyAdapter:
                             pin_mask, 0.0
                         )
                     if self.dat_unproj_weight > 0.0:
-                        u_after, u_grad, _ = self._eval_group(group, sizes, prop_det, need_hess=False)
+                        dnorm_max_ep = (
+                            segment_reduce(dnorm.squeeze(-1), "max", lengths=lengths, unsafe=True) > 1e-7
+                        ).cpu().tolist()
                 proposal = proposed + (proj_det - proposed.detach())
                 local_proposal = (local_proposed + (proj_det - local_proposed.detach())) if self.bptt_unroll else proposal
             else:
@@ -3075,10 +3116,41 @@ class HOIManipFamilyAdapter:
                 local_proposal = local_proposed
 
             with torch.no_grad():
-                need_next_h = need_any_hess and (need_loss_hess or k + 1 < k_steps)
+                # Keep next_hess6 on the last unroll step too so continuing episodes reuse it at next step's k=0.
+                need_next_h = need_any_hess
                 after, proposal_grad, next_hess6 = self._eval_group(
                     group, sizes, proposal.detach(), need_hess=need_next_h,
                 )
+                # Exact unclipped-episode reuse: only call eval_hoi_system on prop_det for episodes that actually clipped!
+                if self.use_rigid_dat and self.dat_unproj_weight > 0.0 and prop_det is not None and dnorm_max_ep is not None:
+                    if not any(dnorm_max_ep):
+                        u_after = after
+                        u_grad = proposal_grad
+                    else:
+                        eu_list: list[torch.Tensor] = []
+                        gu_list: list[torch.Tensor] = []
+                        off_u = 0
+                        for i_u, (ep, sz) in enumerate(zip(group, sizes)):
+                            sl_u = slice(off_u, off_u + sz)
+                            off_u += sz
+                            if not dnorm_max_ep[i_u]:
+                                eu_list.append(after[i_u].reshape(()))
+                                gu_list.append(proposal_grad[sl_u])
+                            else:
+                                sys_u = ep.sample.system
+                                saved_h12 = sys_u.last_abd_contact_hess12
+                                saved_ce = sys_u.last_contact_edges
+                                eu_i, gu_i, _ = eval_hoi_system(
+                                    sys_u, prop_det[sl_u], ep.inertial, ep.positions,
+                                    need_energy=True, need_grad=True, need_hess=False,
+                                )
+                                sys_u.last_abd_contact_hess12 = saved_h12
+                                sys_u.last_contact_edges = saved_ce
+                                assert eu_i is not None and gu_i is not None
+                                eu_list.append(eu_i.reshape(()))
+                                gu_list.append(gu_i)
+                        u_after = torch.stack(eu_list, dim=0)
+                        u_grad = torch.cat(gu_list, dim=0)
                 step_ok = _step_finite_mask(proposal, proposal_grad, after, lengths, next_log_scale=next_log_scale)
                 monotone_hits_t = monotone_hits_t + (after <= e_prev + 1e-5 * e_prev.abs()).sum()
                 monotone_total += len(selected)
@@ -3247,7 +3319,15 @@ class HOIManipFamilyAdapter:
                     krylov_ptr=kp_i,
                 )
                 ep.iteration += k_steps
+                if ep.iteration < ep.budget:
+                    ep.cached_start_eval = (
+                        after[idx_i].detach(),
+                        proposal_grad[sl].detach(),
+                        (hess6[sl].detach() if (need_any_hess and hess6 is not None) else None),
+                    )
                 if ep.iteration >= ep.budget:
+                    ep.cached_start_eval = None
+                    ep.cached_joint_pack = None
                     sys = ep.sample.system
                     healthy = True
                     if sys.abd is not None:

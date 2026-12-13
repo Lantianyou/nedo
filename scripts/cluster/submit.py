@@ -831,6 +831,13 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 def kick_queue() -> None:
     """A lane can become free without a training EXIT (e.g. a sweep finished)."""
+    if os.environ.get("NEDOD_DISABLE") != "1" and daemon_healthy(DEFAULT_CONTROL_URL):
+        try:
+            st = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/status", timeout=1.5)
+            if st.get("ok") and not st.get("legacy_queue"):
+                return
+        except Exception:
+            pass
     counts = _count_queue_jobs()
     for lane in (*DDP_LANES, "scout0", "scout1"):
         buckets = [b for b in _queue_search_buckets_for_lane(lane) if counts.get(b, 0)]
@@ -995,44 +1002,15 @@ def cmd_kill(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str) -> int:
-    from nedo.bench_v2.unified import (
-        DEFAULT_BASELINES_CACHE,
-        DEFAULT_EXTENDED_BASELINES_CACHE,
-        DEFAULT_EXTENDED_REF_CACHE,
-        DEFAULT_REF_CACHE,
-        PROFILES,
-    )
-
-    prof = PROFILES[args.profile]
-    is_extended = bool(prof.get("extended", False))
-    ref_cache = str(prof.get("ref_cache", DEFAULT_EXTENDED_REF_CACHE if is_extended else DEFAULT_REF_CACHE))
-    baselines_cache = str(
-        prof.get("baselines_cache", DEFAULT_EXTENDED_BASELINES_CACHE if is_extended else DEFAULT_BASELINES_CACHE)
-    )
-    payload = {
-        "name": args.name,
-        "profile": args.profile,
-        "checkout_dir": checkout,
-        "ckpt": args.ckpt,
-        "out_dir": out_dir,
-        "scene_ids": list(prof["scenes"]),
-        "ks": list(prof["ks"]),
-        "stage": int(prof["stage"]),
-        "ref_cache": ref_cache,
-        "baselines_cache": baselines_cache,
-        "is_extended": is_extended,
-        "no_cache": bool(getattr(args, "no_cache", False)),
-        "no_ledger": bool(getattr(args, "no_ledger", False)),
-    }
+def _submit_and_wait_daemon_bench(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     t0 = time.perf_counter()
     job = http_post_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/bench/submit", payload, timeout=30.0)
     job_id = str(job["job_id"])
     tot = int(job["total_scenes"])
     cached = int(job["cached_scenes"])
     print(
-        f"[nedod-bench] job={job_id} profile={args.profile} scenes={tot} "
-        f"cache_hits={cached}/{tot} queued={tot - cached} git_sha={job.get('git_sha')}",
+        f"[nedod-bench] job={job_id} profile={payload['profile']} stage={payload.get('stage', 'default')} "
+        f"scenes={tot} cache_hits={cached}/{tot} queued={tot - cached} git_sha={job.get('git_sha')}",
         flush=True,
     )
 
@@ -1054,7 +1032,7 @@ def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str)
 
     if job.get("status") != "completed":
         print(f"[nedod-bench] FAILED: {job.get('error')}", file=sys.stderr)
-        return 1
+        return 1, job
 
     wall = job.get("wall_s", round(time.perf_counter() - t0, 2))
     print(
@@ -1073,6 +1051,69 @@ def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str)
             f"NonFrz={'P' if rep.get('non_freeze_pass') else 'F'} "
             f"vs_pcg={rep.get('ratios_vs_pcg')}",
             flush=True,
+        )
+    return 0, job
+
+
+def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str) -> int:
+    # Delegate profile resolution to `nedod` so the CLI avoids importing `torch` locally (~2.5s saved).
+    if getattr(args, "funnel", False):
+        # Stage-0 fast screener (~10-20s): K=30, stage=1 (Protocol A + Tier-0 canaries only).
+        s0_payload = {
+            "name": f"{args.name}_s0",
+            "profile": args.profile,
+            "stage": 1,
+            "ks": [30],
+            "checkout_dir": checkout,
+            "ckpt": args.ckpt,
+            "out_dir": f"{out_dir}_s0",
+            "no_cache": bool(getattr(args, "no_cache", False)),
+            "no_ledger": True,
+        }
+        rc0, job0 = _submit_and_wait_daemon_bench(s0_payload)
+        if rc0 != 0:
+            return rc0
+        reps0 = (job0.get("summary") or {}).get("reports", {})
+        rep0 = reps0.get(s0_payload["name"]) or (next(iter(reps0.values())) if reps0 else {})
+        if not rep0.get("stage1_pass", False):
+            print(
+                f"[nedod-funnel] PRUNED at Stage-0 screen (tier0={rep0.get('tier0_pass')}, "
+                f"ipc0={rep0.get('ipc_zero_pen_pass')}, nonfrz={rep0.get('non_freeze_pass')}); "
+                "skipping full Stage-2 rollout!",
+                flush=True,
+            )
+            return 0
+        print("[nedod-funnel] Stage-0 PASS -> promoting to full Stage-2 (K=15,30 Protocol A+B)...", flush=True)
+
+    payload = {
+        "name": args.name,
+        "profile": args.profile,
+        "checkout_dir": checkout,
+        "ckpt": args.ckpt,
+        "out_dir": out_dir,
+        "no_cache": bool(getattr(args, "no_cache", False)),
+        "no_ledger": bool(getattr(args, "no_ledger", False)),
+    }
+    rc, _job = _submit_and_wait_daemon_bench(payload)
+    return rc
+
+
+def cmd_leaderboard(args: argparse.Namespace) -> int:
+    if not daemon_healthy(DEFAULT_CONTROL_URL):
+        print("ERROR: nedod control plane not reachable (run 'just daemon-deploy')", file=sys.stderr)
+        return 1
+    q = f"?limit={int(args.limit)}" + (f"&profile={args.profile}" if args.profile else "")
+    res = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/leaderboard{q}", timeout=3.0)
+    entries = res.get("entries", [])
+    print(f"=== nedod Live Leaderboard ({len(entries)} completed runs) ===")
+    for e in entries:
+        gate = "PASS" if e.get("stage1_pass") else ("FAIL" if e.get("stage1_pass") is False else "?")
+        pcg = e.get("ratios_vs_pcg") or {}
+        pcg_s = " ".join(f"{k[:4]}={v:.2e}" for k, v in list(pcg.items())[:4]) if isinstance(pcg, dict) else ""
+        print(
+            f"  {str(e.get('name'))[:30]:30s} | {str(e.get('profile')):8s} | {str(e.get('git_sha'))[:8]:8s} | "
+            f"{gate:4s} | cache={e.get('cached_scenes',0):2d}/{e.get('total_scenes',0):2d} | "
+            f"{float(e.get('wall_s') or 0):6.1f}s | {pcg_s}"
         )
     return 0
 
@@ -1213,7 +1254,13 @@ def main(argv: list[str] | None = None) -> int:
     p_be.add_argument("--no-daemon", action="store_true", help="Bypass nedod warm pool and use legacy SSH fan-out")
     p_be.add_argument("--no-cache", action="store_true", help="Skip content-addressed eval cache lookup")
     p_be.add_argument("--no-ledger", action="store_true", help="Skip appending to cluster experiments.jsonl")
+    p_be.add_argument("--funnel", action="store_true", help="Run 10-20s Stage-0 screen (K=30 stage=1) before promoting to full Stage-2")
     p_be.set_defaults(func=cmd_bench)
+
+    p_lb = sub.add_parser("leaderboard", help="Query live nedod SQLite benchmark leaderboard (0 SSH)")
+    p_lb.add_argument("--limit", type=int, default=20)
+    p_lb.add_argument("--profile", default=None)
+    p_lb.set_defaults(func=cmd_leaderboard)
 
     args = ap.parse_args(argv)
     try:

@@ -53,8 +53,8 @@ repos:
         stages: [pre-push, manual]
 
       - id: pytest-cpu
-        name: pytest -m "cpu and not slow" (GPU hidden)
-        entry: env CUDA_VISIBLE_DEVICES= .venv/bin/pytest -q -m "cpu and not slow"
+        name: pytest -m "cpu and not slow" (GPU hidden, parallel)
+        entry: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 .venv/bin/pytest -n auto --maxprocesses=8 --dist worksteal -q -m "cpu and not slow"
         language: system
         pass_filenames: false
         always_run: true

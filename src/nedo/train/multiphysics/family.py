@@ -161,7 +161,7 @@ class FamilyBuildContext:
             "seed": self.seed,
             "iteration_budgets": self.iteration_budgets,
             "max_verts": cfg.max_verts_per_family,
-            "sync_k_steps": cfg.sync_k_steps,
+            "sync_k_steps": cfg.sync_k_steps and (cfg.family_schedule != "ddp_shard"),
         }
 
 
@@ -276,7 +276,13 @@ def _build_contact_manip(ctx: FamilyBuildContext) -> FamilyAdapter:
 def _build_hoi_manip(ctx: FamilyBuildContext) -> FamilyAdapter:
     from .hoi_manip import HOIManipFamilyAdapter
 
-    return HOIManipFamilyAdapter(ctx.network, ctx.device, **ctx.common_kwargs(), **ctx.cfg.hoi_manip.adapter_kwargs())
+    return HOIManipFamilyAdapter(
+        ctx.network,
+        ctx.device,
+        **ctx.common_kwargs(),
+        joint_pack_refresh=ctx.cfg.hoi_joint_pack_refresh,
+        **ctx.cfg.hoi_manip.adapter_kwargs(),
+    )
 
 
 register_family("cloth", _build_cloth, default_batch=4, default_pool=16)
