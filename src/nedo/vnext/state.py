@@ -1,0 +1,184 @@
+"""Strictly separated PhysicsState, OptimizerState, Telemetry, and optional StepTrace for NPCO v2.
+
+Design invariants:
+  1. Master physics positions live in FP64 (`PhysicsState.x`).
+  2. Optimizer memory (`OptimizerState`) is cleanly separated from physics state and exposes explicit
+     `on_new_frame()` (resets per-frame secant pairs & stall counters) and `commit_step(accepted=...)`
+     (never pollutes `last_step`, `latent`, or secant history on rejected steps).
+  3. `StepTrace` is populated ONLY when `record_trace=True`, keeping inference overhead at zero.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+
+from ..nn.dynamic_contact_amg import DynamicContactPack
+
+
+@dataclass
+class OracleEval:
+    """Single physics evaluation result at a candidate state."""
+
+    energy: float
+    grad_f64: torch.Tensor              # (N, 3) float64
+    hess6_f32: torch.Tensor             # (N, 6) float32
+    contact_pack: DynamicContactPack | None = None
+
+
+@dataclass
+class ProjectionResult:
+    """Result of feasible (DAT / rigid-consistent) projection."""
+
+    x_dat_f64: torch.Tensor             # (N, 3) float64
+    body_positions: torch.Tensor | None
+    needs_refresh: bool
+    clipped_mask: torch.Tensor          # (N,) bool
+    avg_normals_f64: torch.Tensor       # (N, 3) float64
+    win_normals_f64: torch.Tensor       # (N, 3) float64
+    clip_normals_f64: torch.Tensor      # (N, 3) float64
+
+
+@dataclass
+class PhysicsState:
+    """Master FP64 physics state for a single simulation frame."""
+
+    x: torch.Tensor                     # (N, 3) float64 master candidate positions
+    x_prev: torch.Tensor                # (N, 3) float64 frame-start positions
+    v_prev: torch.Tensor                # (N, 3) float64 frame-start velocities
+    inertial: torch.Tensor              # (N, 3) float64 inertial prediction
+    x_lag: torch.Tensor                 # (N, 3) float64 fixed-lag friction anchor
+    body_pos: torch.Tensor | None = None
+    body_target: torch.Tensor | None = None
+    pin_targets: torch.Tensor | None = None
+    ctx: Any = None
+    cached_eval: OracleEval | None = None
+
+
+@dataclass
+class OptimizerState:
+    """Recurrent learned-optimizer & secant state (strictly separated from PhysicsState)."""
+
+    last_grad: torch.Tensor             # (N, 3) float64
+    last_step: torch.Tensor             # (N, 3) float64
+    latent: torch.Tensor                # (N, D) float32
+    has_prev_grad: bool = False
+    stall_count: int = 0
+    escalations_used: int = 0
+    de_ref: float = 0.0
+    g_met_0: float | None = None
+    step_in_frame: int = 0
+    secant_s: list[torch.Tensor] = field(default_factory=list)
+    secant_y: list[torch.Tensor] = field(default_factory=list)
+    # Optional legacy state slot (used by LegacyV6NetworkAdapter)
+    legacy_log_scale: torch.Tensor | None = None
+
+    @classmethod
+    def zeros(cls, n_nodes: int, latent_dim: int, device: torch.device) -> OptimizerState:
+        return cls(
+            last_grad=torch.zeros((n_nodes, 3), dtype=torch.float64, device=device),
+            last_step=torch.zeros((n_nodes, 3), dtype=torch.float64, device=device),
+            latent=torch.zeros((n_nodes, latent_dim), dtype=torch.float32, device=device),
+        )
+
+    def on_new_frame(self, *, keep_latent: bool = False) -> None:
+        """Reset per-frame transient solver state at frame boundaries."""
+        self.last_grad.zero_()
+        self.last_step.zero_()
+        if not keep_latent:
+            self.latent = torch.zeros_like(self.latent)
+        else:
+            self.latent = self.latent.detach()
+        self.has_prev_grad = False
+        self.stall_count = 0
+        self.escalations_used = 0
+        self.de_ref = 0.0
+        self.g_met_0 = None
+        self.step_in_frame = 0
+        self.secant_s.clear()
+        self.secant_y.clear()
+
+    def detach_graph(self) -> None:
+        """Detach autograd graph for truncated BPTT boundaries (W=1 or W>1)."""
+        self.last_grad = self.last_grad.detach()
+        self.last_step = self.last_step.detach()
+        self.latent = self.latent.detach()
+
+    def commit_step(
+        self,
+        *,
+        accepted: bool,
+        actual_step_f64: torch.Tensor,
+        grad_before_f64: torch.Tensor,
+        next_latent: torch.Tensor,
+        pinned: torch.Tensor,
+        keep_latent_grad: bool = False,
+    ) -> None:
+        """Commit optimizer state update. Rejected steps NEVER pollute last_step or latent."""
+        self.step_in_frame += 1
+        pin_m = pinned[:, None]
+        if accepted:
+            self.last_step = actual_step_f64.detach().double().masked_fill(pin_m, 0.0)
+            self.last_grad = grad_before_f64.detach().double().masked_fill(pin_m, 0.0)
+            self.has_prev_grad = True
+            self.latent = next_latent if keep_latent_grad else next_latent.detach()
+        else:
+            # Do not overwrite last_step or latent with a rejected proposal; keep grad for diagnostics only
+            if not self.has_prev_grad:
+                self.last_grad = grad_before_f64.detach().double().masked_fill(pin_m, 0.0)
+                self.has_prev_grad = True
+
+
+@dataclass
+class StepTrace:
+    """Differentiable step trace recorded ONLY when `record_trace=True`."""
+
+    iter_idx: int
+    accepted: bool
+    escalated: bool
+    alpha: float
+    e_before: float
+    e_after: float
+    g_hinv_g: float
+    x_acc_diff: torch.Tensor | None = None
+    x_prop_diff: torch.Tensor | None = None
+    x_dat_det: torch.Tensor | None = None
+    clipped_mask: torch.Tensor | None = None
+    win_normals_f64: torch.Tensor | None = None
+    q_nn_norm: torch.Tensor | None = None
+    q_vc_norm: torch.Tensor | None = None
+    q_rej_norm: torch.Tensor | None = None
+    m_loc_f64: torch.Tensor | None = None
+    grad_after_f64: torch.Tensor | None = None
+    hess6_after_f32: torch.Tensor | None = None
+    energy_after: float | None = None
+
+
+@dataclass
+class FrameTelemetry:
+    """Four-axis (Iso-K, Iso-Work, Iso-Wallclock, Iso-Safety) telemetry for a single frame."""
+
+    exploded: bool = False
+    iters_run: int = 0
+    wall_ms: float = 0.0
+    physics_dat_ms: float = 0.0
+    vcycle_tier1_ms: float = 0.0
+    gnn_ms: float = 0.0
+    secant_ms: float = 0.0
+    time_to_eps_ms: float | None = None
+    vcycles: int = 0
+    tier1_escalations: int = 0
+    armijo_rej_escalations: int = 0
+    stall_escalations: int = 0
+    amg_builds: int = 0
+    pcg_iters: int = 0
+    pcg_col_iters: int = 0
+    energy_evals: int = 0
+    grad_evals: int = 0
+    fd_hvps: int = 0
+    tier0_first_try_accepts: int = 0
+    tier0_accepts: int = 0
+    tier0_rejects: int = 0
+    dat_clip_frac_mean: float = 0.0
+    dat_refreshes: int = 0

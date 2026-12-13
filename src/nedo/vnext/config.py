@@ -1,0 +1,72 @@
+"""Configuration dataclasses for NeDO vNext (NPCO v2) unified solver."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+LSMode = Literal["continuous_quad_cubic", "discrete_armijo"]
+DATNormalMode = Literal["winning_plane", "clip_waste", "avg_contact"]
+DATJacMode = Literal["scaled_tangent", "tangent", "exact_oblique", "iso_ste"]
+SubspaceMode = Literal["anchored_4d", "num_2d"]
+
+
+@dataclass(frozen=True)
+class NPCOv2Config:
+    """Empirically locked NPCO v2 configuration (verified in Wave-1 V1–V7 and Wave-2 W2-A/B/C)."""
+
+    # Network architecture
+    width: int = 64
+    latent_dim: int = 16
+    use_learned_vcycle: bool = True
+    subspace_mode: SubspaceMode = "anchored_4d"
+
+    # 0-HVP Surrogate-Anchored Secant Micro-Subspace
+    secant_mem: int = 6
+    # CRITICAL (V3 + W2-A): train with scale anchor to prevent Theorem 1 saddle & 0-homogeneity collapse;
+    # evaluate with exact Ritz (w_d=0, w_c=0) so Q(p_4D) <= Q(p_2D) is guaranteed.
+    w_d_train: float = 0.25
+    w_c_train: float = 0.02
+    w_d_eval: float = 0.0
+    w_c_eval: float = 0.0
+    subspace_reg_eps: float = 1e-6
+
+    # Safety Gate: DAT + Continuous 1D Line Search + Fixed-Lag Friction
+    ls_mode: LSMode = "continuous_quad_cubic"
+    fixed_lag_friction: bool = True
+    dat_normal_mode: DATNormalMode = "winning_plane"
+    dat_jac_mode: DATJacMode = "scaled_tangent"
+    armijo_c1: float = 1e-4
+    alpha_min: float = 1e-4
+    max_ls_evals: int = 8
+    step_cap_smooth: float = 0.12
+    step_cap_contact: float = 0.04
+
+    # On-Demand Tier-1 Escalator (reuses already-built 6-DOF AMG solver; 0 extra AMG builds)
+    tier1_n_cg: int = 3
+    max_escalations: int = 3
+    stall_patience: int = 2
+    stall_prog_tol: float = 1e-3
+    # Residual-floor guard: never trigger stall escalation on already-converged (e.g. 0.00e+0) frames
+    stall_grad_rel_floor: float = 1e-6
+    stall_grad_abs_floor: float = 1e-12
+    tier1_init_step: float = 0.65
+
+    # Unified W=1 Decoupled Backward (W2-B locked: avoids W=4 IPC barrier Hessian blow-up)
+    bptt_window: int = 1
+    lam_prop: float = 0.35
+    lam_feas: float = 0.15
+    precond_alpha: float = 0.5
+    metric_reg_rel: float = 1e-6
+    metric_eps: float = 1e-12
+
+
+@dataclass(frozen=True)
+class SolverBudget:
+    """Per-frame iteration and escalation budget."""
+
+    K: int = 15
+    max_escalations: int | None = None
+    wall_budget_ms: float | None = None
+    target_eps: float | None = None
+    e_init_ref: float | None = None
+    e_star_ref: float | None = None

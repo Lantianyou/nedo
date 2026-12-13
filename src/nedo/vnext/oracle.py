@@ -1,0 +1,555 @@
+"""Unified PhysicsOracle protocol and BenchProblemOracle adapter for NeDO vNext (NPCO v2).
+
+Features:
+  - Clean `PhysicsOracle` Protocol decoupling the unified solver from `BenchProblem` / `HOIBenchProblem`.
+  - Exact winning DAT separating-plane normal extraction `n_win` (active `body_contact` planes + cloth VT/EE
+    pairs with `avg_contact_normals` and `n_clip` fallbacks), verified in Wave-2 W2-B.
+  - Moving-body decoupling: advances kinematic bodies (`moving_body=True`) safely before cloth line search
+    so Armijo never rolls back valid kinematic pinchers when barrier energy rises from plate motion.
+  - Strict fixed-lag energy evaluation `E(x; x_lag)` in FP64 for monotone, smooth 1D line search.
+"""
+from __future__ import annotations
+
+from typing import Any, Protocol, runtime_checkable
+
+import torch
+
+from ..bench_hoi.eval_hoi import _extract_problem_contact_pack
+from ..bench_v2.problem import (
+    BenchProblem,
+    FrameControl,
+    StepContext,
+    _segment_closest_params_f64,
+    _triangle_closest_bary_f64,
+)
+from ..bench_v2.solvers import _init_candidate
+from ..nn import build_graph as build_foundation_graph
+from ..nn.coarsening import MultigridMeshGraph
+from ..nn.dynamic_contact_amg import DynamicContactPack
+from ..nn.sa_amg import SAAMGStateCache
+from .state import OracleEval, PhysicsState, ProjectionResult
+
+
+@runtime_checkable
+class PhysicsOracle(Protocol):
+    """Unified physics oracle interface consumed by `UnifiedSolver` in both training and inference."""
+
+    @property
+    def num_nodes(self) -> int: ...
+
+    @property
+    def device(self) -> torch.device: ...
+
+    @property
+    def pinned(self) -> torch.Tensor: ...
+
+    @property
+    def inertia_diag(self) -> torch.Tensor: ...
+
+    @property
+    def rest_positions(self) -> torch.Tensor: ...
+
+    @property
+    def dat_enabled(self) -> bool: ...
+
+    @property
+    def moving_body(self) -> bool: ...
+
+    @property
+    def step_cap_contact(self) -> float: ...
+
+    @property
+    def mesh_graph(self) -> MultigridMeshGraph: ...
+
+    @property
+    def vertex_degree(self) -> torch.Tensor: ...
+
+    @property
+    def sa_cache(self) -> SAAMGStateCache: ...
+
+    def reset_frame_caches(self) -> None: ...
+
+    def advance_moving_bodies(self, phys: PhysicsState) -> bool: ...
+
+    def evaluate(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> OracleEval: ...
+
+    def evaluate_lagged_energy(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> float: ...
+
+    def project_feasible(
+        self,
+        phys: PhysicsState,
+        x_base_f64: torch.Tensor,
+        x_prop_f64: torch.Tensor,
+        *,
+        advance_body: bool = False,
+    ) -> ProjectionResult: ...
+
+    def snapshot_context(self, phys: PhysicsState) -> dict[str, Any]: ...
+
+    def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None: ...
+
+
+@torch.no_grad()
+def extract_winning_dat_normals(
+    problem: Any,
+    ctx: StepContext | None,
+    x_base: torch.Tensor,
+    x_prop: torch.Tensor,
+    x_dat: torch.Tensor,
+    clipped_mask: torch.Tensor,
+    avg_contact_normals: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract per-vertex winning DAT separating-plane normal `n_win` and clipping-waste normal `n_clip`.
+
+    Computes minimum truncation fraction `t_i` across active `ctx.body_contact` planes and
+    `ctx.collision_snapshot.contacts` VT/EE pairs, eliminating opposing-normal cancellation on bilateral
+    pinch while staying exact under oblique displacement.
+    """
+    x0 = x_base.detach().double()
+    xp = x_prop.detach().double()
+    xd = x_dat.detach().double()
+    dx = xp - x0
+    waste = xp - xd
+    w_len = waste.norm(dim=-1, keepdim=True)
+    n_clip = torch.where(w_len > 1e-12, waste / w_len.clamp_min(1e-12), torch.zeros_like(waste))
+
+    n_nodes = int(x0.shape[0])
+    dev = x0.device
+    best_t = torch.full((n_nodes,), 1e9, dtype=torch.float64, device=dev)
+    best_n = torch.zeros((n_nodes, 3), dtype=torch.float64, device=dev)
+
+    if not bool(clipped_mask.any()) or ctx is None:
+        return best_n, n_clip
+
+    # 1. Active body contact planes (rigid plates / capsules / boxes)
+    if ctx.body_contact is not None:
+        pts = ctx.body_contact.collision_points.to(device=dev, dtype=torch.float64)
+        nrms = ctx.body_contact.collision_normals.to(device=dev, dtype=torch.float64)
+        gaps = ((x0[:, None, :] - pts) * nrms).sum(dim=-1)  # (N, C)
+        vn = (dx[:, None, :] * nrms).sum(dim=-1)            # (N, C)
+        valid_b = (vn < -1e-12) & (gaps > -1e-6) & (nrms.norm(dim=-1) > 0.5)
+        t_b = torch.where(valid_b, gaps.clamp_min(0.0) / (-vn).clamp_min(1e-12), torch.full_like(gaps, 1e9))
+        min_tb, arg_b = t_b.min(dim=-1)
+        win_nb = nrms[torch.arange(n_nodes, device=dev), arg_b]
+        upd_b = min_tb < best_t
+        best_t = torch.where(upd_b, min_tb, best_t)
+        best_n = torch.where(upd_b[:, None], win_nb, best_n)
+
+    # 2. Active cloth self-contact VT and EE pairs
+    mdl = getattr(problem, "model", None)
+    pairs = ctx.collision_snapshot.contacts if ctx.collision_snapshot is not None else None
+    if mdl is not None and pairs is not None:
+        if pairs.vertex_ids.numel() > 0 and getattr(mdl, "faces", None) is not None:
+            v_ids = pairs.vertex_ids.long()
+            f_ids = pairs.face_ids.long()
+            faces = mdl.faces.long()
+            i0, i1, i2 = faces[f_ids, 0], faces[f_ids, 1], faces[f_ids, 2]
+            p0 = x0[v_ids]
+            a0, b0, c0 = x0[i0], x0[i1], x0[i2]
+            bary = _triangle_closest_bary_f64(a0, b0, c0, p0)
+            closest = bary[:, 0:1] * a0 + bary[:, 1:2] * b0 + bary[:, 2:3] * c0
+            sep = p0 - closest
+            dist = sep.norm(dim=-1)
+            n_sep = sep / dist.clamp_min(1e-12)[:, None]
+            v_rel = dx[v_ids] - (bary[:, 0:1] * dx[i0] + bary[:, 1:2] * dx[i1] + bary[:, 2:3] * dx[i2])
+            vn_vt = (v_rel * n_sep).sum(dim=-1)
+            valid_vt = (vn_vt < -1e-12) & (dist > 1e-12)
+            if bool(valid_vt.any()):
+                t_vt = dist[valid_vt] / (-vn_vt[valid_vt]).clamp_min(1e-12)
+                n_vt = n_sep[valid_vt]
+                order = torch.argsort(t_vt, descending=True)
+                t_ord = t_vt[order]
+                n_ord_base = n_vt[order]
+                for idx_arr, sgn in (
+                    (v_ids[valid_vt][order], 1.0),
+                    (i0[valid_vt][order], -1.0),
+                    (i1[valid_vt][order], -1.0),
+                    (i2[valid_vt][order], -1.0),
+                ):
+                    cur_min = torch.full((n_nodes,), 1e9, dtype=torch.float64, device=dev)
+                    cur_min.scatter_reduce_(0, idx_arr, t_ord, reduce="amin", include_self=True)
+                    is_win = (t_ord <= cur_min[idx_arr] + 1e-12) & (t_ord < best_t[idx_arr])
+                    if bool(is_win.any()):
+                        w_idx = idx_arr[is_win]
+                        best_t[w_idx] = t_ord[is_win]
+                        best_n[w_idx] = (sgn * n_ord_base)[is_win]
+
+        if pairs.edge_a.numel() > 0 and getattr(mdl, "edges", None) is not None:
+            edges = mdl.edges.long()
+            ea, eb = pairs.edge_a.long(), pairs.edge_b.long()
+            a0_i, a1_i = edges[ea, 0], edges[ea, 1]
+            b0_i, b1_i = edges[eb, 0], edges[eb, 1]
+            s, t = _segment_closest_params_f64(x0[a0_i], x0[a1_i], x0[b0_i], x0[b1_i])
+            pa = x0[a0_i] + s[:, None] * (x0[a1_i] - x0[a0_i])
+            pb = x0[b0_i] + t[:, None] * (x0[b1_i] - x0[b0_i])
+            sep = pa - pb
+            dist = sep.norm(dim=-1)
+            n_sep = sep / dist.clamp_min(1e-12)[:, None]
+            va = dx[a0_i] + s[:, None] * (dx[a1_i] - dx[a0_i])
+            vb = dx[b0_i] + t[:, None] * (dx[b1_i] - dx[b0_i])
+            vn_ee = ((va - vb) * n_sep).sum(dim=-1)
+            valid_ee = (vn_ee < -1e-12) & (dist > 1e-12)
+            if bool(valid_ee.any()):
+                t_ee = dist[valid_ee] / (-vn_ee[valid_ee]).clamp_min(1e-12)
+                n_ee = n_sep[valid_ee]
+                for idx_arr, sgn in (
+                    (a0_i[valid_ee], 1.0),
+                    (a1_i[valid_ee], 1.0),
+                    (b0_i[valid_ee], -1.0),
+                    (b1_i[valid_ee], -1.0),
+                ):
+                    cur_min = torch.full((n_nodes,), 1e9, dtype=torch.float64, device=dev)
+                    cur_min.scatter_reduce_(0, idx_arr, t_ee, reduce="amin", include_self=True)
+                    is_win = (t_ee <= cur_min[idx_arr] + 1e-12) & (t_ee < best_t[idx_arr])
+                    if bool(is_win.any()):
+                        w_idx = idx_arr[is_win]
+                        best_t[w_idx] = t_ee[is_win]
+                        best_n[w_idx] = sgn * n_ee[is_win]
+
+    # Fallback when no explicit plane matched (e.g. HOI rigid OBBs)
+    has_plane = best_t < 1e8
+    avg_n = avg_contact_normals.detach().double()
+    avg_len = avg_n.norm(dim=-1, keepdim=True)
+    avg_unit = torch.where(avg_len > 0.5, avg_n / avg_len.clamp_min(0.5), n_clip)
+    n_win = torch.where(has_plane[:, None], best_n, avg_unit)
+    n_win_len = n_win.norm(dim=-1, keepdim=True)
+    n_win = torch.where(n_win_len > 1e-8, n_win / n_win_len.clamp_min(1e-8), n_clip)
+    return n_win, n_clip
+
+
+class BenchProblemOracle:
+    """Concrete `PhysicsOracle` wrapping any `BenchProblem` or `HOIBenchProblem`."""
+
+    def __init__(
+        self,
+        problem: BenchProblem,
+        *,
+        coarse_levels: int = 2,
+        max_coarse: int = 16,
+        preserve_unclipped_f64: bool = True,
+    ) -> None:
+        self.problem = problem
+        self._dev = torch.device(problem.device)
+        self._preserve_unclipped_f64 = bool(preserve_unclipped_f64)
+        self._rest_positions = problem.initial_positions.detach().clone()
+
+        ctx0 = problem.prepare_step(problem.initial_positions, problem.initial_body(), problem.control_at(0))
+        _, _, h_rest = problem.eval_f32(
+            problem.initial_positions,
+            problem.initial_positions,
+            problem.initial_positions,
+            ctx0,
+            need_energy=False,
+            need_grad=False,
+            need_hess=True,
+        )
+        assert h_rest is not None
+        v_stiff = ((h_rest[:, 0] + h_rest[:, 1] + h_rest[:, 2]) / 3.0).clamp_min(1e-6)
+        raw_graph = build_foundation_graph(
+            problem.adjacency,
+            problem.num_nodes,
+            multigrid=True,
+            coarse_levels=int(coarse_levels),
+            coarsen_mode="stiffness_twin_amg",
+            target_coarsen_ratio=10.0,
+            vertex_stiffness=v_stiff,
+            amg_ratio_threshold=10.0,
+        )
+        assert isinstance(raw_graph, MultigridMeshGraph)
+        self._graph: MultigridMeshGraph = raw_graph
+        self._deg = (self._graph.row_ptr[1:] - self._graph.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
+
+        self._sa_cache = SAAMGStateCache(max_entries=16)
+        self._sa_cache.get_or_build(
+            self._graph,
+            self._rest_positions,
+            h_rest,
+            problem.inertia_diag,
+            max_coarse=int(max_coarse),
+            is_cold_start=True,
+        )
+
+        self._step_cap_contact = 0.04
+        if problem.dat_enabled:
+            q_r = float(problem.manifest.material_params.get("query_radius", 0.02))
+            gam = float(problem.manifest.material_params.get("dat_gamma", 0.85))
+            self._step_cap_contact = max(0.02, 0.5 * gam * q_r)
+
+    @property
+    def num_nodes(self) -> int:
+        return int(self.problem.num_nodes)
+
+    @property
+    def device(self) -> torch.device:
+        return self._dev
+
+    @property
+    def pinned(self) -> torch.Tensor:
+        return self.problem.pinned
+
+    @property
+    def inertia_diag(self) -> torch.Tensor:
+        return self.problem.inertia_diag
+
+    @property
+    def rest_positions(self) -> torch.Tensor:
+        return self._rest_positions
+
+    @property
+    def dat_enabled(self) -> bool:
+        return bool(self.problem.dat_enabled)
+
+    @property
+    def moving_body(self) -> bool:
+        return bool(getattr(self.problem, "moving_body", False))
+
+    @property
+    def step_cap_contact(self) -> float:
+        return self._step_cap_contact
+
+    @property
+    def mesh_graph(self) -> MultigridMeshGraph:
+        return self._graph
+
+    @property
+    def vertex_degree(self) -> torch.Tensor:
+        return self._deg
+
+    @property
+    def sa_cache(self) -> SAAMGStateCache:
+        return self._sa_cache
+
+    def reset_frame_caches(self) -> None:
+        for st in self._sa_cache._by_graph.values():
+            st.step_in_frame.zero_()
+            st.contact_cooldown.zero_()
+
+    @torch.no_grad()
+    def make_physics_state(
+        self,
+        x_curr: torch.Tensor,
+        v_curr: torch.Tensor,
+        body_curr: torch.Tensor | None,
+        ctrl: FrameControl,
+        ctx: StepContext,
+        *,
+        tracker: Any | None = None,
+    ) -> PhysicsState:
+        """Build master FP64 `PhysicsState` for a new simulation frame."""
+        x_c32 = x_curr.detach().to(device=self._dev, dtype=torch.float32)
+        v_c32 = v_curr.detach().to(device=self._dev, dtype=torch.float32)
+        inertial32 = self.problem.predict(x_c32, v_c32, ctrl)
+        b_cur = None if body_curr is None else body_curr.detach().to(device=self._dev, dtype=torch.float32).clone()
+        b_tgt = (
+            ctrl.body_next.detach().to(device=self._dev, dtype=torch.float32).clone()
+            if ctrl.body_next is not None
+            else b_cur
+        )
+        cand32, b_pos = _init_candidate(self.problem, x_c32, inertial32, b_cur, ctrl, ctx, tracker)
+        x64 = cand32.detach().double()
+        pin_tgt = (
+            ctrl.pin_targets.detach().to(device=self._dev, dtype=torch.float64)
+            if ctrl.pin_targets is not None
+            else None
+        )
+        return PhysicsState(
+            x=x64,
+            x_prev=x_c32.double(),
+            v_prev=v_c32.double(),
+            inertial=inertial32.detach().double(),
+            x_lag=x64.clone(),
+            body_pos=b_pos,
+            body_target=b_tgt,
+            pin_targets=pin_tgt,
+            ctx=ctx,
+            cached_eval=None,
+        )
+
+    @torch.no_grad()
+    def advance_moving_bodies(self, phys: PhysicsState) -> bool:
+        """Decoupled kinematic body advance before cloth line search (prevents Armijo rollback on moving plates)."""
+        if not self.moving_body or not self.dat_enabled:
+            return False
+        if phys.body_pos is None or phys.body_target is None:
+            return False
+        gap_b = float((phys.body_target - phys.body_pos).abs().max().item())
+        if gap_b <= 1e-9:
+            return False
+        x_f32 = phys.x.detach().float()
+        proj = self.problem.project_dat(x_f32, x_f32, phys.body_pos, phys.body_target, phys.ctx)
+        if proj.body_positions is not None:
+            moved = float((proj.body_positions - phys.body_pos).abs().max().item()) > 1e-12
+            phys.body_pos = proj.body_positions
+            if bool(proj.clipped_mask.any()):
+                phys.x = torch.where(proj.clipped_mask[:, None], proj.positions.double(), phys.x)
+            if moved:
+                phys.cached_eval = None
+            return moved
+        return False
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> OracleEval:
+        """Evaluate exact FP64 energy + FP64 gradient + FP32 3x3 block Hessian + dynamic contact pack."""
+        x64 = x_f64.detach().to(device=self._dev, dtype=torch.float64)
+        i64 = phys.inertial
+        c64 = phys.x_prev
+        ctx = phys.ctx
+        xl = phys.x_lag if x_lag is None else x_lag.detach().to(device=self._dev, dtype=torch.float64)
+
+        diff_fn = getattr(self.problem, "_eval_energy_f64_differentiable", None)
+        if callable(diff_fn):
+            with torch.enable_grad():
+                x_req = x64.detach().requires_grad_(True)
+                e_t = diff_fn(x_req, i64, c64, ctx, x_lag=xl)
+                g64 = torch.autograd.grad(e_t, x_req, create_graph=False)[0].detach()
+            e_val = float(e_t.detach().item())
+            _, _, h6 = self.problem.eval_f32(
+                x64.float(), i64.float(), c64.float(), ctx,
+                need_energy=False, need_grad=False, need_hess=True,
+            )
+            assert h6 is not None
+            h6_f32 = h6.detach().float()
+        elif hasattr(self.problem, "eval_f64"):
+            e_t, g_t, h_t = self.problem.eval_f64(x64, i64, c64, ctx, need_grad=True, need_hess_diag=True)
+            assert g_t is not None and h_t is not None
+            e_val = float(e_t.detach().item())
+            g64 = g_t.detach().double()
+            h6_f32 = h_t.detach().float()
+        else:
+            e_t, g32, h32 = self.problem.eval_f32(
+                x64.float(), i64.float(), c64.float(), ctx,
+                need_energy=True, need_grad=True, need_hess=True,
+            )
+            assert e_t is not None and g32 is not None and h32 is not None
+            e_val = float(e_t.detach().item())
+            g64 = g32.detach().double()
+            h6_f32 = h32.detach().float()
+
+        cpack: DynamicContactPack | None = _extract_problem_contact_pack(
+            self.problem, x64.float(), c64.float(), ctx
+        )
+        return OracleEval(energy=e_val, grad_f64=g64, hess6_f32=h6_f32, contact_pack=cpack)
+
+    @torch.no_grad()
+    def evaluate_lagged_energy(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> float:
+        """Evaluate scalar fixed-lag energy `E(x; x_lag)` in FP64."""
+        x64 = x_f64.detach().to(device=self._dev, dtype=torch.float64)
+        i64 = phys.inertial
+        c64 = phys.x_prev
+        ctx = phys.ctx
+        xl = phys.x_lag if x_lag is None else x_lag.detach().to(device=self._dev, dtype=torch.float64)
+
+        eval_lagged_fn = getattr(self.problem, "eval_lagged_energy_f64", None)
+        if callable(eval_lagged_fn) and xl is not None:
+            return float(eval_lagged_fn(x64, i64, c64, ctx, xl))
+        diff_fn = getattr(self.problem, "_eval_energy_f64_differentiable", None)
+        if callable(diff_fn):
+            e_t = diff_fn(x64, i64, c64, ctx, x_lag=xl)
+            return float(e_t.detach().item())
+        sys_obj: Any = getattr(self.problem, "system", None)
+        if sys_obj is not None and getattr(self.problem, "energy_contract", "") == "coupled_smooth":
+            return float(sys_obj.energy_f64(x64, i64, c64).item())
+        if hasattr(self.problem, "eval_f64"):
+            e_t, _, _ = self.problem.eval_f64(x64, i64, c64, ctx, need_grad=False, need_hess_diag=False)
+            return float(e_t.detach().item())
+        e_t, _, _ = self.problem.eval_f32(
+            x64.float(), i64.float(), c64.float(), ctx,
+            need_energy=True, need_grad=False, need_hess=False,
+        )
+        return float(e_t.item()) if e_t is not None else float("inf")
+
+    @torch.no_grad()
+    def project_feasible(
+        self,
+        phys: PhysicsState,
+        x_base_f64: torch.Tensor,
+        x_prop_f64: torch.Tensor,
+        *,
+        advance_body: bool = False,
+    ) -> ProjectionResult:
+        """Project proposal to strictly penetration-free feasible set and extract winning plane normals."""
+        x0 = x_base_f64.detach().double()
+        xp = x_prop_f64.detach().double()
+        pinned = self.pinned
+        if bool(pinned.any()):
+            xp = torch.where(pinned[:, None], x0, xp)
+
+        if not self.dat_enabled:
+            zeros = torch.zeros_like(x0)
+            c_mask = torch.zeros(self.num_nodes, dtype=torch.bool, device=self._dev)
+            return ProjectionResult(
+                x_dat_f64=xp,
+                body_positions=phys.body_pos,
+                needs_refresh=False,
+                clipped_mask=c_mask,
+                avg_normals_f64=zeros,
+                win_normals_f64=zeros,
+                clip_normals_f64=zeros,
+            )
+
+        b_tgt = phys.body_target if advance_body else phys.body_pos
+        proj = self.problem.project_dat(xp.float(), x0.float(), phys.body_pos, b_tgt, phys.ctx)
+        c_mask = proj.clipped_mask.bool()
+        if self._preserve_unclipped_f64:
+            x_dat = torch.where(c_mask[:, None], proj.positions.double(), xp)
+        else:
+            x_dat = proj.positions.double()
+        avg_nrm = proj.contact_normals.double()
+        win_nrm, clip_nrm = extract_winning_dat_normals(
+            self.problem, phys.ctx, x0, xp, x_dat, c_mask, avg_nrm,
+        )
+        return ProjectionResult(
+            x_dat_f64=x_dat,
+            body_positions=proj.body_positions,
+            needs_refresh=bool(proj.needs_refresh),
+            clipped_mask=c_mask,
+            avg_normals_f64=avg_nrm,
+            win_normals_f64=win_nrm,
+            clip_normals_f64=clip_nrm,
+        )
+
+    def snapshot_context(self, phys: PhysicsState) -> dict[str, Any]:
+        ctx = phys.ctx
+        if ctx is None:
+            return {}
+        return {
+            "body_curr": ctx.body_curr.clone() if ctx.body_curr is not None else None,
+            "body_contact": ctx.body_contact,
+            "collision_snapshot": ctx.collision_snapshot,
+            "cross_pairs": ctx.cross_pairs,
+            "contact_normals": ctx.contact_normals,
+        }
+
+    def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None:
+        ctx = phys.ctx
+        if ctx is None or not snap:
+            return
+        ctx.body_curr = snap["body_curr"].clone() if snap["body_curr"] is not None else None
+        ctx.body_contact = snap["body_contact"]
+        ctx.collision_snapshot = snap["collision_snapshot"]
+        ctx.cross_pairs = snap["cross_pairs"]
+        ctx.contact_normals = snap["contact_normals"]
