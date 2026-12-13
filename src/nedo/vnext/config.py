@@ -8,6 +8,7 @@ LSMode = Literal["continuous_quad_cubic", "discrete_armijo"]
 DATNormalMode = Literal["winning_plane", "clip_waste", "avg_contact"]
 DATJacMode = Literal["scaled_tangent", "tangent", "exact_oblique", "iso_ste"]
 SubspaceMode = Literal["anchored_4d", "num_2d"]
+GraphDispatchMode = Literal["auto", "cond_if", "chunk_c3", "eager"]
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,10 @@ class NPCOv2Config:
     precond_alpha: float = 0.5
     metric_reg_rel: float = 1e-6
     metric_eps: float = 1e-12
+
+    # Fused Warp/Triton kernels & CUDA 12.6 conditional-graph dispatch (PR 2)
+    use_fused_kernels: bool = True
+    graph_dispatch_mode: GraphDispatchMode = "auto"
 
 
 @dataclass(frozen=True)

@@ -150,6 +150,7 @@ class UnifiedSolver:
             pinned=pinned,
             reg_rel=cfg.metric_reg_rel,
             eps=cfg.metric_eps,
+            use_fused=cfg.use_fused_kernels,
         )
         g_hinv_g = float((g_f64 * torch.bmm(metric.m_inv, g_f64.unsqueeze(-1)).squeeze(-1)).sum().item())
         g_met = math.sqrt(max(g_hinv_g, 0.0))
@@ -236,6 +237,7 @@ class UnifiedSolver:
                     w_c=w_c_eff,
                     reg_eps=cfg.subspace_reg_eps,
                     compute_critics=record_trace,
+                    use_fused=cfg.use_fused_kernels,
                 )
             if telemetry is not None:
                 telemetry.secant_ms += (time.perf_counter() - t_s0) * 1000.0

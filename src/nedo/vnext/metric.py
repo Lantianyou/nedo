@@ -44,8 +44,23 @@ def build_local_metric_f64(
     pinned: torch.Tensor | None = None,
     reg_rel: float = 1e-6,
     eps: float = 1e-12,
+    use_fused: bool = True,
 ) -> LocalMetric64:
-    """Build exact FP64 SPD M_loc, M_loc^{-1/2}, M_loc^{1/2}, M_loc^{-1} (frozen in backward)."""
+    """Build exact FP64 SPD M_loc, M_loc^{-1/2}, M_loc^{1/2}, M_loc^{-1} (frozen in backward).
+
+    Uses single-launch zero-cuSOLVER fused Warp FP64 Jacobi on CUDA when ``use_fused=True``.
+    """
+    if use_fused and hessian6.device.type == "cuda":
+        from .kernels import build_local_metric_f64_fused
+
+        return build_local_metric_f64_fused(
+            hessian6,
+            inertia_diag,
+            pinned=pinned,
+            reg_rel=reg_rel,
+            eps=eps,
+        )
+
     h33 = unpack_sym3x3_f64(hessian6)
     if pinned is not None and bool(pinned.any()):
         eye3 = torch.eye(3, dtype=torch.float64, device=h33.device)

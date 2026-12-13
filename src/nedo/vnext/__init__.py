@@ -1,7 +1,18 @@
 """NeDO vNext (NPCO v2): Unified Train-Inference Learned Optimizer Architecture."""
 from __future__ import annotations
 
-from .config import DATJacMode, DATNormalMode, LSMode, NPCOv2Config, SolverBudget, SubspaceMode
+from .config import DATJacMode, DATNormalMode, GraphDispatchMode, LSMode, NPCOv2Config, SolverBudget, SubspaceMode
+from .cuda_graph import CaptureReport, TieredGraphDispatcher, supports_cuda_conditional_graph
+from .kernels import (
+    EscalationPredicateState,
+    LocalMetricWorkspace,
+    Secant4DFusedWorkspace,
+    build_local_metric_f64_fused,
+    extract_winning_body_normals_fused,
+    has_fused_vnext_kernels,
+    solve_subspace_4d_fused,
+    update_escalation_predicate_gpu,
+)
 from .metric import LocalMetric64, apply_3x3_f64, build_local_metric_f64, free_rms_f64, unpack_sym3x3_f64
 from .network import LegacyV6NetworkAdapter, ModelEMA, NPCOv2Net, NPCOv2Proposal, ProposalNetwork, count_parameters
 from .oracle import BenchProblemOracle, PhysicsOracle, extract_winning_dat_normals
@@ -36,16 +47,20 @@ from .vcycle import (
 
 __all__ = [
     "BenchProblemOracle",
+    "CaptureReport",
     "DATJacMode",
     "DATNormalMode",
+    "EscalationPredicateState",
     "FrameSolveResult",
     "FrameTelemetry",
+    "GraphDispatchMode",
     "HonestAMGBundle",
     "LSMode",
     "LegacyV6NetworkAdapter",
     "LineSearchOutcome",
     "LineSearchTrial",
     "LocalMetric64",
+    "LocalMetricWorkspace",
     "LossBreakdown",
     "ModelEMA",
     "NPCOv2BenchSolver",
@@ -58,11 +73,13 @@ __all__ = [
     "PhysicsState",
     "ProjectionResult",
     "ProposalNetwork",
+    "Secant4DFusedWorkspace",
     "SolverBudget",
     "StepTrace",
     "SubspaceMode",
     "SubspaceSolveOutput",
     "SurrogateAnchoredSecantOp",
+    "TieredGraphDispatcher",
     "UnifiedSolver",
     "apply_3x3_f64",
     "apply_dat_boundary",
@@ -70,10 +87,13 @@ __all__ = [
     "block_smooth_differentiable",
     "build_honest_amg_bundle",
     "build_local_metric_f64",
+    "build_local_metric_f64_fused",
     "compute_npco_w1_loss",
     "count_parameters",
+    "extract_winning_body_normals_fused",
     "extract_winning_dat_normals",
     "free_rms_f64",
+    "has_fused_vnext_kernels",
     "normalized_energy_loss",
     "pick_dat_normals",
     "populate_iterative_2level_fields",
@@ -82,6 +102,9 @@ __all__ = [
     "solve_pcg_batched",
     "solve_subspace_2d_num",
     "solve_subspace_4d_anchored",
+    "solve_subspace_4d_fused",
     "solve_tier1_pcg",
+    "supports_cuda_conditional_graph",
     "unpack_sym3x3_f64",
+    "update_escalation_predicate_gpu",
 ]

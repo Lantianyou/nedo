@@ -110,6 +110,8 @@ def extract_winning_dat_normals(
     x_dat: torch.Tensor,
     clipped_mask: torch.Tensor,
     avg_contact_normals: torch.Tensor,
+    *,
+    use_fused: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Extract per-vertex winning DAT separating-plane normal `n_win` and clipping-waste normal `n_clip`.
 
@@ -135,17 +137,28 @@ def extract_winning_dat_normals(
 
     # 1. Active body contact planes (rigid plates / capsules / boxes)
     if ctx.body_contact is not None:
-        pts = ctx.body_contact.collision_points.to(device=dev, dtype=torch.float64)
-        nrms = ctx.body_contact.collision_normals.to(device=dev, dtype=torch.float64)
-        gaps = ((x0[:, None, :] - pts) * nrms).sum(dim=-1)  # (N, C)
-        vn = (dx[:, None, :] * nrms).sum(dim=-1)            # (N, C)
-        valid_b = (vn < -1e-12) & (gaps > -1e-6) & (nrms.norm(dim=-1) > 0.5)
-        t_b = torch.where(valid_b, gaps.clamp_min(0.0) / (-vn).clamp_min(1e-12), torch.full_like(gaps, 1e9))
-        min_tb, arg_b = t_b.min(dim=-1)
-        win_nb = nrms[torch.arange(n_nodes, device=dev), arg_b]
-        upd_b = min_tb < best_t
-        best_t = torch.where(upd_b, min_tb, best_t)
-        best_n = torch.where(upd_b[:, None], win_nb, best_n)
+        if use_fused and dev.type == "cuda":
+            from .kernels import extract_winning_body_normals_fused
+
+            best_t, best_n = extract_winning_body_normals_fused(
+                x0,
+                dx,
+                ctx.body_contact.collision_points.to(device=dev, dtype=torch.float32),
+                ctx.body_contact.collision_normals.to(device=dev, dtype=torch.float32),
+                clipped_mask,
+            )
+        else:
+            pts = ctx.body_contact.collision_points.to(device=dev, dtype=torch.float64)
+            nrms = ctx.body_contact.collision_normals.to(device=dev, dtype=torch.float64)
+            gaps = ((x0[:, None, :] - pts) * nrms).sum(dim=-1)  # (N, C)
+            vn = (dx[:, None, :] * nrms).sum(dim=-1)            # (N, C)
+            valid_b = (vn < -1e-12) & (gaps > -1e-6) & (nrms.norm(dim=-1) > 0.5)
+            t_b = torch.where(valid_b, gaps.clamp_min(0.0) / (-vn).clamp_min(1e-12), torch.full_like(gaps, 1e9))
+            min_tb, arg_b = t_b.min(dim=-1)
+            win_nb = nrms[torch.arange(n_nodes, device=dev), arg_b]
+            upd_b = min_tb < best_t
+            best_t = torch.where(upd_b, min_tb, best_t)
+            best_n = torch.where(upd_b[:, None], win_nb, best_n)
 
     # 2. Active cloth self-contact VT and EE pairs
     mdl = getattr(problem, "model", None)
