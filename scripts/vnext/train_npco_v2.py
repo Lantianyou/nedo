@@ -447,8 +447,10 @@ def _build_tet_untangle_episodes(
             init_pos: torch.Tensor = s.initial_positions.to(device=device, dtype=torch.float32),
         ) -> None:
             if scram:
-                u = torch.rand(r0.shape, device=device, dtype=torch.float32, generator=g_loc)
-                state_d["x"] = l0[None] + (h0 - l0)[None] * u
+                # Perturb vertices strongly around rest (~40-50% inverted tets) without astronomical initial E
+                noise = torch.randn(r0.shape, device=device, dtype=torch.float32, generator=g_loc)
+                extent = (h0 - l0).clamp_min(0.05)
+                state_d["x"] = r0 + 0.35 * extent[None] * noise
             else:
                 state_d["x"] = init_pos.clone()
             state_d["v"] = torch.zeros_like(r0)
