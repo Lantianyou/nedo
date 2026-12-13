@@ -213,15 +213,94 @@ def _rot_z(rad: float) -> np.ndarray:
 
 @torch.no_grad()
 def _project_hoi_dat(system: CoupledSystem, proposed: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
-    """Run RigidConsistentDAT without CUDA per-pair host-sync overhead (exact same float64 math)."""
+    """Run RigidConsistentDAT on-device via GPU Warp BVH (exact float64 math, zero CPU round-trip on Pass-1)."""
     if system.rigid_dat is None:
         return proposed.detach()
-    dev = proposed.device
-    dtype = proposed.dtype
-    if dev.type == "cuda":
-        res = system.rigid_dat.project(proposed.detach().cpu(), current.detach().cpu())
-        return res.positions.to(device=dev, dtype=dtype)
+    if proposed.device.type == "cuda" and system.rigid_dat.use_warp:
+        x_p1, status = system.rigid_dat.project_pass1_async(proposed, current)
+        need_full = bool(((status[0] | status[1] | status[2] | status[3] | status[5]) != 0).item())
+        if not need_full:
+            return x_p1.detach()
+        return system.rigid_dat.project(proposed, current, need_min_def=False).positions.detach()
     return system.project_dat(proposed, current).positions.detach()
+
+
+@torch.no_grad()
+def _project_hoi_dat_batch(
+    group: list[_HOIEpisode],
+    sizes: list[int],
+    prop_det: torch.Tensor,
+    cand_det: torch.Tensor,
+    lengths: torch.Tensor,
+    pinned: torch.Tensor,
+    ep_pos_cat: torch.Tensor,
+) -> torch.Tensor:
+    """Batched GPU RigidConsistentDAT projection with a single host check per unroll step."""
+    if prop_det.device.type != "cuda":
+        proj_slices: list[torch.Tensor] = []
+        off = 0
+        for ep, sz in zip(group, sizes):
+            p_sl = prop_det[off : off + sz]
+            c_sl = cand_det[off : off + sz]
+            off += sz
+            sys = ep.sample.system
+            if sys.rigid_dat is not None and bool(torch.isfinite(p_sl).all()):
+                x_p = _project_hoi_dat(sys, p_sl, c_sl)
+            else:
+                x_p = p_sl
+            proj_slices.append(x_p)
+        proj_det = torch.cat(proj_slices, dim=0)
+        return torch.where(pinned[:, None], ep_pos_cat, proj_det)
+
+    ep_finite = (
+        segment_reduce(
+            torch.isfinite(prop_det).all(dim=-1).float(),
+            "min",
+            lengths=lengths,
+            unsafe=True,
+        )
+        > 0.5
+    )
+    proj_slices = []
+    status_list: list[torch.Tensor] = []
+    slice_bounds: list[tuple[int, int]] = []
+    zero_status = torch.zeros(6, dtype=torch.int32, device=prop_det.device)
+    off = 0
+    for ep, sz in zip(group, sizes):
+        p_sl = prop_det[off : off + sz]
+        c_sl = cand_det[off : off + sz]
+        slice_bounds.append((off, off + sz))
+        off += sz
+        sys = ep.sample.system
+        if sys.rigid_dat is not None and sys.rigid_dat.use_warp:
+            x_p1, st = sys.rigid_dat.project_pass1_async(p_sl, c_sl)
+            proj_slices.append(x_p1)
+            status_list.append(st)
+        elif sys.rigid_dat is not None:
+            proj_slices.append(sys.rigid_dat.project(p_sl, c_sl, need_min_def=False).positions.detach())
+            status_list.append(zero_status)
+        else:
+            proj_slices.append(p_sl)
+            status_list.append(zero_status)
+
+    # Single batched host sync across all B episodes to check finite / overflow / rare 6-DOF QP reprojection.
+    st_mat = torch.stack(status_list, dim=0)  # (B, 6)
+    need_full_t = (st_mat[:, 0] | st_mat[:, 1] | st_mat[:, 2] | st_mat[:, 3] | st_mat[:, 5]) != 0
+    flags_cpu = torch.stack((ep_finite.to(torch.int32), need_full_t.to(torch.int32)), dim=1).cpu().tolist()
+
+    for idx_e, (is_fin, need_full) in enumerate(flags_cpu):
+        a, b = slice_bounds[idx_e]
+        if not is_fin:
+            proj_slices[idx_e] = prop_det[a:b]
+        elif need_full:
+            sys = group[idx_e].sample.system
+            assert sys.rigid_dat is not None
+            proj_slices[idx_e] = sys.rigid_dat.project(
+                prop_det[a:b], cand_det[a:b], need_min_def=False
+            ).positions.detach()
+
+    proj_det = torch.cat(proj_slices, dim=0)
+    return torch.where(pinned[:, None], ep_pos_cat, proj_det)
 
 
 @torch.no_grad()
@@ -2852,6 +2931,7 @@ class HOIManipFamilyAdapter:
         )
 
         cand = torch.cat([ep.candidate for ep in group], dim=0).detach()
+        ep_pos_cat = torch.cat([ep.positions for ep in group], dim=0).detach()
         pinned = torch.cat([ep.sample.system.pinned for ep in group], dim=0)
         pin_mask = pinned[:, None]
         inertia_diag = torch.cat([ep.sample.system.inertia_diag for ep in group], dim=0).detach()
@@ -3077,22 +3157,9 @@ class HOIManipFamilyAdapter:
             if self.use_rigid_dat:
                 with torch.no_grad():
                     prop_det = proposed.detach()
-                    proj_slices: list[torch.Tensor] = []
-                    off = 0
-                    for ep, sz in zip(group, sizes):
-                        p_sl = prop_det[off : off + sz]
-                        c_sl = cand_det_k[off : off + sz]
-                        off += sz
-                        sys = ep.sample.system
-                        if sys.rigid_dat is not None and bool(torch.isfinite(p_sl).all()):
-                            x_p = _project_hoi_dat(sys, p_sl, c_sl)
-                            if bool(sys.pinned.any()):
-                                x_p = x_p.clone()
-                                x_p[sys.pinned] = ep.positions[sys.pinned]
-                        else:
-                            x_p = p_sl
-                        proj_slices.append(x_p)
-                    proj_det = torch.cat(proj_slices, dim=0)
+                    proj_det = _project_hoi_dat_batch(
+                        group, sizes, prop_det, cand_det_k, lengths, pinned, ep_pos_cat,
+                    )
                     diff = prop_det - proj_det
                     dnorm = diff.norm(dim=-1, keepdim=True)
                     trunc_mask = (dnorm.squeeze(-1) > 1e-7) & (~pinned)

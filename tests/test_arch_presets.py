@@ -161,7 +161,8 @@ def test_bundled_checkpoints_migrate_to_presets(ckpt: str, preset: str) -> None:
 
 
 def test_legacy_migration_uses_frozen_defaults_and_normalises_inert_flags() -> None:
-    assert set(LEGACY_V3_DEFAULTS) == set(NetworkConfig.__dataclass_fields__)
+    stable_fields = {n for n, k in knobs(NetworkConfig).items() if k.stability != "experimental"}
+    assert set(LEGACY_V3_DEFAULTS) == stable_fields
     with pytest.warns(UserWarning, match="krylov_pre_residual"):
         cfg = migrate_network_config({"multigrid": True, "krylov_pre_residual": True}, 3)
     assert not cfg.krylov_pre_residual

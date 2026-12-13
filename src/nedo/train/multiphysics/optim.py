@@ -127,6 +127,12 @@ def build_optimizers(
     film = getattr(network, "film", None)
     if film is not None and isinstance(getattr(film, "last", None), torch.nn.Module):
         output_heads.append(film.last)
+    coarse_attn = getattr(network, "coarse_attn_block", None)
+    if coarse_attn is not None and isinstance(getattr(coarse_attn, "out_proj", None), torch.nn.Module):
+        output_heads.append(coarse_attn.out_proj)
+    physics_moe = getattr(network, "physics_moe_layer", None)
+    if physics_moe is not None and isinstance(getattr(physics_moe, "router", None), torch.nn.Module):
+        output_heads.append(physics_moe.router)
     momentum_head = getattr(network, "momentum_head", None)
     if isinstance(momentum_head, torch.nn.Module):
         output_heads.append(momentum_head)
@@ -167,7 +173,7 @@ def parameter_groups(network: OptimizerNetwork) -> dict[str, list[int]]:
             continue
         if name.startswith("input_encoder"):
             groups["encoder"].append(idx)
-        elif name.startswith(("coarse_block", "coarse_out_norm", "restrict_", "prolong_")):
+        elif name.startswith(("coarse_block", "coarse_attn_block", "coarse_out_norm", "restrict_", "prolong_")):
             groups["coarse_blocks"].append(idx)
         elif name.startswith(("blocks", "post_block")):
             groups["fine_blocks"].append(idx)

@@ -197,6 +197,171 @@ class SpectralFiLM(nn.Module):
         return out[..., : self.width], out[..., self.width :]
 
 
+class CoarseGlobalAttention(nn.Module):
+    """Pre-LN multi-head global self-attention over coarsest-level aggregates (zero-init residual).
+
+    Captures all-to-all long-range mechanical coupling across the entire coarsened mesh in 1 hop.
+    In packed multi-episode batches, attention is strictly block-diagonal per episode via
+    ``MultigridMeshGraph.coarse_pad_idx`` / ``coarse_pad_mask`` (zero cross-episode leakage).
+    Zero-init ``out_proj`` guarantees exact step-0 warm-start identity from non-attention checkpoints.
+    """
+
+    def __init__(self, width: int, num_heads: int = 4):
+        super().__init__()
+        self.width = int(width)
+        h = int(num_heads)
+        while h > 1 and (self.width % h) != 0:
+            h //= 2
+        self.num_heads = h
+        self.head_dim = self.width // h
+        self.norm = nn.LayerNorm(self.width)
+        self.qkv = nn.Linear(self.width, 3 * self.width, bias=False)
+        self.out_proj = nn.Linear(self.width, self.width, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        coarse_lengths: tuple[int, ...] | None = None,
+        pad_idx: torch.Tensor | None = None,
+        pad_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        c_tot, d = int(x.shape[0]), int(x.shape[1])
+        if c_tot <= 1:
+            return x
+        h_in = self.norm(x)
+        if coarse_lengths is None or len(coarse_lengths) <= 1 or pad_idx is None or pad_mask is None:
+            qkv = self.qkv(h_in).reshape(1, c_tot, 3, self.num_heads, self.head_dim)
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)  # each (1, H, C, D_h)
+            out = F.scaled_dot_product_attention(q, k, v)
+            out = out.transpose(1, 2).reshape(c_tot, d)
+            return x + self.out_proj(out)
+
+        b_cnt, c_max = int(pad_mask.shape[0]), int(pad_mask.shape[1])
+        x_pad = h_in.new_zeros((b_cnt * c_max, d))
+        x_pad.index_copy_(0, pad_idx, h_in)
+        x_pad = x_pad.reshape(b_cnt, c_max, d)
+        qkv = self.qkv(x_pad).reshape(b_cnt, c_max, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)  # each (B, H, C_max, D_h)
+        attn_mask = pad_mask[:, None, None, :]  # (B, 1, 1, C_max) bool; every row has >=1 True
+        out_pad = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        out_flat = out_pad.transpose(1, 2).reshape(b_cnt * c_max, d)[pad_idx]
+        return x + self.out_proj(out_flat)
+
+
+class PhysicsSparseMoE(nn.Module):
+    """Sparse Top-2 of 8 MoE FFN routed strictly by dimensionless local physical invariants.
+
+    Strict invariants:
+      - Router consumes ONLY scale-invariant local physical descriptors (``f_log_h, f_inert, f_aniso`` +
+        optional cross-interface jumps); NEVER a family ID.
+      - Uses true sparse Top-2 execution via zero-sync CUDA ``F.grouped_mm`` in BF16 (only 2/8 FLOPs)
+        and exact sorted-expert dispatch in FP32/CPU.
+      - Computes the Switch/GShard load-balancing auxiliary loss ``E * sum_e (f_e * P_e)`` in FP32 to
+        prevent expert collapse.
+      - Zero-initialized ``w2`` guarantees exact step-0 warm-start identity.
+    """
+
+    def __init__(
+        self,
+        cond_dim: int,
+        width: int,
+        *,
+        num_experts: int = 8,
+        top_k: int = 2,
+        hidden_mult: int = 2,
+    ):
+        super().__init__()
+        self.cond_dim = int(cond_dim)
+        self.width = int(width)
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.expert_hidden = int(hidden_mult) * self.width
+
+        self.norm = nn.LayerNorm(self.width)
+        self.router = nn.Sequential(
+            nn.Linear(self.cond_dim, FILM_HIDDEN),
+            nn.SiLU(),
+            nn.Linear(FILM_HIDDEN, self.num_experts),
+        )
+        r_last = self.router[-1]
+        assert isinstance(r_last, nn.Linear)
+        nn.init.normal_(r_last.weight, std=0.02)
+        nn.init.zeros_(r_last.bias)
+
+        self.w1 = nn.Parameter(torch.empty(self.num_experts, self.width, self.expert_hidden))
+        self.w2 = nn.Parameter(torch.empty(self.num_experts, self.expert_hidden, self.width))
+        nn.init.kaiming_uniform_(self.w1, a=math.sqrt(5.0))
+        nn.init.zeros_(self.w2)
+        self._last_expert_frac: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor, phys_inv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        n_tok, d = int(x.shape[0]), int(x.shape[1])
+        x_norm = self.norm(x)
+
+        # Router runs in FP32 on strictly dimensionless local physical invariants (never family ID).
+        r_first = self.router[0]
+        assert isinstance(r_first, nn.Linear)
+        logits = self.router(phys_inv.detach().to(r_first.weight.dtype)).float()
+        probs = F.softmax(logits, dim=-1)  # (N, E)
+        top_vals, top_idx = torch.topk(probs, k=self.top_k, dim=-1)  # (N, K)
+        gates = (top_vals / top_vals.sum(dim=-1, keepdim=True).clamp_min(1e-9)).to(x_norm.dtype)
+
+        # Differentiable Switch/GShard load-balancing auxiliary loss (min=1.0 when perfectly uniform).
+        one_hot = F.one_hot(top_idx, num_classes=self.num_experts).float()  # (N, K, E)
+        f_e = one_hot.mean(dim=(0, 1))
+        p_e = probs.mean(dim=0)
+        aux_loss = float(self.num_experts) * (f_e * p_e).sum()
+        self._last_expert_frac = f_e.detach()
+
+        flat_e = top_idx.reshape(-1)  # (N*K,)
+        flat_tok = torch.arange(n_tok, device=x.device, dtype=torch.long).repeat_interleave(self.top_k)
+        flat_gate = gates.reshape(-1, 1)
+
+        order = torch.argsort(flat_e, stable=True)
+        sorted_tok = flat_tok[order]
+        sorted_e = flat_e[order]
+        sorted_gate = flat_gate[order]
+        x_sorted = x_norm[sorted_tok]  # (N*K, D)
+        counts = torch.bincount(sorted_e, minlength=self.num_experts)
+
+        use_grouped_bf16 = (
+            x_sorted.is_cuda
+            and x_sorted.dtype == torch.bfloat16
+            and hasattr(F, "grouped_mm")
+        )
+        if use_grouped_bf16:
+            offs = counts.cumsum(0).to(torch.int32)
+            w1_bf = self.w1.to(torch.bfloat16)
+            w2_bf = self.w2.to(torch.bfloat16)
+            h1 = F.gelu(F.grouped_mm(x_sorted, w1_bf, offs=offs))
+            y_sorted = F.grouped_mm(h1, w2_bf, offs=offs).to(x_norm.dtype)
+        elif x_sorted.is_cuda and torch.cuda.is_current_stream_capturing():
+            # CUDA-graph-safe zero-sync FP32 fallback (dense matmul masked to exact Top-2)
+            h_all = F.gelu(torch.einsum("nd,edh->neh", x_norm, self.w1.to(x_norm.dtype)))
+            y_all = torch.einsum("neh,ehd->ned", h_all, self.w2.to(x_norm.dtype))
+            y_sel = y_all.gather(1, top_idx.unsqueeze(-1).expand(-1, -1, d))  # (N, K, D)
+            out = (y_sel * gates.unsqueeze(-1)).sum(dim=1)
+            return x + out.to(x.dtype), aux_loss
+        else:
+            # Exact sparse Top-2 sorted-slice dispatch (FP32 / CPU)
+            y_sorted = x_sorted.new_empty(x_sorted.shape)
+            counts_list = counts.tolist()
+            w1_t = self.w1.to(x_sorted.dtype)
+            w2_t = self.w2.to(x_sorted.dtype)
+            off = 0
+            for e_idx, cnt in enumerate(counts_list):
+                if cnt <= 0:
+                    continue
+                sl = slice(off, off + cnt)
+                y_sorted[sl] = F.gelu(x_sorted[sl] @ w1_t[e_idx]) @ w2_t[e_idx]
+                off += cnt
+
+        out = x_norm.new_zeros((n_tok, d)).index_add(0, sorted_tok, y_sorted * sorted_gate)
+        return x + out.to(x.dtype), aux_loss
+
+
 class MultigridOptimizer(nn.Module):
     """2-level Multigrid physics-preconditioned graph neural optimizer (NetworkConfig.multigrid=True)."""
 
@@ -250,6 +415,10 @@ class MultigridOptimizer(nn.Module):
         self.krylov_res_encoder = config.krylov_res_encoder
         self.sa_amg_precond = bool(config.effective("sa_amg_precond"))
         self.sa_amg_nn_residual = config.sa_amg_nn_residual
+        self.coarse_attn = bool(config.coarse_attn)
+        self.physics_moe = bool(config.physics_moe)
+        self.net_bf16 = bool(config.net_bf16)
+        self._moe_aux_losses: list[torch.Tensor] = []
         self._sa_amg_cache = SAAMGStateCache(max_entries=16)
         interface_dim = INTERFACE_DIM if self.interface_features else 0
         secant_dim = SECANT_DIM if self.secant_momentum else 0
@@ -353,6 +522,21 @@ class MultigridOptimizer(nn.Module):
         else:
             self.krylov_res_enc_proj = None
             self.krylov_res_torque_proj = None
+        # Experimental next-gen modules built last so existing seeds/weights remain 100% unchanged when OFF.
+        self.coarse_attn_block: CoarseGlobalAttention | None = (
+            CoarseGlobalAttention(width) if self.coarse_attn else None
+        )
+        self.physics_moe_layer: PhysicsSparseMoE | None = (
+            PhysicsSparseMoE(self.cond_dim, width) if self.physics_moe else None
+        )
+
+    def pop_moe_aux_loss(self) -> torch.Tensor | None:
+        """Return mean MoE load-balancing auxiliary loss accumulated since last call and clear buffer."""
+        if not self._moe_aux_losses:
+            return None
+        losses = self._moe_aux_losses
+        self._moe_aux_losses = []
+        return torch.stack(losses).mean()
 
     def _clamp_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
         log_scale = log_scale.clamp_min(MIN_LOG_SCALE)
@@ -482,8 +666,20 @@ class MultigridOptimizer(nn.Module):
                         tau_rp = graph.restrict_torque(krylov_res6[:, 3:6].detach(), r_hat.detach())
                         tau_kr6 = torch.cat((tau_rg, tau_rp), dim=-1).to(coarse.dtype)
                     coarse = coarse + self.krylov_res_torque_proj(tau_kr6)
-                for _ in range(self.coarse_depth):
+                attn_steps = (
+                    {self.coarse_depth // 2 - 1, self.coarse_depth - 1}
+                    if self.coarse_depth >= 2
+                    else {0}
+                )
+                for c_idx in range(self.coarse_depth):
                     coarse = self.coarse_block(coarse, graph.coarse, w_coarse, stiff_inv_den=w_coarse_inv_den)
+                    if self.coarse_attn_block is not None and c_idx in attn_steps:
+                        coarse = self.coarse_attn_block(
+                            coarse,
+                            coarse_lengths=graph.coarse_lengths,
+                            pad_idx=graph.coarse_pad_idx,
+                            pad_mask=graph.coarse_pad_mask,
+                        )
                 coarse_normed = self.coarse_out_norm(coarse)
                 if self.coarse_update_head is not None:
                     c_raw = F.linear(
@@ -529,7 +725,13 @@ class MultigridOptimizer(nn.Module):
                     hidden = hidden + self.geom_post_proj(geom_4)
                 if self.post_block is not None:
                     hidden = self.post_block(hidden, graph, w_fine, stiff_inv_den=w_fine_inv_den)
-            return self._modulate(self.output_norm(hidden), features), coarse_dir, rigid_dx
+            normalized = self._modulate(self.output_norm(hidden), features)
+            if self.physics_moe_layer is not None:
+                phys_inv = features[:, self.cond_start : self.cond_start + self.cond_dim].detach()
+                normalized, moe_aux = self.physics_moe_layer(normalized, phys_inv)
+                if self.training:
+                    self._moe_aux_losses.append(moe_aux)
+            return normalized, coarse_dir, rigid_dx
         finally:
             if _p:
                 _prof.pop()
@@ -1195,18 +1397,30 @@ class MultigridOptimizer(nn.Module):
                 elif history.positions is not None:
                     live_pos = history.positions
             base_ls_v = history.log_scale.mean(dim=-1, keepdim=True).expand(batch, vertices, 1).flatten(0, 1)
-            normalized, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
-                features.flatten(0, 1),
-                graph,
-                live_positions=None if live_pos is None else live_pos.flatten(0, 1),
-                lever_triple=lever_triple,
-                base_log_scale_per_vertex=base_ls_v,
-                krylov_res6=krylov_res6,
-            )
-            direction, local_offset, jacobi_w = self._head_outputs(normalized)
-            hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
+            use_bf16 = self.net_bf16 and features.is_cuda
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                normalized, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
+                    features.flatten(0, 1),
+                    graph,
+                    live_positions=None if live_pos is None else live_pos.flatten(0, 1),
+                    lever_triple=lever_triple,
+                    base_log_scale_per_vertex=base_ls_v,
+                    krylov_res6=krylov_res6,
+                )
+                direction, local_offset, jacobi_w = self._head_outputs(normalized)
+                hidden = normalized.reshape(batch, vertices, *normalized.shape[1:])
+                raw_delta_global = self.scale_controller(hidden.mean(dim=1, keepdim=True))
+            if use_bf16:
+                direction = direction.float()
+                if local_offset is not None:
+                    local_offset = local_offset.float()
+                if coarse_dir is not None:
+                    coarse_dir = coarse_dir.float()
+                if rigid_dx is not None:
+                    rigid_dx = rigid_dx.float()
+                raw_delta_global = raw_delta_global.float()
             direction = NormalizeBackward.apply(direction.reshape(batch, vertices, 3))
-            delta_global = NormalizeBackward.apply(self.scale_controller(hidden.mean(dim=1, keepdim=True)))
+            delta_global = NormalizeBackward.apply(raw_delta_global)
             assert isinstance(direction, torch.Tensor) and isinstance(delta_global, torch.Tensor)
             log_scale = self._clamp_scale(history.log_scale + delta_global.to(history.log_scale.dtype))
             if local_offset is not None:
@@ -1244,7 +1458,10 @@ class MultigridOptimizer(nn.Module):
                 r_gate = g_gate if contact_latched is None else torch.where(contact_latched, torch.zeros_like(g_gate), g_gate)
                 update = update + r_gate * r_dx.to(update.dtype)
             if self.momentum_head is not None:
-                raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    raw_beta = 0.95 * torch.tanh(self.momentum_head(normalized))
+                if use_bf16:
+                    raw_beta = raw_beta.float()
                 beta = NormalizeBackward.apply(raw_beta.reshape(batch, vertices, 1))
                 assert isinstance(beta, torch.Tensor)
                 if contact_latched is not None:
@@ -1420,7 +1637,10 @@ class MultigridOptimizer(nn.Module):
                 update, next_ext_force_seen = self._apply_momentum_conservation_single(
                     update, raw_gradient, inertia_diag, pinned, history, is_frame_boundary=fb_flag,
                 )
-            next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                next_latent = self._update_latent(hidden, history.latent, pinned[None] if pinned is not None else None)
+            if use_bf16 and next_latent is not None:
+                next_latent = next_latent.float()
             next_positions = (
                 (positions[None] if positions.ndim == 2 else positions).detach()
                 if positions is not None
@@ -1473,21 +1693,42 @@ class MultigridOptimizer(nn.Module):
                 if (self.krylov_res_encoder and krylov_g_rem is not None)
                 else None
             )
-            hidden, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
-                features,
-                graph,
-                live_positions=positions,
-                base_log_scale_per_vertex=base_ls_v,
-                krylov_res6=krylov_res6,
-            )
-            direction, raw_local, raw_jw = self._head_outputs(hidden)
+            use_bf16 = self.net_bf16 and features.is_cuda
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                hidden, coarse_dir, rigid_dx = self._encode_hidden_with_coarse(
+                    features,
+                    graph,
+                    live_positions=positions,
+                    base_log_scale_per_vertex=base_ls_v,
+                    krylov_res6=krylov_res6,
+                )
+                direction, raw_local, raw_jw = self._head_outputs(hidden)
+                pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
+                pooled = pooled / lengths.clamp_min(1)[:, None]
+                raw_global = self.scale_controller(pooled[:, None])
+                raw_beta_packed = (
+                    0.95 * torch.tanh(self.momentum_head(hidden))
+                    if (self.momentum_head is not None and previous_update is not None)
+                    else None
+                )
+                next_latent = self._update_latent(hidden, previous_latent, pinned)
+            if use_bf16:
+                direction = direction.float()
+                if raw_local is not None:
+                    raw_local = raw_local.float()
+                if coarse_dir is not None:
+                    coarse_dir = coarse_dir.float()
+                if rigid_dx is not None:
+                    rigid_dx = rigid_dx.float()
+                raw_global = raw_global.float()
+                if raw_beta_packed is not None:
+                    raw_beta_packed = raw_beta_packed.float()
+                if next_latent is not None:
+                    next_latent = next_latent.float()
             if grad_scale is not None:
                 direction = ScaleBackward.apply(direction, grad_scale)
             direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
             assert isinstance(direction, torch.Tensor)
-            pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
-            pooled = pooled / lengths.clamp_min(1)[:, None]
-            raw_global = self.scale_controller(pooled[:, None])
             if grad_scale is not None:
                 raw_global = ScaleBackward.apply(raw_global, grad_scale)
             delta_global = NormalizeBackward.apply(raw_global)
@@ -1526,8 +1767,8 @@ class MultigridOptimizer(nn.Module):
                 if pinned is not None:
                     r_dx = r_dx.masked_fill(pinned[:, None], 0.0)
                 update = update + (r_dx.to(update.dtype) if g_gate is None else g_gate * r_dx.to(update.dtype))
-            if self.momentum_head is not None and previous_update is not None:
-                raw_beta = 0.95 * torch.tanh(self.momentum_head(hidden))
+            if raw_beta_packed is not None and previous_update is not None:
+                raw_beta = raw_beta_packed
                 if grad_scale is not None:
                     raw_beta = ScaleBackward.apply(raw_beta, grad_scale)
                 beta = NormalizePackedBackward.apply(raw_beta, lengths, node_ids)
@@ -1541,7 +1782,6 @@ class MultigridOptimizer(nn.Module):
                     update, raw_gradient, inertia_diag, pinned, lengths, node_ids,
                     previous_gradient, previous_update,
                 )
-            next_latent = self._update_latent(hidden, previous_latent, pinned)
             return update, log_scale, next_latent
         finally:
             if _p:

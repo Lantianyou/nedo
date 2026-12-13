@@ -80,7 +80,14 @@ def network_from_preset(name: str, **overrides: Any) -> NetworkConfig:
 
 def preset_hash(name: str) -> str:
     """Stable hash of a preset's canonical config (pinned by tests; presets are immutable)."""
-    canon = network_from_preset(name).canonical()
+    from .knobs import is_active
+
+    table = knobs(NetworkConfig)
+    canon = {
+        k: v
+        for k, v in network_from_preset(name).canonical().items()
+        if table[k].stability != "experimental" or is_active(v)
+    }
     return hashlib.sha256(json.dumps(canon, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -179,7 +186,9 @@ def migrate_network_config(raw: Mapping[str, Any], schema_version: int | None) -
         raise ValueError(f"Unknown network config key(s) {unknown} (schema_version={schema_version})")
     version = 0 if schema_version is None else int(schema_version)
     if version >= NETWORK_SCHEMA_VERSION:
-        missing = sorted(set(pydantic_fields(NetworkConfig)) - set(data))
+        table = knobs(NetworkConfig)
+        required = {n for n, k in table.items() if k.stability != "experimental"}
+        missing = sorted(required - set(data))
         if missing:
             raise ValueError(f"schema {version} network config is missing {missing}")
         return NetworkConfig(**data)
