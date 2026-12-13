@@ -169,6 +169,11 @@ CREATE TABLE IF NOT EXISTS gpu_leases (
     devs TEXT NOT NULL,
     lane TEXT,
     n_gpus INTEGER NOT NULL,
+    slot_idx INTEGER NOT NULL DEFAULT 0,
+    max_slots INTEGER NOT NULL DEFAULT 1,
+    exclusive INTEGER NOT NULL DEFAULT 1,
+    vram_mib_req INTEGER NOT NULL DEFAULT 0,
+    lease_kind TEXT NOT NULL DEFAULT 'train',
     pid INTEGER,
     checkout_dir TEXT,
     out_dir TEXT,
@@ -225,6 +230,24 @@ class ControlPlaneStore:
         self._conn.row_factory = sqlite3.Row
         with self._write_lock:
             self._conn.executescript(SCHEMA_SQL)
+            self._ensure_lease_columns()
+
+    def _ensure_lease_columns(self) -> None:
+        """Idempotently migrate legacy `gpu_leases` tables with multi-slot columns."""
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(gpu_leases)").fetchall()
+        }
+        migrations = (
+            ("slot_idx", "INTEGER NOT NULL DEFAULT 0"),
+            ("max_slots", "INTEGER NOT NULL DEFAULT 1"),
+            ("exclusive", "INTEGER NOT NULL DEFAULT 1"),
+            ("vram_mib_req", "INTEGER NOT NULL DEFAULT 0"),
+            ("lease_kind", "TEXT NOT NULL DEFAULT 'train'"),
+        )
+        for col, ddl in migrations:
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE gpu_leases ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         with self._write_lock:
@@ -430,49 +453,122 @@ class ControlPlaneStore:
         checkout_dir = payload.get("checkout_dir", "")
         out_dir = payload.get("out_dir", "")
         include_latency = bool(payload.get("include_latency_slot", False))
+        slots_per_gpu = max(1, int(payload.get("slots_per_gpu", 1)))
+        lease_kind = str(payload.get("lease_kind", "train"))
+        vram_mib_req = max(0, int(payload.get("vram_mib_req", 0)))
+        placement = str(payload.get("placement", "pack" if slots_per_gpu > 1 else "spread"))
+        if placement not in ("pack", "spread"):
+            return {"ok": False, "error": f"Invalid placement={placement!r} (expected 'pack' or 'spread')"}
+        exclusive_opt = payload.get("exclusive")
+        is_exclusive = (
+            True
+            if (n_gpus > 1 or slots_per_gpu <= 1 or lease_kind != "train")
+            else (bool(exclusive_opt) if exclusive_opt is not None else False)
+        )
+        if is_exclusive:
+            slots_per_gpu = 1
 
         now = time.time()
         with self._write_lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                # Build busy set from legacy locks + daemon leases + live external compute apps
-                busy: set[str] = set()
+                # 1. Legacy NFS locks always block the entire GPU exclusively.
+                legacy_busy: set[str] = set()
                 for lname in self._read_legacy_lane_locks():
                     lh, ld, _ = ALL_LANES[lname]
                     for d in ld.split(","):
-                        busy.add(f"{lh}:{d}")
-                for r in self._conn.execute("SELECT host, devs FROM gpu_leases WHERE status='active'").fetchall():
+                        legacy_busy.add(f"{lh}:{d}")
+
+                # 2. Active daemon leases indexed per physical `host:gpu`.
+                active_by_gpu: dict[str, list[sqlite3.Row]] = {}
+                for r in self._conn.execute("SELECT * FROM gpu_leases WHERE status='active'").fetchall():
                     for d in str(r["devs"]).split(","):
                         if d.strip().isdigit():
-                            busy.add(f"{r['host']}:{d.strip()}")
+                            active_by_gpu.setdefault(f"{r['host']}:{d.strip()}", []).append(r)
+
+                # 3. Live node telemetry (non-stale heartbeats).
+                gpu_info: dict[str, dict[str, Any]] = {}
                 for r in self._conn.execute("SELECT host, gpus_json, updated_at FROM nodes").fetchall():
                     if now - float(r["updated_at"]) > NODE_STALE_SEC:
                         continue
                     for g in json.loads(r["gpus_json"]):
-                        if g.get("external_busy"):
-                            busy.add(f"{r['host']}:{g['index']}")
+                        gpu_info[f"{r['host']}:{g['index']}"] = g
+
+                def _can_place(slot_key: str) -> tuple[bool, int]:
+                    if slot_key in legacy_busy:
+                        return False, -1
+                    existing = active_by_gpu.get(slot_key, [])
+                    ginfo = gpu_info.get(slot_key)
+                    if is_exclusive:
+                        if existing or (ginfo and ginfo.get("external_busy")):
+                            return False, -1
+                        return True, 0
+
+                    # Shared 1-GPU training lease (`slots_per_gpu >= 2`, `lease_kind == 'train'`).
+                    if not existing:
+                        if ginfo and ginfo.get("external_busy"):
+                            return False, -1
+                        if vram_mib_req > 0 and ginfo:
+                            mem_total = int(ginfo.get("mem_total_mib") or 49140)
+                            if int(ginfo.get("mem_used_mib") or 0) + vram_mib_req > int(0.92 * mem_total):
+                                return False, -1
+                        return True, 0
+
+                    # Never co-locate onto a GPU held by an exclusive or non-training lease.
+                    if any(int(r["exclusive"]) != 0 or str(r["lease_kind"]) != "train" for r in existing):
+                        return False, -1
+                    cap = min(slots_per_gpu, *(int(r["max_slots"]) for r in existing))
+                    if len(existing) >= cap:
+                        return False, -1
+                    if vram_mib_req > 0:
+                        mem_total = int((ginfo or {}).get("mem_total_mib") or 49140)
+                        reserved_vram = sum(int(r["vram_mib_req"] or 0) for r in existing)
+                        if reserved_vram + vram_mib_req > int(0.90 * mem_total):
+                            return False, -1
+                        if ginfo and int(ginfo.get("mem_used_mib") or 0) + vram_mib_req > int(0.92 * mem_total):
+                            return False, -1
+                    used_slots = {int(r["slot_idx"]) for r in existing}
+                    for cand_idx in range(cap):
+                        if cand_idx not in used_slots:
+                            return True, cand_idx
+                    return False, -1
 
                 chosen_host: str | None = None
                 chosen_devs: list[int] = []
+                chosen_slot_idx = 0
 
                 if preferred_host and requested_devs:
                     req_list = [int(x) for x in str(requested_devs).split(",") if x.strip().isdigit()]
-                    if all(f"{preferred_host}:{d}" not in busy for d in req_list):
+                    checks = [_can_place(f"{preferred_host}:{d}") for d in req_list]
+                    if req_list and all(ok for ok, _ in checks):
                         chosen_host = str(preferred_host)
                         chosen_devs = req_list
+                        chosen_slot_idx = checks[0][1] if len(req_list) == 1 else 0
                 elif n_gpus == 1:
-                    for slot in SLOT_PRIORITY:
+                    eligible: list[tuple[str, int, int, int]] = []  # (slot_key, prio_idx, active_cnt, assigned_slot)
+                    for prio_idx, slot in enumerate(SLOT_PRIORITY):
                         if slot == "gpu-133:0" and not include_latency:
                             continue
-                        h, d_s = slot.split(":", 1)
+                        h, _d_s = slot.split(":", 1)
                         if preferred_host and h != preferred_host:
                             continue
-                        if slot not in busy:
-                            chosen_host = h
-                            chosen_devs = [int(d_s)]
-                            break
+                        ok, s_idx = _can_place(slot)
+                        if ok:
+                            eligible.append((slot, prio_idx, len(active_by_gpu.get(slot, [])), s_idx))
+                    if eligible:
+                        if not is_exclusive and placement == "pack":
+                            # Tightest-fit pack onto already-shared training GPUs first so
+                            # whole 4-GPU DDP lanes and clean eval GPUs stay unfragmented.
+                            eligible.sort(key=lambda x: (0 if x[2] > 0 else 1, -x[2], x[1]))
+                        else:
+                            # Spread across empty GPUs first, then least-loaded shared GPUs.
+                            eligible.sort(key=lambda x: (x[2], x[1]))
+                        best_slot, _, _, chosen_slot_idx = eligible[0]
+                        h, d_s = best_slot.split(":", 1)
+                        chosen_host = h
+                        chosen_devs = [int(d_s)]
                 else:
-                    # Multi-GPU gang allocation on a single host (prefers PCIe x16 GPUs)
+                    # Multi-GPU gang allocation on a single host (always exclusive)
                     host_order = [preferred_host] if preferred_host else list(HOSTS)
                     for h in host_order:
                         if h not in HOST_GPU_COUNTS:
@@ -480,23 +576,42 @@ class ControlPlaneStore:
                         free_on_h = [
                             i
                             for i in range(HOST_GPU_COUNTS[h])
-                            if f"{h}:{i}" not in busy and (include_latency or f"{h}:{i}" != "gpu-133:0")
+                            if (include_latency or f"{h}:{i}" != "gpu-133:0") and _can_place(f"{h}:{i}")[0]
                         ]
                         if len(free_on_h) >= n_gpus:
                             chosen_host = h
                             chosen_devs = free_on_h[:n_gpus]
+                            chosen_slot_idx = 0
                             break
 
                 if not chosen_host or not chosen_devs:
                     self._conn.execute("ROLLBACK")
-                    return {"ok": False, "error": f"No {n_gpus} free GPU(s) available (busy={len(busy)})"}
+                    busy_cnt = len(legacy_busy | set(active_by_gpu.keys()))
+                    return {"ok": False, "error": f"No {n_gpus} free GPU(s) available (busy={busy_cnt})"}
 
                 lease_id = f"lease-{uuid.uuid4().hex[:10]}"
                 devs_str = ",".join(str(d) for d in chosen_devs)
                 self._conn.execute(
-                    "INSERT INTO gpu_leases(lease_id, name, host, devs, lane, n_gpus, pid, checkout_dir, out_dir, status, created_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, 'active', ?)",
-                    (lease_id, name, chosen_host, devs_str, lane, len(chosen_devs), checkout_dir, out_dir, now),
+                    "INSERT INTO gpu_leases("
+                    "lease_id, name, host, devs, lane, n_gpus, slot_idx, max_slots, exclusive, vram_mib_req, lease_kind, "
+                    "pid, checkout_dir, out_dir, status, created_at"
+                    ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'active', ?)",
+                    (
+                        lease_id,
+                        name,
+                        chosen_host,
+                        devs_str,
+                        lane,
+                        len(chosen_devs),
+                        chosen_slot_idx,
+                        slots_per_gpu,
+                        1 if is_exclusive else 0,
+                        vram_mib_req,
+                        lease_kind,
+                        checkout_dir,
+                        out_dir,
+                        now,
+                    ),
                 )
                 self._conn.execute("COMMIT")
                 return {
@@ -505,7 +620,25 @@ class ControlPlaneStore:
                     "host": chosen_host,
                     "devs": devs_str,
                     "n_gpus": len(chosen_devs),
+                    "slot_idx": chosen_slot_idx,
+                    "max_slots": slots_per_gpu,
+                    "exclusive": is_exclusive,
+                    "lease_kind": lease_kind,
                 }
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def update_gpu_lease_pid(self, *, lease_id: str, pid: int) -> dict[str, Any]:
+        with self._write_lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "UPDATE gpu_leases SET pid=? WHERE lease_id=? AND status='active'",
+                    (int(pid), str(lease_id)),
+                )
+                self._conn.execute("COMMIT")
+                return {"ok": True, "updated": cur.rowcount}
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -1204,6 +1337,11 @@ def make_handler(store: ControlPlaneStore) -> type[BaseHTTPRequestHandler]:
                     res = store.claim_gpu_lease(body)
                     code = HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT
                     self._send_json(code, res)
+                elif path == "/v1/leases/update_pid":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        store.update_gpu_lease_pid(lease_id=str(body["lease_id"]), pid=int(body["pid"])),
+                    )
                 elif path == "/v1/leases/release":
                     self._send_json(
                         HTTPStatus.OK,

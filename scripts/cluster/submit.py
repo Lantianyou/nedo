@@ -377,6 +377,7 @@ mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE
 mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache"
 export TORCHINDUCTOR_CACHE_DIR="$LOCAL_CACHE/inductor_cache"
 export TRITON_CACHE_DIR="$LOCAL_CACHE/triton_cache"
+export WARP_CACHE_PATH="$LOCAL_CACHE/warp_cache"
 export WARP_CACHE_DIR="$LOCAL_CACHE/warp_cache"
 export CUDA_VISIBLE_DEVICES={devs}
 TRAIN_PYTHON=({REMOTE_PYTHON})
@@ -604,8 +605,10 @@ def _print_daemon_status(st: dict[str, Any]) -> None:
     if leases:
         print("\n=== Fine-Grained Daemon GPU Leases ===")
         for ls in leases:
+            max_s = int(ls.get("max_slots") or 1)
+            slot_tag = f" [slot {ls.get('slot_idx', 0)}/{max_s}]" if max_s > 1 else ""
             print(
-                f"  {ls['lease_id']}: {ls['host']}:{ls['devs']} ({ls['n_gpus']} GPU) "
+                f"  {ls['lease_id']}: {ls['host']}:{ls['devs']} ({ls['n_gpus']} GPU{slot_tag}) "
                 f"name={ls['name']} pid={ls.get('pid') or '-'}"
             )
 
@@ -725,18 +728,131 @@ def _reserve_training(args, checkout: str) -> None:
     print(f"[preflight] {args.preflight['engine']} key={proc.stdout.strip()}")
 
 
+def _slot_cpu_affinity(gpu_idx: int, slot_idx: int, *, cores_per_slot: int = 4) -> str:
+    """Return a NUMA-local physical CPU core slice for `(gpu_idx, slot_idx)` on 2-socket 64-core Xeon nodes."""
+    numa_base = 0 if int(gpu_idx) < 4 else 32
+    gpu_local = int(gpu_idx) % 4
+    # Stride slots across the 32 physical cores of the GPU's local NUMA socket without cross-NUMA traffic.
+    offset = ((gpu_local * 8) + (int(slot_idx) * cores_per_slot)) % 32
+    lo = numa_base + offset
+    hi = min(numa_base + 31, lo + cores_per_slot - 1)
+    return f"{lo}-{hi}"
+
+
+def _render_single_gpu_run_sh(
+    *,
+    lease_id: str,
+    host: str,
+    devs: str,
+    checkout: str,
+    out_dir: str,
+    extra: list[str],
+    slot_idx: int = 0,
+    max_slots: int = 1,
+    use_mps: bool = False,
+) -> str:
+    extra_str = " ".join(shlex.quote(a) for a in extra)
+    local_cache_base = "/data/nedod" if host == "gpu-130" else "/data/local/nedod"
+    lan_release_url = "http://172.31.0.130:8765/v1/leases/release"
+    gpu_int = int(devs.split(",")[0]) if devs.split(",")[0].isdigit() else 0
+    pin_range = _slot_cpu_affinity(gpu_int, slot_idx) if max_slots > 1 else ""
+
+    mps_setup = ""
+    mps_cleanup = ""
+    cuda_dev_line = f"export CUDA_VISIBLE_DEVICES={devs}"
+    if use_mps:
+        mps_base = f"/tmp/nedo-mps-gpu{gpu_int}"
+        mps_setup = f"""MPS_BASE={shlex.quote(mps_base)}
+MPS_PIPE="$MPS_BASE/pipe"
+MPS_LOG="$MPS_BASE/log"
+MPS_CLIENTS="$MPS_BASE/clients"
+MPS_LOCK="$MPS_BASE.lock"
+mkdir -p "$MPS_PIPE" "$MPS_LOG" "$MPS_CLIENTS"
+(
+  flock -x 9
+  touch "$MPS_CLIENTS/{lease_id}"
+  if [ ! -S "$MPS_PIPE/control" ] || ! CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG" \\
+       nvidia-cuda-mps-control <<< "get_server_list" >/dev/null 2>&1; then
+    CUDA_VISIBLE_DEVICES={gpu_int} CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG" \\
+      nvidia-cuda-mps-control -d
+    sleep 0.5
+  fi
+) 9>"$MPS_LOCK"
+export CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE"
+export CUDA_MPS_LOG_DIRECTORY="$MPS_LOG"
+"""
+        mps_cleanup = f"""  (
+    flock -x 9
+    rm -f "$MPS_CLIENTS/{lease_id}"
+    if [ -z "$(ls -A "$MPS_CLIENTS" 2>/dev/null || true)" ]; then
+      CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG" \\
+        nvidia-cuda-mps-control <<< "quit" >/dev/null 2>&1 || true
+    fi
+  ) 9>"$MPS_LOCK" || true
+"""
+        # Per-GPU MPS server exposes only its bound GPU as logical device 0 to clients.
+        cuda_dev_line = "export CUDA_VISIBLE_DEVICES=0"
+
+    taskset_prefix = (
+        f"if command -v taskset >/dev/null 2>&1; then CMD_PREFIX=(taskset -c {pin_range}); else CMD_PREFIX=(); fi\n"
+        if pin_range
+        else "CMD_PREFIX=()\n"
+    )
+    thread_caps = (
+        "export OMP_NUM_THREADS=4\n"
+        "export MKL_NUM_THREADS=4\n"
+        "export OPENBLAS_NUM_THREADS=4\n"
+        "export NUMEXPR_NUM_THREADS=4\n"
+    )
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+_CLEANED=0
+cleanup() {{
+  if [ "$_CLEANED" -eq 1 ]; then return; fi
+  _CLEANED=1
+{mps_cleanup}  curl -s -X POST -H 'Content-Type: application/json' -d '{{"lease_id":"{lease_id}"}}' {shlex.quote(lan_release_url)} >/dev/null 2>&1 || true
+}}
+trap cleanup EXIT INT TERM
+cd {shlex.quote(checkout)}
+export PYTHONPATH={shlex.quote(checkout + '/src')}
+{thread_caps}export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+LOCAL_CACHE={shlex.quote(local_cache_base)}
+mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache" 2>/dev/null || LOCAL_CACHE=/tmp/nedod_cache
+mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache"
+export TORCHINDUCTOR_CACHE_DIR="$LOCAL_CACHE/inductor_cache"
+export TRITON_CACHE_DIR="$LOCAL_CACHE/triton_cache"
+export WARP_CACHE_PATH="$LOCAL_CACHE/warp_cache"
+export WARP_CACHE_DIR="$LOCAL_CACHE/warp_cache"
+{mps_setup}{cuda_dev_line}
+{taskset_prefix}"${{CMD_PREFIX[@]}}" {REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist --out {shlex.quote(out_dir)} {extra_str}
+"""
+
+
 def _launch_single_gpu_via_daemon(args: argparse.Namespace, checkout: str) -> int:
-    """Claim a single free GPU from `nedod` and launch 1-GPU training with local NVMe caches."""
+    """Claim a single free (or colocated shared) GPU slot from `nedod` and launch 1-GPU training."""
     out_dir = f"/data/shared/runs/unified/{args.name}"
+    slots_per_gpu = max(1, int(getattr(args, "slots_per_gpu", 1) or 1))
+    placement = str(getattr(args, "placement", "pack" if slots_per_gpu > 1 else "spread"))
+    use_mps = bool(getattr(args, "mps", False))
+    vram_mib = int(getattr(args, "vram_mib", 0) or 0)
+    if vram_mib <= 0 and slots_per_gpu > 1:
+        vram_mib = 10500
+    claim_req: dict[str, Any] = {
+        "name": args.name,
+        "n_gpus": 1,
+        "checkout_dir": checkout,
+        "out_dir": out_dir,
+        "include_latency_slot": False,
+        "slots_per_gpu": slots_per_gpu,
+        "placement": placement,
+        "vram_mib_req": vram_mib,
+        "lease_kind": "train",
+    }
+    if getattr(args, "host", None):
+        claim_req["host"] = str(args.host)
     lease = http_post_json(
         f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/leases/claim",
-        {
-            "name": args.name,
-            "n_gpus": 1,
-            "checkout_dir": checkout,
-            "out_dir": out_dir,
-            "include_latency_slot": False,
-        },
+        claim_req,
         timeout=5.0,
     )
     if not lease.get("ok"):
@@ -745,6 +861,8 @@ def _launch_single_gpu_via_daemon(args: argparse.Namespace, checkout: str) -> in
     lease_id = str(lease["lease_id"])
     host = str(lease["host"])
     devs = str(lease["devs"])
+    slot_idx = int(lease.get("slot_idx", 0))
+    max_slots = int(lease.get("max_slots", slots_per_gpu))
     try:
         _reserve_training(args, checkout)
     except Exception:
@@ -756,28 +874,17 @@ def _launch_single_gpu_via_daemon(args: argparse.Namespace, checkout: str) -> in
         extra = extra[1:]
     if args.auto_bench and "--auto-bench" not in extra:
         extra.extend(["--auto-bench", args.auto_bench])
-    extra_str = " ".join(shlex.quote(a) for a in extra)
-    local_cache_base = "/data/nedod" if host == "gpu-130" else "/data/local/nedod"
-    lan_release_url = "http://172.31.0.130:8765/v1/leases/release"
-    run_sh = f"""#!/usr/bin/env bash
-set -euo pipefail
-cleanup() {{
-  curl -s -X POST -H 'Content-Type: application/json' -d '{{"lease_id":"{lease_id}"}}' {shlex.quote(lan_release_url)} >/dev/null 2>&1 || true
-}}
-trap cleanup EXIT
-cd {shlex.quote(checkout)}
-export PYTHONPATH={shlex.quote(checkout + '/src')}
-export OMP_NUM_THREADS=4
-export TORCHINDUCTOR_FX_GRAPH_CACHE=1
-LOCAL_CACHE={shlex.quote(local_cache_base)}
-mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache" 2>/dev/null || LOCAL_CACHE=/tmp/nedod_cache
-mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache"
-export TORCHINDUCTOR_CACHE_DIR="$LOCAL_CACHE/inductor_cache"
-export TRITON_CACHE_DIR="$LOCAL_CACHE/triton_cache"
-export WARP_CACHE_DIR="$LOCAL_CACHE/warp_cache"
-export CUDA_VISIBLE_DEVICES={devs}
-{REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist --out {shlex.quote(out_dir)} {extra_str}
-"""
+    run_sh = _render_single_gpu_run_sh(
+        lease_id=lease_id,
+        host=host,
+        devs=devs,
+        checkout=checkout,
+        out_dir=out_dir,
+        extra=extra,
+        slot_idx=slot_idx,
+        max_slots=max_slots,
+        use_mps=use_mps,
+    )
     _ssh(
         host,
         f"mkdir -p {shlex.quote(out_dir)} && cat > {shlex.quote(out_dir + '/run.sh')} <<'EOF'\n{run_sh}\nEOF\n"
@@ -789,7 +896,38 @@ export CUDA_VISIBLE_DEVICES={devs}
         f"PID=$!; echo $PID > {shlex.quote(out_dir + '/train.pid')}; echo $PID",
     )
     pid = int(launch.stdout.strip().splitlines()[-1])
-    print(f"[train-1gpu] launched name={args.name} lease={lease_id} on {host}:{devs} (pgid={pid})")
+    meta_payload = json.dumps(
+        {
+            "lease_id": lease_id,
+            "name": args.name,
+            "host": host,
+            "devs": devs,
+            "slot_idx": slot_idx,
+            "max_slots": max_slots,
+            "use_mps": use_mps,
+            "pid": pid,
+            "sha_dir": checkout,
+            "out_dir": out_dir,
+            "claimed_at": time.time(),
+        },
+        indent=2,
+    )
+    _ssh(
+        host,
+        f"cat > {shlex.quote(out_dir + '/meta.json')} <<'MEOF'\n{meta_payload}\nMEOF",
+        check=False,
+    )
+    try:
+        http_post_json(
+            f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/leases/update_pid",
+            {"lease_id": lease_id, "pid": pid},
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+    slot_desc = f" slot={slot_idx}/{max_slots}" if max_slots > 1 else ""
+    mps_desc = " mps=on" if use_mps else ""
+    print(f"[train-1gpu] launched name={args.name} lease={lease_id} on {host}:{devs}{slot_desc}{mps_desc} (pgid={pid})")
     print(f"[train-1gpu] checkout={checkout} | log={out_dir}/train.log")
     return 0
 
@@ -998,7 +1136,17 @@ def cmd_kill(args: argparse.Namespace) -> int:
         )
     if lane:
         _release_lane_lock(lane)
-    print(f"[kill] terminated run={run_name} on {host} (pgid={pid}) and released lock={lane or '-'}")
+    lease_id = str(meta.get("lease_id", "") or "")
+    if lease_id and os.environ.get("NEDOD_DISABLE") != "1" and daemon_healthy(DEFAULT_CONTROL_URL):
+        try:
+            http_post_json(
+                f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/leases/release",
+                {"lease_id": lease_id},
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+    print(f"[kill] terminated run={run_name} on {host} (pgid={pid}) and released lock={lane or lease_id or '-'}")
     return 0
 
 
@@ -1213,6 +1361,31 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--lane", choices=("auto", "auto-flex", "auto-all", "auto-1gpu", *ALL_LANES.keys()), default="auto")
     p_tr.add_argument("--ref", default="HEAD")
     p_tr.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), default=None)
+    p_tr.add_argument(
+        "--slots-per-gpu",
+        type=int,
+        choices=(1, 2, 3, 4),
+        default=1,
+        help="Concurrent 1-GPU training slots per physical GPU (--lane auto-1gpu only; default 1 = exclusive)",
+    )
+    p_tr.add_argument(
+        "--placement",
+        choices=("pack", "spread"),
+        default="pack",
+        help="Multi-slot GPU placement policy: pack onto shared training GPUs first or spread across empty GPUs",
+    )
+    p_tr.add_argument(
+        "--vram-mib",
+        type=int,
+        default=0,
+        help="VRAM admission reservation per slot in MiB (defaults to 10500 when --slots-per-gpu > 1)",
+    )
+    p_tr.add_argument("--host", default=None, help="Optional target host for --lane auto-1gpu")
+    p_tr.add_argument(
+        "--mps",
+        action="store_true",
+        help="Run colocated 1-GPU training under an isolated per-GPU user-space CUDA MPS daemon",
+    )
     p_tr.add_argument("train_args", nargs=argparse.REMAINDER)
     p_tr.set_defaults(func=cmd_train)
 
