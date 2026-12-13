@@ -178,7 +178,7 @@ def run_rollout(
     device = resolve_device()
     plan, config, scene = load_plan_and_scene(path, device)
     raw_ckpt = load_checkpoint(checkpoint_path)
-    if raw_ckpt.get("architecture") == "npco_v2":
+    if raw_ckpt.get("arch") == "npco_v2":
         from .vnext.checkpoint import load_npco_v2_checkpoint
         from .vnext.inference_adapter import NPCOv2OptimizerAdapter
 
