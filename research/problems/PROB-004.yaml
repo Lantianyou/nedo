@@ -1,7 +1,7 @@
 id: PROB-004
 title: "ABDSystem 缺失单边 C^2 关节角度限位与隐式 PD 顺应伺服（含力矩饱和）"
 priority: P0
-status: verified
+status: promoted_to_guard
 milestone: M1
 bucket: physics_model
 secondary_buckets: []
