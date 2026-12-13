@@ -1,0 +1,115 @@
+# PR #44-Backed Unified CoupledSystem HOI (US-1 Multi-Finger 4-9 DOF + US-2 Soft-Finger Double-Layer Cloth)
+# Run v5 (lane3): First DDP run synced to PR #44 (4.5x faster O(N+E) 3D-parallel CUDA-graphed
+#   DynamicContactSAAMG + 11.9x faster 9-DOF joint PSD proj + US-2 quadratic NN trust), paired with
+#   PR #43's articulated ABD joint contact pack parity hook in hoi_manip.py.
+# Warm-starts directly from t2_soup_hoi_us1_us2_v4@400 (which reached step 450/600 with skip=0,
+#   hoi_manip m=0.93, bp=0, v4@200 Ext10 K=15/30 10/10 PASS 0/0 with K=15 nonlin_rod_twist=1.00x,
+#   and v4@400 K=15 manip_cable_peg_wrap=1.25x before a host SIGTERM at 02:29Z).
+
+families: cloth,proc_cloth,tet,rod,abd,coupled,contact_manip,hoi_manip
+batch_spec: cloth=8,proc_cloth=6,tet=10,rod=8,abd=8,coupled=10,contact_manip=14,hoi_manip=10
+pool_spec: cloth=32,proc_cloth=32,tet=48,rod=32,abd=40,coupled=48,contact_manip=64,hoi_manip=48
+weight_spec: cloth=5.0,proc_cloth=5.5,tet=3.5,rod=2.5,abd=2.0,coupled=6.0,contact_manip=18.0,hoi_manip=20.0
+family_grad_norm_spec: cloth=asinh,proc_cloth=l2,tet=l2,rod=l2,abd=l2,coupled=l2,contact_manip=asinh,hoi_manip=asinh
+proc_cloth_min_verts: 150
+proc_cloth_max_verts: 2000
+data_root: /data/shared/datasets
+wide_cloth_material: true
+multi_dt_cloth: true
+
+# Cloth IPC + DAT
+dat_ipc: true
+cloth_contact_model: ipc
+cloth_dat: "true"
+cloth_dat_ste: tangent
+cloth_dat_unproj_weight: 0.25
+cloth_dat_waste_weight: 0.05
+cloth_dat_gamma: -1.0
+cloth_loss_mode: precond_3x3_h050
+cloth_krylov_cotrain: false
+cloth_bptt_unroll: false
+clean_cloth_init: true
+contact_ramp_steps: 10000
+
+# Procedural Bilateral Contact-Friction & Cloth Manipulation (anti-forgetting L0 guard)
+contact_manip_loss_mode: precond_3x3_h050
+contact_manip_unproj_weight: 0.25
+contact_manip_waste_weight: 0.08
+contact_manip_dat_gamma: 0.85
+contact_manip_krylov_cotrain: false
+contact_manip_bptt_unroll: true
+contact_manip_mag_weight: false
+contact_manip_overshoot_weight: 3.5
+contact_manip_cold_reset_prob: 0.60
+contact_manip_regime_probs: "0.65,0.27,0.04,0.04"
+
+# Procedural HOI (6 regimes + PR #42/#43/#44 O(N+E) articulated ABD chain DynamicContactSAAMG parity)
+hoi_manip_loss_mode: precond_3x3_h050
+hoi_manip_unproj_weight: 0.20
+hoi_manip_waste_weight: 0.10
+hoi_manip_dat_gamma: 0.85
+hoi_manip_rigid_dat: true
+hoi_manip_krylov_cotrain: false
+hoi_manip_dynamic_contact_amg: true
+hoi_manip_bptt_unroll: true
+
+# Tet & Coupled
+tet_max_hetero_ratio: 10000000.0
+tet_loss_mode: precond_h025
+tet_bptt_unroll: true
+sync_k_steps: true
+coupled_loss_mode: precond_h025
+bptt_unroll: true
+coupled_stiff_max: 100000000.0
+coupled_k_max: 100000000.0
+coupled_mag_weight: true
+
+# Architecture (exact match to verified champion checkpoint, fused-backend compatible)
+width: 128
+depth: 1
+coarse_depth: 6
+coarse_levels: 2
+latent_dim: 16
+hessian_features: diag3x3
+coarsen_mode: stiffness_twin_amg
+target_coarsen_ratio: 10.0
+amg_ratio_threshold: 10.0
+offset_min: -9.0
+offset_max: 2.0
+coarse_skip: true
+interface_features: true
+spectral_film: true
+secant_momentum: true
+hessian_frame: true
+stiff_msg: true
+rodrigues_coarse: true
+conserve_momentum: true
+geom_features: true
+zero_dir_bias: true
+krylov_dim: 28
+krylov_pre_residual: true
+krylov_res_encoder: true
+sa_amg_nn_residual: 0.55
+sa_amg_cotrain: true
+compile: true
+
+# Optimization (600-step PR #44 continuation on lane3 from PR #42 v4@400)
+init_weights: /data/shared/runs/unified/t2_soup_hoi_us1_us2_v4/weights_ema_000400.pt
+steps: 600
+unroll_steps: 8
+iter_budgets: "8,12,15,15,30,30"
+grad_norm_mode: l2
+grad_asinh_scale: 1.0
+eq_family_grad: true
+lr_max: 3.5e-6
+lr_min: 3.5e-7
+warmup: 25
+grad_clip: 1.0
+ema_decay: 0.995
+horizon_step_offset: 8000
+log_every: 50
+conflict_every: 1000
+save_every: 200
+screen_scene: manip_soft_grasp_rotate
+screen_k: 15
+seed: 202805
