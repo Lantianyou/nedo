@@ -781,6 +781,20 @@ def _sync_ddp_family_ms(run: _Run, state: _TrainState) -> None:
             state.fam_ms[f] = float(v)
 
 
+def _sync_ddp_family_norms(run: _Run, fg: _FamilyGrads) -> dict[str, float]:
+    """Gather per-family gradient norms across ranks so `eq_family_grad=True` uses exact global mean_norm."""
+    if run.env.world_size <= 1 or not dist.is_available() or not dist.is_initialized():
+        return fg.norms
+    vec = torch.tensor(
+        [float(fg.norms.get(f, 0.0)) for f in run.families],
+        dtype=torch.float32,
+        device=run.env.device,
+    )
+    dist.all_reduce(vec, op=dist.ReduceOp.MAX)
+    vals = vec.cpu().tolist()
+    return {f: float(v) for f, v in zip(run.families, vals)}
+
+
 def _combine_family_grads(
     run: _Run,
     fg: _FamilyGrads,
@@ -788,6 +802,7 @@ def _combine_family_grads(
     measure_conflict: bool,
     *,
     weight_scales: dict[str, float] | None = None,
+    global_norms: dict[str, float] | None = None,
 ) -> None:
     ran = fg.ran_families or run.families
     if measure_conflict and run.env.rank == 0 and len(ran) == len(run.families):
@@ -798,7 +813,8 @@ def _combine_family_grads(
     base_weights = weight_scales if weight_scales is not None else run.fam_weights
     # Recombine per-family gradients into p.grad using multi-tensor foreach ops (zero extra syncs)
     if run.args.eq_family_grad:
-        active_norms = [v for f, v in fg.norms.items() if f in ran and v > GRAD_EPS]
+        norm_src = global_norms if global_norms is not None else fg.norms
+        active_norms = [v for v in norm_src.values() if v > GRAD_EPS]
         mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
         scales = {
             f: (base_weights[f] * (mean_norm / fg.norms[f]) if fg.norms.get(f, 0.0) > GRAD_EPS else 0.0)
@@ -902,7 +918,8 @@ def _train_step(run: _Run, state: _TrainState, step: int) -> tuple[float, str | 
         inplace_accumulate=inplace_acc,
     )
     if need_separate_grads and (not inplace_acc) and fg.any_valid and fg.all_finite:
-        _combine_family_grads(run, fg, step, measure_conflict, weight_scales=weight_scales)
+        g_norms = _sync_ddp_family_norms(run, fg) if (use_ddp_shard and args.eq_family_grad) else None
+        _combine_family_grads(run, fg, step, measure_conflict, weight_scales=weight_scales, global_norms=g_norms)
 
     local_norm = gradient_norm(run.params) if need_separate_grads else fg.valid_norms.get(active_slices[0][0], 0.0)
     local_ok = fg.any_valid and fg.all_finite and math.isfinite(local_norm)
@@ -959,9 +976,49 @@ def _family_log_record(f: str, r: _FamilyRunningStats, report: dict) -> tuple[di
     return rec, f"{f}:rho={rho_m:.3f},m={mono_m:.2f},rst={r.resets}{extra_s}"
 
 
+def _reduce_running_across_ranks(run: _Run, state: _TrainState) -> None:
+    """In `ddp_shard`, aggregate per-family running metrics across ranks so rank 0 logs all families."""
+    if (
+        run.args.family_schedule != "ddp_shard"
+        or run.env.world_size <= 1
+        or not dist.is_available()
+        or not dist.is_initialized()
+    ):
+        return
+    rows = []
+    for f in run.families:
+        r = state.running[f]
+        cnt = float(len(r.rho_K))
+        rows.append([
+            float(sum(r.rho_K)),
+            float(sum(r.monotone_rate)),
+            float(sum(r.loss)),
+            cnt,
+            float(r.resets),
+        ])
+    t = torch.tensor(rows, dtype=torch.float64, device=run.env.device)
+    dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    if run.env.rank == 0:
+        vals = t.cpu().tolist()
+        for f, (s_rho, s_mono, s_loss, cnt, s_rst) in zip(run.families, vals):
+            r = state.running[f]
+            if cnt > 0.0:
+                r.rho_K = [s_rho / cnt]
+                r.monotone_rate = [s_mono / cnt]
+                r.loss = [s_loss / cnt]
+            r.resets = int(round(s_rst))
+    else:
+        for f in run.families:
+            r = state.running[f]
+            r.rho_K.clear()
+            r.monotone_rate.clear()
+            r.loss.clear()
+
+
 def _log_step(run: _Run, state: _TrainState, step: int, lr: float, stop_reason: str | None) -> dict[str, dict]:
     """Reduce family signals across ranks (collective) and, on rank 0, append train.jsonl and print."""
     reports = reduce_signals(state.signals, run.env.device)
+    _reduce_running_across_ranks(run, state)
     state.signals = {f: FamilySignal() for f in run.families}
     elapsed = time.perf_counter() - state.t0
     if run.env.rank != 0:
