@@ -167,8 +167,10 @@ def solve_frame_f64_newton_ccd(
         assert g_end is not None and h_end is not None
         g_free = g_end.masked_fill(pinned[:, None], 0.0)
         g_inf = float(g_free.abs().max().item()) if bool(free.any()) else 0.0
-        # If L-BFGS/Newton stopped slightly above grad_inf_tol, polish with exact Newton-CG
-        if g_inf > grad_inf_tol:
+        hd = ((h_end[free, 0] + h_end[free, 1] + h_end[free, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
+        pre_g = float((g_end[free] * hd.rsqrt()).square().mean().sqrt().item()) if bool(free.any()) else 0.0
+        # If L-BFGS/Newton stopped above grad_inf_tol AND preconditioned residual > 4e-8, polish with Newton-CG
+        if g_inf > grad_inf_tol and pre_g > 4e-8:
             x_sol, _, polish_info = _newton_cg_ccd_loop(
                 problem, x_sol, i64, c64, body_start, ctrl, ctx,
                 max_newton_iters=25, cg_max_iters=cg_max_iters, grad_inf_tol=grad_inf_tol,
@@ -177,10 +179,10 @@ def solve_frame_f64_newton_ccd(
             assert g_end is not None and h_end is not None
             g_free = g_end.masked_fill(pinned[:, None], 0.0)
             g_inf = float(g_free.abs().max().item()) if bool(free.any()) else 0.0
+            hd = ((h_end[free, 0] + h_end[free, 1] + h_end[free, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
+            pre_g = float((g_end[free] * hd.rsqrt()).square().mean().sqrt().item()) if bool(free.any()) else 0.0
             del polish_info
         e_end = float(e_end_t.item())
-        hd = ((h_end[free, 0] + h_end[free, 1] + h_end[free, 2]) / 3.0).clamp_min(1e-12).unsqueeze(-1)
-        pre_g = float((g_end[free] * hd.rsqrt()).square().mean().sqrt().item()) if bool(free.any()) else 0.0
         return x_sol, body_start, {
             "e_init": e0,
             "e_star": e_end,
@@ -383,7 +385,7 @@ def _newton_cg_ccd_loop(
     cg_max_iters: int,
     grad_inf_tol: float,
     body_target: torch.Tensor | None = None,
-    dense_dof_limit: int = 1600,
+    dense_dof_limit: int = 2600,
 ) -> tuple[torch.Tensor, torch.Tensor | None, dict[str, float]]:
     """Core float64 Damped Newton loop (exact dense SPD solve for m <= 600, Newton-CG fallback)."""
     del body_target

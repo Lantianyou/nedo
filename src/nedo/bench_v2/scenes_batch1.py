@@ -1073,11 +1073,17 @@ def build_scene(
         return _BUILDERS[scene_id](manifest, dev)
     from .scenes_tier1_extra import TIER1_EXTRA_BUILDERS, build_tier1_extra_scene
     from .scenes_tier2_manip import TIER2_MANIP_BUILDERS, build_tier2_manip_scene
+    from .scenes_tier2_wave2 import TIER2_MANIP_WAVE2_BUILDERS, build_tier2_wave2_scene
+    from .scenes_tier3_holdout import TIER3_HOLDOUT_BUILDERS, build_tier3_holdout_scene
 
     if scene_id in TIER1_EXTRA_BUILDERS:
         return build_tier1_extra_scene(manifest, dev)
     if scene_id in TIER2_MANIP_BUILDERS:
         return build_tier2_manip_scene(manifest, dev)
+    if scene_id in TIER2_MANIP_WAVE2_BUILDERS:
+        return build_tier2_wave2_scene(manifest, dev)
+    if scene_id in TIER3_HOLDOUT_BUILDERS:
+        return build_tier3_holdout_scene(manifest, dev, allow_holdout=allow_holdout)
     raise NotImplementedError(
         f"Scene {scene_id!r} is registered in the taxonomy (tier={manifest.tier}) "
         f"but its procedural builder is not yet implemented ({list(UNIFIED_CORE_SCENE_IDS)})."

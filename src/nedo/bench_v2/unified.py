@@ -33,11 +33,13 @@ from .runner import _git_sha, _gpu_name, _set_deterministic
 from .scenes_batch1 import build_scene
 from .scenes_tier1_extra import EXTENDED_STRESS_SCENE_IDS, TIER1_EXTRA_SCENE_IDS
 from .scenes_tier2_manip import TIER2_MANIP_WAVE1_SCENE_IDS
+from .scenes_tier2_wave2 import TIER2_MANIP_WAVE2_SCENE_IDS
+from .scenes_tier3_holdout import TIER3_HOLDOUT_SCENE_IDS
 from .scorecard import (
-    EXTENDED_GROUPS,
     EXTENDED_WAVE1_SCENE_IDS,
     ORIGINAL_NEDO_DEFAULT_CKPT,
     ORIGINAL_NEDO_NAME,
+    SCORECARD_GROUPS,
     build_ratchet_scorecard,
     render_scorecard_markdown,
 )
@@ -45,8 +47,12 @@ from .solvers import BenchSolver, BlockJacobiPCGSolver, DampedNewtonCCDSolver, L
 
 DEFAULT_REF_CACHE = Path("/data/shared/ref_caches/bench_unified")
 DEFAULT_EXTENDED_REF_CACHE = Path("/data/shared/ref_caches/bench_v2_extended")
+DEFAULT_WAVE2_REF_CACHE = Path("/data/shared/ref_caches/bench_v2_wave2")
+DEFAULT_HOLDOUT_REF_CACHE = Path("/data/shared/ref_caches/bench_v2_holdout_sealed")
 DEFAULT_BASELINES_CACHE = DEFAULT_REF_CACHE / "baselines_rtx4090.json"
 DEFAULT_EXTENDED_BASELINES_CACHE = DEFAULT_EXTENDED_REF_CACHE / "baselines_rtx4090.json"
+DEFAULT_WAVE2_BASELINES_CACHE = DEFAULT_WAVE2_REF_CACHE / "baselines_rtx4090.json"
+DEFAULT_HOLDOUT_BASELINES_CACHE = DEFAULT_HOLDOUT_REF_CACHE / "baselines_rtx4090.json"
 DEFAULT_LEDGER = Path("/data/shared/runs/unified/experiments.jsonl")
 DEFAULT_EVAL_POOL: tuple[str, ...] = (
     "gpu-131:1",
@@ -92,6 +98,23 @@ PROFILES: dict[str, dict[str, Any]] = {
         "scenes": [*UNIFIED_CORE_SCENE_IDS, *EXTENDED_WAVE1_SCENE_IDS],
         "extended": True,
     },
+    "wave2": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": list(TIER2_MANIP_WAVE2_SCENE_IDS),
+        "extended": True,
+        "ref_cache": DEFAULT_WAVE2_REF_CACHE,
+        "baselines_cache": DEFAULT_WAVE2_BASELINES_CACHE,
+    },
+    "holdout_sealed": {
+        "stage": 2,
+        "ks": [15, 30],
+        "scenes": list(TIER3_HOLDOUT_SCENE_IDS),
+        "extended": True,
+        "holdout": True,
+        "ref_cache": DEFAULT_HOLDOUT_REF_CACHE,
+        "baselines_cache": DEFAULT_HOLDOUT_BASELINES_CACHE,
+    },
 }
 
 
@@ -119,6 +142,7 @@ def _run_shard_local(
     rollout_frames: int | None,
     force_rebuild_ref: bool,
     use_fused: bool,
+    allow_holdout: bool = False,
 ) -> dict[str, Any]:
     _set_deterministic(0)
     ref_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -139,7 +163,7 @@ def _run_shard_local(
     }
 
     for sid in scene_ids:
-        prob = build_scene(sid, device=device)
+        prob = build_scene(sid, device=device, allow_holdout=allow_holdout)
         ref = load_or_build_reference(
             prob, ref_cache_dir, num_frames=rollout_frames, force_rebuild=force_rebuild_ref
         )
@@ -292,7 +316,7 @@ def _merge_and_score(
             g_lo = merged_by_k[k_lo]["reports"][sname]["group_gm_rel_energy_gap"]
             g_hi = merged_by_k[k_hi]["reports"][sname]["group_gm_rel_energy_gap"]
             ratios: dict[str, float] = {}
-            for grp in EXTENDED_GROUPS:
+            for grp in SCORECARD_GROUPS:
                 if grp in g_lo and grp in g_hi and math.isfinite(g_lo[grp]) and math.isfinite(g_hi[grp]):
                     ratios[grp] = round(float(g_hi[grp] / max(g_lo[grp], GM_FLOOR)), 4)
             k_scaling[sname] = ratios
@@ -448,6 +472,7 @@ def _run_remote_shard(
     rollout_frames: int | None,
     force_rebuild_ref: bool,
     use_fused: bool,
+    allow_holdout: bool = False,
 ) -> dict[str, Any]:
     host, gpu_idx = slot.split(":", 1)
     cmd_parts = [
@@ -477,6 +502,8 @@ def _run_remote_shard(
         cmd_parts.append("--force-rebuild-ref")
     if not use_fused:
         cmd_parts.append("--no-fused")
+    if allow_holdout:
+        cmd_parts.append("--allow-holdout")
 
     remote_cmd = f"mkdir -p '{shard_out.parent}' && " + " ".join(cmd_parts[:1]) + " && " + " ".join(cmd_parts[1:])
     proc: subprocess.CompletedProcess[str] | None = None
@@ -582,6 +609,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rollout-frames", type=int, default=None)
     ap.add_argument("--force-rebuild-ref", action="store_true")
     ap.add_argument("--no-fused", action="store_true")
+    ap.add_argument(
+        "--allow-holdout",
+        action="store_true",
+        help="Explicitly unlock Tier-3 Sealed Holdout scenes (never enabled in autoresearch)",
+    )
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--cluster", action="store_true", help="Fan out shards across remote cluster eval pool via SSH")
     ap.add_argument("--merge-shards", action="store_true", help="Merge existing shard_*.json files in --out/shards without re-running")
@@ -591,15 +623,20 @@ def main(argv: list[str] | None = None) -> int:
 
     prof = PROFILES[args.profile]
     is_extended = bool(prof.get("extended", False))
+    if prof.get("holdout", False) and not args.allow_holdout:
+        raise PermissionError(
+            "Profile 'holdout_sealed' belongs to Tier 3 Sealed Holdout; "
+            "pass --allow-holdout explicitly (never enabled in autoresearch)."
+        )
     stage = int(args.stage if args.stage is not None else prof["stage"])
     ks = [int(x) for x in args.K.split(",")] if args.K else list(prof["ks"])
     scene_ids = [s.strip() for s in args.scenes.split(",") if s.strip()] if args.scenes else list(prof["scenes"])
-    ref_cache = args.ref_cache if args.ref_cache is not None else (DEFAULT_EXTENDED_REF_CACHE if is_extended else DEFAULT_REF_CACHE)
-    baselines_cache_path = (
-        args.baselines_cache
-        if args.baselines_cache is not None
-        else (DEFAULT_EXTENDED_BASELINES_CACHE if is_extended else DEFAULT_BASELINES_CACHE)
+    default_ref = prof.get("ref_cache", DEFAULT_EXTENDED_REF_CACHE if is_extended else DEFAULT_REF_CACHE)
+    default_baselines = prof.get(
+        "baselines_cache", DEFAULT_EXTENDED_BASELINES_CACHE if is_extended else DEFAULT_BASELINES_CACHE
     )
+    ref_cache = args.ref_cache if args.ref_cache is not None else default_ref
+    baselines_cache_path = args.baselines_cache if args.baselines_cache is not None else default_baselines
     anchor_ckpt = args.anchor_ckpt
     if anchor_ckpt is None and args.include_original_nedo:
         anchor_ckpt = ORIGINAL_NEDO_DEFAULT_CKPT
@@ -622,6 +659,7 @@ def main(argv: list[str] | None = None) -> int:
             rollout_frames=args.rollout_frames,
             force_rebuild_ref=args.force_rebuild_ref,
             use_fused=not args.no_fused,
+            allow_holdout=args.allow_holdout,
         )
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(shard, indent=2) + "\n", encoding="utf-8")
@@ -682,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
                     rollout_frames=args.rollout_frames,
                     force_rebuild_ref=args.force_rebuild_ref,
                     use_fused=not args.no_fused,
+                    allow_holdout=args.allow_holdout,
                 )
                 for i in range(len(buckets))
             ]
@@ -705,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
                 rollout_frames=args.rollout_frames,
                 force_rebuild_ref=args.force_rebuild_ref,
                 use_fused=not args.no_fused,
+                allow_holdout=args.allow_holdout,
             )
         ]
 
@@ -724,7 +764,10 @@ def main(argv: list[str] | None = None) -> int:
 
     summary_text = json.dumps(summary, indent=2) + "\n"
     report_md = render_unified_markdown(summary)
-    if is_extended or any(sid in EXTENDED_WAVE1_SCENE_IDS for sid in scene_ids):
+    if is_extended or any(
+        sid in (*EXTENDED_WAVE1_SCENE_IDS, *TIER2_MANIP_WAVE2_SCENE_IDS, *TIER3_HOLDOUT_SCENE_IDS)
+        for sid in scene_ids
+    ):
         cand_label = args.name if args.ckpt else (args.anchor_name if anchor_ckpt else "baseline_block_jacobi_pcg")
         for k in ks:
             sc = build_ratchet_scorecard(
