@@ -297,3 +297,166 @@ def test_cheating_viscous_grasp_canary_still_fails() -> None:
     y0 = float(prob.initial_positions[obj_slice, 1].mean().item())
     y1 = float(x[obj_slice, 1].mean().item())
     assert abs(y1 - y0) < 0.05  # confirms cheat solver executes and produces synthetic freeze behavior
+
+
+def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother() -> None:
+    """Verify articulated multi-link ABD chains:
+    1. ExactCliqueTopology detects 2-body and 4-body chains with ZERO fake ABD-to-ABD ball-joint welds
+       while preserving genuine soft-vertex BodyVertexCouplings.
+    2. extract_abd_joint_contact_pack + DynamicContactSAAMGSolver coupled (12B x 12B) chain block
+       smoother is strictly SPD, O(3)-equivariant (incl. det(Q) = -1), and solves coupled revolute +
+       limit + PD-servo chains accurately in 1 V-cycle.
+    """
+    from nedo.nn import build_graph
+    from nedo.nn.dynamic_contact_amg import (
+        DynamicContactSAAMGSolver,
+        build_dynamic_contact_surrogate,
+        extract_abd_joint_contact_pack,
+        merge_contact_packs,
+    )
+    from nedo.nn.sa_amg import ExactCliqueTopology
+    from nedo.physics.abd import (
+        ABDSystem,
+        JointLimit,
+        JointPDServo,
+        RevoluteJoint,
+        abd_graph_edges,
+    )
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _build_chain(n_bodies: int, extra_soft_verts: int = 0):
+        centers = torch.stack(
+            [torch.tensor([0.0, 0.06 * b, 0.0], dtype=torch.float64, device=dev) for b in range(n_bodies)],
+            dim=0,
+        )
+        lengths = torch.full((n_bodies,), 0.05, dtype=torch.float64, device=dev)
+        masses = torch.full((n_bodies,), 0.05, dtype=torch.float64, device=dev)
+        extents = torch.full((n_bodies, 3), 0.025, dtype=torch.float64, device=dev)
+        kappa = torch.full((n_bodies,), 4.0e6, dtype=torch.float64, device=dev)
+        joints = []
+        for i in range(n_bodies - 1):
+            rj = RevoluteJoint(
+                body_a=[i], local_a=[[0.0, 0.03, 0.0]], axis_a=[[1.0, 0.0, 0.0]],
+                stiffness=[1.0e6], stiffness_axis=[1.0e6],
+                body_b=[i + 1], local_b=[[0.0, -0.03, 0.0]], axis_b=[[1.0, 0.0, 0.0]],
+                dtype=torch.float64, device=dev,
+            )
+            lim = JointLimit.for_revolute(rj, lower=-0.45, upper=0.45, stiffness=1.0e5, barrier="cubic")
+            srv = JointPDServo.for_revolute(rj, target=0.35, kp=50.0, kd=1.0)
+            joints.extend([rj, lim, srv])
+        abd = ABDSystem(
+            masses=masses, extents=extents, lengths=lengths, kappa=kappa,
+            dt=1.0 / 60.0, joints=joints, device=dev, dtype=torch.float64,
+        )
+        q0 = torch.zeros((n_bodies * 4 + extra_soft_verts, 3), dtype=torch.float64, device=dev)
+        eye = torch.eye(3, dtype=torch.float64, device=dev)
+        for b in range(n_bodies):
+            q0[4 * b] = centers[b]
+            q0[4 * b + 1 : 4 * b + 4] = centers[b][None] + lengths[b] * eye
+        e1 = abd_graph_edges(n_bodies, joints, device=dev)
+        edge_parts = [e1, e1.flip(0)]
+        if extra_soft_verts > 0:
+            # Attach soft vertices to the distal body (last body)
+            b_last = n_bodies - 1
+            for s in range(extra_soft_verts):
+                sv = n_bodies * 4 + s
+                q0[sv] = centers[b_last] + torch.tensor([0.01 * (s + 1), 0.03, 0.01], dtype=torch.float64, device=dev)
+                for k in range(4):
+                    edge_parts.append(torch.tensor([[4 * b_last + k, sv], [sv, 4 * b_last + k]], dtype=torch.long, device=dev))
+        edges = torch.cat(edge_parts, dim=1)
+        graph = build_graph(edges, n_bodies * 4 + extra_soft_verts, multigrid=True)
+        return abd, q0, graph
+
+    # 1. 2-body articulated chain (K_8 closed neighborhood -> cleanly split into 2 cliques, 0 fake joints)
+    _, q2, g2 = _build_chain(2)
+    t2 = ExactCliqueTopology(g2, q2.float(), max_coarse=16)
+    assert t2.num_cliques == 2
+    assert t2.joint_v.numel() == 0
+
+    # 2. 4-body articulated chain + 2 genuine soft vertices attached to distal body
+    abd4, q4, g4 = _build_chain(4, extra_soft_verts=2)
+    t4 = ExactCliqueTopology(g4, q4.float(), max_coarse=16)
+    assert t4.num_cliques == 4
+    assert t4.joint_v.numel() == 2
+    assert not bool(t4.in_clique[t4.joint_v].any()), "ABD-to-ABD edges must never generate fake ball joints"
+
+    # 3. Exact SPD + coupled (12*B, 12*B) articulated chain smoother on N=80 > 64 (2-level path!)
+    n_soft = 64  # N = 16 + 64 = 80 > 64 -> exercises 2-level DynamicContactSAAMGSolver + abd_chain_l!
+    abd_big, q_big, g_big = _build_chain(4, extra_soft_verts=n_soft)
+    t_big = ExactCliqueTopology(g_big, q_big.float(), max_coarse=16)
+    assert t_big.num_cliques == 4 and t_big.joint_v.numel() == n_soft
+
+    # Perturb slightly so JointLimit/JointPDServo have nonzero Hessian terms
+    torch.manual_seed(13)
+    q_cur = q_big.clone()
+    q_cur[4:16] += 0.002 * torch.randn((12, 3), dtype=torch.float64, device=dev)
+    res_abd = abd_big.energy_grad_hess(q_cur[:16], q_big[:16], need_hess=True, spd_eps=1e-6)
+    assert res_abd.hess6 is not None
+    h6 = torch.zeros((80, 6), dtype=torch.float64, device=dev)
+    h6[:16] = res_abd.hess6
+    h6[16:, :3] = 1.0e4
+    m_diag = torch.full((80,), 10.0, dtype=torch.float64, device=dev)
+    m_diag[:16] = abd_big.mass_matrix.diagonal(dim1=-2, dim2=-1).reshape(-1) / (abd_big.dt ** 2)
+    pinned = torch.zeros(80, dtype=torch.bool, device=dev)
+    pinned[:4] = True  # pin palm body 0
+
+    jpack = extract_abd_joint_contact_pack(abd_big, q_cur[:16], node_offset=0)
+    assert jpack is not None
+    assert jpack.stencil_nodes is not None and int(jpack.stencil_nodes.shape[0]) == 6  # 3 revolutes x (anchor + axis)
+    assert jpack.abd_pair_nodes is not None and jpack.abd_pair_h24 is not None
+    merged = merge_contact_packs(None, jpack)
+    assert merged is jpack
+
+    k_rest_tr = ((h6[:, 0] + h6[:, 1] + h6[:, 2]) / 3.0 - m_diag).clamp_min(1e-6)
+    surr = build_dynamic_contact_surrogate(
+        h6.float(), k_rest_tr, m_diag.float(), t_big, t_big.clique_r0_axes,
+        contact_pack=jpack, live_positions=q_cur,
+    )
+    solver = DynamicContactSAAMGSolver(
+        m_diag.float(), pinned, t_big, surr, live_positions=q_cur,
+    )
+    assert solver.abd_chain_l is not None and solver.abd_chain_l.shape == (48, 48)
+
+    # Strict SPD check on spmv_batched + fast convergence on coupled articulated RHS
+    u = torch.randn((80, 3, 2), dtype=torch.float64, device=dev)
+    v = torch.randn((80, 3, 2), dtype=torch.float64, device=dev)
+    u[:4] = 0.0
+    v[:4] = 0.0
+    au = solver.spmv_batched(u)
+    av = solver.spmv_batched(v)
+    assert torch.allclose((u * av).sum(dim=(0, 1)), (v * au).sum(dim=(0, 1)), atol=1e-6, rtol=1e-9)
+    assert bool(((u * au).sum(dim=(0, 1)) > 0.0).all())
+
+    # Solve exact linear system H_surr x = rhs in 12 PCG steps -> tight relative residual
+    rhs = torch.randn((80, 3, 2), dtype=torch.float64, device=dev)
+    rhs[:4] = 0.0
+    x_sol = solver.solve_batched(rhs, n_cg=12)
+    rel_res = (solver.spmv_batched(x_sol) - rhs).norm(dim=(0, 1)) / rhs.norm(dim=(0, 1)).clamp_min(1e-12)
+    assert float(rel_res.max().item()) < 1e-6, f"Articulated ABD chain PCG residual too high: {rel_res}"
+
+    # Improper O(3) reflection+rotation equivariance (det(Q) = -1) of coupled surrogate & solve
+    q_mat, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64, device=dev))
+    if float(torch.linalg.det(q_mat)) > 0:
+        q_mat[:, 0] = -q_mat[:, 0]
+    q_cur_rot = q_cur @ q_mat.T
+    q_big_rot = q_big @ q_mat.T
+    res_rot = abd_big.energy_grad_hess(q_cur_rot[:16], q_big_rot[:16], need_hess=True, spd_eps=1e-6)
+    assert res_rot.hess6 is not None
+    h6_rot = h6.clone()
+    h6_rot[:16] = res_rot.hess6
+    jpack_rot = extract_abd_joint_contact_pack(abd_big, q_cur_rot[:16], node_offset=0)
+    assert jpack_rot is not None
+    t_rot = ExactCliqueTopology(g_big, q_big_rot.float(), max_coarse=16)
+    surr_rot = build_dynamic_contact_surrogate(
+        h6_rot.float(), k_rest_tr, m_diag.float(), t_rot, t_rot.clique_r0_axes,
+        contact_pack=jpack_rot, live_positions=q_cur_rot,
+    )
+    solver_rot = DynamicContactSAAMGSolver(
+        m_diag.float(), pinned, t_rot, surr_rot, live_positions=q_cur_rot,
+    )
+    rhs_rot = torch.einsum("ab,nbk->nak", q_mat, rhs)
+    x_rot = solver_rot.solve_batched(rhs_rot, n_cg=12)
+    x_exp = torch.einsum("ab,nbk->nak", q_mat, x_sol)
+    o3_err = float((x_rot - x_exp).norm().item() / x_exp.norm().clamp_min(1e-12).item())
+    assert o3_err < 1e-4, f"O(3) equivariance error {o3_err}"

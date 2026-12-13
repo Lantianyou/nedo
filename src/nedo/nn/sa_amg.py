@@ -336,7 +336,10 @@ class ExactCliqueTopology:
     """
 
     @staticmethod
-    def _find_raw_4cliques(graph: MeshGraph) -> tuple[list[list[int]], list[int] | None, list[int] | None]:
+    def _find_raw_4cliques(
+        graph: MeshGraph,
+        x0_cpu: torch.Tensor | None = None,
+    ) -> tuple[list[list[int]], list[int] | None, list[int] | None]:
         """Fast device-prefiltered O(N + E) detection of all true-twin 4-cliques purely from graph topology."""
         dev = graph.row_ptr.device
         n = int(graph.row_ptr.numel() - 1)
@@ -382,7 +385,46 @@ class ExactCliqueTopology:
             nbr_set.add(i)
             sig = tuple(sorted(nbr_set))
             sig_groups.setdefault(sig, []).append(i)
-        raw_cliques = [grp for grp in sig_groups.values() if len(grp) == 4]
+        raw_cliques: list[list[int]] = []
+        for grp in sig_groups.values():
+            if len(grp) == 4:
+                raw_cliques.append(grp)
+            elif len(grp) > 4 and len(grp) % 4 == 0 and x0_cpu is not None:
+                # Mutually joined ABD 4-cliques (e.g. a 2-body articulated chain with all 4x4 joint
+                # cross-edges) share an identical closed neighborhood of size 4*k. Partition into
+                # disjoint orthogonal 4-node ABD triads purely from rest geometry (O(3)-invariant).
+                rem = list(grp)
+                split_ok: list[list[int]] = []
+                while len(rem) >= 4:
+                    best_triad: list[int] | None = None
+                    best_score = 1e30
+                    for c0 in rem:
+                        others = [j for j in rem if j != c0]
+                        dists = sorted(
+                            ((float((x0_cpu[j] - x0_cpu[c0]).norm().item()), j) for j in others),
+                            key=lambda t: t[0],
+                        )
+                        cand3 = [dists[0][1], dists[1][1], dists[2][1]]
+                        lens3 = [dists[0][0], dists[1][0], dists[2][0]]
+                        if lens3[0] < 1e-12 or (lens3[2] - lens3[0]) > 0.05 * lens3[2]:
+                            continue
+                        vns = [(x0_cpu[j] - x0_cpu[c0]) / max(le, 1e-12) for j, le in zip(cand3, lens3)]
+                        orth = (
+                            abs(float(vns[0] @ vns[1]))
+                            + abs(float(vns[0] @ vns[2]))
+                            + abs(float(vns[1] @ vns[2]))
+                        )
+                        if orth < 1e-2 and orth < best_score:
+                            best_score = orth
+                            best_triad = [c0, *cand3]
+                    if best_triad is None:
+                        split_ok = []
+                        break
+                    split_ok.append(best_triad)
+                    used = set(best_triad)
+                    rem = [j for j in rem if j not in used]
+                if split_ok and not rem:
+                    raw_cliques.extend(split_ok)
         return raw_cliques, rp, nb
 
     def __init__(
@@ -409,10 +451,15 @@ class ExactCliqueTopology:
         has_x0 = x_rest is not None and int(x_rest.shape[0]) == n
         x0 = x_rest.detach().double().to(dev) if has_x0 else None
         if has_x0 or assume_valid_cliques:
-            raw_cliques, rp, nb = self._find_raw_4cliques(graph)
+            x0_cpu = x0.cpu() if x0 is not None else None
+            raw_cliques, rp, nb = self._find_raw_4cliques(graph, x0_cpu=x0_cpu)
             if raw_cliques:
                 assert rp is not None and nb is not None
-                x0_cpu = x0.cpu() if x0 is not None else None
+                # Pass 1: validate all 4-cliques and mark every ABD node in `in_clique` BEFORE
+                # collecting external vertex joints so ABD-to-ABD articulated joint cross-edges
+                # never generate spurious rigid-to-rigid ball-joint welds.
+                in_clique_cpu = [False] * n
+                clique_meta: list[tuple[int, int, torch.Tensor | None]] = []
                 for grp in raw_cliques:
                     if x0_cpu is not None:
                         best_q0 = grp[0]
@@ -455,10 +502,15 @@ class ExactCliqueTopology:
 
                     for idx in ordered:
                         in_clique[idx] = True
+                        in_clique_cpu[idx] = True
+                    cid = len(clique_nodes_list)
                     clique_nodes_list.append(ordered)
+                    clique_meta.append((cid, best_q0, b_inv))
 
-                    grp_set = set(ordered)
-                    ext_nbrs = [v for v in nb[rp[best_q0] : rp[best_q0 + 1]] if v not in grp_set]
+                # Pass 2: collect only genuine non-clique external vertices (e.g. soft-pad / rod /
+                # cloth BodyVertexCouplings), never other ABD clique nodes!
+                for cid, best_q0, b_inv in clique_meta:
+                    ext_nbrs = [v for v in nb[rp[best_q0] : rp[best_q0 + 1]] if not in_clique_cpu[v]]
                     for v in ext_nbrs:
                         if x0_cpu is not None and b_inv is not None:
                             w123 = b_inv @ (x0_cpu[v] - x0_cpu[best_q0])
@@ -466,7 +518,7 @@ class ExactCliqueTopology:
                             w5 = torch.stack((w0, w123[0], w123[1], w123[2], x0_cpu.new_tensor(-1.0))).to(dev)
                         else:
                             w5 = torch.tensor([1.0, 0.0, 0.0, 0.0, -1.0], dtype=torch.float64, device=dev)
-                        joint_clique_id.append(len(clique_nodes_list) - 1)
+                        joint_clique_id.append(cid)
                         joint_ext_v.append(v)
                         joint_weights.append(w5)
         else:
