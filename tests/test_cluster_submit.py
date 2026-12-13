@@ -427,3 +427,46 @@ def test_cmd_queue_add_enqueue_only_and_list(monkeypatch: pytest.MonkeyPatch) ->
     assert rc == 0
     assert any("/data/shared/queue/any-4gpu/" in c and '"exp_next"' in c for c in written)
     assert submit.cmd_queue(SimpleNamespace(queue_cmd="list")) == 0
+
+
+def test_render_single_gpu_run_sh_multislot_and_mps() -> None:
+    # Default exclusive single-slot preserves direct CUDA_VISIBLE_DEVICES and exports WARP_CACHE_PATH
+    sh_plain = submit._render_single_gpu_run_sh(
+        lease_id="lease-aaa",
+        host="gpu-133",
+        devs="1",
+        checkout="/data/shared/checkouts/56103285de",
+        out_dir="/data/shared/runs/unified/exp_plain",
+        extra=["--steps", "100"],
+        slot_idx=0,
+        max_slots=1,
+        use_mps=False,
+    )
+    assert "export CUDA_VISIBLE_DEVICES=1" in sh_plain
+    assert 'export WARP_CACHE_PATH="$LOCAL_CACHE/warp_cache"' in sh_plain
+    assert "nvidia-cuda-mps-control" not in sh_plain
+    assert "taskset -c" not in sh_plain
+
+    # Multi-slot + user-space MPS isolates pipe/log dir per GPU, pins NUMA-local cores, and remaps client GPU to 0
+    sh_mps = submit._render_single_gpu_run_sh(
+        lease_id="lease-bbb",
+        host="gpu-133",
+        devs="1",
+        checkout="/data/shared/checkouts/56103285de",
+        out_dir="/data/shared/runs/unified/exp_mps",
+        extra=["--steps", "100"],
+        slot_idx=2,
+        max_slots=4,
+        use_mps=True,
+    )
+    assert "/tmp/nedo-mps-gpu1" in sh_mps
+    assert "CUDA_VISIBLE_DEVICES=1 CUDA_MPS_PIPE_DIRECTORY=" in sh_mps
+    assert "export CUDA_VISIBLE_DEVICES=0" in sh_mps
+    assert "nvidia-cuda-mps-control <<< \"quit\"" in sh_mps
+    assert f"taskset -c {submit._slot_cpu_affinity(1, 2)}" in sh_mps
+    assert "trap cleanup EXIT INT TERM" in sh_mps
+
+    # Disjoint NUMA-local cores for slots 0..3 on GPU 1 (NUMA 0) and GPU 4 (NUMA 1)
+    assert len({submit._slot_cpu_affinity(1, s) for s in range(4)}) == 4
+    assert submit._slot_cpu_affinity(1, 0).startswith(("0-", "8-"))
+    assert int(submit._slot_cpu_affinity(4, 0).split("-")[0]) >= 32

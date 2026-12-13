@@ -195,8 +195,9 @@ class WarmSlot:
         env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
         env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_base / "inductor_cache")
         env["TRITON_CACHE_DIR"] = str(self.cache_base / "triton_cache")
+        env["WARP_CACHE_PATH"] = str(self.cache_base / "warp_cache")
         env["WARP_CACHE_DIR"] = str(self.cache_base / "warp_cache")
-        for d in (env["TORCHINDUCTOR_CACHE_DIR"], env["TRITON_CACHE_DIR"], env["WARP_CACHE_DIR"]):
+        for d in (env["TORCHINDUCTOR_CACHE_DIR"], env["TRITON_CACHE_DIR"], env["WARP_CACHE_PATH"]):
             Path(d).mkdir(parents=True, exist_ok=True)
 
         worker_script = str(WARM_WORKER_SCRIPT)

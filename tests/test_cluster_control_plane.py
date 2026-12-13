@@ -269,3 +269,106 @@ def test_spread_first_and_lpt_scheduling(tmp_path: Path) -> None:
         assert p1["task"]["scene_id"] == "slow_scene"
     finally:
         store.close()
+
+
+def test_multislot_gpu_lease_pack_spread_vram_and_exclusivity(tmp_path: Path) -> None:
+    store = ControlPlaneStore(
+        db_path=tmp_path / "state.db",
+        lock_base=tmp_path / "locks",
+        queue_base=tmp_path / "queue",
+        vm_url=None,
+    )
+    try:
+        # Simulate gpu-133 with 48GB GPUs where GPU 0 is latency slot and GPU 2 has an unmanaged external app.
+        gpus = [
+            {
+                "index": i,
+                "pcie_width": 16,
+                "util_pct": 0.0,
+                "mem_used_mib": 1000 if i == 2 else 10,
+                "mem_total_mib": 49140,
+                "power_w": 25.0,
+                "external_busy": (i == 2),
+            }
+            for i in range(8)
+        ]
+        store.record_heartbeat({"host": "gpu-133", "gpus": gpus, "workers": []})
+
+        # 1. Pack 3 shared training slots onto one GPU (`gpu-133:4`, first in SLOT_PRIORITY on gpu-133)
+        c0 = store.claim_gpu_lease({"name": "pbt_0", "n_gpus": 1, "host": "gpu-133", "slots_per_gpu": 3, "placement": "pack", "vram_mib_req": 10500})
+        c1 = store.claim_gpu_lease({"name": "pbt_1", "n_gpus": 1, "host": "gpu-133", "slots_per_gpu": 3, "placement": "pack", "vram_mib_req": 10500})
+        c2 = store.claim_gpu_lease({"name": "pbt_2", "n_gpus": 1, "host": "gpu-133", "slots_per_gpu": 3, "placement": "pack", "vram_mib_req": 10500})
+        assert c0["ok"] and c1["ok"] and c2["ok"]
+        assert c0["devs"] == c1["devs"] == c2["devs"] == "4"
+        assert [c0["slot_idx"], c1["slot_idx"], c2["slot_idx"]] == [0, 1, 2]
+        assert c0["exclusive"] is False
+
+        # 2. Heartbeat reports GPU 4 in `leased_gpus` so node_agent yields eval warm workers on GPU 4!
+        hb = store.record_heartbeat({"host": "gpu-133", "gpus": gpus, "workers": []})
+        assert 4 in hb["leased_gpus"]
+
+        # 3. 4th shared claim must spill to next GPU (`gpu-133:5`), never exceeding max_slots=3
+        c3 = store.claim_gpu_lease({"name": "pbt_3", "n_gpus": 1, "host": "gpu-133", "slots_per_gpu": 3, "placement": "pack", "vram_mib_req": 10500})
+        assert c3["ok"] and c3["devs"] == "5" and c3["slot_idx"] == 0
+
+        # 4. Releasing middle slot (slot_idx=1) on GPU 4 allows next packed claim to reuse slot_idx=1 on GPU 4!
+        store.release_gpu_lease(lease_id=c1["lease_id"])
+        c4 = store.claim_gpu_lease({"name": "pbt_4", "n_gpus": 1, "host": "gpu-133", "slots_per_gpu": 3, "placement": "pack", "vram_mib_req": 10500})
+        assert c4["ok"] and c4["devs"] == "4" and c4["slot_idx"] == 1
+
+        # 5. Exclusive / eval / default slots_per_gpu=1 lease must NEVER co-locate onto shared GPU 4 or 5 or external GPU 2
+        ex = store.claim_gpu_lease({"name": "eval_clean", "n_gpus": 1, "host": "gpu-133", "lease_kind": "eval"})
+        assert ex["ok"] and ex["devs"] == "6" and ex["exclusive"] is True
+
+        # 6. Shared training lease must NEVER land on exclusive GPU 6 or unmanaged external GPU 2
+        store.claim_gpu_lease({"name": "pbt_5", "n_gpus": 1, "host": "gpu-133", "devs": "6", "slots_per_gpu": 3})
+        bad_ex = store.claim_gpu_lease({"name": "pbt_bad_ex", "n_gpus": 1, "host": "gpu-133", "devs": "6", "slots_per_gpu": 3})
+        bad_ext = store.claim_gpu_lease({"name": "pbt_bad_ext", "n_gpus": 1, "host": "gpu-133", "devs": "2", "slots_per_gpu": 3})
+        assert bad_ex["ok"] is False
+        assert bad_ext["ok"] is False
+
+        # 7. VRAM admission guard rejects stacking when live memory + requested VRAM exceeds 92% of GPU VRAM
+        gpus_high_mem = [dict(g, mem_used_mib=42000 if g["index"] == 5 else g["mem_used_mib"]) for g in gpus]
+        store.record_heartbeat({"host": "gpu-133", "gpus": gpus_high_mem, "workers": []})
+        oom_guard = store.claim_gpu_lease({"name": "pbt_oom", "n_gpus": 1, "host": "gpu-133", "devs": "5", "slots_per_gpu": 3, "vram_mib_req": 10500})
+        assert oom_guard["ok"] is False
+
+        # 8. update_gpu_lease_pid records PGID cleanly
+        upd = store.update_gpu_lease_pid(lease_id=c0["lease_id"], pid=123456)
+        assert upd["ok"] is True and upd["updated"] == 1
+        st = store.get_status()
+        rec = next(ls for ls in st["leases"] if ls["lease_id"] == c0["lease_id"])
+        assert rec["pid"] == 123456 and rec["slot_idx"] == 0 and rec["max_slots"] == 3
+    finally:
+        store.close()
+
+
+def test_multislot_spread_placement_and_legacy_schema_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    # Create an old-schema `gpu_leases` table lacking the new multi-slot columns.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE gpu_leases ("
+        "lease_id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, devs TEXT NOT NULL, "
+        "lane TEXT, n_gpus INTEGER NOT NULL, pid INTEGER, checkout_dir TEXT, out_dir TEXT, "
+        "status TEXT NOT NULL, created_at REAL NOT NULL, released_at REAL)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = ControlPlaneStore(
+        db_path=db_path,
+        lock_base=tmp_path / "locks",
+        queue_base=tmp_path / "queue",
+        vm_url=None,
+    )
+    try:
+        # Spread placement puts first two claims on distinct GPUs before stacking.
+        a = store.claim_gpu_lease({"name": "sp0", "n_gpus": 1, "host": "gpu-130", "slots_per_gpu": 2, "placement": "spread"})
+        b = store.claim_gpu_lease({"name": "sp1", "n_gpus": 1, "host": "gpu-130", "slots_per_gpu": 2, "placement": "spread"})
+        assert a["ok"] and b["ok"]
+        assert a["devs"] == "0" and b["devs"] == "1"
+    finally:
+        store.close()
