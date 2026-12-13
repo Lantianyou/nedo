@@ -162,6 +162,8 @@ class JointBody:
                 if hasattr(solver.network, "invalidate_amg"):
                     solver.network.invalidate_amg()
             body_dirty = self.joint.last_body_moved
+            if body_dirty and hasattr(solver.network, "invalidate_amg"):
+                solver.network.invalidate_amg()
             state.collision_snapshot = self.joint.cloth_snapshot
             state.history = History(
                 history.last_gradient,

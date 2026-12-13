@@ -306,7 +306,7 @@ def build_honest_amg_bundle(
     cand: torch.Tensor,
     contact_pack: DynamicContactPack | None,
     *,
-    contact_mult: float = 1.25,
+    contact_mult: float = 5.0,
 ) -> HonestAMGBundle:
     """Build an honest 2-level 6-DOF DynamicContactSAAMGSolver with differentiable smoother caches."""
     topo: ExactCliqueTopology = sa_state.topo
