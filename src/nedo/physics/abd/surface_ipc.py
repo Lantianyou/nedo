@@ -933,13 +933,22 @@ def _spd_project_batch(h: torch.Tensor, eps: float = 0.0) -> torch.Tensor:
     """Project batched symmetric matrices ``(M, D, D)`` onto the PSD/SPD cone."""
     if h.shape[0] == 0:
         return h
-    h_sym = 0.5 * (h + h.transpose(-1, -2))
+    orig_dtype = h.dtype
+    h64 = h.to(dtype=torch.float64)
+    h_sym = 0.5 * (h64 + h64.transpose(-1, -2))
     scale = h_sym.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)
-    evals_s, evecs = torch.linalg.eigh(h_sym / scale)
+    h_norm = h_sym / scale
+    try:
+        evals_s, evecs = torch.linalg.eigh(h_norm)
+    except RuntimeError:
+        # Guard against rare LAPACK divide-and-conquer failures on highly repeated eigenvalues
+        jitter = 1e-12 * torch.eye(h_norm.shape[-1], dtype=torch.float64, device=h_norm.device).unsqueeze(0)
+        evals_s, evecs = torch.linalg.eigh(h_norm + jitter)
     evals = evals_s * scale.squeeze(-1)
     evals = evals.clamp_min(float(eps))
     out = (evecs * evals.unsqueeze(-2)) @ evecs.transpose(-1, -2)
-    return 0.5 * (out + out.transpose(-1, -2))
+    out = 0.5 * (out + out.transpose(-1, -2))
+    return out.to(dtype=orig_dtype)
 
 
 # ----------------------------------------------------------------------------------------------
