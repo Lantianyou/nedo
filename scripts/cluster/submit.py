@@ -367,7 +367,11 @@ if ! {REMOTE_PYTHON} -c "import tyro" 2>/dev/null; then
     # Older shared environments lack Tyro. Overlay the locked CLI version
     # for this job only, preserving the existing Torch and CUDA installation.
     UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
-    TRAIN_PYTHON=("$UV" run --no-project --python {REMOTE_PYTHON} --with tyro==1.0.17 python)
+    if "$UV" run --offline --no-project --python {REMOTE_PYTHON} --with tyro==1.0.17 python -c "import tyro" 2>/dev/null; then
+        TRAIN_PYTHON=("$UV" run --offline --no-project --python {REMOTE_PYTHON} --with tyro==1.0.17 python)
+    else
+        TRAIN_PYTHON=("$UV" run --no-project --python {REMOTE_PYTHON} --with tyro==1.0.17 python)
+    fi
 fi
 {launch_line}
 """

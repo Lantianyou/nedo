@@ -974,3 +974,190 @@ def test_fused_v2_deterministic_dot_reductions():
                 ref_u = u.clone()
             else:
                 assert torch.equal(u, ref_u), f"{mode}: non-deterministic diff {(u - ref_u).abs().max().item()}"
+
+
+def _make_curved_rod_case(dev: torch.device, n: int = 20):
+    """Build a curved 1D codim-2 rod with high stretch/bend ratio and optional peg radial contact."""
+    t = torch.linspace(0.0, 1.0, n, device=dev)
+    x = torch.stack([t, 0.15 * torch.sin(3.14159265 * t), 0.08 * torch.cos(2.0 * 3.14159265 * t)], dim=-1).float()
+    src = list(range(n - 1)) + list(range(1, n))
+    dst = list(range(1, n)) + list(range(n - 1))
+    graph = build_graph(torch.tensor([src, dst], dtype=torch.long, device=dev), n, multigrid=True)
+
+    # Assemble realistic 1D rod vertex diagonal Hessian: stretch along incident edges + 6*k_bend*I + peg barrier
+    k_stretch = 3.0e6
+    k_bend = 3.5e4
+    m_diag = torch.full((n,), 10.0, dtype=torch.float32, device=dev)
+    h33 = m_diag.double()[:, None, None] * torch.eye(3, dtype=torch.float64, device=dev)[None]
+    xd = x.double()
+    for i in range(n - 1):
+        de = xd[i + 1] - xd[i]
+        eh = de / de.norm().clamp_min(1e-12)
+        ks = k_stretch * (eh[:, None] * eh[None, :])
+        h33[i] += ks
+        h33[i + 1] += ks
+    for v in range(1, n - 1):
+        kb3 = k_bend * torch.eye(3, dtype=torch.float64, device=dev)
+        h33[v - 1] += kb3
+        h33[v] += 4.0 * kb3
+        h33[v + 1] += kb3
+    # Add a radial peg barrier at midpoint vertex (orthogonal to tangent)
+    mid = n // 2
+    n_peg = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64, device=dev)
+    h33[mid] += 5.0e5 * (n_peg[:, None] * n_peg[None, :])
+
+    h6 = torch.stack(
+        (h33[:, 0, 0], h33[:, 1, 1], h33[:, 2, 2], h33[:, 0, 1], h33[:, 0, 2], h33[:, 1, 2]), dim=-1,
+    ).float()
+    pinned = torch.zeros(n, dtype=torch.bool, device=dev)
+    pinned[0] = True
+    pinned[-1] = True
+    return graph, x, h6, m_diag, pinned
+
+
+def test_rod_biharmonic_topology_spd_and_o3_equivariance(device: torch.device):
+    """Verify pure local 1D-rod detection, strict SPD operator, and exact O(3) equivariance (incl. reflections)."""
+    from nedo.nn.sa_amg import ExactCliqueTopology
+
+    dev = device
+    graph, x, h6, m_diag, pinned = _make_curved_rod_case(dev, n=20)
+    topo = ExactCliqueTopology(graph, x, max_coarse=16)
+    assert topo.num_rod_hinges == 18
+    assert torch.allclose(topo.rod_h_div[0], torch.tensor(5.0, dtype=torch.float64, device=dev))
+    assert torch.allclose(topo.rod_h_div[1], torch.tensor(6.0, dtype=torch.float64, device=dev))
+    assert torch.allclose(topo.rod_h_div[-1], torch.tensor(5.0, dtype=torch.float64, device=dev))
+
+    # Non-rod topologies must have num_rod_hinges == 0 (triangulated shell + 4-cycle quad)
+    g_sh, x_sh, _, _, _, _ = _make_buckled_shell_case(dev, tilt_deg=20.0)
+    assert ExactCliqueTopology(g_sh, x_sh, max_coarse=16).num_rod_hinges == 0
+    quad_e = torch.tensor([[0, 1, 1, 2, 2, 3, 3, 0], [1, 0, 2, 1, 3, 2, 0, 3]], dtype=torch.long, device=dev)
+    g_quad = build_graph(quad_e, 4, multigrid=True)
+    x_quad = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], device=dev)
+    assert ExactCliqueTopology(g_quad, x_quad, max_coarse=16).num_rod_hinges == 0
+    # Rigid ABD clique + attached 1D rod tail must also stay untouched (num_rod_hinges == 0)
+    clq_src = [0, 0, 0, 1, 1, 2, 1, 2, 3, 2, 3, 3, 0, 4, 1, 4, 2, 4, 3, 4, 4, 5, 5, 6, 6, 7]
+    clq_dst = [1, 2, 3, 2, 3, 3, 0, 0, 0, 1, 1, 2, 4, 0, 4, 1, 4, 2, 4, 3, 5, 4, 6, 5, 7, 6]
+    g_clq_rod = build_graph(torch.tensor([clq_src, clq_dst], dtype=torch.long, device=dev), 8, multigrid=True)
+    x_clq_rod = torch.tensor([
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [3.0, 1.0, 1.0], [4.0, 1.0, 1.0],
+    ], device=dev)
+    t_clq_rod = ExactCliqueTopology(g_clq_rod, x_clq_rod, max_coarse=16)
+    assert t_clq_rod.num_cliques == 1 and t_clq_rod.num_rod_hinges == 0
+
+    # Strict SPD & O(3) equivariance (orthogonal matrix with det(Q) = -1)
+    k_rest_tr = ((h6[:, 0] + h6[:, 1] + h6[:, 2]).double() / 3.0 - m_diag.double()).clamp_min(1e-6)
+    rod_k = torch.zeros(topo.num_rod_hinges, dtype=torch.float64, device=dev)
+    w_e, k_ct, jk, abd_h12, a_orth, _, _ = build_exact_coupled_surrogate(
+        h6, k_rest_tr, m_diag, topo, topo.clique_r0_axes, pos_ref=x, pinned=pinned, rod_k_out=rod_k,
+    )
+    assert float(rod_k.min()) > 0.0
+    solver = SAAMGSolver(m_diag, pinned, topo, w_e, k_ct, jk, abd_h12, a_orth, live_positions=x, rod_k=rod_k)
+    torch.manual_seed(7)
+    u = torch.randn((20, 3, 2), dtype=torch.float64, device=dev)
+    v = torch.randn((20, 3, 2), dtype=torch.float64, device=dev)
+    au = solver.spmv_batched(u)
+    av = solver.spmv_batched(v)
+    assert torch.allclose((u * av).sum(dim=(0, 1)), (v * au).sum(dim=(0, 1)), atol=1e-6, rtol=1e-10)
+    assert bool(((u * au).sum(dim=(0, 1)) > 0.0).all())
+
+    # Apply improper orthogonal reflection+rotation Q in O(3) (in float64 for exact equivariance check)
+    q_mat, _ = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64, device=dev))
+    if float(torch.linalg.det(q_mat)) > 0:
+        q_mat[:, 0] = -q_mat[:, 0]
+    x_d = x.double()
+    x_q = x_d @ q_mat.T
+    h33 = torch.zeros((20, 3, 3), dtype=torch.float64, device=dev)
+    h33[:, 0, 0] = h6[:, 0]
+    h33[:, 1, 1] = h6[:, 1]
+    h33[:, 2, 2] = h6[:, 2]
+    h33[:, 0, 1] = h33[:, 1, 0] = h6[:, 3]
+    h33[:, 0, 2] = h33[:, 2, 0] = h6[:, 4]
+    h33[:, 1, 2] = h33[:, 2, 1] = h6[:, 5]
+    h6_d = h6.double()
+    h33_q = q_mat[None] @ h33 @ q_mat.T[None]
+    h6_q = torch.stack(
+        (h33_q[:, 0, 0], h33_q[:, 1, 1], h33_q[:, 2, 2], h33_q[:, 0, 1], h33_q[:, 0, 2], h33_q[:, 1, 2]), dim=-1,
+    )
+    rod_k_d = torch.zeros_like(rod_k)
+    w_d, k_ct_d, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6_d, k_rest_tr, m_diag.double(), topo, topo.clique_r0_axes, pos_ref=x_d, pinned=pinned, rod_k_out=rod_k_d,
+    )
+    rod_k_q = torch.zeros_like(rod_k)
+    w_q, k_ct_q, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6_q, k_rest_tr, m_diag.double(), topo, topo.clique_r0_axes, pos_ref=x_q, pinned=pinned, rod_k_out=rod_k_q,
+    )
+    assert torch.allclose(rod_k_q, rod_k_d, atol=1e-6, rtol=1e-9)
+    assert torch.allclose(w_q, q_mat[None] @ w_d @ q_mat.T[None], atol=1e-6, rtol=1e-9)
+    assert torch.allclose(k_ct_q, q_mat[None] @ k_ct_d @ q_mat.T[None], atol=1e-5, rtol=1e-7)
+
+    # Verify live v2-eigenvector tangents stay O(3)-equivariant even when pos_ref is stale rest geometry
+    rod_k_stale = torch.zeros_like(rod_k)
+    w_stale, k_ct_stale, _, _, _, _, _ = build_exact_coupled_surrogate(
+        h6_q, k_rest_tr, m_diag.double(), topo, topo.clique_r0_axes, pos_ref=x_d, pinned=pinned, rod_k_out=rod_k_stale,
+    )
+    assert torch.allclose(rod_k_stale, rod_k_q, atol=1e-6, rtol=1e-9)
+    assert torch.allclose(w_stale, w_q, atol=1e-6, rtol=1e-9)
+    assert torch.allclose(k_ct_stale, k_ct_q, atol=1e-5, rtol=1e-7)
+
+    # Extreme stretch/bend anisotropy (l2/l0 = 400 > rod_aniso_max=80, e.g. slender cantilever whip)
+    # must cleanly fall back to 1-hop SA-AMG (rod_k == 0)
+    h33_whip = m_diag.double()[:, None, None] * torch.eye(3, dtype=torch.float64, device=dev)[None]
+    for i in range(19):
+        de = x_d[i + 1] - x_d[i]
+        eh = de / de.norm().clamp_min(1e-12)
+        ks = 1.2e7 * (eh[:, None] * eh[None, :])
+        h33_whip[i] += ks
+        h33_whip[i + 1] += ks
+    for v in range(1, 19):
+        kb3 = 1.0e4 * torch.eye(3, dtype=torch.float64, device=dev)
+        h33_whip[v - 1] += kb3
+        h33_whip[v] += 4.0 * kb3
+        h33_whip[v + 1] += kb3
+    h6_whip = _pack_sym3x3(h33_whip).float()
+    k_rest_whip = ((h6_whip[:, 0] + h6_whip[:, 1] + h6_whip[:, 2]).double() / 3.0 - m_diag.double()).clamp_min(1e-6)
+    rod_k_whip = torch.ones_like(rod_k)
+    build_exact_coupled_surrogate(
+        h6_whip, k_rest_whip, m_diag, topo, topo.clique_r0_axes, pos_ref=x, pinned=pinned, rod_k_out=rod_k_whip,
+    )
+    assert float(rod_k_whip.abs().max().item()) == 0.0
+
+
+@pytest.mark.cuda
+def test_rod_biharmonic_fused_parity_and_cuda_graph():
+    """Verify exact eager vs FusedMultigridV2Engine parity and CUDA-graph capture on 1D biharmonic rods."""
+    from nedo.nn.fused.v2 import FusedMultigridV2Engine
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(23)
+    graph, x_rest, h6, m_diag, pinned = _make_curved_rod_case(dev, n=20)
+    net = MultigridOptimizer(
+        width=64, depth=1, coarse_depth=2, hessian_features="diag3x3", krylov_dim=8, sa_amg_precond=True,
+    ).to(dev).eval()
+    for pass_live in (True, False):
+        fused = FusedMultigridV2Engine(net, graph, dev, dtype=torch.float32)
+        assert fused._sa_bufs is not None
+        assert fused._sa_bufs.has_rod_hinges and fused._sa_bufs.num_rod_hinges == 18
+        assert not fused._sa_bufs.use_f32_pcg
+        fused._exact_parity_mode = True
+        hist_e = net.initial_history(x_rest[None])
+        hist_f = net.initial_history(x_rest[None])
+        pos = x_rest[None].clone()
+        with torch.no_grad():
+            for step in range(4):
+                g = torch.randn_like(x_rest)[None] * 20.0
+                g[:, pinned] = 0.0
+                pos_arg = pos if pass_live else None
+                u_e, hist_e = net(
+                    gradient=g, history=hist_e, pinned=pinned, graph=graph,
+                    hessian6=h6, inertia_diag=m_diag, positions=pos_arg,
+                )
+                u_f, hist_f = fused(
+                    gradient=g, history=hist_f, pinned=pinned, graph=graph,
+                    hessian6=h6, inertia_diag=m_diag, positions=pos_arg,
+                )
+                assert torch.allclose(u_e, u_f, atol=1e-4, rtol=1e-3), (
+                    f"pass_live={pass_live} step={step} max diff {(u_e - u_f).abs().max().item()}"
+                )
+                pos = pos + u_e * 0.001
+        assert len(fused._auto_graphs) > 0, "Expected FusedMultigridV2Engine to capture a CUDA graph on 1D rod"
