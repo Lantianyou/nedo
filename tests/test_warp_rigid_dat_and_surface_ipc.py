@@ -152,3 +152,125 @@ def test_warp_rigid_dat_and_surface_ipc_parity_cuda(cuda_device: torch.device) -
     q_ref = _cp_quad(cp_ref)
     q_wp = _cp_quad(cp_wp)
     assert abs(q_wp - q_ref) / max(abs(q_ref), 1e-12) < 1e-6
+
+
+@pytest.mark.cuda
+def test_abd_warp_and_coupled_non_ipc_cuda_graph_parity_cuda(cuda_device: torch.device) -> None:
+    """Fused ABDWarpWorkspace and CoupledSystem non-IPC CUDA Graph match eager references to <=1e-6."""
+    dev = cuda_device
+    prob = build_story_soft_fingers_cloth_fold(device=dev)
+    sys = prob.system
+    assert sys.abd is not None
+
+    x0 = prob.initial_positions.float().clone()
+    ctrl0 = prob.control_at(2)
+    prob.prepare_step(x0, None, ctrl0)
+    torch.manual_seed(17)
+    x1 = x0 + 0.0015 * torch.randn_like(x0)
+    inert = x0 + 0.0008 * torch.randn_like(x0)
+
+    # 1. ABDWarpWorkspace vs PyTorch ABDSystem parity
+    sl_abd = sys.slices["abd"].sl
+    q_a = x1[sl_abd].double()
+    i_a = inert[sl_abd].double()
+    abd = sys.abd
+    abd.use_warp = False
+    r_pt = abd.energy_grad_hess(q_a, i_a, need_grad=True, need_hess=True, spd_eps=1e-6)
+    abd.use_warp = True
+    r_wp = abd.energy_grad_hess(q_a, i_a, need_grad=True, need_hess=True, spd_eps=1e-6)
+
+    assert abs(float(r_wp.energy - r_pt.energy)) / max(abs(float(r_pt.energy)), 1e-12) < 1e-10
+    assert float((r_wp.grad - r_pt.grad).norm() / r_pt.grad.norm().clamp_min(1e-12)) < 1e-10
+    assert r_wp.hess6 is not None and r_pt.hess6 is not None
+    assert float((r_wp.hess6 - r_pt.hess6).norm() / r_pt.hess6.norm().clamp_min(1e-12)) < 1e-10
+
+    # 2. CoupledSystem non-IPC CUDA Graph vs eager parity (across live servo target changes!)
+    for f_idx in (2, 18):
+        ctrl = prob.control_at(f_idx)
+        prob.prepare_step(x0, None, ctrl)
+        x_t = x0 + (0.001 * (f_idx + 1)) * torch.randn_like(x0)
+        i_t = x0 + 0.0005 * torch.randn_like(x0)
+
+        sys.use_non_ipc_cuda_graph = False
+        e_ref, g_ref, h_ref = sys.eval_all(x_t, i_t, x0, need_energy=True, need_grad=True, need_hess=True)
+        e_ref_only, _, _ = sys.eval_all(x_t, i_t, x0, need_energy=True, need_grad=False, need_hess=False)
+
+        sys.use_non_ipc_cuda_graph = True
+        e_g, g_g, h_g = sys.eval_all(x_t, i_t, x0, need_energy=True, need_grad=True, need_hess=True)
+        e_g_only, _, _ = sys.eval_all(x_t, i_t, x0, need_energy=True, need_grad=False, need_hess=False)
+
+        assert e_ref is not None and e_g is not None and e_ref_only is not None and e_g_only is not None
+        assert g_ref is not None and g_g is not None and h_ref is not None and h_g is not None
+        assert abs(float(e_g - e_ref)) / max(abs(float(e_ref)), 1e-12) < 1e-6
+        assert abs(float(e_g_only - e_ref_only)) / max(abs(float(e_ref_only)), 1e-12) < 1e-6
+        assert float((g_g - g_ref).norm() / g_ref.norm().clamp_min(1e-12)) < 1e-6
+        assert float((h_g - h_ref).norm() / h_ref.norm().clamp_min(1e-12)) < 1e-6
+
+
+@pytest.mark.cuda
+def test_dynamic_contact_runner_graphed_vs_eager_parity_cuda(cuda_device: torch.device) -> None:
+    """Bucketed full-runner CUDA Graph matches eager DynamicContactNeuralRunner to <= 1e-4 m."""
+    from nedo.nn.dynamic_contact_amg import DynamicContactNeuralRunner
+    from nedo.nn.multigrid import MultigridOptimizer
+
+    dev = cuda_device
+    prob = build_story_soft_fingers_cloth_fold(device=dev)
+    net = MultigridOptimizer(
+        width=64,
+        depth=1,
+        coarse_depth=2,
+        sa_amg_precond=True,
+        krylov_dim=6,
+        hessian_features="diag3x3",
+        interface_features=True,
+        secant_momentum=True,
+        hessian_frame=True,
+        geom_features=True,
+        rodrigues_coarse=True,
+        krylov_res_encoder=True,
+        krylov_pre_residual=True,
+    ).to(dev).eval()
+
+    x0 = prob.initial_positions.float().clone()
+    ctrl = prob.control_at(6)
+    ctx = prob.prepare_step(x0, None, ctrl)
+    torch.manual_seed(23)
+    x_cur = x0 + 0.001 * torch.randn_like(x0)
+    _, grad, hess6 = prob.system.eval_all(x_cur, x0, x0, need_energy=False, need_grad=True, need_hess=True)
+    assert grad is not None and hess6 is not None
+
+    from nedo.bench_hoi.eval_hoi import _extract_problem_contact_pack
+    from nedo.nn import build_graph
+
+    cp = _extract_problem_contact_pack(prob, x_cur, x0, ctx)
+    v_stiff = ((hess6[:, 0] + hess6[:, 1] + hess6[:, 2]) / 3.0).clamp_min(1e-6)
+    graph = build_graph(prob.adjacency, prob.num_nodes, multigrid=True, vertex_stiffness=v_stiff)
+    pinned = prob.pinned
+    inert = prob.inertia_diag
+
+    r_eager = DynamicContactNeuralRunner(net, n_cg=12, use_cuda_graph=False)
+    r_graph = DynamicContactNeuralRunner(net, n_cg=12, use_cuda_graph=True)
+
+    u_e, h_e = r_eager(
+        gradient=grad[None], history=net.initial_history(x0[None]), pinned=pinned, graph=graph,
+        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=True,
+    )
+    u_g, h_g = r_graph(
+        gradient=grad[None], history=net.initial_history(x0[None]), pinned=pinned, graph=graph,
+        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=True,
+    )
+    # Run a second step to verify graph replay + Krylov state carryover!
+    u_e2, _ = r_eager(
+        gradient=grad[None] * 0.8, history=h_e, pinned=pinned, graph=graph,
+        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=False,
+    )
+    u_g2, _ = r_graph(
+        gradient=grad[None] * 0.8, history=h_g, pinned=pinned, graph=graph,
+        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=False,
+    )
+    assert len(r_graph._runner_graphs) >= 1, "Expected bucketed CUDA graph to be captured"
+    diff1 = float((u_g - u_e).abs().max().item())
+    diff2 = float((u_g2 - u_e2).abs().max().item())
+    assert diff1 < 1e-4, f"Step 1 graphed vs eager mismatch: {diff1:.3e}"
+    assert diff2 < 1e-4, f"Step 2 graphed vs eager mismatch: {diff2:.3e}"
+
