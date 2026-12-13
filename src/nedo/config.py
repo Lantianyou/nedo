@@ -119,6 +119,25 @@ class NetworkConfig:
         Field(ge=0.0, le=1.0, allow_inf_nan=False),
         Knob("solver", "Neural soft-mode correction weight inside SA-AMG.", requires=(Requirement("sa_amg_precond"),), packed="external"),
     ] = 0.0
+    # --- experimental next-gen architecture knobs (default OFF; opt-in only) -------------------------------------
+    coarse_attn: Annotated[
+        bool,
+        Knob("arch", "Pre-LN multi-head global self-attention on the coarsest multigrid level.", fused=False, stability="experimental"),
+    ] = False
+    physics_moe: Annotated[
+        bool,
+        Knob(
+            "arch",
+            "Sparse Top-2 of 8 MoE FFN routed strictly by dimensionless local physical invariants (no family ID).",
+            requires=(_HESS,),
+            fused=False,
+            stability="experimental",
+        ),
+    ] = False
+    net_bf16: Annotated[
+        bool,
+        Knob("behavior", "Run neural core under CUDA BF16 autocast while keeping physics/Hessian/AMG in FP32/FP64.", fused=False, stability="experimental"),
+    ] = False
 
     @model_validator(mode="after")
     def _validate_invariants(self) -> "NetworkConfig":

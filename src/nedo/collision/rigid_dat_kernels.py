@@ -869,6 +869,406 @@ def _dat_ee_narrow_fb_kernel(
     )
 
 
+@wp.kernel(grid_stride=False)
+def _dat_vt_narrow_fast_gs_kernel(
+    x_cur: wp.array(dtype=wp.vec3d),
+    x_prop: wp.array(dtype=wp.vec3d),
+    faces: wp.array2d(dtype=wp.int32),
+    v_body: wp.array(dtype=wp.int32),
+    pair_v: wp.array(dtype=wp.int32),
+    pair_f: wp.array(dtype=wp.int32),
+    max_vt_pairs: int,
+    stride: int,
+    gamma: wp.float64,
+    vert_frac_q: wp.array(dtype=wp.int64),
+    body_frac_q: wp.array(dtype=wp.int64),
+    counters: wp.array(dtype=wp.int32),
+    max_planes: int,
+    out_bid: wp.array(dtype=wp.int32),
+    out_vid: wp.array(dtype=wp.int32),
+    out_n: wp.array(dtype=wp.vec3d),
+    out_t: wp.array(dtype=wp.float64),
+    fb_idx: wp.array(dtype=wp.int32),
+    max_fb: int,
+):
+    n_pairs = wp.min(int(counters[0]), max_vt_pairs)
+    for tid in range(wp.tid(), n_pairs, stride):
+        v = int(pair_v[tid])
+        f = int(pair_f[tid])
+        t0 = int(faces[f, 0])
+        t1 = int(faces[f, 1])
+        t2 = int(faces[f, 2])
+
+        pv = x_cur[v]
+        p0 = x_cur[t0]
+        p1 = x_cur[t1]
+        p2 = x_cur[t2]
+        pv1 = x_prop[v]
+        p01 = x_prop[t0]
+        p11 = x_prop[t1]
+        p21 = x_prop[t2]
+
+        margin = wp.float64(1.0e-4)
+        v_lo = wp.min(pv, pv1)
+        v_hi = wp.max(pv, pv1)
+        f_lo = wp.min(wp.min(p0, p01), wp.min(wp.min(p1, p11), wp.min(p2, p21)))
+        f_hi = wp.max(wp.max(p0, p01), wp.max(wp.max(p1, p11), wp.max(p2, p21)))
+        if (
+            v_hi[0] < f_lo[0] - margin or f_hi[0] < v_lo[0] - margin
+            or v_hi[1] < f_lo[1] - margin or f_hi[1] < v_lo[1] - margin
+            or v_hi[2] < f_lo[2] - margin or f_hi[2] < v_lo[2] - margin
+        ):
+            continue
+
+        scale = wp.max(
+            wp.float64(1.0),
+            wp.max(wp.max(_max_abs_vec3d(pv), _max_abs_vec3d(p0)), wp.max(_max_abs_vec3d(p1), _max_abs_vec3d(p2))),
+        )
+        eps = wp.max(wp.float64(1.0e-6), wp.float64(4.0 * 1.1920929e-7) * scale)
+
+        r_sep = _classify_vt_r_f64(pv, p0, p1, p2)
+        ok, best_n, best_sup, best_gap = _certify_vt_unoriented_f64(r_sep, pv, p0, p1, p2)
+        if not (ok and best_gap >= wp.float64(2.0) * eps):
+            fslot = wp.atomic_add(counters, 3, 1)
+            if fslot < max_fb:
+                fb_idx[fslot] = tid
+            continue
+
+        dv = pv1 - pv
+        dt0 = p01 - p0
+        dt1 = p11 - p1
+        dt2 = p21 - p2
+        z0 = wp.float64(0.0)
+        v_app = wp.max(-wp.dot(best_n, dv), z0)
+        t_app = wp.max(wp.max(wp.dot(best_n, dt0), wp.dot(best_n, dt1)), wp.max(wp.dot(best_n, dt2), z0))
+        tot = v_app + t_app
+        ratio = wp.float64(0.5)
+        if tot > z0:
+            ratio = t_app / tot
+        lo_r = wp.max(wp.float64(0.05), eps / best_gap)
+        ratio = wp.clamp(ratio, lo_r, wp.float64(1.0) - lo_r)
+        plane = best_sup + (ratio * best_gap) * best_n
+
+        _record_clip_f64(
+            v, pv, dv, best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            t0, p0, dt0, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            t1, p1, dt1, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            t2, p2, dt2, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+
+
+@wp.kernel(grid_stride=False)
+def _dat_vt_narrow_fb_gs_kernel(
+    x_cur: wp.array(dtype=wp.vec3d),
+    x_prop: wp.array(dtype=wp.vec3d),
+    faces: wp.array2d(dtype=wp.int32),
+    v_body: wp.array(dtype=wp.int32),
+    pair_v: wp.array(dtype=wp.int32),
+    pair_f: wp.array(dtype=wp.int32),
+    fb_idx: wp.array(dtype=wp.int32),
+    max_fb: int,
+    stride: int,
+    gamma: wp.float64,
+    vert_frac_q: wp.array(dtype=wp.int64),
+    body_frac_q: wp.array(dtype=wp.int64),
+    counters: wp.array(dtype=wp.int32),
+    max_planes: int,
+    out_bid: wp.array(dtype=wp.int32),
+    out_vid: wp.array(dtype=wp.int32),
+    out_n: wp.array(dtype=wp.vec3d),
+    out_t: wp.array(dtype=wp.float64),
+):
+    n_fb = wp.min(int(counters[3]), max_fb)
+    for k in range(wp.tid(), n_fb, stride):
+        tid = int(fb_idx[k])
+        v = int(pair_v[tid])
+        f = int(pair_f[tid])
+        t0 = int(faces[f, 0])
+        t1 = int(faces[f, 1])
+        t2 = int(faces[f, 2])
+        pv, p0, p1, p2 = x_cur[v], x_cur[t0], x_cur[t1], x_cur[t2]
+        dv, dt0, dt1, dt2 = x_prop[v] - pv, x_prop[t0] - p0, x_prop[t1] - p1, x_prop[t2] - p2
+
+        z0 = wp.float64(0.0)
+        scale = wp.max(
+            wp.float64(1.0),
+            wp.max(wp.max(_max_abs_vec3d(pv), _max_abs_vec3d(p0)), wp.max(_max_abs_vec3d(p1), _max_abs_vec3d(p2))),
+        )
+        eps = wp.max(wp.float64(1.0e-6), wp.float64(4.0 * 1.1920929e-7) * scale)
+        r_sep = _classify_vt_r_f64(pv, p0, p1, p2)
+        ok, best_n, best_sup, best_gap = _certify_vt_unoriented_f64(r_sep, pv, p0, p1, p2)
+        if not ok:
+            best_n = wp.vec3d(z0, z0, z0)
+            best_sup = p0
+            best_gap = z0
+
+        ab = p1 - p0
+        ac = p2 - p0
+        bc = p2 - p1
+        fn = wp.cross(ab, ac)
+        fn_len = wp.sqrt(wp.dot(fn, fn))
+        if fn_len > wp.float64(1.0e-12):
+            fn = fn / fn_len
+            for ax_i in range(4):
+                axis = fn
+                if ax_i == 1:
+                    axis = wp.cross(fn, ab)
+                elif ax_i == 2:
+                    axis = wp.cross(fn, ac)
+                elif ax_i == 3:
+                    axis = wp.cross(fn, bc)
+                ok_i, ni, sup_i, gap_i = _certify_vt_unoriented_f64(axis, pv, p0, p1, p2)
+                if ok_i and gap_i > best_gap:
+                    best_n = ni
+                    best_sup = sup_i
+                    best_gap = gap_i
+
+        if best_gap <= z0:
+            continue
+
+        v_app = wp.max(-wp.dot(best_n, dv), z0)
+        t_app = wp.max(wp.max(wp.dot(best_n, dt0), wp.dot(best_n, dt1)), wp.max(wp.dot(best_n, dt2), z0))
+        ratio = wp.float64(0.5)
+        if best_gap >= wp.float64(2.0) * eps:
+            tot = v_app + t_app
+            if tot > z0:
+                ratio = t_app / tot
+            lo_r = wp.max(wp.float64(0.05), eps / best_gap)
+            ratio = wp.clamp(ratio, lo_r, wp.float64(1.0) - lo_r)
+        plane = best_sup + (ratio * best_gap) * best_n
+
+        _record_clip_f64(
+            v, pv, dv, best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            t0, p0, dt0, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            t1, p1, dt1, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            t2, p2, dt2, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+
+
+@wp.kernel(grid_stride=False)
+def _dat_ee_narrow_fast_gs_kernel(
+    x_cur: wp.array(dtype=wp.vec3d),
+    x_prop: wp.array(dtype=wp.vec3d),
+    edges: wp.array2d(dtype=wp.int32),
+    v_body: wp.array(dtype=wp.int32),
+    pair_ea: wp.array(dtype=wp.int32),
+    pair_eb: wp.array(dtype=wp.int32),
+    max_ee_pairs: int,
+    stride: int,
+    gamma: wp.float64,
+    vert_frac_q: wp.array(dtype=wp.int64),
+    body_frac_q: wp.array(dtype=wp.int64),
+    counters: wp.array(dtype=wp.int32),
+    max_planes: int,
+    out_bid: wp.array(dtype=wp.int32),
+    out_vid: wp.array(dtype=wp.int32),
+    out_n: wp.array(dtype=wp.vec3d),
+    out_t: wp.array(dtype=wp.float64),
+    fb_idx: wp.array(dtype=wp.int32),
+    max_fb: int,
+):
+    n_pairs = wp.min(int(counters[1]), max_ee_pairs)
+    for tid in range(wp.tid(), n_pairs, stride):
+        ea = int(pair_ea[tid])
+        eb = int(pair_eb[tid])
+        a0 = int(edges[ea, 0])
+        a1 = int(edges[ea, 1])
+        b0 = int(edges[eb, 0])
+        b1 = int(edges[eb, 1])
+
+        pa0, pa1 = x_cur[a0], x_cur[a1]
+        pb0, pb1 = x_cur[b0], x_cur[b1]
+        pa01, pa11 = x_prop[a0], x_prop[a1]
+        pb01, pb11 = x_prop[b0], x_prop[b1]
+
+        margin = wp.float64(1.0e-4)
+        a_lo = wp.min(wp.min(pa0, pa01), wp.min(pa1, pa11))
+        a_hi = wp.max(wp.max(pa0, pa01), wp.max(pa1, pa11))
+        b_lo = wp.min(wp.min(pb0, pb01), wp.min(pb1, pb11))
+        b_hi = wp.max(wp.max(pb0, pb01), wp.max(pb1, pb11))
+        if (
+            a_hi[0] < b_lo[0] - margin or b_hi[0] < a_lo[0] - margin
+            or a_hi[1] < b_lo[1] - margin or b_hi[1] < a_lo[1] - margin
+            or a_hi[2] < b_lo[2] - margin or b_hi[2] < a_lo[2] - margin
+        ):
+            continue
+
+        one = wp.float64(1.0)
+        scale = wp.max(
+            one,
+            wp.max(wp.max(_max_abs_vec3d(pa0), _max_abs_vec3d(pa1)), wp.max(_max_abs_vec3d(pb0), _max_abs_vec3d(pb1))),
+        )
+        eps = wp.max(wp.float64(1.0e-6), wp.float64(4.0 * 1.1920929e-7) * scale)
+
+        axis0 = _classify_ee_r_f64(pa0, pa1, pb0, pb1)
+        ok, best_n, best_sup, best_gap = _certify_ee_unoriented_f64(axis0, pa0, pa1, pb0, pb1)
+        if not (ok and best_gap >= wp.float64(2.0) * eps):
+            fslot = wp.atomic_add(counters, 4, 1)
+            if fslot < max_fb:
+                fb_idx[fslot] = tid
+            continue
+
+        da0, da1 = pa01 - pa0, pa11 - pa1
+        db0, db1 = pb01 - pb0, pb11 - pb1
+        z0 = wp.float64(0.0)
+        a_app = wp.max(wp.max(-wp.dot(best_n, da0), -wp.dot(best_n, da1)), z0)
+        b_app = wp.max(wp.max(wp.dot(best_n, db0), wp.dot(best_n, db1)), z0)
+        tot = a_app + b_app
+        ratio = wp.float64(0.5)
+        if tot > z0:
+            ratio = b_app / tot
+        lo_r = wp.max(wp.float64(0.05), eps / best_gap)
+        ratio = wp.clamp(ratio, lo_r, one - lo_r)
+        plane = best_sup + (ratio * best_gap) * best_n
+
+        _record_clip_f64(
+            a0, pa0, da0, best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            a1, pa1, da1, best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            b0, pb0, db0, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            b1, pb1, db1, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+
+
+@wp.kernel(grid_stride=False)
+def _dat_ee_narrow_fb_gs_kernel(
+    x_cur: wp.array(dtype=wp.vec3d),
+    x_prop: wp.array(dtype=wp.vec3d),
+    edges: wp.array2d(dtype=wp.int32),
+    v_body: wp.array(dtype=wp.int32),
+    pair_ea: wp.array(dtype=wp.int32),
+    pair_eb: wp.array(dtype=wp.int32),
+    fb_idx: wp.array(dtype=wp.int32),
+    max_fb: int,
+    stride: int,
+    gamma: wp.float64,
+    vert_frac_q: wp.array(dtype=wp.int64),
+    body_frac_q: wp.array(dtype=wp.int64),
+    counters: wp.array(dtype=wp.int32),
+    max_planes: int,
+    out_bid: wp.array(dtype=wp.int32),
+    out_vid: wp.array(dtype=wp.int32),
+    out_n: wp.array(dtype=wp.vec3d),
+    out_t: wp.array(dtype=wp.float64),
+):
+    n_fb = wp.min(int(counters[4]), max_fb)
+    for k in range(wp.tid(), n_fb, stride):
+        tid = int(fb_idx[k])
+        ea = int(pair_ea[tid])
+        eb = int(pair_eb[tid])
+        a0, a1 = int(edges[ea, 0]), int(edges[ea, 1])
+        b0, b1 = int(edges[eb, 0]), int(edges[eb, 1])
+        pa0, pa1, pb0, pb1 = x_cur[a0], x_cur[a1], x_cur[b0], x_cur[b1]
+        da0, da1, db0, db1 = x_prop[a0] - pa0, x_prop[a1] - pa1, x_prop[b0] - pb0, x_prop[b1] - pb1
+
+        z0 = wp.float64(0.0)
+        one = wp.float64(1.0)
+        scale = wp.max(
+            one,
+            wp.max(wp.max(_max_abs_vec3d(pa0), _max_abs_vec3d(pa1)), wp.max(_max_abs_vec3d(pb0), _max_abs_vec3d(pb1))),
+        )
+        eps = wp.max(wp.float64(1.0e-6), wp.float64(4.0 * 1.1920929e-7) * scale)
+        axis0 = _classify_ee_r_f64(pa0, pa1, pb0, pb1)
+        ok, best_n, best_sup, best_gap = _certify_ee_unoriented_f64(axis0, pa0, pa1, pb0, pb1)
+        if not ok:
+            best_n = wp.vec3d(z0, z0, z0)
+            best_sup = pb0
+            best_gap = z0
+
+        da = pa1 - pa0
+        db = pb1 - pb0
+        da2 = wp.dot(da, da)
+        db2 = wp.dot(db, db)
+        eps18 = wp.float64(1.0e-18)
+        for ax_i in range(7):
+            axis = wp.vec3d(z0, z0, z0)
+            if ax_i == 0:
+                axis = wp.cross(db, da)
+            elif ax_i == 1:
+                if da2 > eps18:
+                    axis = axis0 - (wp.dot(axis0, da) / da2) * da
+            elif ax_i == 2:
+                if db2 > eps18:
+                    axis = axis0 - (wp.dot(axis0, db) / db2) * db
+            elif ax_i == 3:
+                tb = wp.clamp(wp.dot(pa0 - pb0, db) / wp.max(db2, eps18), z0, one)
+                axis = pa0 - (pb0 + tb * db)
+            elif ax_i == 4:
+                tb = wp.clamp(wp.dot(pa1 - pb0, db) / wp.max(db2, eps18), z0, one)
+                axis = pa1 - (pb0 + tb * db)
+            elif ax_i == 5:
+                ta = wp.clamp(wp.dot(pb0 - pa0, da) / wp.max(da2, eps18), z0, one)
+                axis = (pa0 + ta * da) - pb0
+            elif ax_i == 6:
+                ta = wp.clamp(wp.dot(pb1 - pa0, da) / wp.max(da2, eps18), z0, one)
+                axis = (pa0 + ta * da) - pb1
+            ok_i, ni, sup_i, gap_i = _certify_ee_unoriented_f64(axis, pa0, pa1, pb0, pb1)
+            if ok_i and gap_i > best_gap:
+                best_n = ni
+                best_sup = sup_i
+                best_gap = gap_i
+
+        if best_gap <= z0:
+            continue
+
+        a_app = wp.max(wp.max(-wp.dot(best_n, da0), -wp.dot(best_n, da1)), z0)
+        b_app = wp.max(wp.max(wp.dot(best_n, db0), wp.dot(best_n, db1)), z0)
+        ratio = wp.float64(0.5)
+        if best_gap >= wp.float64(2.0) * eps:
+            tot = a_app + b_app
+            if tot > z0:
+                ratio = b_app / tot
+            lo_r = wp.max(wp.float64(0.05), eps / best_gap)
+            ratio = wp.clamp(ratio, lo_r, one - lo_r)
+        plane = best_sup + (ratio * best_gap) * best_n
+
+        _record_clip_f64(
+            a0, pa0, da0, best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            a1, pa1, da1, best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            b0, pb0, db0, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+        _record_clip_f64(
+            b1, pb1, db1, -best_n, plane, gamma, eps,
+            v_body, vert_frac_q, body_frac_q, counters, max_planes, out_bid, out_vid, out_n, out_t,
+        )
+
+
 # ----------------------------------------------------------------------------------------------
 # Persistent GPU workspace for RigidConsistentDAT
 # ----------------------------------------------------------------------------------------------
@@ -1236,6 +1636,158 @@ class RigidDATWarpWorkspace:
             else torch.empty(0, dtype=torch.float64, device=self.device)
         )
         return vert_fracs, body_fracs, n_planes, self._out_bid, self._out_vid, self._out_n, self._out_t
+
+    @torch.no_grad()
+    def launch_pass_async(
+        self,
+        x_cur_s: torch.Tensor,
+        x_prop_s: torch.Tensor,
+        gamma: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-host-sync GPU Pass-1 exact float64 separating-plane DAT via device-count grid-stride kernels.
+
+        Returns ``(vert_fracs, body_fracs, counters_and_caps)`` entirely on GPU without any ``.cpu()`` or ``.item()``
+        synchronization. ``counters_and_caps`` is an int32 GPU tensor of shape ``(6,)``:
+        ``[overflow_vt, overflow_ee, overflow_fb, overflow_planes, n_planes, 0]``.
+        """
+        xc = x_cur_s.contiguous()
+        xp = x_prop_s.contiguous()
+        xc_wp = from_torch(xc, dtype=wp.vec3d)
+        xp_wp = from_torch(xp, dtype=wp.vec3d)
+        dim_aabb = max(5, self.nv, self.nf, self.ne, self.nb)
+        gamma64 = wp.float64(gamma)
+        vt_stride = min(self._max_vt_pairs, 4096)
+        ee_stride = min(self._max_ee_pairs, 4096)
+        fb_stride = min(self._max_fb, 512)
+
+        with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
+            wp.launch(
+                _dat_build_aabbs_kernel,
+                dim=dim_aabb,
+                inputs=[
+                    xc_wp, xp_wp, self._faces_wp, self._edges_wp,
+                    self.nv, self.nf, self.ne, self.nb,
+                    self._vert_lo_wp, self._vert_hi_wp,
+                    self._face_lo_wp, self._face_hi_wp,
+                    self._edge_lo_wp, self._edge_hi_wp,
+                    self._vert_moved_wp,
+                    self._vert_frac_q_wp, self._body_frac_q_wp, self._counters_wp,
+                ],
+                device=self.wp_device,
+            )
+
+            need_rebuild = (self._bvh_step % 32 == 0)
+            self._bvh_step += 1
+
+            if self.nf > 0:
+                if self._face_bvh is None:
+                    self._face_bvh = wp.Bvh(self._face_lo_wp, self._face_hi_wp)
+                elif need_rebuild:
+                    self._face_bvh.rebuild()
+                else:
+                    self._face_bvh.refit()
+
+            if self.ne > 1:
+                if self._edge_bvh is None:
+                    self._edge_bvh = wp.Bvh(self._edge_lo_wp, self._edge_hi_wp)
+                elif need_rebuild:
+                    self._edge_bvh.rebuild()
+                else:
+                    self._edge_bvh.refit()
+
+            if self.nv > 0 and self.nf > 0 and self._face_bvh is not None:
+                wp.launch(
+                    _dat_bvh_collect_vt_kernel,
+                    dim=self.nv,
+                    inputs=[
+                        self._face_bvh.id,
+                        self._vert_lo_wp, self._vert_hi_wp, self._vert_moved_wp,
+                        self._faces_wp, self._v_body_wp, self._f_body_wp,
+                        self._v_dom_wp, self._f_dom_wp, self.self_contact,
+                        self._max_vt_pairs, self._counters_wp,
+                        self._pair_v_wp, self._pair_f_wp,
+                    ],
+                    device=self.wp_device,
+                )
+                wp.launch(
+                    _dat_vt_narrow_fast_gs_kernel,
+                    dim=vt_stride,
+                    inputs=[
+                        xc_wp, xp_wp, self._faces_wp, self._v_body_wp,
+                        self._pair_v_wp, self._pair_f_wp, self._max_vt_pairs, vt_stride, gamma64,
+                        self._vert_frac_q_wp, self._body_frac_q_wp,
+                        self._counters_wp, self._max_planes,
+                        self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
+                        self._vt_fb_wp, self._max_fb,
+                    ],
+                    device=self.wp_device,
+                )
+                wp.launch(
+                    _dat_vt_narrow_fb_gs_kernel,
+                    dim=fb_stride,
+                    inputs=[
+                        xc_wp, xp_wp, self._faces_wp, self._v_body_wp,
+                        self._pair_v_wp, self._pair_f_wp, self._vt_fb_wp, self._max_fb, fb_stride, gamma64,
+                        self._vert_frac_q_wp, self._body_frac_q_wp,
+                        self._counters_wp, self._max_planes,
+                        self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
+                    ],
+                    device=self.wp_device,
+                )
+
+            if self.ne > 1 and self._edge_bvh is not None:
+                wp.launch(
+                    _dat_bvh_collect_ee_kernel,
+                    dim=self.ne,
+                    inputs=[
+                        self._edge_bvh.id,
+                        self._edge_lo_wp, self._edge_hi_wp, self._vert_moved_wp,
+                        self._edges_wp, self._e_body_wp, self._e_dom_wp, self.self_contact,
+                        self._max_ee_pairs, self._counters_wp,
+                        self._pair_ea_wp, self._pair_eb_wp,
+                    ],
+                    device=self.wp_device,
+                )
+                wp.launch(
+                    _dat_ee_narrow_fast_gs_kernel,
+                    dim=ee_stride,
+                    inputs=[
+                        xc_wp, xp_wp, self._edges_wp, self._v_body_wp,
+                        self._pair_ea_wp, self._pair_eb_wp, self._max_ee_pairs, ee_stride, gamma64,
+                        self._vert_frac_q_wp, self._body_frac_q_wp,
+                        self._counters_wp, self._max_planes,
+                        self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
+                        self._ee_fb_wp, self._max_fb,
+                    ],
+                    device=self.wp_device,
+                )
+                wp.launch(
+                    _dat_ee_narrow_fb_gs_kernel,
+                    dim=fb_stride,
+                    inputs=[
+                        xc_wp, xp_wp, self._edges_wp, self._v_body_wp,
+                        self._pair_ea_wp, self._pair_eb_wp, self._ee_fb_wp, self._max_fb, fb_stride, gamma64,
+                        self._vert_frac_q_wp, self._body_frac_q_wp,
+                        self._counters_wp, self._max_planes,
+                        self._out_bid_wp, self._out_vid_wp, self._out_n_wp, self._out_t_wp,
+                    ],
+                    device=self.wp_device,
+                )
+
+        c = self._counters
+        ov_vt = (c[0] > self._max_vt_pairs).to(torch.int32)
+        ov_ee = (c[1] > self._max_ee_pairs).to(torch.int32)
+        ov_fb = ((c[3] > self._max_fb) | (c[4] > self._max_fb)).to(torch.int32)
+        ov_pl = (c[2] > self._max_planes).to(torch.int32)
+        status = torch.stack((ov_vt, ov_ee, ov_fb, ov_pl, c[2], c.new_zeros(())))
+
+        vert_fracs = self._vert_frac_q[: self.nv].to(dtype=torch.float64) * (1.0 / _FRAC_SCALE_F64)
+        body_fracs = (
+            self._body_frac_q[: self.nb].to(dtype=torch.float64) * (1.0 / _FRAC_SCALE_F64)
+            if self.nb > 0
+            else torch.empty(0, dtype=torch.float64, device=self.device)
+        )
+        return vert_fracs, body_fracs, status
 
 
 # ----------------------------------------------------------------------------------------------

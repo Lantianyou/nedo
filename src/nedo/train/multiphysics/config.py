@@ -42,6 +42,7 @@ ARCH_FIELDS: tuple[str, ...] = (
     "target_coarsen_ratio", "amg_ratio_threshold", "offset_min", "offset_max", "coarse_skip", "interface_features",
     "spectral_film", "secant_momentum", "hessian_frame", "stiff_msg", "rodrigues_coarse", "conserve_momentum",
     "geom_features", "zero_dir_bias", "krylov_dim", "krylov_pre_residual", "krylov_res_encoder", "sa_amg_nn_residual",
+    "coarse_attn", "physics_moe", "net_bf16",
 )
 
 ALL_FAMILIES: tuple[str, ...] = registered_families()
@@ -482,6 +483,14 @@ class GeneralistConfig:
     krylov_res_encoder: bool | None = None
     sa_amg_nn_residual: float | None = None
     """Weight of the neural soft-mode correction in SA-AMG (solver knob; see ``nedo.config.NetworkConfig``)."""
+    coarse_attn: bool | None = None
+    """Experimental: Pre-LN global multi-head self-attention on coarsest aggregates."""
+    physics_moe: bool | None = None
+    """Experimental: Sparse Top-2 of 8 MoE FFN routed strictly by dimensionless local physical invariants."""
+    net_bf16: bool | None = None
+    """Experimental: Run neural core under CUDA BF16 autocast while keeping physics/Hessian/AMG in FP32/FP64."""
+    moe_aux_weight: float = 0.01
+    """Load-balancing auxiliary loss weight when ``physics_moe=True``."""
     sa_amg_cotrain: bool = False
     """Enable differentiable SA-AMG co-training on proc_cloth."""
     compile: bool = False

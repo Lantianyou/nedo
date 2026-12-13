@@ -765,13 +765,16 @@ class RigidConsistentDAT:
             if self.pinned is not None:
                 pin_abd = self.pinned[off : off + 4 * nb].reshape(nb, 4).any(dim=1)
                 self._pinned_body_np = pin_abd.detach().cpu().numpy()
+                self._pinned_body_gpu = pin_abd.detach().to(device=dev, dtype=torch.bool)
             else:
                 self._pinned_body_np = np.zeros(nb, dtype=bool)
+                self._pinned_body_gpu = torch.zeros(nb, dtype=torch.bool, device=dev)
         else:
             self._radii_gyr = torch.empty(0, dtype=torch.float64, device=dev)
             self._radii_gyr_np = np.empty(0, dtype=np.float64)
             self._lengths_np = np.empty(0, dtype=np.float64)
             self._pinned_body_np = np.empty(0, dtype=bool)
+            self._pinned_body_gpu = torch.empty(0, dtype=torch.bool, device=dev)
 
     def _get_warp_workspace(self):
         if self._warp_ws is None:
@@ -1152,6 +1155,42 @@ class RigidConsistentDAT:
             pin = self.pinned if self.pinned.device == x_cur.device else self.pinned.to(device=x_cur.device)
             out[pin] = x_prop[pin]
         return out, min_def_frac
+
+    @torch.no_grad()
+    def project_pass1_async(
+        self,
+        proposed: torch.Tensor,
+        current: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-host-sync GPU Pass-1 exact float64 DAT projection.
+
+        Returns ``(x_pass1, status_i32)`` where ``status_i32`` has shape ``(6,)`` on GPU:
+        ``[overflow_vt, overflow_ee, overflow_fb, overflow_planes, n_planes, needs_reproj]``.
+        When ``overflow == 0`` and ``needs_reproj == 0``, ``x_pass1`` is numerically identical to
+        :meth:`project` without a single GPU->CPU synchronization.
+        """
+        orig_dtype = current.dtype
+        dev = current.device
+        ipc = self.surface_ipc
+        nv = ipc.num_surface_verts
+        if nv == 0 or not (self.use_warp and dev.type == "cuda"):
+            return proposed.detach().to(dtype=orig_dtype), torch.zeros(6, dtype=torch.int32, device=dev)
+
+        x_cur = current.detach().to(dtype=torch.float64, device=dev)
+        x_prop = proposed.detach().to(dtype=torch.float64, device=dev)
+        x_cur_s = ipc.embed_surface(x_cur)
+        x_prop_s = ipc.embed_surface(x_prop)
+        ws = self._get_warp_workspace()
+        vert_fracs, body_fracs, status = ws.launch_pass_async(x_cur_s, x_prop_s, self.gamma)
+        x_state, _ = self._apply_consistent_fractions(
+            x_cur, x_prop, vert_fracs, body_fracs, need_min_def=False
+        )
+        if self.enable_reprojection and ipc.num_abd_bodies > 0 and self.max_reproject_passes > 0:
+            pin_b = self._pinned_body_gpu if self._pinned_body_gpu.device == dev else self._pinned_body_gpu.to(dev)
+            body_clipped = ((~pin_b) & (body_fracs < (1.0 - 1e-5))).any()
+            needs_reproj = ((status[4] > 0) & body_clipped).to(torch.int32)
+            status = torch.cat((status[:5], needs_reproj.reshape(1)))
+        return x_state.to(dtype=orig_dtype), status
 
     @torch.no_grad()
     def project(

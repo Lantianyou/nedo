@@ -153,6 +153,12 @@ def unsupported_reasons_v2(network, graph=None) -> list[str]:
     geom_features = bool(getattr(network, "geom_features", False))
     krylov_dim = int(getattr(network, "krylov_dim", 0))
     krylov_res_encoder = bool(getattr(network, "krylov_res_encoder", False))
+    if bool(getattr(network, "coarse_attn", False)):
+        return ["coarse_attn=True not yet supported by fused engine"]
+    if bool(getattr(network, "physics_moe", False)):
+        return ["physics_moe=True not yet supported by fused engine"]
+    if bool(getattr(network, "net_bf16", False)):
+        return ["net_bf16=True not yet supported by fused engine"]
     if krylov_dim < 0 or krylov_dim == 1 or krylov_dim > 64:
         return [f"krylov_dim={krylov_dim} outside {{0}} U [2, 64]"]
     cond_dim = REGIME_DIM + (INTERFACE_DIM if interface_features else 0)

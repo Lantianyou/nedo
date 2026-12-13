@@ -129,6 +129,9 @@ class MultigridMeshGraph(MeshGraph):
     restrict_members: torch.Tensor | None = None
     restrict_row_ptr: torch.Tensor | None = None
     vertex_stiffness: torch.Tensor | None = None
+    coarse_lengths: tuple[int, ...] | None = None
+    coarse_pad_idx: torch.Tensor | None = None
+    coarse_pad_mask: torch.Tensor | None = None
 
     @classmethod
     def build(
@@ -446,6 +449,7 @@ def join_multigrid_graphs(graphs: list[MeshGraph]) -> MeshGraph:
     edge_count = 0
     has_coarse = bool(graphs) and has_coarse_flags[0]
     coarse_graphs: list[MeshGraph] = []
+    coarse_lens: list[int] = []
     f2c_list: list[torch.Tensor] = []
     r_members: list[torch.Tensor] = []
     r_rows: list[torch.Tensor] = []
@@ -462,6 +466,7 @@ def join_multigrid_graphs(graphs: list[MeshGraph]) -> MeshGraph:
             assert graph.restrict_members is not None and graph.restrict_row_ptr is not None
             nc = len(graph.coarse.row_ptr) - 1
             coarse_graphs.append(graph.coarse)
+            coarse_lens.append(nc)
             f2c_list.append(graph.fine_to_coarse + coarse_vertices)
             r_members.append(graph.restrict_members + vertices)
             r_rows.append(graph.restrict_row_ptr[:-1] + vertices)
@@ -475,6 +480,16 @@ def join_multigrid_graphs(graphs: list[MeshGraph]) -> MeshGraph:
     last_mg = graphs[-1]
     assert isinstance(last_mg, MultigridMeshGraph) and last_mg.restrict_row_ptr is not None
     r_rows.append(last_mg.restrict_row_ptr.new_full((1,), vertices))
+    c_lens_t = tuple(coarse_lens)
+    pad_idx: torch.Tensor | None = None
+    pad_mask: torch.Tensor | None = None
+    if len(c_lens_t) > 1:
+        dev = last_mg.row_ptr.device
+        c_max = max(c_lens_t)
+        lens_dev = torch.tensor(c_lens_t, dtype=torch.long, device=dev)
+        ar = torch.arange(c_max, dtype=torch.long, device=dev)
+        pad_mask = ar[None, :] < lens_dev[:, None]  # (B, C_max)
+        pad_idx = pad_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)  # (C_total,)
     return MultigridMeshGraph(
         torch.cat(neighbors),
         torch.cat(rows),
@@ -482,6 +497,9 @@ def join_multigrid_graphs(graphs: list[MeshGraph]) -> MeshGraph:
         fine_to_coarse=torch.cat(f2c_list),
         restrict_members=torch.cat(r_members),
         restrict_row_ptr=torch.cat(r_rows),
+        coarse_lengths=c_lens_t,
+        coarse_pad_idx=pad_idx,
+        coarse_pad_mask=pad_mask,
     )
 
 

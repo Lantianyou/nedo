@@ -672,11 +672,18 @@ def _family_forward(run: _Run, f: str, step: int, *, batch_frac: float = 1.0) ->
         orig_bs = int(ad_any.batch_size)
         ad_any.batch_size = max(1, int(round(orig_bs * batch_frac)))
     try:
+        pop_aux = getattr(run.network, "pop_moe_aux_loss", None)
+        if callable(pop_aux):
+            pop_aux()
         if _prof.ENABLED:
             with _prof.nvtx_range(f"train.fam.{f}.fwd"):
                 loss_f, st = ad_any.forward_loss(adapter_step)
         else:
             loss_f, st = ad_any.forward_loss(adapter_step)
+        if callable(pop_aux):
+            moe_aux = pop_aux()
+            if isinstance(moe_aux, torch.Tensor) and loss_f is not None and run.args.moe_aux_weight > 0.0:
+                loss_f = loss_f + float(run.args.moe_aux_weight) * moe_aux.to(loss_f.dtype)
     finally:
         if orig_bs is not None:
             ad_any.batch_size = orig_bs
