@@ -2,7 +2,8 @@
 #   cpu  - GitHub-hosted ubuntu-latest (free, unlimited for public repos): every prek hook at the
 #          pre-push stage over all files == `just ci-local` (ruff, eval lock, repo lint, ty, CPU tests).
 #   gpu  - self-hosted local GPU runner (labels: self-hosted, linux, ARM64, gpu): `pytest -m cuda`.
-#          Only trusted events: push to main, manual dispatch, nightly schedule, same-repo PRs.
+#          Opt-in via repo variable `ENABLE_GPU_CI=true` (or `workflow_dispatch` with `run_gpu=true`)
+#          and restricted to trusted events: push to main, manual dispatch, nightly schedule, same-repo PRs.
 # The exam-lock check lives in exam-lock.yml (it must also re-run on PR label changes).
 name: CI
 
@@ -12,12 +13,16 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      run_gpu:
+        description: Run self-hosted GPU tests even if vars.ENABLE_GPU_CI is unset
+        type: boolean
+        default: false
       slow:
         description: Also run slow (>15 s) GPU tests
         type: boolean
         default: false
   schedule:
-    - cron: "23 18 * * *" # nightly 02:23 Asia/Shanghai: full GPU suite incl. slow tests
+    - cron: "23 18 * * *" # nightly 02:23 Asia/Shanghai: full GPU suite incl. slow tests (when ENABLE_GPU_CI=true)
 
 permissions:
   contents: read
@@ -61,12 +66,18 @@ jobs:
     needs: cpu # never spend local GPU time on a change that fails the free checks
     # SECURITY: never run untrusted (fork) code on the self-hosted runner. Also enable
     # Settings -> Actions -> "Require approval for all external contributors" (docs/CI.md).
+    # Opt-in via repository variable ENABLE_GPU_CI=true once a self-hosted GPU runner is online
+    # (or manual workflow_dispatch with run_gpu=true) so runs complete cleanly instead of staying
+    # queued for 24 h when no self-hosted runner is registered.
     if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'schedule' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      (vars.ENABLE_GPU_CI == 'true' && (
+        github.event_name == 'push' ||
+        github.event_name == 'schedule' ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository)
+      )) ||
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.run_gpu == true || vars.ENABLE_GPU_CI == 'true'))
     runs-on: [self-hosted, linux, ARM64, gpu]
     timeout-minutes: 120
     env:

@@ -30,15 +30,17 @@ _BALL_KINDS = ("sphere", "ellipsoid")
 
 def tet_volumes(rest, tets) -> np.ndarray:
     """Signed rest volumes ``(T,)`` with the TetModelBuilder convention (edge vectors as columns)."""
-    corners = np.asarray(rest, dtype=np.float64)[np.asarray(tets, dtype=np.int64)]
-    first = corners[:, 1] - corners[:, 0]
-    second = corners[:, 2] - corners[:, 0]
-    third = corners[:, 3] - corners[:, 0]
-    cross = np.empty_like(second)
-    cross[:, 0] = second[:, 1] * third[:, 2] - second[:, 2] * third[:, 1]
-    cross[:, 1] = second[:, 2] * third[:, 0] - second[:, 0] * third[:, 2]
-    cross[:, 2] = second[:, 0] * third[:, 1] - second[:, 1] * third[:, 0]
-    return np.einsum("ij,ij->i", first, cross) / 6.0
+    rest = np.asarray(rest, dtype=np.float64)
+    tets = np.asarray(tets, dtype=np.int64)
+    p0 = rest[tets[:, 0]]
+    first = rest[tets[:, 1]] - p0
+    second = rest[tets[:, 2]] - p0
+    third = rest[tets[:, 3]] - p0
+    return (
+        first[:, 0] * (second[:, 1] * third[:, 2] - second[:, 2] * third[:, 1])
+        + first[:, 1] * (second[:, 2] * third[:, 0] - second[:, 0] * third[:, 2])
+        + first[:, 2] * (second[:, 0] * third[:, 1] - second[:, 1] * third[:, 0])
+    ) / 6.0
 
 
 def orient_tets(rest, tets) -> np.ndarray:
@@ -90,6 +92,9 @@ class MeshGeometry:
     spacing: np.ndarray = field(default_factory=lambda: np.ones(3))
     cells: tuple[int, int, int] | None = None
     grid_index: np.ndarray | None = None  # (V, 3) integer lattice coordinates for structured meshes
+    _face_table_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         self.rest = np.ascontiguousarray(self.rest, dtype=np.float64)
@@ -97,6 +102,12 @@ class MeshGeometry:
         self.pin_mask = np.ascontiguousarray(self.pin_mask, dtype=bool)
         self.spacing = np.asarray(self.spacing, dtype=np.float64)
         validate_mesh(self.rest, self.tets)
+
+    def face_table(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Cached ``_face_table(self.tets, len(self.rest))`` for this mesh topology."""
+        if self._face_table_cache is None:
+            self._face_table_cache = _face_table(self.tets, len(self.rest))
+        return self._face_table_cache
 
     @property
     def volumes(self) -> np.ndarray:
@@ -223,11 +234,16 @@ def _face_table(tets: np.ndarray, num_verts: int):
     One argsort over face keys yields both: a face is on the boundary when its key has no neighbour
     in the sorted order, and consecutive equal keys are the two tets sharing an interior face.
     """
-    faces = np.sort(tets[:, _OUTWARD_FACES].reshape(-1, 3), axis=1)
-    keys = (faces[:, 0] * num_verts + faces[:, 1]) * num_verts + faces[:, 2]
+    raw = tets[:, _OUTWARD_FACES].reshape(-1, 3)
+    a, b, c = raw[:, 0], raw[:, 1], raw[:, 2]
+    a, b = np.minimum(a, b), np.maximum(a, b)
+    b, c = np.minimum(b, c), np.maximum(b, c)
+    a, b = np.minimum(a, b), np.maximum(a, b)
+    faces = np.stack((a, b, c), axis=1)
+    keys = (a * num_verts + b) * num_verts + c
     order = np.argsort(keys)
     sorted_keys = keys[order]
-    sorted_tets = np.repeat(np.arange(len(tets)), 4)[order]
+    sorted_tets = order >> 2
     duplicates = sorted_keys[1:] == sorted_keys[:-1]
     single = np.ones(len(keys), dtype=bool)
     single[:-1] &= ~duplicates
@@ -238,20 +254,22 @@ def _face_table(tets: np.ndarray, num_verts: int):
     return boundary, adjacency, faces
 
 
-def _boundary_vertices(tets: np.ndarray, num_verts: int) -> np.ndarray:
-    boundary, _adjacency, faces = _face_table(tets, num_verts)
+def _boundary_vertices(tets: np.ndarray, num_verts: int, *,
+                       face_table: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+    boundary, _adjacency, faces = _face_table(tets, num_verts) if face_table is None else face_table
     mask = np.zeros(num_verts, dtype=bool)
     mask[faces[boundary].ravel()] = True
     return mask
 
 
-def _tet_depth(tets: np.ndarray, num_verts: int) -> np.ndarray:
+def _tet_depth(tets: np.ndarray, num_verts: int, *,
+               face_table: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None) -> np.ndarray:
     """Cell layers between each tet's cell and the nearest boundary face (0 for surface cells).
 
     Kuhn meshes carry six tets per cell in contiguous blocks, so the BFS runs over cells linked
     by shared interior faces and the cell depth is mapped back onto its tets.
     """
-    boundary, adjacency, _faces = _face_table(tets, num_verts)
+    boundary, adjacency, _faces = _face_table(tets, num_verts) if face_table is None else face_table
     count = len(tets)
     if count % 6:
         raise ValueError("expected six tets per cell")
@@ -540,14 +558,17 @@ def irregular_sliver_mesh(rng=None, *, max_verts: int = 2500, base: str | None =
         raise ValueError(f"sliver base must be one of {GEOMETRY_KINDS[:4]}, got {base!r}")
     mesh = _GEOMETRY_FUNCTIONS[base](rng, max_verts=max_verts, **(base_kwargs or {}))
     rest, tets = mesh.rest, mesh.tets
-    interior = ~_boundary_vertices(tets, len(rest))
+    ft = mesh.face_table()
+    interior = ~_boundary_vertices(tets, len(rest), face_table=ft)
     strength = rng.uniform(0.15, 0.45) if jitter is None else float(jitter)
     displacement = rng.standard_normal(rest.shape) * (strength * _mean_incident_edge_length(rest, tets))[:, None]
+    displacement[~interior] = 0.0
     candidate = rest
+    trial = np.empty_like(rest)
     scale = 1.0
     for _ in range(12):
-        trial = rest.copy()
-        trial[interior] += scale * displacement[interior]
+        np.multiply(displacement, scale, out=trial)
+        trial += rest
         volumes = tet_volumes(trial, tets)
         if volumes.min() >= min_volume_fraction * volumes.mean():
             candidate = trial
@@ -559,7 +580,9 @@ def irregular_sliver_mesh(rng=None, *, max_verts: int = 2500, base: str | None =
     scaling = np.ones(3)
     scaling[int(rng.integers(3))] = 1.0 / aspect
     candidate = candidate * scaling
-    return replace(mesh, rest=candidate, kind="irregular_sliver_mesh", spacing=mesh.spacing * scaling)
+    result = replace(mesh, rest=candidate, kind="irregular_sliver_mesh", spacing=mesh.spacing * scaling)
+    result._face_table_cache = ft
+    return result
 
 
 _GEOMETRY_FUNCTIONS = {

@@ -1,5 +1,6 @@
 """Unit tests for the procedural tet mesh, material field, loading regime, and curriculum generators."""
 import math
+import os
 import time
 import unittest
 
@@ -773,6 +774,8 @@ class PerformanceTests(unittest.TestCase):
              "stiff_core_soft_skin", "drop_impact"),
             ("cuboid_beam", dict(cells=(28, 6, 6)), "layered_bands", "cantilever_gravity"),
         ]
+        # Shared CI VMs and parallel pytest-xdist workers add 2-4x wall-clock CPU contention.
+        budget = 0.080 if (os.environ.get("CI") or os.environ.get("PYTEST_XDIST_WORKER")) else 0.020
         for kind, geometry_kwargs, pattern, regime in cases:
             generate_tet_sample(kind, pattern, regime, rng=99, geometry_kwargs=geometry_kwargs)  # warm up
             durations = []
@@ -783,7 +786,11 @@ class PerformanceTests(unittest.TestCase):
                 durations.append(time.perf_counter() - start)
             with self.subTest(kind=kind, kwargs=geometry_kwargs):
                 _assert_valid_sample(self, sample)
-                self.assertLess(np.median(durations), 0.020, f"{kind} {geometry_kwargs}: {np.median(durations) * 1e3:.1f} ms")
+                self.assertLess(
+                    np.median(durations),
+                    budget,
+                    f"{kind} {geometry_kwargs}: {np.median(durations) * 1e3:.1f} ms (budget {budget * 1e3:.0f} ms)",
+                )
 
 
 if __name__ == "__main__":

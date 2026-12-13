@@ -47,7 +47,7 @@ def _normalize01(values: np.ndarray) -> np.ndarray:
 
 def _core_mask(mesh: MeshGeometry, skin_depth: int) -> np.ndarray:
     """Tets at least ``skin_depth`` layers below the surface; falls back to the inner half by centroid distance."""
-    depth = _tet_depth(mesh.tets, len(mesh.rest))
+    depth = _tet_depth(mesh.tets, len(mesh.rest), face_table=mesh.face_table())
     deepest = int(depth.max())
     if deepest >= 1:
         return depth >= min(int(skin_depth), deepest)
