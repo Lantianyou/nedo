@@ -34,6 +34,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from nedod_protocol import (  # noqa: E402
+    DEFAULT_CONTROL_URL,
+    daemon_healthy,
+    http_get_json,
+    http_post_json,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "cluster" / "sync_sha.sh"
 REMOTE_PYTHON = "/data/workspace/nedo-foundation/.venv/bin/python"
@@ -350,6 +361,7 @@ QPY
 """
 
     finish = f"  touch {shlex.quote(out_dir + '/auto_bench/done')} || true\n" if auto_bench else ""
+    local_cache_base = "/data/nedod" if host == "gpu-130" else "/data/local/nedod"
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 cleanup() {{
@@ -360,7 +372,12 @@ cd {shlex.quote(checkout)}
 export PYTHONPATH={shlex.quote(checkout + '/src')}
 export OMP_NUM_THREADS=4
 export TORCHINDUCTOR_FX_GRAPH_CACHE=1
-export TORCHINDUCTOR_CACHE_DIR=/data/shared/.cache/torchinductor
+LOCAL_CACHE={shlex.quote(local_cache_base)}
+mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache" 2>/dev/null || LOCAL_CACHE=/tmp/nedod_cache
+mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache"
+export TORCHINDUCTOR_CACHE_DIR="$LOCAL_CACHE/inductor_cache"
+export TRITON_CACHE_DIR="$LOCAL_CACHE/triton_cache"
+export WARP_CACHE_DIR="$LOCAL_CACHE/warp_cache"
 export CUDA_VISIBLE_DEVICES={devs}
 TRAIN_PYTHON=({REMOTE_PYTHON})
 if ! {REMOTE_PYTHON} -c "import tyro" 2>/dev/null; then
@@ -540,7 +557,92 @@ def _select_free_bench_slots(*, all_free: bool = False, include_latency_slot: bo
     return free[:max_slots]
 
 
-def cmd_status(_args: argparse.Namespace) -> int:
+def _print_daemon_status(st: dict[str, Any]) -> None:
+    nodes = st.get("nodes", {})
+    legacy_locks = st.get("legacy_lane_locks", {})
+    leases = st.get("leases", [])
+    workers = st.get("workers", [])
+    total_busy = 0
+    busy_map: dict[str, set[int]] = {}
+    for host in HOSTS:
+        ndata = nodes.get(host)
+        if not ndata or ndata.get("stale"):
+            print(f"=== {host} (STALE/OFFLINE) ===")
+            busy_map[host] = set(range(HOST_GPU_COUNTS[host]))
+            total_busy += HOST_GPU_COUNTS[host]
+            continue
+        gpus = ndata.get("gpus", [])
+        ext_busy = {int(g["index"]) for g in gpus if g.get("external_busy")}
+        busy_map[host] = ext_busy
+        total_busy += len(ext_busy)
+        print(f"=== {host} (ext_busy={sorted(ext_busy)}, age={ndata.get('age_s', 0)}s) ===")
+        for g in gpus:
+            w_tag = f" [warm={len(g.get('worker_pids', []))}]" if g.get("worker_pids") else ""
+            print(
+                f"  {g['index']}, x{g['pcie_width']:2d}, {g['util_pct']:4.0f} %, "
+                f"{g['mem_used_mib']:5d} MiB, {g['power_w']:5.1f} W{w_tag}"
+            )
+
+    def _print_lane_group(title: str, lanes: dict[str, tuple[str, str, int]]) -> None:
+        print(f"\n=== {title} ===")
+        for lname, (host, devs, port) in lanes.items():
+            dev_set = {int(x) for x in devs.split(",")}
+            gpu_free = dev_set.isdisjoint(busy_map.get(host, set()))
+            lease = legacy_locks.get(lname)
+            if not gpu_free:
+                lease_tag = f" (name={lease.get('name', '?')}, pid={lease.get('pid', '?')})" if lease else ""
+                state = f"BUSY{lease_tag}"
+            elif lease is not None:
+                state = f"LOCKED(name={lease.get('name', '?')}, pid={lease.get('pid', '?')})"
+            else:
+                state = "FREE"
+            print(f"  {lname:6s}: {host}:{devs:7s} ({len(dev_set)} GPU, port {port}) -> {state}")
+
+    _print_lane_group("DDP Lanes (4-GPU x16)", DDP_LANES)
+    _print_lane_group("Flex / Scout Lanes (7-GPU Overflow)", FLEX_LANES)
+
+    if leases:
+        print("\n=== Fine-Grained Daemon GPU Leases ===")
+        for ls in leases:
+            print(
+                f"  {ls['lease_id']}: {ls['host']}:{ls['devs']} ({ls['n_gpus']} GPU) "
+                f"name={ls['name']} pid={ls.get('pid') or '-'}"
+            )
+
+    q_counts = st.get("legacy_queue", {})
+    q_total = sum(q_counts.values())
+    q_desc = ", ".join(f"{k}={v}" for k, v in sorted(q_counts.items())) if q_counts else "empty"
+    n_run_w = sum(1 for w in workers if w.get("state") == "running")
+    n_warm_w = sum(1 for w in workers if w.get("checkout_dir"))
+    cache = st.get("cache", {})
+    vm = st.get("vm", {})
+    vm_str = (
+        f" | VM 1h: {vm.get('fleet_util_1h_pct', '?')}% util / {vm.get('fleet_power_1h_w', '?')}W"
+        if vm
+        else ""
+    )
+    print(
+        f"\n=== Cluster Saturation: {total_busy}/{TOTAL_CLUSTER_GPUS} GPUs active "
+        f"({100.0 * total_busy / TOTAL_CLUSTER_GPUS:.1f}%) | Queue: {q_total} ({q_desc}) ==="
+    )
+    print(
+        f"=== nedod Control Plane: {len(workers)} slots ({n_warm_w} warm, {n_run_w} running) | "
+        f"Pending eval: {st.get('pending_eval_tasks', 0)} | "
+        f"Eval cache: {cache.get('entries', 0)} scenes ({cache.get('total_hits', 0)} hits){vm_str} ==="
+    )
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if not getattr(args, "ssh", False) and os.environ.get("NEDOD_DISABLE") != "1":
+        try:
+            st = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/status", timeout=2.0)
+            nodes = st.get("nodes", {})
+            if st.get("ok") and any(not v.get("stale") for v in nodes.values()):
+                _print_daemon_status(st)
+                return 0
+        except Exception:
+            pass
+
     busy_map: dict[str, set[int]] = {}
     total_busy = 0
     for host in HOSTS:
@@ -623,9 +725,83 @@ def _reserve_training(args, checkout: str) -> None:
     print(f"[preflight] {args.preflight['engine']} key={proc.stdout.strip()}")
 
 
+def _launch_single_gpu_via_daemon(args: argparse.Namespace, checkout: str) -> int:
+    """Claim a single free GPU from `nedod` and launch 1-GPU training with local NVMe caches."""
+    out_dir = f"/data/shared/runs/unified/{args.name}"
+    lease = http_post_json(
+        f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/leases/claim",
+        {
+            "name": args.name,
+            "n_gpus": 1,
+            "checkout_dir": checkout,
+            "out_dir": out_dir,
+            "include_latency_slot": False,
+        },
+        timeout=5.0,
+    )
+    if not lease.get("ok"):
+        print(f"ERROR: {lease.get('error', 'no free 1-GPU slot')}", file=sys.stderr)
+        return 1
+    lease_id = str(lease["lease_id"])
+    host = str(lease["host"])
+    devs = str(lease["devs"])
+    try:
+        _reserve_training(args, checkout)
+    except Exception:
+        http_post_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/leases/release", {"lease_id": lease_id}, timeout=5.0)
+        raise
+
+    extra = list(args.train_args)
+    while extra and extra[0] == "--":
+        extra = extra[1:]
+    if args.auto_bench and "--auto-bench" not in extra:
+        extra.extend(["--auto-bench", args.auto_bench])
+    extra_str = " ".join(shlex.quote(a) for a in extra)
+    local_cache_base = "/data/nedod" if host == "gpu-130" else "/data/local/nedod"
+    lan_release_url = "http://172.31.0.130:8765/v1/leases/release"
+    run_sh = f"""#!/usr/bin/env bash
+set -euo pipefail
+cleanup() {{
+  curl -s -X POST -H 'Content-Type: application/json' -d '{{"lease_id":"{lease_id}"}}' {shlex.quote(lan_release_url)} >/dev/null 2>&1 || true
+}}
+trap cleanup EXIT
+cd {shlex.quote(checkout)}
+export PYTHONPATH={shlex.quote(checkout + '/src')}
+export OMP_NUM_THREADS=4
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+LOCAL_CACHE={shlex.quote(local_cache_base)}
+mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache" 2>/dev/null || LOCAL_CACHE=/tmp/nedod_cache
+mkdir -p "$LOCAL_CACHE/inductor_cache" "$LOCAL_CACHE/triton_cache" "$LOCAL_CACHE/warp_cache"
+export TORCHINDUCTOR_CACHE_DIR="$LOCAL_CACHE/inductor_cache"
+export TRITON_CACHE_DIR="$LOCAL_CACHE/triton_cache"
+export WARP_CACHE_DIR="$LOCAL_CACHE/warp_cache"
+export CUDA_VISIBLE_DEVICES={devs}
+{REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist --out {shlex.quote(out_dir)} {extra_str}
+"""
+    _ssh(
+        host,
+        f"mkdir -p {shlex.quote(out_dir)} && cat > {shlex.quote(out_dir + '/run.sh')} <<'EOF'\n{run_sh}\nEOF\n"
+        f"chmod +x {shlex.quote(out_dir + '/run.sh')}",
+    )
+    launch = _ssh(
+        host,
+        f"setsid bash {shlex.quote(out_dir + '/run.sh')} > {shlex.quote(out_dir + '/train.log')} 2>&1 < /dev/null & "
+        f"PID=$!; echo $PID > {shlex.quote(out_dir + '/train.pid')}; echo $PID",
+    )
+    pid = int(launch.stdout.strip().splitlines()[-1])
+    print(f"[train-1gpu] launched name={args.name} lease={lease_id} on {host}:{devs} (pgid={pid})")
+    print(f"[train-1gpu] checkout={checkout} | log={out_dir}/train.log")
+    return 0
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     _check_training(args)
     checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
+    if args.lane == "auto-1gpu":
+        if daemon_healthy(DEFAULT_CONTROL_URL):
+            return _launch_single_gpu_via_daemon(args, checkout)
+        print("ERROR: --lane auto-1gpu requires nedod control plane (run 'just daemon-deploy')", file=sys.stderr)
+        return 1
     candidates = _candidate_lanes(args.lane)
     chosen: str | None = None
     for lname in candidates:
@@ -819,9 +995,97 @@ def cmd_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str) -> int:
+    from nedo.bench_v2.unified import (
+        DEFAULT_BASELINES_CACHE,
+        DEFAULT_EXTENDED_BASELINES_CACHE,
+        DEFAULT_EXTENDED_REF_CACHE,
+        DEFAULT_REF_CACHE,
+        PROFILES,
+    )
+
+    prof = PROFILES[args.profile]
+    is_extended = bool(prof.get("extended", False))
+    ref_cache = str(prof.get("ref_cache", DEFAULT_EXTENDED_REF_CACHE if is_extended else DEFAULT_REF_CACHE))
+    baselines_cache = str(
+        prof.get("baselines_cache", DEFAULT_EXTENDED_BASELINES_CACHE if is_extended else DEFAULT_BASELINES_CACHE)
+    )
+    payload = {
+        "name": args.name,
+        "profile": args.profile,
+        "checkout_dir": checkout,
+        "ckpt": args.ckpt,
+        "out_dir": out_dir,
+        "scene_ids": list(prof["scenes"]),
+        "ks": list(prof["ks"]),
+        "stage": int(prof["stage"]),
+        "ref_cache": ref_cache,
+        "baselines_cache": baselines_cache,
+        "is_extended": is_extended,
+        "no_cache": bool(getattr(args, "no_cache", False)),
+        "no_ledger": bool(getattr(args, "no_ledger", False)),
+    }
+    t0 = time.perf_counter()
+    job = http_post_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/bench/submit", payload, timeout=30.0)
+    job_id = str(job["job_id"])
+    tot = int(job["total_scenes"])
+    cached = int(job["cached_scenes"])
+    print(
+        f"[nedod-bench] job={job_id} profile={args.profile} scenes={tot} "
+        f"cache_hits={cached}/{tot} queued={tot - cached} git_sha={job.get('git_sha')}",
+        flush=True,
+    )
+
+    last_line = ""
+    while job.get("status") not in ("completed", "failed"):
+        done = int(job.get("completed_scenes", 0))
+        cached_now = int(job.get("cached_scenes", 0))
+        running = sum(1 for t in job.get("tasks", []) if t.get("status") == "running")
+        line = f"[nedod-bench] {job_id}: cached={cached_now} done={done}/{tot - cached_now} running={running} ({time.perf_counter() - t0:.1f}s)"
+        if line != last_line:
+            print(line, flush=True)
+            last_line = line
+        time.sleep(1.5)
+        job = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/bench/{job_id}", timeout=10.0)
+
+    if job.get("status") != "completed":
+        print(f"[nedod-bench] FAILED: {job.get('error')}", file=sys.stderr)
+        return 1
+
+    wall = job.get("wall_s", round(time.perf_counter() - t0, 2))
+    print(
+        f"[nedod-bench] COMPLETED in {wall}s (cached={job.get('cached_scenes')}/{tot}) "
+        f"| report={job.get('report_path')}",
+        flush=True,
+    )
+    summary = job.get("summary") or {}
+    reps = summary.get("reports", {})
+    for sname, rep in reps.items():
+        gate = "PASS" if rep.get("stage1_pass") else "FAIL"
+        print(
+            f"  [{sname}] K={summary.get('primary_k')} Gate={gate} "
+            f"T0={'P' if rep.get('tier0_pass') else 'F'} "
+            f"IPC0={'P' if rep.get('ipc_zero_pen_pass') else 'F'} "
+            f"NonFrz={'P' if rep.get('non_freeze_pass') else 'F'} "
+            f"vs_pcg={rep.get('ratios_vs_pcg')}",
+            flush=True,
+        )
+    return 0
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
     out_dir = args.out or f"/data/shared/runs/unified/bench/{args.name}_{args.profile}"
+
+    use_daemon = (
+        not getattr(args, "no_daemon", False)
+        and not args.build_baselines
+        and not getattr(args, "pool", None)
+        and os.environ.get("NEDOD_DISABLE") != "1"
+        and daemon_healthy(DEFAULT_CONTROL_URL)
+    )
+    if use_daemon:
+        return _run_bench_via_daemon(args, checkout, out_dir)
 
     # Pre-create NFS shard directory once before parallel SSH workers launch (prevents NFS mkdir races).
     _ssh(LOCK_HOST, f"mkdir -p {shlex.quote(out_dir + '/shards')}", check=True)
@@ -864,6 +1128,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_st = sub.add_parser("status", help="Show live 3-node GPU, all 7 lanes, leases, and queue")
+    p_st.add_argument("--ssh", action="store_true", help="Bypass nedod HTTP daemon and probe via SSH")
     p_st.set_defaults(func=cmd_status)
 
     p_sy = sub.add_parser("sync", help="Sync commit SHA to immutable NFS checkout")
@@ -882,9 +1147,9 @@ def main(argv: list[str] | None = None) -> int:
     p_retry.add_argument("--name", required=True)
     p_retry.set_defaults(func=cmd_retry_bench)
 
-    p_tr = sub.add_parser("train", help="Launch training on a free 4-GPU DDP or flex/scout lane")
+    p_tr = sub.add_parser("train", help="Launch training on a free 4-GPU DDP, flex/scout, or 1-GPU slot")
     p_tr.add_argument("--name", required=True)
-    p_tr.add_argument("--lane", choices=("auto", "auto-flex", "auto-all", *ALL_LANES.keys()), default="auto")
+    p_tr.add_argument("--lane", choices=("auto", "auto-flex", "auto-all", "auto-1gpu", *ALL_LANES.keys()), default="auto")
     p_tr.add_argument("--ref", default="HEAD")
     p_tr.add_argument("--auto-bench", choices=("fast", "standard", "funnel"), default=None)
     p_tr.add_argument("train_args", nargs=argparse.REMAINDER)
@@ -925,6 +1190,9 @@ def main(argv: list[str] | None = None) -> int:
     p_be.add_argument("--pool", default=None, help="Explicit comma-separated host:gpu pool (default: dynamic free GPUs)")
     p_be.add_argument("--all-free", action="store_true", help="Fan out across up to 13 free GPUs cluster-wide")
     p_be.add_argument("--include-latency-slot", action="store_true", help="Allow bench to also use gpu-133:0")
+    p_be.add_argument("--no-daemon", action="store_true", help="Bypass nedod warm pool and use legacy SSH fan-out")
+    p_be.add_argument("--no-cache", action="store_true", help="Skip content-addressed eval cache lookup")
+    p_be.add_argument("--no-ledger", action="store_true", help="Skip appending to cluster experiments.jsonl")
     p_be.set_defaults(func=cmd_bench)
 
     args = ap.parse_args(argv)

@@ -95,9 +95,17 @@ verify-diff base="main":
     echo "[verify-diff] PASS: zero edits to locked exam paths vs {{base}} and zero wip/* branches"
     just check-fast
 
-# Live 3-node GPU status + active NFS lane leases
-status:
-    {{py}} scripts/cluster/submit.py status
+# Live 3-node GPU status + active NFS lane leases + nedod warm pool
+status *args="":
+    {{py}} scripts/cluster/submit.py status {{args}}
+
+# Deploy or restart nedod control plane (gpu-130:8765) and 3-node warm GPU agents
+daemon-deploy *args="":
+    {{py}} scripts/cluster/deploy_daemon.py {{args}}
+
+# Launch 1-GPU independent training experiment via nedod atomic slot lease
+train-1gpu name *args="":
+    {{py}} scripts/cluster/submit.py train --name {{name}} --lane auto-1gpu -- {{args}}
 
 # Push jj revset or git ref to immutable NFS checkout (/data/shared/checkouts/<sha>)
 sync ref="HEAD":

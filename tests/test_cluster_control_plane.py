@@ -1,0 +1,212 @@
+"""CPU unit tests for the `nedod` cluster control plane, warm work-stealing, and eval cache."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from scripts.cluster.control_plane import ControlPlaneStore, start_server
+from scripts.cluster.nedod_protocol import (
+    compute_file_sha256,
+    compute_solver_tree_sha,
+    http_get_json,
+    http_post_json,
+    make_eval_cache_key,
+)
+
+
+def _fake_shard(scene_id: str, name: str = "cand", gap: float = 1e-3) -> dict[str, Any]:
+    return {
+        "gpu": "RTX 4090 (mock)",
+        "scene_ids": [scene_id],
+        "ks": [15, 30],
+        "stage": 2,
+        "certificates": {scene_id: {"status": "CERTIFIED"}},
+        "by_k": {
+            "15": {
+                "protocol_a": {name: {scene_id: {"rel_energy_gap_median": gap * 2.0}}},
+                "protocol_b": {name: {scene_id: {"total_penetrations": 0}}},
+            },
+            "30": {
+                "protocol_a": {name: {scene_id: {"rel_energy_gap_median": gap}}},
+                "protocol_b": {name: {scene_id: {"total_penetrations": 0}}},
+            },
+        },
+    }
+
+
+def _make_checkout(tmp_path: Path, name: str = "co_a", body: str = "X = 1\n") -> Path:
+    co = tmp_path / name
+    (co / "src" / "nedo" / "physics").mkdir(parents=True)
+    (co / ".nedo_sha").write_text("abcdef1234567890\n", encoding="utf-8")
+    (co / "src" / "nedo" / "physics" / "mod.py").write_text(body, encoding="utf-8")
+    return co
+
+
+def test_solver_tree_hash_and_cache_key_invalidation(tmp_path: Path) -> None:
+    co1 = _make_checkout(tmp_path, "co1", "X = 1\n")
+    co2 = _make_checkout(tmp_path, "co2", "X = 2\n")
+    ckpt = tmp_path / "w.pt"
+    ckpt.write_bytes(b"weights-v1")
+
+    sha1, tree1 = compute_solver_tree_sha(co1)
+    sha2, tree2 = compute_solver_tree_sha(co2)
+    assert sha1 == "abcdef123456"
+    assert sha2 == "abcdef123456"
+    assert tree1 != tree2, "Any physics code edit must invalidate solver_tree_sha"
+
+    k1 = make_eval_cache_key(
+        scene_id="s1", ks=[15, 30], stage=2, ckpt_sha256=compute_file_sha256(ckpt), solver_tree_sha=tree1
+    )
+    k2 = make_eval_cache_key(
+        scene_id="s1", ks=[30, 15], stage=2, ckpt_sha256=compute_file_sha256(ckpt), solver_tree_sha=tree1
+    )
+    k3 = make_eval_cache_key(
+        scene_id="s1", ks=[15, 30], stage=2, ckpt_sha256=compute_file_sha256(ckpt), solver_tree_sha=tree2
+    )
+    assert k1 == k2, "K ordering must be canonicalized"
+    assert k1 != k3, "Solver tree edit must change eval cache key"
+
+
+def test_work_stealing_checkout_affinity_and_cache_hit(tmp_path: Path) -> None:
+    co = _make_checkout(tmp_path, "co_main")
+    ckpt = tmp_path / "model.pt"
+    ckpt.write_bytes(b"dummy-ckpt-bytes")
+
+    finalized_calls: list[tuple[str, int]] = []
+
+    def fake_finalize(params: dict[str, Any], shards: list[dict[str, Any]], wall_s: float) -> dict[str, Any]:
+        finalized_calls.append((params["name"], len(shards)))
+        # Ensure cached shard solver was re-labeled to params["name"]
+        for sh in shards:
+            assert params["name"] in sh["by_k"]["30"]["protocol_a"]
+        return {
+            "summary_path": str(tmp_path / f"{params['name']}_summary.json"),
+            "report_path": str(tmp_path / f"{params['name']}_report.md"),
+            "summary": {"name": params["name"], "primary_k": 30, "reports": {}},
+        }
+
+    store = ControlPlaneStore(
+        db_path=tmp_path / "state.db",
+        lock_base=tmp_path / "locks",
+        queue_base=tmp_path / "queue",
+        vm_url=None,
+        finalize_fn=fake_finalize,
+    )
+    try:
+        base_req = {
+            "name": "run_a",
+            "profile": "extended",
+            "checkout_dir": str(co),
+            "ckpt": str(ckpt),
+            "out_dir": str(tmp_path / "out_a"),
+            "scene_ids": ["scene_1", "scene_2", "scene_3"],
+            "ks": [15, 30],
+            "stage": 2,
+            "ref_cache": str(tmp_path / "refs"),
+            "baselines_cache": str(tmp_path / "base.json"),
+        }
+        job1 = store.submit_bench(base_req)
+        assert job1["status"] == "running"
+        assert job1["total_scenes"] == 3
+        assert job1["cached_scenes"] == 0
+
+        # Concurrent work stealing: 3 claims must get 3 distinct scenes, 4th gets None
+        claimed: list[dict[str, Any]] = []
+        for i in range(4):
+            c = store.claim_eval_task({"worker_id": f"w{i}", "checkout_dir": str(co)})
+            if c["task"] is not None:
+                claimed.append(c["task"])
+        assert len(claimed) == 3
+        assert {t["scene_id"] for t in claimed} == {"scene_1", "scene_2", "scene_3"}
+
+        for t in claimed:
+            res = store.complete_eval_task(
+                {"task_id": t["task_id"], "ok": True, "wall_s": 1.2, "shard": _fake_shard(t["scene_id"], "run_a")}
+            )
+            assert res["ok"]
+
+        done1 = store.get_bench_job(job1["job_id"])
+        assert done1["status"] == "completed"
+        assert finalized_calls == [("run_a", 3)]
+
+        # Re-submitting same ckpt+checkout under a NEW name must hit 3/3 cache instantaneously!
+        job2 = store.submit_bench({**base_req, "name": "run_b_renamed", "out_dir": str(tmp_path / "out_b")})
+        assert job2["status"] == "completed"
+        assert job2["cached_scenes"] == 3
+        assert finalized_calls == [("run_a", 3), ("run_b_renamed", 3)]
+    finally:
+        store.close()
+
+
+def test_gpu_lease_respects_external_busy_and_legacy_locks(tmp_path: Path) -> None:
+    lock_base = tmp_path / "locks"
+    # Simulate legacy NFS lock on lane0 (gpu-130:0,1,2,3)
+    (lock_base / "lane0.lock").mkdir(parents=True)
+    (lock_base / "lane0.lock" / "lease.json").write_text(json.dumps({"lane": "lane0", "name": "legacy_run"}), encoding="utf-8")
+
+    store = ControlPlaneStore(
+        db_path=tmp_path / "state.db",
+        lock_base=lock_base,
+        queue_base=tmp_path / "queue",
+        vm_url=None,
+    )
+    try:
+        # Simulate gpu-130:4 occupied by an external process (e.g., Perf 100x / Showcase)
+        gpus = [
+            {"index": i, "pcie_width": 16, "util_pct": 0.0, "mem_used_mib": 1, "power_w": 25.0, "external_busy": (i == 4)}
+            for i in range(8)
+        ]
+        hb = store.record_heartbeat({"host": "gpu-130", "gpus": gpus, "workers": []})
+        assert hb["leased_gpus"] == [0, 1, 2, 3]
+
+        # Claim 1 GPU on gpu-130 -> must skip 0,1,2,3 (legacy lock) AND 4 (external busy), picking 5!
+        l1 = store.claim_gpu_lease({"name": "exp_1gpu", "n_gpus": 1, "host": "gpu-130"})
+        assert l1["ok"]
+        assert l1["host"] == "gpu-130"
+        assert l1["devs"] == "5"
+
+        # Release and re-claim -> 5 is free again
+        rel = store.release_gpu_lease(lease_id=l1["lease_id"])
+        assert rel["released"] == 1
+        l2 = store.claim_gpu_lease({"name": "exp_1gpu_again", "n_gpus": 1, "host": "gpu-130"})
+        assert l2["ok"] and l2["devs"] == "5"
+    finally:
+        store.close()
+
+
+def test_http_control_plane_roundtrip(tmp_path: Path) -> None:
+    store = ControlPlaneStore(
+        db_path=tmp_path / "state.db",
+        lock_base=tmp_path / "locks",
+        queue_base=tmp_path / "queue",
+        vm_url=None,
+    )
+    server, stop_evt = start_server(store, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        assert http_get_json(f"{base}/health")["ok"] is True
+        hb = http_post_json(
+            f"{base}/v1/workers/heartbeat",
+            {
+                "host": "gpu-130",
+                "gpus": [{"index": 0, "pcie_width": 16, "util_pct": 10.0, "mem_used_mib": 100, "power_w": 40.0, "external_busy": False}],
+                "workers": [{"worker_id": "gpu-130:gpu0:s0", "gpu_idx": 0, "slot_idx": 0, "checkout_dir": "/co", "state": "idle"}],
+            },
+        )
+        assert hb["ok"] is True
+        st = http_get_json(f"{base}/v1/status")
+        assert st["ok"] is True
+        assert "gpu-130" in st["nodes"]
+        assert len(st["workers"]) == 1
+        time.sleep(0.05)
+    finally:
+        stop_evt.set()
+        server.shutdown()
+        server.server_close()
+        store.close()
