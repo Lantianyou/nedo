@@ -56,7 +56,9 @@ from nedo.nn import join_multigrid_graphs as join_graphs
 from nedo.nn.dynamic_contact_amg import (
     DynamicContactPack,
     dynamic_contact_amg_train_step,
+    extract_abd_joint_contact_pack,
     extract_surface_ipc_contact_pack,
+    merge_contact_packs,
 )
 from nedo.nn.network import segment_reduce
 from nedo.nn.sa_amg import SAAMGStateCache
@@ -2877,6 +2879,14 @@ class HOIManipFamilyAdapter:
                             abd_contact_h12=sys_e.last_abd_contact_hess12,
                             include_abd_h12=True,
                         )
+                    if sys_e.abd is not None and getattr(sys_e.abd, "joints", ()):
+                        abd_sl = sys_e.slices["abd"].sl
+                        joint_pack_e = extract_abd_joint_contact_pack(
+                            sys_e.abd,
+                            c_sl[abd_sl],
+                            node_offset=int(abd_sl.start or 0),
+                        )
+                        cpack_e = merge_contact_packs(cpack_e, joint_pack_e)
                     if krylov_ring is not None:
                         s_e, y_e, v_e, ptr_e = krylov_ring.extract_episode_state(ep_idx, sz)
                     else:
