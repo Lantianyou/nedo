@@ -23,12 +23,12 @@ class NPCOv2Config:
 
     # 0-HVP Surrogate-Anchored Secant Micro-Subspace
     secant_mem: int = 6
-    # CRITICAL (V3 + W2-A): train with scale anchor to prevent Theorem 1 saddle & 0-homogeneity collapse;
-    # evaluate with exact Ritz (w_d=0, w_c=0) so Q(p_4D) <= Q(p_2D) is guaranteed.
-    w_d_train: float = 0.25
-    w_c_train: float = 0.02
-    w_d_eval: float = 0.0
-    w_c_eval: float = 0.0
+    # Unified scale-anchored 4D trust (train == eval) prevents both Theorem 1 zero-init saddle
+    # and unregularized B_0-vs-H_true cancellation spikes on nonlinear cloth/contact scenes.
+    w_d_train: float = 0.35
+    w_c_train: float = 0.15
+    w_d_eval: float = 0.35
+    w_c_eval: float = 0.15
     subspace_reg_eps: float = 1e-6
 
     # Safety Gate: DAT + Continuous 1D Line Search + Fixed-Lag Friction

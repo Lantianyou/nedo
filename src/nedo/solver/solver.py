@@ -536,32 +536,62 @@ class Solver:
                     e_before = float(e_before_t.item())
                     tol_e = 1e-10 * max(abs(e_before), 1.0)
                 p_safe = cand1 - current
-                alpha = 1.0
+                g0_flat = inputs["gradient"][0]
+                e1_t, terms1 = self.energy.evaluate(
+                    cand1,
+                    state.inertial,
+                    state.positions,
+                    state.body_contact,
+                    cloth_pairs=state.collision_snapshot.contacts,
+                    cloth_stiffness=cloth_stiffness,
+                    body_stiffness=body_stiffness,
+                )
+                e1 = float(e1_t.item())
                 best_res: StepResult | None = None
-                for _ls in range(6):
-                    cand_prop = cand1 if _ls == 0 else self.constrain(current + alpha * p_safe, control)
-                    e_try_t, terms_try = self.energy.evaluate(
-                        cand_prop,
-                        state.inertial,
-                        state.positions,
-                        state.body_contact,
-                        cloth_pairs=state.collision_snapshot.contacts,
-                        cloth_stiffness=cloth_stiffness,
-                        body_stiffness=body_stiffness,
+                if math.isfinite(e1) and e1 <= e_before + tol_e:
+                    self._armijo_energy_cache = (e1_t, e1)
+                    next_history = History(
+                        history.last_gradient.clone(),
+                        p_safe[None],
+                        self.clamp_log_scale(history.log_scale).clone(),
+                        None if history.latent is None else history.latent.clone(),
+                        positions=current[None].detach().clone(),
                     )
-                    e_try = float(e_try_t.item())
-                    if math.isfinite(e_try) and e_try <= e_before + tol_e:
-                        self._armijo_energy_cache = (e_try_t, e_try)
-                        next_history = History(
-                            history.last_gradient.clone(),
-                            (cand_prop - current)[None],
-                            self.clamp_log_scale(history.log_scale).clone(),
-                            None if history.latent is None else history.latent.clone(),
-                            positions=current[None].detach().clone(),
+                    best_res = StepResult(cand1, next_history, e1_t, terms1 if compute_energy else {})
+                else:
+                    # 1D quadratic-interpolated step trial (matching UnifiedSolver.run_line_search_1d)
+                    trials: list[float] = []
+                    dg = float((p_safe.double() * g0_flat.double()).sum().item())
+                    if dg < -1e-15 and math.isfinite(e1):
+                        denom = 2.0 * (e1 - e_before - dg)
+                        if denom > 1e-15:
+                            a_q = -dg / denom
+                            if 0.05 < a_q < 0.95:
+                                trials.append(a_q)
+                    trials.extend((0.5, 0.25, 0.125, 0.0625, 0.03125))
+                    for alpha in trials:
+                        cand_prop = self.constrain(current + alpha * p_safe, control)
+                        e_try_t, terms_try = self.energy.evaluate(
+                            cand_prop,
+                            state.inertial,
+                            state.positions,
+                            state.body_contact,
+                            cloth_pairs=state.collision_snapshot.contacts,
+                            cloth_stiffness=cloth_stiffness,
+                            body_stiffness=body_stiffness,
                         )
-                        best_res = StepResult(cand_prop, next_history, e_try_t, terms_try if compute_energy else {})
-                        break
-                    alpha *= 0.5
+                        e_try = float(e_try_t.item())
+                        if math.isfinite(e_try) and e_try <= e_before + tol_e:
+                            self._armijo_energy_cache = (e_try_t, e_try)
+                            next_history = History(
+                                history.last_gradient.clone(),
+                                (cand_prop - current)[None],
+                                self.clamp_log_scale(history.log_scale).clone(),
+                                None if history.latent is None else history.latent.clone(),
+                                positions=current[None].detach().clone(),
+                            )
+                            best_res = StepResult(cand_prop, next_history, e_try_t, terms_try if compute_energy else {})
+                            break
                 if best_res is not None:
                     return best_res
                 self._armijo_energy_cache = (e_before_t, e_before)

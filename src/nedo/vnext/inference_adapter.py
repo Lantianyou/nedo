@@ -67,6 +67,9 @@ class _CapturedCoreGraph:
             has_prev_grad=False,
         )
 
+        w_d_eff = float(cfg.w_d_eval) if float(cfg.w_d_eval) > 0.0 else 0.35
+        w_c_eff = float(cfg.w_c_eval) if float(cfg.w_c_eval) > 0.0 else 0.15
+
         def _body() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             metric = build_local_metric_f64_fused(
                 self.h6_buf,
@@ -106,8 +109,8 @@ class _CapturedCoreGraph:
                 b0v,
                 self.g_buf,
                 pin_u8,
-                w_d=cfg.w_d_eval,
-                w_c=cfg.w_c_eval,
+                w_d=w_d_eff,
+                w_c=w_c_eff,
                 reg_eps=cfg.subspace_reg_eps,
                 workspace=self.sec4_ws,
             )
@@ -450,6 +453,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
             b0v = amg_bundle.solver.spmv_batched(v_det)
             p_b0 = None
 
+        w_d_eff = float(cfg.w_d_eval) if float(cfg.w_d_eval) > 0.0 else 0.35
+        w_c_eff = float(cfg.w_c_eval) if float(cfg.w_c_eval) > 0.0 else 0.15
         if self._cached_extreme_cond:
             secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
             secant_op.prepare_iter([], [], solver=amg_bundle.solver)
@@ -473,8 +478,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
                 bv_det,
                 g_f64,
                 pin_u8,
-                w_d=cfg.w_d_eval,
-                w_c=cfg.w_c_eval,
+                w_d=w_d_eff,
+                w_c=w_c_eff,
                 reg_eps=cfg.subspace_reg_eps,
                 workspace=self._sec4_ws,
             )
@@ -494,8 +499,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
                 g_f64,
                 pin_b,
                 secant_op,
-                w_d=cfg.w_d_eval,
-                w_c=cfg.w_c_eval,
+                w_d=w_d_eff,
+                w_c=w_c_eff,
                 reg_eps=cfg.subspace_reg_eps,
                 compute_critics=False,
                 use_fused=use_fused,
