@@ -18,6 +18,13 @@ local + terminal telescoping BPTT unroll:
      eccentric free ABD block or Neo-Hookean Tet deformable payload.
   4. ``compliant_channel_insert`` — 2-3 link compliant articulated arm (Prismatic push + Revolute
      compliant wrist + optional Fixed flange) driving a rigid peg into a randomized angled channel.
+  5. ``multi_finger_articulated_manip`` — procedural 2-3 finger articulated hand (2-3 phalanges per
+     finger -> 4-9 DOF ``RevoluteJoint`` + ``JointLimit`` + ``JointPDServo``, optional soft Tet
+     fingertip pads) performing coordinated multi-finger grasp and in-hand reorientation on a free
+     dynamic ABD object across wide bimodal friction :math:`\\mu \\in [0.05, 0.80]`.
+  6. ``soft_finger_cloth_pinch_release`` — two opposing soft Neo-Hookean Tet fingertips mounted on
+     articulated ABD carriers pinching, lifting/folding, and releasing a procedural 2-layer ``Cloth``
+     stack under unified two-way Tet-Cloth + Cloth-Cloth self-contact surface IPC.
 
 Zero Data Leakage Contract:
   * Strictly independent of ``nedo.eval``, ``nedo.bench_v2``, and ``nedo.bench_hoi`` (never imports
@@ -37,7 +44,11 @@ from typing import cast
 import numpy as np
 import torch
 
+from nedo.config import Material, PhysicsConfig
+from nedo.data.cloth.curriculum import build_cloth_model
+from nedo.data.cloth.geometry import ClothGeometry, _grid_faces
 from nedo.energy.tet_hessian import HeterogeneousTetSystem, tet_deformation_det
+from nedo.model import Model
 from nedo.nn import MeshGraph
 from nedo.nn import OptimizerNetwork as LearnedOptimizer
 from nedo.nn import build_graph as build_foundation_graph
@@ -64,6 +75,7 @@ from nedo.physics.coupled import (
     BodyVertexCoupling,
     CoupledSystem,
     SurfaceIPCConfig,
+    _cloth_energy_f64,
 )
 from nedo.scenes import _cuboid_tets
 from nedo.state import History
@@ -82,8 +94,10 @@ HOI_REGIMES: tuple[str, ...] = (
     "soft_pad_gripper_manip",
     "articulated_chain_limit_impact",
     "compliant_channel_insert",
+    "multi_finger_articulated_manip",
+    "soft_finger_cloth_pinch_release",
 )
-HOI_REGIME_PROBS: tuple[float, ...] = (0.30, 0.30, 0.25, 0.15)
+HOI_REGIME_PROBS: tuple[float, ...] = (0.16, 0.16, 0.14, 0.10, 0.24, 0.20)
 HOI_DT_CHOICES: tuple[float, ...] = (1.0 / 60.0, 1.0 / 60.0, 1.0 / 45.0, 1.0 / 30.0)
 HOI_VALID_LOSS_MODES: tuple[str, ...] = (
     "global",
@@ -106,6 +120,15 @@ _HOI_BLOCK_TET_CELLS: tuple[tuple[int, int, int], ...] = (
     (2, 1, 2),
     (2, 2, 1),
     (3, 1, 2),
+)
+# Compact double-layer cloth lattices strictly disjoint from exam/guard lattices (e.g. (21,5), (12,12), (10,10))
+_HOI_CLOTH_LATTICES: tuple[tuple[int, int], ...] = (
+    (5, 5),
+    (6, 5),
+    (5, 6),
+    (6, 6),
+    (7, 5),
+    (5, 7),
 )
 
 
@@ -293,6 +316,123 @@ def _tet_eval_cpu_torch(
 
 
 @torch.no_grad()
+def _cloth_eval_cpu_torch(
+    cloth_model: Model,
+    x: torch.Tensor,
+    inertial: torch.Tensor,
+    ground_y: float | None,
+    ground_k: float,
+    *,
+    need_energy: bool,
+    need_grad: bool,
+    need_hess: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Pure-PyTorch CPU mirror of Warp cloth energy, gradient, and SPD 3x3 block Hessian."""
+    dev = x.device
+    n = x.shape[0]
+    total_e: torch.Tensor | None = None
+    grad: torch.Tensor | None = None
+    hess6: torch.Tensor | None = None
+
+    if need_energy or need_grad:
+        with torch.enable_grad():
+            x64 = x.detach().to(device=dev, dtype=torch.float64).requires_grad_(need_grad)
+            inert64 = inertial.detach().to(device=dev, dtype=torch.float64)
+            e64 = _cloth_energy_f64(cloth_model, x64, inert64, ground_y, ground_k)
+            if need_energy:
+                total_e = e64.detach().to(dtype=torch.float32)
+            if need_grad:
+                (g64,) = torch.autograd.grad(e64, x64)
+                grad = g64.detach().to(dtype=torch.float32)
+
+    if need_hess:
+        hess6 = x.new_zeros((n, 6))
+        dt = float(cloth_model.config.dt)
+        w_inert = cloth_model.vertex_mass.to(device=dev, dtype=torch.float32) / (dt * dt)
+        hess6[:, 0].add_(w_inert)
+        hess6[:, 1].add_(w_inert)
+        hess6[:, 2].add_(w_inert)
+
+        faces = cloth_model.faces.to(device=dev, dtype=torch.int64)
+        if faces.numel() > 0:
+            dm = cloth_model.dm_inverse.to(device=dev, dtype=torch.float32)
+            area = cloth_model.face_area.to(device=dev, dtype=torch.float32)
+            mu = float(cloth_model.material.tri_ke)
+            bulk = float(cloth_model.material.tri_ka + cloth_model.material.tri_ke)
+            i0, i1, i2 = faces[:, 0], faces[:, 1], faces[:, 2]
+            a = x[i1] - x[i0]
+            b = x[i2] - x[i0]
+            f0 = a * dm[:, 0, 0:1] + b * dm[:, 1, 0:1]
+            f1 = a * dm[:, 0, 1:2] + b * dm[:, 1, 1:2]
+            c = torch.linalg.cross(f0, f1, dim=-1)
+            ratio = torch.sqrt((c * c).sum(dim=-1).clamp_min(1e-20)).clamp_min(1e-6)
+            u0 = torch.linalg.cross(f1, c, dim=-1)
+            u1 = torch.linalg.cross(c, f0, dim=-1)
+            w1 = dm[:, 0, :]
+            w2 = dm[:, 1, :]
+            w0 = -(w1 + w2)
+            for idx_v, w_v in ((i0, w0), (i1, w1), (i2, w2)):
+                jn = w_v[:, 0:1] * u0 + w_v[:, 1:2] * u1
+                n_v = jn / ratio[:, None]
+                h_v = outer_sym6(n_v, area * bulk, area * mu * (w_v * w_v).sum(dim=-1))
+                hess6.index_add_(0, idx_v, h_v)
+
+        hinges = cloth_model.bending_indices.to(device=dev, dtype=torch.int64)
+        if hinges.numel() > 0:
+            weight = cloth_model.bending_weight.to(device=dev, dtype=torch.float32)
+            h0_i, h1_i, h2_i, h3_i = hinges[:, 0], hinges[:, 1], hinges[:, 2], hinges[:, 3]
+            p0, p1, p2, p3 = x[h0_i], x[h1_i], x[h2_i], x[h3_i]
+            a, b, c, d = p2 - p0, p3 - p0, p3 - p1, p2 - p1
+            first = torch.linalg.cross(a, b, dim=-1)
+            second = torch.linalg.cross(c, d, dim=-1)
+            edge = p3 - p2
+            al = first.norm(dim=-1)
+            bl = second.norm(dim=-1)
+            el = edge.norm(dim=-1)
+            valid = (al >= 1e-6) & (bl >= 1e-6) & (el >= 1e-6)
+            al_s = al.clamp_min(1e-6)
+            bl_s = bl.clamp_min(1e-6)
+            el_s = el.clamp_min(1e-6)
+            n1 = first / al_s[:, None]
+            n2 = second / bl_s[:, None]
+            tang = edge / el_s[:, None]
+            cr = torch.linalg.cross(n1, n2, dim=-1)
+            cos_t = (n1 * n2).sum(dim=-1)
+            sin_t = (tang * cr).sum(dim=-1)
+            inv = 1.0 / (cos_t * cos_t + sin_t * sin_t).clamp_min(1e-12)
+            dc = -sin_t * inv
+            ds = cos_t * inv
+
+            def _norm_deriv(unit: torch.Tensor, length: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+                proj = vec - (vec * unit).sum(dim=-1, keepdim=True) * unit
+                return proj / length[:, None]
+
+            g1 = _norm_deriv(n1, al_s, dc[:, None] * n2 + ds[:, None] * torch.linalg.cross(n2, tang, dim=-1))
+            g2 = _norm_deriv(n2, bl_s, dc[:, None] * n1 + ds[:, None] * torch.linalg.cross(tang, n1, dim=-1))
+            ge = _norm_deriv(tang, el_s, ds[:, None] * cr)
+            ga = torch.linalg.cross(b, g1, dim=-1)
+            gb = torch.linalg.cross(g1, a, dim=-1)
+            gc = torch.linalg.cross(d, g2, dim=-1)
+            gd = torch.linalg.cross(g2, c, dim=-1)
+            w_eff = torch.where(valid, weight, torch.zeros_like(weight))
+            zeros_iso = torch.zeros_like(w_eff)
+            for idx_v, hv in (
+                (h0_i, -ga - gb),
+                (h1_i, -gc - gd),
+                (h2_i, ga + gd - ge),
+                (h3_i, gb + gc + ge),
+            ):
+                hess6.index_add_(0, idx_v, outer_sym6(hv, w_eff, zeros_iso))
+
+        if ground_y is not None and ground_k > 0.0:
+            gap = x[:, 1] - float(ground_y)
+            pen = (0.002 - gap).clamp_min(0.0)
+            hess6[:, 1].add_(2.0 * float(ground_k) * pen)
+
+    return total_e, grad, hess6
+
+
+@torch.no_grad()
 def eval_hoi_system(
     system: CoupledSystem,
     x: torch.Tensor,
@@ -303,8 +443,8 @@ def eval_hoi_system(
     need_grad: bool = True,
     need_hess: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Evaluate a HOI ``CoupledSystem`` on CUDA (canonical Warp/Triton) or CPU (pure PyTorch Tet fallback)."""
-    if system.device.type == "cuda" or system.tet is None:
+    """Evaluate a HOI ``CoupledSystem`` on CUDA (canonical Warp/Triton) or CPU (pure PyTorch Tet/Cloth fallback)."""
+    if system.device.type == "cuda" or (system.tet is None and system.cloth_model is None):
         return system.eval_all(
             x, inertial, current,
             need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
@@ -327,17 +467,37 @@ def eval_hoi_system(
         if hess6 is not None and res.hess6 is not None:
             hess6[sl] = res.hess6.to(torch.float32)
 
-    sl_t = system.slices["tet"].sl
-    e_t, g_t, h_t = _tet_eval_cpu_torch(
-        system.tet, x[sl_t], inertial[sl_t],
-        need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
-    )
-    if total_e is not None and e_t is not None:
-        total_e = total_e + e_t
-    if grad is not None and g_t is not None:
-        grad[sl_t] = g_t
-    if hess6 is not None and h_t is not None:
-        hess6[sl_t] = h_t
+    if system.tet is not None:
+        sl_t = system.slices["tet"].sl
+        e_t, g_t, h_t = _tet_eval_cpu_torch(
+            system.tet, x[sl_t], inertial[sl_t],
+            need_energy=need_energy, need_grad=need_grad, need_hess=need_hess,
+        )
+        if total_e is not None and e_t is not None:
+            total_e = total_e + e_t
+        if grad is not None and g_t is not None:
+            grad[sl_t] = g_t
+        if hess6 is not None and h_t is not None:
+            hess6[sl_t] = h_t
+
+    if system.cloth_model is not None:
+        sl_c = system.slices["cloth"].sl
+        e_c, g_c, h_c = _cloth_eval_cpu_torch(
+            system.cloth_model,
+            x[sl_c],
+            inertial[sl_c],
+            system.cloth_ground_y,
+            system.cloth_ground_k,
+            need_energy=need_energy,
+            need_grad=need_grad,
+            need_hess=need_hess,
+        )
+        if total_e is not None and e_c is not None:
+            total_e = total_e + e_c
+        if grad is not None and g_c is not None:
+            grad[sl_c] = g_c
+        if hess6 is not None and h_c is not None:
+            hess6[sl_c] = h_c
 
     for b_nodes, w_a, v_idx, stiff in system._bv_prepared:
         q_sel = x[b_nodes]
@@ -407,6 +567,10 @@ class HOISampleMeta:
     tet_cells: tuple[int, int, int] | None
     body_extents: tuple[tuple[float, float, float], ...]
     rot_so3: np.ndarray
+    has_cloth: bool = False
+    cloth_layers: int = 0
+    cloth_lattice: tuple[int, int] | None = None
+    num_fingers: int = 0
 
 
 @dataclass
@@ -526,7 +690,11 @@ class HOICurriculumSampler:
             return self._build_soft_pad_gripper(rng, derived, q_rot, dt, d_hat, ipc_k, mu, mu_band, gravity)
         if regime == "articulated_chain_limit_impact":
             return self._build_articulated_chain_impact(rng, derived, q_rot, dt, d_hat, ipc_k, mu, mu_band, gravity)
-        return self._build_compliant_channel_insert(rng, derived, q_rot, dt, d_hat, ipc_k, mu, mu_band, gravity)
+        if regime == "compliant_channel_insert":
+            return self._build_compliant_channel_insert(rng, derived, q_rot, dt, d_hat, ipc_k, mu, mu_band, gravity)
+        if regime == "multi_finger_articulated_manip":
+            return self._build_multi_finger_articulated_manip(rng, derived, q_rot, dt, d_hat, ipc_k, mu, mu_band, gravity)
+        return self._build_soft_finger_cloth_pinch_release(rng, derived, q_rot, dt, d_hat, ipc_k, mu, mu_band, gravity)
 
     # ------------------------------------------------------------------
     # Regime 1: Articulated 3-4 link gripper + free eccentric rigid block
@@ -1652,6 +1820,648 @@ class HOICurriculumSampler:
             dat_query_radius=dat_q_rad,
         )
 
+    # ------------------------------------------------------------------
+    # Regime 5: Multi-finger articulated hand (2-3 fingers, 4-9 DOF) + free ABD object
+    # ------------------------------------------------------------------
+    def _build_multi_finger_articulated_manip(
+        self,
+        rng: np.random.Generator,
+        derived_seed: int,
+        q_rot: np.ndarray,
+        dt: float,
+        d_hat: float,
+        ipc_k: float,
+        mu: float,
+        mu_band: str,
+        gravity: float,
+    ) -> HOISample:
+        dev = self.device
+        clr = float(rng.uniform(2.6, 3.8)) * d_hat
+        mount_gap = float(rng.uniform(2.0, 2.8)) * d_hat
+
+        n_fingers = 2 if float(rng.random()) < 0.35 else 3
+        links_per_finger = 2 if float(rng.random()) < 0.35 else 3
+        use_soft_pads = bool(float(rng.random()) < 0.55)
+
+        # Free dynamic ABD object centered above the palm
+        ebx = float(rng.uniform(0.024, 0.044))
+        eby = float(rng.uniform(0.024, 0.046))
+        ebz = float(rng.uniform(0.024, 0.044))
+        ecc_x = float(rng.uniform(-0.10, 0.10)) * ebx
+        ecc_z = float(rng.uniform(-0.10, 0.10)) * ebz
+        r_obj = 0.5 * math.hypot(ebx, ebz) + math.hypot(ecc_x, ecc_z)
+
+        # Phalanx dimensions (local x = radial thickness, y = phalanx length, z = tangential width)
+        ph_t = float(rng.uniform(0.009, 0.015))
+        ph_len = float(rng.uniform(0.022, 0.036))
+        ph_w = float(rng.uniform(0.011, 0.018))
+        pad_t = float(rng.uniform(0.008, 0.012)) if use_soft_pads else 0.0
+        pad_len = ph_len * float(rng.uniform(0.70, 0.88))
+        pad_w = ph_w * float(rng.uniform(0.85, 1.02))
+
+        # Palm carrier (Body 0, pinned) strictly below knuckles and object
+        epy = float(rng.uniform(0.012, 0.019))
+        r_base = r_obj + (pad_t + mount_gap if use_soft_pads else 0.0) + clr + 0.5 * ph_t + float(rng.uniform(0.008, 0.015))
+        palm_span = 2.0 * (r_base + 0.65 * ph_t)
+        y_palm = 0.0
+        y_knuckle = 0.5 * epy + clr
+        y_obj = 0.5 * epy + clr + 0.5 * eby + float(rng.uniform(0.005, 0.012))
+
+        centers_loc: list[np.ndarray] = [np.array([0.0, y_palm, 0.0], dtype=np.float64)]
+        rots_loc: list[np.ndarray] = [np.eye(3, dtype=np.float64)]
+        extents_list: list[tuple[float, float, float]] = [(palm_span, epy, palm_span)]
+        masses_list: list[float] = [1.0]
+
+        k_joint = _log_uniform(rng, 2.0e4, 1.6e5)
+        k_lim = _log_uniform(rng, 1.5e4, 9.0e4)
+        joints: list = []
+        joint_types: list[str] = []
+        kp_vals: list[float] = []
+        kd_vals: list[float] = []
+        tau_vals: list[float] = []
+        curl_goals: list[float] = []
+        reorient_deltas: list[float] = []
+
+        # Collect optional distal soft Tet pads
+        pad_cells: tuple[int, int, int] | None = None
+        tet_v_parts: list[np.ndarray] = []
+        tet_t_parts: list[np.ndarray] = []
+        bv_body_parts: list[int] = []
+        bv_local_parts: list[np.ndarray] = []
+        bv_vidx_local_parts: list[np.ndarray] = []
+        tet_v_offset = 0
+        if use_soft_pads:
+            pad_cells = _HOI_PAD_TET_CELLS[int(rng.integers(0, len(_HOI_PAD_TET_CELLS)))]
+
+        gap_j = clr + 0.25 * ph_t
+        e_u = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        az_base = float(rng.uniform(0.0, 2.0 * math.pi))
+
+        for f_idx in range(n_fingers):
+            theta_f = az_base + (2.0 * math.pi * f_idx) / n_fingers + float(rng.uniform(-0.18, 0.18))
+            e_r = np.array([math.cos(theta_f), 0.0, math.sin(theta_f)], dtype=np.float64)
+            e_t = np.array([-math.sin(theta_f), 0.0, math.cos(theta_f)], dtype=np.float64)
+            # Proper right-handed basis: det([e_r, e_u, e_t]) = +1; +rot_z curls inward (-e_r)
+            r_base_f = np.column_stack((e_r, e_u, e_t))
+            # Start splayed outward (negative angle) so fingers strictly clear the central object
+            phi_prev = 0.0
+            phi_cur = -float(rng.uniform(0.16, 0.28))
+            pivot = r_base * e_r + y_knuckle * e_u
+            parent_body = 0
+
+            # Asymmetric finger gait targets for in-hand reorientation
+            finger_phase = float(rng.uniform(-0.18, 0.22))
+            for l_idx in range(links_per_finger):
+                if l_idx > 0:
+                    dphi = float(rng.uniform(-0.08, 0.06))
+                    phi_cur = min(-0.06, phi_prev + dphi)
+                r_link = r_base_f @ _rot_z(phi_cur)
+                axis_l = r_link[:, 1]
+                len_l = ph_len * (1.0 - 0.10 * l_idx)
+                c_link = pivot + (0.5 * gap_j + 0.5 * len_l) * axis_l
+
+                b_idx = len(centers_loc)
+                centers_loc.append(c_link)
+                rots_loc.append(r_link)
+                extents_list.append((ph_t, len_l, ph_w))
+                masses_list.append(_log_uniform(rng, 0.025, 0.10))
+
+                local_a = np.array([0.0, -(0.5 * len_l + 0.5 * gap_j), 0.0], dtype=np.float64)
+                if l_idx == 0:
+                    local_b = pivot - centers_loc[0]
+                    axis_b_vec = e_t
+                    ref_b_vec = axis_l
+                else:
+                    r_parent = rots_loc[parent_body]
+                    local_b = (pivot - centers_loc[parent_body]) @ r_parent
+                    axis_b_vec = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    # Express link's +y axis in parent's local frame so rest angle == 0.0
+                    ref_b_vec = axis_l @ r_parent
+
+                j_rev = RevoluteJoint(
+                    body_a=[b_idx],
+                    local_a=[local_a.tolist()],
+                    axis_a=[[0.0, 0.0, 1.0]],
+                    ref_a=[[0.0, 1.0, 0.0]],
+                    stiffness=k_joint,
+                    stiffness_axis=k_joint,
+                    body_b=[parent_body],
+                    local_b=[local_b.tolist()],
+                    axis_b=[axis_b_vec.tolist()],
+                    ref_b=[ref_b_vec.tolist()],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                lo_a = -float(rng.uniform(0.22, 0.36))
+                hi_a = float(rng.uniform(0.70, 1.15))
+                lim_r = JointLimit.for_revolute(j_rev, lower=lo_a, upper=hi_a, stiffness=k_lim, barrier="cubic")
+                kp_r = _log_uniform(rng, 6.0, 65.0)
+                kd_r = _log_uniform(rng, 0.15, 2.8)
+                tau_r = _log_uniform(rng, 0.5, 4.2)
+                srv_r = JointPDServo.for_revolute(
+                    j_rev, target=0.0, kp=kp_r, kd=kd_r, prev_angle=0.0, dt=dt, tau_max=tau_r,
+                )
+                joints.extend([j_rev, lim_r, srv_r])
+                joint_types.append("RevoluteJoint")
+                kp_vals.append(kp_r)
+                kd_vals.append(kd_r)
+                tau_vals.append(tau_r)
+                curl_goals.append(float(rng.uniform(0.20, 0.48)) * (1.0 - 0.12 * l_idx))
+                reorient_deltas.append(finger_phase * (0.6 if l_idx == 0 else 1.0))
+
+                if use_soft_pads and l_idx == links_per_finger - 1:
+                    assert pad_cells is not None
+                    # Place soft Tet pad on inward (-local_x) face of distal phalanx
+                    pad_off_local = np.array([-(0.5 * ph_t + mount_gap + 0.5 * pad_t), 0.0, 0.0], dtype=np.float64)
+                    v_p_loc, t_p_loc, ids_p = _build_cuboid_tet_np(
+                        pad_cells, (pad_t, min(pad_len, len_l * 0.90), pad_w), pad_off_local,
+                    )
+                    v_p_hand = c_link[None, :] + v_p_loc @ r_link.T
+                    tet_v_parts.append(v_p_hand)
+                    tet_t_parts.append(t_p_loc + tet_v_offset)
+                    # Bond outer (+local_x) face of Tet pad (ix == nx) to distal phalanx body b_idx
+                    back_idx = ids_p[-1, :, :].reshape(-1)
+                    bv_body_parts.extend([b_idx] * len(back_idx))
+                    bv_local_parts.append(v_p_loc[back_idx])
+                    bv_vidx_local_parts.append(back_idx + tet_v_offset)
+                    tet_v_offset += v_p_loc.shape[0]
+
+                pivot = c_link + (0.5 * len_l + 0.5 * gap_j) * axis_l
+                parent_body = b_idx
+                phi_prev = phi_cur
+
+        # Free dynamic ABD rigid object (last ABD body)
+        centers_loc.append(np.array([ecc_x, y_obj, ecc_z], dtype=np.float64))
+        rots_loc.append(np.eye(3, dtype=np.float64))
+        extents_list.append((ebx, eby, ebz))
+        masses_list.append(_log_uniform(rng, 0.04, 0.25))
+
+        n_bodies = len(centers_loc)
+        num_links = n_fingers * links_per_finger
+        centers_arr = np.asarray(centers_loc, dtype=np.float64)
+        extents_arr = np.asarray(extents_list, dtype=np.float64)
+        lengths_arr = np.maximum(0.5 * extents_arr.max(axis=1), 0.015)
+
+        centers_w = centers_arr @ q_rot.T
+        rots_w = np.stack([q_rot @ rl for rl in rots_loc], axis=0)
+        q0 = _abd_nodes_from_poses(centers_w, rots_w, lengths_arr, dev)
+
+        pinned = torch.zeros(n_bodies * 4, dtype=torch.bool, device=dev)
+        pinned[:4] = True  # pin palm carrier (Body 0)
+
+        kappa = torch.full((n_bodies,), _log_uniform(rng, 5.0e5, 6.0e6), dtype=torch.float32, device=dev)
+        abd = ABDSystem(
+            lengths=torch.as_tensor(lengths_arr, dtype=torch.float32, device=dev),
+            masses=torch.as_tensor(masses_list, dtype=torch.float32, device=dev),
+            extents=torch.as_tensor(extents_arr, dtype=torch.float32, device=dev),
+            kappa=kappa,
+            dt=dt,
+            gravity=gravity,
+            joints=joints,
+            pinned=pinned,
+            dtype=torch.float32,
+            device=dev,
+        )
+
+        tet_sys: HeterogeneousTetSystem | None = None
+        bv_couplings: list[BodyVertexCoupling] = []
+        tet_e: float | None = None
+        tet_nu: float | None = None
+        if use_soft_pads and tet_v_parts:
+            v_tet_hand = np.concatenate(tet_v_parts, axis=0)
+            t_tet_np = np.concatenate(tet_t_parts, axis=0)
+            v_tet_w = torch.as_tensor(v_tet_hand @ q_rot.T, dtype=torch.float32, device=dev).contiguous()
+            t_tet = torch.as_tensor(t_tet_np, dtype=torch.int64, device=dev).contiguous()
+            tet_e = _log_uniform(rng, 3.0e3, 7.0e4)
+            tet_nu = float(rng.uniform(0.30, 0.48))
+            mu_b = tet_e / (2.0 * (1.0 + tet_nu))
+            lam_b = tet_e * tet_nu / ((1.0 + tet_nu) * (1.0 - 2.0 * tet_nu)) + mu_b
+            hetero = _log_uniform(rng, 1.0, 3.5)
+            scales = torch.as_tensor(hetero ** rng.uniform(-0.5, 0.5, size=t_tet.shape[0]), dtype=torch.float32, device=dev)
+            tet_sys = HeterogeneousTetSystem(
+                rest=v_tet_w,
+                tets=t_tet,
+                tet_mu=(mu_b * scales).contiguous(),
+                tet_lam=(lam_b * scales).contiguous(),
+                tet_density=torch.full((t_tet.shape[0],), _log_uniform(rng, 450.0, 1300.0), dtype=torch.float32, device=dev),
+                pinned=torch.zeros(v_tet_w.shape[0], dtype=torch.bool, device=dev),
+                dt=dt,
+                gravity=gravity,
+                has_ground=False,
+            )
+            abd_node_count = n_bodies * 4
+            k_bond = _log_uniform(rng, 1.5e4, 1.0e5)
+            bv_body_t = torch.as_tensor(bv_body_parts, dtype=torch.int64, device=dev)
+            bv_local_t = torch.as_tensor(np.concatenate(bv_local_parts, axis=0), dtype=torch.float32, device=dev)
+            bv_vidx_t = torch.as_tensor(np.concatenate(bv_vidx_local_parts, axis=0), dtype=torch.int64, device=dev) + abd_node_count
+            bv_couplings.append(
+                BodyVertexCoupling(
+                    body_idx=bv_body_t,
+                    local_a=bv_local_t,
+                    vertex_idx=bv_vidx_t,
+                    stiffness=torch.full((bv_body_t.shape[0],), k_bond, dtype=torch.float32, device=dev),
+                )
+            )
+
+        surf_ipc = SurfaceIPCConfig(
+            d_hat=d_hat,
+            stiffness=ipc_k,
+            barrier_eps=1e-2,
+            friction=mu,
+            friction_eps=1e-3,
+            area_weighted=True,
+            use_ee_mollifier=True,
+            self_contact=False,
+        )
+        dat_q_rad = max(0.006, 3.5 * d_hat)
+        system = CoupledSystem(
+            name=f"train_hoi_multifinger_{derived_seed % 10_000_000}",
+            dt=dt,
+            device=dev,
+            abd=abd,
+            abd_x0=q0,
+            tet=tet_sys,
+            body_vertex_couplings=bv_couplings or None,
+            surface_ipc=surf_ipc,
+            abd_surface=ABDSurfaceMesh.from_boxes(abd.extents, subdivisions=1, dtype=torch.float64, device=dev),
+            enable_rigid_dat=self.enable_rigid_dat,
+            dat_query_radius=dat_q_rad,
+            dat_gamma=self.dat_gamma,
+            combination="hoi_multifinger_soft" if use_soft_pads else "hoi_multifinger_abd",
+        )
+        self._assert_zero_init_penetration(system, "multi_finger_articulated_manip")
+
+        t_grasp = float(rng.uniform(0.16, 0.30))
+        t_reorient = float(rng.uniform(0.32, 0.65))
+        curl_goals_t = tuple(curl_goals)
+        reorient_deltas_t = tuple(reorient_deltas)
+
+        def target_schedule(t: float) -> list[tuple[float, float]]:
+            s_g = min(1.0, max(0.0, t / max(t_grasp, 1e-4)))
+            s_g = s_g * s_g * (3.0 - 2.0 * s_g)
+            s_r = min(1.0, max(0.0, (t - 0.75 * t_grasp) / max(t_reorient, 1e-4)))
+            s_r = s_r * s_r * (3.0 - 2.0 * s_r)
+            return [(s_g * cg + s_r * rd, 0.0) for cg, rd in zip(curl_goals_t, reorient_deltas_t)]
+
+        return self._finalize_sample(
+            system=system,
+            target_schedule=target_schedule,
+            derived_seed=derived_seed,
+            regime="multi_finger_articulated_manip",
+            num_links=num_links,
+            joint_types=tuple(joint_types),
+            mu=mu,
+            mu_band=mu_band,
+            d_hat=d_hat,
+            ipc_k=ipc_k,
+            dt=dt,
+            gravity=gravity,
+            kp_vals=tuple(kp_vals),
+            kd_vals=tuple(kd_vals),
+            tau_vals=tuple(tau_vals),
+            tet_e=tet_e,
+            tet_nu=tet_nu,
+            tet_cells=pad_cells,
+            body_extents=tuple(extents_list),
+            q_rot=q_rot,
+            dat_query_radius=dat_q_rad,
+            num_fingers=n_fingers,
+        )
+
+    # ------------------------------------------------------------------
+    # Regime 6: Soft Tet fingertips + double-layer Cloth pinch, fold & release
+    # ------------------------------------------------------------------
+    def _build_soft_finger_cloth_pinch_release(
+        self,
+        rng: np.random.Generator,
+        derived_seed: int,
+        q_rot: np.ndarray,
+        dt: float,
+        d_hat: float,
+        ipc_k: float,
+        mu: float,
+        mu_band: str,
+        gravity: float,
+    ) -> HOISample:
+        dev = self.device
+        clr = float(rng.uniform(2.6, 3.8)) * d_hat
+        mount_gap = float(rng.uniform(2.0, 2.8)) * d_hat
+        layer_gap = float(rng.uniform(2.6, 3.8)) * d_hat
+
+        # Double-layer procedural cloth stack in local xz-plane (y = 0 and y = layer_gap)
+        nx, nz = _HOI_CLOTH_LATTICES[int(rng.integers(0, len(_HOI_CLOTH_LATTICES)))]
+        lx = float(rng.uniform(0.060, 0.105))
+        lz = float(rng.uniform(0.050, 0.090))
+        xs = np.linspace(-0.5 * lx, 0.5 * lx, nx, dtype=np.float64)
+        zs = np.linspace(-0.5 * lz, 0.5 * lz, nz, dtype=np.float64)
+        xx, zz = np.meshgrid(xs, zs, indexing="ij")
+        v_bot_loc = np.stack((xx.ravel(), np.zeros(xx.size, dtype=np.float64), zz.ravel()), axis=-1)
+        v_top_loc = v_bot_loc.copy()
+        v_top_loc[:, 1] = layer_gap
+        f_sheet = _grid_faces(nx - 1, nz - 1)
+        nv_sheet = v_bot_loc.shape[0]
+        v_cloth_loc = np.concatenate((v_bot_loc, v_top_loc), axis=0)
+        f_cloth = np.concatenate((f_sheet, f_sheet + nv_sheet), axis=0)
+
+        # Pin -x edge of bottom layer (and with 50% prob also top layer: anchored fold vs free peel)
+        pin_cloth = np.zeros(2 * nv_sheet, dtype=bool)
+        sheet_ids = np.arange(nv_sheet, dtype=np.int64).reshape(nx, nz)
+        pin_cloth[sheet_ids[0, :]] = True
+        if float(rng.random()) < 0.50:
+            pin_cloth[nv_sheet + sheet_ids[0, :]] = True
+
+        v_cloth_w = v_cloth_loc @ q_rot.T
+        geom = ClothGeometry(
+            rest=v_cloth_w,
+            faces=f_cloth,
+            initial=v_cloth_w,
+            pin_mask=pin_cloth,
+            kind="double_layer_sheet",
+            metadata={"layers": 2, "nx": nx, "nz": nz},
+        )
+        tri_ke = _log_uniform(rng, 80.0, 500.0)
+        tri_ka = tri_ke * float(rng.uniform(0.8, 1.4))
+        edge_ke = _log_uniform(rng, 5.0e-5, 2.0e-3)
+        cloth_mat = Material(
+            density=_log_uniform(rng, 0.12, 0.45),
+            tri_ke=tri_ke,
+            tri_ka=tri_ka,
+            edge_ke=edge_ke,
+            friction=0.0,
+        )
+        cloth_phys = PhysicsConfig(
+            dt=dt,
+            gravity=gravity,
+            body_contact_stiffness=0.0,
+            cloth_contact_stiffness=0.0,
+        )
+        cloth_model = build_cloth_model(
+            geom,
+            material=cloth_mat,
+            config=cloth_phys,
+            pinned=pin_cloth,
+            device=dev,
+            dtype=torch.float32,
+        )
+
+        # Two opposing soft Neo-Hookean Tet fingertip pads strictly below & above the +x cloth edge
+        pad_cells = _HOI_PAD_TET_CELLS[int(rng.integers(0, len(_HOI_PAD_TET_CELLS)))]
+        pad_lx = float(rng.uniform(0.018, 0.028))
+        pad_ty = float(rng.uniform(0.010, 0.016))
+        pad_lz = float(rng.uniform(0.018, 0.028))
+        x_pinch = 0.5 * lx - 0.5 * pad_lx - float(rng.uniform(0.002, 0.008))
+        z_pinch = float(rng.uniform(-0.16, 0.16)) * lz
+
+        c_pad_bot = np.array([x_pinch, -(clr + 0.5 * pad_ty), z_pinch], dtype=np.float64)
+        c_pad_top = np.array([x_pinch, layer_gap + clr + 0.5 * pad_ty, z_pinch], dtype=np.float64)
+        v_pb, t_pb, ids_pb = _build_cuboid_tet_np(pad_cells, (pad_lx, pad_ty, pad_lz), c_pad_bot)
+        v_pt, t_pt, ids_pt = _build_cuboid_tet_np(pad_cells, (pad_lx, pad_ty, pad_lz), c_pad_top)
+        nv_pad = v_pb.shape[0]
+        v_tet_loc = np.concatenate((v_pb, v_pt), axis=0)
+        t_tet_np = np.concatenate((t_pb, t_pt + nv_pad), axis=0)
+        v_tet_w = torch.as_tensor(v_tet_loc @ q_rot.T, dtype=torch.float32, device=dev).contiguous()
+        t_tet = torch.as_tensor(t_tet_np, dtype=torch.int64, device=dev).contiguous()
+
+        youngs = _log_uniform(rng, 3.0e3, 7.0e4)
+        poisson = float(rng.uniform(0.30, 0.48))
+        mu_base = youngs / (2.0 * (1.0 + poisson))
+        lam_base = youngs * poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson)) + mu_base
+        hetero = _log_uniform(rng, 1.0, 3.5)
+        scales = torch.as_tensor(hetero ** rng.uniform(-0.5, 0.5, size=t_tet.shape[0]), dtype=torch.float32, device=dev)
+        tet_sys = HeterogeneousTetSystem(
+            rest=v_tet_w,
+            tets=t_tet,
+            tet_mu=(mu_base * scales).contiguous(),
+            tet_lam=(lam_base * scales).contiguous(),
+            tet_density=torch.full((t_tet.shape[0],), _log_uniform(rng, 450.0, 1300.0), dtype=torch.float32, device=dev),
+            pinned=torch.zeros(v_tet_w.shape[0], dtype=torch.bool, device=dev),
+            dt=dt,
+            gravity=gravity,
+            has_ground=False,
+        )
+
+        # ABD finger carriers (Body 1 bottom, Body 2 top) + wrist stage (Body 0 strictly past +x edge)
+        efx = pad_lx * float(rng.uniform(0.95, 1.12))
+        efy = float(rng.uniform(0.010, 0.016))
+        efz = pad_lz * float(rng.uniform(0.95, 1.12))
+        y_f_bot = -(clr + pad_ty + mount_gap + 0.5 * efy)
+        y_f_top = layer_gap + clr + pad_ty + mount_gap + 0.5 * efy
+
+        ewx = float(rng.uniform(0.014, 0.022))
+        ewy = (y_f_top - y_f_bot) + efy
+        ewz = max(efz, pad_lz) * float(rng.uniform(0.95, 1.15))
+        x_wrist = max(0.5 * lx, x_pinch + 0.5 * max(efx, pad_lx)) + clr + 0.5 * ewx
+
+        centers_loc = np.array(
+            [
+                [x_wrist, 0.5 * layer_gap, z_pinch],  # 0: wrist lift/fold stage
+                [x_pinch, y_f_bot, z_pinch],          # 1: bottom finger backing
+                [x_pinch, y_f_top, z_pinch],          # 2: top finger backing
+            ],
+            dtype=np.float64,
+        )
+        extents_list = [(ewx, ewy, ewz), (efx, efy, efz), (efx, efy, efz)]
+        extents_arr = np.asarray(extents_list, dtype=np.float64)
+        lengths_arr = np.maximum(0.5 * extents_arr.max(axis=1), 0.015)
+        masses_arr = np.array(
+            [_log_uniform(rng, 0.20, 0.80), _log_uniform(rng, 0.06, 0.25), _log_uniform(rng, 0.06, 0.25)],
+            dtype=np.float64,
+        )
+
+        centers_w = centers_loc @ q_rot.T
+        rots_w = np.broadcast_to(q_rot[None, :, :], (3, 3, 3)).copy()
+        q0 = _abd_nodes_from_poses(centers_w, rots_w, lengths_arr, dev)
+        pinned = torch.zeros(12, dtype=torch.bool, device=dev)
+
+        k_joint = _log_uniform(rng, 2.0e4, 1.5e5)
+        k_lim = _log_uniform(rng, 1.5e4, 8.0e4)
+        joints: list = []
+        joint_types: list[str] = []
+        kp_vals: list[float] = []
+        kd_vals: list[float] = []
+        tau_vals: list[float] = []
+
+        # Wrist lift-and-fold PrismaticJoint (Body 0 -> world along tilted fold axis)
+        fold_tilt = float(rng.uniform(0.08, 0.45))
+        u_fold_loc = np.array([-math.sin(fold_tilt), math.cos(fold_tilt), 0.0], dtype=np.float64)
+        u_ref_loc = np.array([math.cos(fold_tilt), math.sin(fold_tilt), 0.0], dtype=np.float64)
+        w_anc_0 = (centers_loc[0] @ q_rot.T).astype(np.float32)
+        w_ax_0 = (u_fold_loc @ q_rot.T).astype(np.float32)
+        w_ref_0 = (u_ref_loc @ q_rot.T).astype(np.float32)
+        j_lift = PrismaticJoint(
+            body_a=[0],
+            local_a=[[0.0, 0.0, 0.0]],
+            axis_a=[u_fold_loc.tolist()],
+            ref_a=[u_ref_loc.tolist()],
+            stiffness=k_joint,
+            stiffness_rot=k_joint,
+            world_b=w_anc_0[None, :],
+            world_axis_b=w_ax_0[None, :],
+            world_ref_b=w_ref_0[None, :],
+            dtype=torch.float32,
+            device=dev,
+        )
+        fold_hi = float(rng.uniform(0.040, 0.085))
+        lim_lift = JointLimit.for_prismatic(j_lift, lower=-0.015, upper=fold_hi, stiffness=k_lim, barrier="cubic")
+        kp_l = _log_uniform(rng, 1.5e2, 2.0e3)
+        kd_l = _log_uniform(rng, 2.0, 28.0)
+        tau_l = _log_uniform(rng, 4.0, 25.0)
+        srv_lift = JointPDServo.for_prismatic(j_lift, target=0.0, kp=kp_l, kd=kd_l, prev_stroke=0.0, dt=dt, tau_max=tau_l)
+        joints.extend([j_lift, lim_lift, srv_lift])
+        joint_types.append("PrismaticJoint")
+        kp_vals.append(kp_l)
+        kd_vals.append(kd_l)
+        tau_vals.append(tau_l)
+
+        # Opposing pinch fingers (Body 1 moves +y, Body 2 moves -y relative to Body 0)
+        for j_idx, sign in ((1, +1.0), (2, -1.0)):
+            rel_b = centers_loc[j_idx] - centers_loc[0]
+            j_f = PrismaticJoint(
+                body_a=[j_idx],
+                local_a=[[0.0, 0.0, 0.0]],
+                axis_a=[[0.0, sign, 0.0]],
+                stiffness=k_joint,
+                stiffness_rot=k_joint,
+                body_b=[0],
+                local_b=[rel_b.tolist()],
+                axis_b=[[0.0, sign, 0.0]],
+                dtype=torch.float32,
+                device=dev,
+            )
+            lim_f = JointLimit.for_prismatic(
+                j_f,
+                lower=-float(rng.uniform(0.010, 0.020)),
+                upper=float(rng.uniform(0.014, 0.032)),
+                stiffness=k_lim,
+                barrier="cubic",
+            )
+            kp_f = _log_uniform(rng, 1.2e2, 1.6e3)
+            kd_f = _log_uniform(rng, 1.5, 20.0)
+            tau_f = _log_uniform(rng, 2.0, 14.0)
+            srv_f = JointPDServo.for_prismatic(j_f, target=0.0, kp=kp_f, kd=kd_f, prev_stroke=0.0, dt=dt, tau_max=tau_f)
+            joints.extend([j_f, lim_f, srv_f])
+            joint_types.append("PrismaticJoint")
+            kp_vals.append(kp_f)
+            kd_vals.append(kd_f)
+            tau_vals.append(tau_f)
+
+        kappa = torch.full((3,), _log_uniform(rng, 5.0e5, 6.0e6), dtype=torch.float32, device=dev)
+        abd = ABDSystem(
+            lengths=torch.as_tensor(lengths_arr, dtype=torch.float32, device=dev),
+            masses=torch.as_tensor(masses_arr, dtype=torch.float32, device=dev),
+            extents=torch.as_tensor(extents_arr, dtype=torch.float32, device=dev),
+            kappa=kappa,
+            dt=dt,
+            gravity=gravity,
+            joints=joints,
+            pinned=pinned,
+            dtype=torch.float32,
+            device=dev,
+        )
+
+        # Bond outer y-faces of bottom & top Tet pads to ABD fingers 1 & 2
+        abd_node_count = 12
+        back_b_idx = ids_pb[:, 0, :].reshape(-1)   # iy == 0 (bottom face of bottom pad)
+        back_t_idx = ids_pt[:, -1, :].reshape(-1)  # iy == ny (top face of top pad)
+        local_a_b = v_pb[back_b_idx] - centers_loc[1][None, :]
+        local_a_t = v_pt[back_t_idx] - centers_loc[2][None, :]
+        bv_body = torch.cat(
+            (
+                torch.full((len(back_b_idx),), 1, dtype=torch.int64, device=dev),
+                torch.full((len(back_t_idx),), 2, dtype=torch.int64, device=dev),
+            ),
+            dim=0,
+        )
+        bv_local = torch.as_tensor(np.concatenate((local_a_b, local_a_t), axis=0), dtype=torch.float32, device=dev)
+        bv_vidx = torch.cat(
+            (
+                torch.as_tensor(back_b_idx, dtype=torch.int64, device=dev) + abd_node_count,
+                torch.as_tensor(back_t_idx + nv_pad, dtype=torch.int64, device=dev) + abd_node_count,
+            ),
+            dim=0,
+        )
+        k_bond = _log_uniform(rng, 1.5e4, 1.0e5)
+        bv_coupling = BodyVertexCoupling(
+            body_idx=bv_body,
+            local_a=bv_local,
+            vertex_idx=bv_vidx,
+            stiffness=torch.full((bv_body.shape[0],), k_bond, dtype=torch.float32, device=dev),
+        )
+
+        surf_ipc = SurfaceIPCConfig(
+            d_hat=d_hat,
+            stiffness=ipc_k,
+            barrier_eps=1e-2,
+            friction=mu,
+            friction_eps=1e-3,
+            area_weighted=True,
+            use_ee_mollifier=True,
+            self_contact=True,
+        )
+        dat_q_rad = max(0.006, 3.5 * d_hat)
+        system = CoupledSystem(
+            name=f"train_hoi_cloth_pinch_{derived_seed % 10_000_000}",
+            dt=dt,
+            device=dev,
+            abd=abd,
+            abd_x0=q0,
+            tet=tet_sys,
+            cloth_model=cloth_model,
+            body_vertex_couplings=[bv_coupling],
+            surface_ipc=surf_ipc,
+            abd_surface=ABDSurfaceMesh.from_boxes(abd.extents, subdivisions=1, dtype=torch.float64, device=dev),
+            enable_rigid_dat=self.enable_rigid_dat,
+            dat_query_radius=dat_q_rad,
+            dat_gamma=self.dat_gamma,
+            combination="hoi_soft_finger_cloth",
+        )
+        self._assert_zero_init_penetration(system, "soft_finger_cloth_pinch_release")
+
+        # 3-phase pinch -> lift/fold -> release & retract schedule
+        pinch_goal = clr + 0.5 * layer_gap + float(rng.uniform(0.001, 0.004))
+        retract_goal = -float(rng.uniform(0.003, 0.007))
+        fold_goal = float(rng.uniform(0.022, min(0.055, fold_hi * 0.90)))
+        t_pinch = float(rng.uniform(0.10, 0.20))
+        t_fold = float(rng.uniform(0.18, 0.34))
+        t_release = float(rng.uniform(0.12, 0.22))
+
+        def target_schedule(t: float) -> list[tuple[float, float]]:
+            s_p = min(1.0, max(0.0, t / max(t_pinch, 1e-4)))
+            s_p = s_p * s_p * (3.0 - 2.0 * s_p)
+            s_f = min(1.0, max(0.0, (t - 0.80 * t_pinch) / max(t_fold, 1e-4)))
+            s_f = s_f * s_f * (3.0 - 2.0 * s_f)
+            s_rel = min(1.0, max(0.0, (t - 0.80 * t_pinch - t_fold) / max(t_release, 1e-4)))
+            s_rel = s_rel * s_rel * (3.0 - 2.0 * s_rel)
+            finger_stroke = (1.0 - s_rel) * (s_p * pinch_goal) + s_rel * retract_goal
+            return [(s_f * fold_goal, 0.0), (finger_stroke, 0.0), (finger_stroke, 0.0)]
+
+        return self._finalize_sample(
+            system=system,
+            target_schedule=target_schedule,
+            derived_seed=derived_seed,
+            regime="soft_finger_cloth_pinch_release",
+            num_links=3,
+            joint_types=tuple(joint_types),
+            mu=mu,
+            mu_band=mu_band,
+            d_hat=d_hat,
+            ipc_k=ipc_k,
+            dt=dt,
+            gravity=gravity,
+            kp_vals=tuple(kp_vals),
+            kd_vals=tuple(kd_vals),
+            tau_vals=tuple(tau_vals),
+            tet_e=youngs,
+            tet_nu=poisson,
+            tet_cells=pad_cells,
+            body_extents=tuple(extents_list),
+            q_rot=q_rot,
+            dat_query_radius=dat_q_rad,
+            cloth_layers=2,
+            cloth_lattice=(nx, nz),
+            num_fingers=2,
+        )
+
     @staticmethod
     def _assert_zero_init_penetration(system: CoupledSystem, regime: str) -> None:
         n_inter = system.count_surface_intersections(system.initial_positions)
@@ -1682,6 +2492,9 @@ class HOICurriculumSampler:
         body_extents: tuple[tuple[float, float, float], ...],
         q_rot: np.ndarray,
         dat_query_radius: float,
+        cloth_layers: int = 0,
+        cloth_lattice: tuple[int, int] | None = None,
+        num_fingers: int = 0,
     ) -> HOISample:
         assert system.abd is not None
         servos_f32 = tuple(j for j in system.abd.joints if isinstance(j, JointPDServo))
@@ -1715,6 +2528,10 @@ class HOICurriculumSampler:
             tet_cells=tet_cells,
             body_extents=body_extents,
             rot_so3=q_rot.copy(),
+            has_cloth=system.cloth_model is not None,
+            cloth_layers=int(cloth_layers),
+            cloth_lattice=cloth_lattice,
+            num_fingers=int(num_fingers),
         )
         return HOISample(
             system=system,
