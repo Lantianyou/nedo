@@ -34,6 +34,10 @@ class NPCOv2Config:
     # Prevents global-RMS gradient scaling (s_g) from emitting outlier spikes on low-stiffness
     # vertices under extreme stiffness contrast (inverted tets, stitched multi-layer garments).
     proposal_vcycle_clip: float = 3.0
+    # Contact/stitch/attachment residual separation ratio in SA-AMG surrogate (`k_cap = mult * k_rest_tr`).
+    # Ensures body/pair contact & stitch stiffness enters `k_contact_rem` (and Ac) instead of being
+    # absorbed into the rigid-nullspace graph Laplacian on garments (train == eval).
+    amg_contact_mult: float = 1.25
 
     # Safety Gate: DAT + Continuous 1D Line Search + Fixed-Lag Friction
     ls_mode: LSMode = "continuous_quad_cubic"

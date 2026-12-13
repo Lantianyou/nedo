@@ -186,6 +186,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
 
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._rest_positions: torch.Tensor | None = None
+        self._rest_h6: torch.Tensor | None = None
+        self._rest_inertia: torch.Tensor | None = None
         self._deg_cache: tuple[int, torch.Tensor] | None = None
         self._pin_cache: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None = None
         self._opt_state: OptimizerState | None = None
@@ -205,6 +207,20 @@ class NPCOv2OptimizerAdapter(nn.Module):
         if max_step > 0.0:
             self._max_step_cap = float(max_step)
             self._explicit_step_cap = True
+
+    def configure_rest_hessian(
+        self,
+        rest_positions: torch.Tensor,
+        h6_rest: torch.Tensor,
+        inertia_rest: torch.Tensor,
+    ) -> None:
+        """Register pure contact-free elastic rest Hessian for SA-AMG `k_rest_tr` separation."""
+        self._rest_positions = rest_positions.detach().clone()
+        self._rest_h6 = h6_rest.detach().float().clone()
+        self._rest_inertia = inertia_rest.detach().float().clone()
+        self._sa_cache = SAAMGStateCache(max_entries=16)
+        self._cached_bundle = None
+        self._core_graph = None
 
     def build_graph(
         self,
@@ -230,7 +246,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
         pos0 = positions[0].detach().clone()
         n_nodes = int(pos0.shape[0])
         dev = pos0.device
-        self._rest_positions = pos0
+        if self._rest_positions is None or int(self._rest_positions.shape[0]) != n_nodes:
+            self._rest_positions = pos0
         if not self._explicit_step_cap:
             bbox_diag = float((pos0.amax(dim=0) - pos0.amin(dim=0)).norm().item())
             self._max_step_cap = min(0.25, max(float(self.cfg.step_cap_smooth), 0.25 * bbox_diag))
@@ -348,11 +365,21 @@ class NPCOv2OptimizerAdapter(nn.Module):
 
         g_f64 = torch.nan_to_num(g32.double(), nan=0.0, posinf=0.0, neginf=0.0).masked_fill(pin_m, 0.0)
 
+        rest_h6 = (
+            self._rest_h6
+            if (self._rest_h6 is not None and int(self._rest_h6.shape[0]) == n_nodes and self._rest_h6.device == dev)
+            else h6_f32
+        )
+        rest_inert = (
+            self._rest_inertia
+            if (self._rest_inertia is not None and int(self._rest_inertia.shape[0]) == n_nodes and self._rest_inertia.device == dev)
+            else inert
+        )
         sa_state = self._sa_cache.get_or_build(
             graph,
             self._rest_positions,
-            h6_f32,
-            inert,
+            rest_h6,
+            rest_inert,
             max_coarse=adaptive_max_coarse(n_nodes),
             is_cold_start=False,
         )
@@ -366,7 +393,15 @@ class NPCOv2OptimizerAdapter(nn.Module):
             or (self._iter_in_frame > 0 and (self._iter_in_frame % self.amg_refresh_interval == 0))
         )
         if need_amg:
-            amg_bundle = build_honest_amg_bundle(h6_f32, inert, pin_b, sa_state, cand, contact_pack=None)
+            amg_bundle = build_honest_amg_bundle(
+                h6_f32,
+                inert,
+                pin_b,
+                sa_state,
+                cand,
+                contact_pack=None,
+                contact_mult=cfg.amg_contact_mult,
+            )
             self._cached_bundle = amg_bundle
             self._core_graph = None
             self._secant_b0s = []

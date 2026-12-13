@@ -96,6 +96,8 @@ class Solver:
             *(torch.empty(0, dtype=torch.int32, device=model.rest.device) for _ in range(4))
         )
 
+        rest_h0: torch.Tensor | None = None
+        rest_inert0: torch.Tensor | None = None
         if graph is not None:
             self.graph = graph
         else:
@@ -104,11 +106,17 @@ class Solver:
             edges = torch.cat((graph_edges.T, graph_edges.T.flip(0), loops), dim=1)
             if getattr(network, "coarsen_mode", "fixed") in ("stiffness_amg", "stiffness_clique_amg", "stiffness_twin_amg"):
                 with torch.no_grad():
-                    h0, _ = self._compute_block_hessian(model.rest)
-                    vertex_stiffness = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)
+                    rest_h0, rest_inert0 = self._compute_block_hessian(model.rest)
+                    vertex_stiffness = (rest_h0[:, 0] + rest_h0[:, 1] + rest_h0[:, 2]).clamp_min(1e-6)
                 self.graph = network.build_graph(edges, len(model.rest), vertex_stiffness=vertex_stiffness)
             else:
                 self.graph = network.build_graph(edges, len(model.rest))
+
+        if hasattr(self.network, "configure_rest_hessian"):
+            with torch.no_grad():
+                if rest_h0 is None or rest_inert0 is None:
+                    rest_h0, rest_inert0 = self._compute_block_hessian(model.rest)
+                self.network.configure_rest_hessian(model.rest, rest_h0, rest_inert0)
 
         if not network.training:
             self.inference_network()

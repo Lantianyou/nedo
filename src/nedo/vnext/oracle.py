@@ -1036,11 +1036,11 @@ class FoundationSolverOracle:
             self.dat = None
             self._detect_radius = float(model.config.cloth_contact_radius)
             bbox_diag = float((self._rest.amax(dim=0) - self._rest.amin(dim=0)).norm().item())
-            self._step_cap_contact = max(0.12, 0.5 * bbox_diag)
+            self._step_cap_contact = min(0.25, max(0.12, 0.25 * bbox_diag))
 
         # Build identical `stiffness_twin_amg` MultigridMeshGraph as `NPCOv2OptimizerAdapter.build_graph`
         with torch.no_grad():
-            h0, _ = self._compute_block_hessian(self._rest, body_contact=None, cloth_pairs=None, current=None)
+            h0, inert0 = self._compute_block_hessian(self._rest, body_contact=None, cloth_pairs=None, current=None)
             vstiff = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)
         loops = torch.arange(self._n, device=self._dev).expand(2, -1)
         g_edges = model.edges if model.graph_edges is None else model.graph_edges
@@ -1059,6 +1059,15 @@ class FoundationSolverOracle:
         self._graph = raw
         self._deg = (raw.row_ptr[1:] - raw.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
         self._sa_cache = SAAMGStateCache(max_entries=8)
+        # Pre-seed SA-AMG rest stiffness from pure contact-free elastic rest Hessian (matches Solver.__init__)
+        self._sa_cache.get_or_build(
+            self._graph,
+            self._rest,
+            h0,
+            inert0,
+            max_coarse=adaptive_max_coarse(self._n),
+            is_cold_start=False,
+        )
 
     @property
     def num_nodes(self) -> int:

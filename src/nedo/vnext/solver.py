@@ -177,7 +177,15 @@ class UnifiedSolver:
             is_cold_start=False,
         )
         sa_state.step_in_frame.fill_(iter_idx)
-        amg_bundle = build_honest_amg_bundle(h6_f32, oracle.inertia_diag, pinned, sa_state, phys.x, cpack)
+        amg_bundle = build_honest_amg_bundle(
+            h6_f32,
+            oracle.inertia_diag,
+            pinned,
+            sa_state,
+            phys.x,
+            cpack,
+            contact_mult=cfg.amg_contact_mult,
+        )
         if telemetry is not None:
             telemetry.amg_builds += 1
             telemetry.vcycle_tier1_ms += (time.perf_counter() - t_v0) * 1000.0
