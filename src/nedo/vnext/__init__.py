@@ -1,6 +1,7 @@
 """NeDO vNext (NPCO v2): Unified Train-Inference Learned Optimizer Architecture."""
 from __future__ import annotations
 
+from .checkpoint import NPCO_V2_SCHEMA_VERSION, load_npco_v2_checkpoint, save_npco_v2_checkpoint
 from .config import DATJacMode, DATNormalMode, GraphDispatchMode, LSMode, NPCOv2Config, SolverBudget, SubspaceMode
 from .cuda_graph import CaptureReport, TieredGraphDispatcher, supports_cuda_conditional_graph
 from .kernels import (
@@ -15,7 +16,7 @@ from .kernels import (
 )
 from .metric import LocalMetric64, apply_3x3_f64, build_local_metric_f64, free_rms_f64, unpack_sym3x3_f64
 from .network import LegacyV6NetworkAdapter, ModelEMA, NPCOv2Net, NPCOv2Proposal, ProposalNetwork, count_parameters
-from .oracle import BenchProblemOracle, PhysicsOracle, extract_winning_dat_normals
+from .oracle import BenchProblemOracle, CoupledSystemOracle, PhysicsOracle, extract_winning_dat_normals
 from .safety import (
     LineSearchOutcome,
     LineSearchTrial,
@@ -35,6 +36,7 @@ from .subspace import (
     solve_subspace_2d_num,
     solve_subspace_4d_anchored,
 )
+from .trainer import EpisodePool, NPCOv2TrainConfig, NPCOv2Trainer, TrainingEpisode, TrainStepMetrics
 from .vcycle import (
     HonestAMGBundle,
     apply_learned_spd_vcycle,
@@ -48,8 +50,10 @@ from .vcycle import (
 __all__ = [
     "BenchProblemOracle",
     "CaptureReport",
+    "CoupledSystemOracle",
     "DATJacMode",
     "DATNormalMode",
+    "EpisodePool",
     "EscalationPredicateState",
     "FrameSolveResult",
     "FrameTelemetry",
@@ -63,10 +67,13 @@ __all__ = [
     "LocalMetricWorkspace",
     "LossBreakdown",
     "ModelEMA",
+    "NPCO_V2_SCHEMA_VERSION",
     "NPCOv2BenchSolver",
     "NPCOv2Config",
     "NPCOv2Net",
     "NPCOv2Proposal",
+    "NPCOv2TrainConfig",
+    "NPCOv2Trainer",
     "OptimizerState",
     "OracleEval",
     "PhysicsOracle",
@@ -80,6 +87,8 @@ __all__ = [
     "SubspaceSolveOutput",
     "SurrogateAnchoredSecantOp",
     "TieredGraphDispatcher",
+    "TrainStepMetrics",
+    "TrainingEpisode",
     "UnifiedSolver",
     "apply_3x3_f64",
     "apply_dat_boundary",
@@ -94,11 +103,13 @@ __all__ = [
     "extract_winning_dat_normals",
     "free_rms_f64",
     "has_fused_vnext_kernels",
+    "load_npco_v2_checkpoint",
     "normalized_energy_loss",
     "pick_dat_normals",
     "populate_iterative_2level_fields",
     "pre_dat_waste_loss",
     "run_line_search_1d",
+    "save_npco_v2_checkpoint",
     "solve_pcg_batched",
     "solve_subspace_2d_num",
     "solve_subspace_4d_anchored",

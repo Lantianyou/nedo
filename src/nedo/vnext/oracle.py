@@ -566,3 +566,210 @@ class BenchProblemOracle:
         ctx.collision_snapshot = snap["collision_snapshot"]
         ctx.cross_pairs = snap["cross_pairs"]
         ctx.contact_normals = snap["contact_normals"]
+
+
+class CoupledSystemOracle:
+    """`PhysicsOracle` adapter wrapping a procedural `CoupledSystem` (Cloth/Tet/Rod/ABD/4-Way).
+
+    Enables `UnifiedSolver` and `NPCOv2Trainer` to train directly on `CoupledCurriculumSampler`
+    procedural multi-physics scenes (strictly disjoint from OOD benchmark topologies).
+    """
+
+    def __init__(
+        self,
+        system: Any,
+        *,
+        coarse_levels: int = 2,
+        max_coarse: int = 16,
+    ) -> None:
+        self.system = system
+        self._dev = torch.device(system.device)
+        self._rest_positions = system.initial_positions.detach().clone()
+
+        x0 = system.initial_positions.detach().float()
+        _, _, h_rest = system.eval_all(x0, x0, x0, need_energy=False, need_grad=False, need_hess=True)
+        assert h_rest is not None
+        v_stiff = ((h_rest[:, 0] + h_rest[:, 1] + h_rest[:, 2]) / 3.0).clamp_min(1e-6)
+        raw_graph = build_foundation_graph(
+            system.adjacency,
+            int(system.num_nodes),
+            multigrid=True,
+            coarse_levels=int(coarse_levels),
+            coarsen_mode="stiffness_twin_amg",
+            target_coarsen_ratio=10.0,
+            vertex_stiffness=v_stiff,
+            amg_ratio_threshold=10.0,
+        )
+        assert isinstance(raw_graph, MultigridMeshGraph)
+        self._graph: MultigridMeshGraph = raw_graph
+        self._deg = (self._graph.row_ptr[1:] - self._graph.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
+
+        self._sa_cache = SAAMGStateCache(max_entries=16)
+        self._sa_cache.get_or_build(
+            self._graph,
+            self._rest_positions,
+            h_rest,
+            system.inertia_diag,
+            max_coarse=int(max_coarse),
+            is_cold_start=True,
+        )
+
+    @property
+    def num_nodes(self) -> int:
+        return int(self.system.num_nodes)
+
+    @property
+    def device(self) -> torch.device:
+        return self._dev
+
+    @property
+    def pinned(self) -> torch.Tensor:
+        return self.system.pinned
+
+    @property
+    def inertia_diag(self) -> torch.Tensor:
+        return self.system.inertia_diag
+
+    @property
+    def rest_positions(self) -> torch.Tensor:
+        return self._rest_positions
+
+    @property
+    def dat_enabled(self) -> bool:
+        return False
+
+    @property
+    def moving_body(self) -> bool:
+        return False
+
+    @property
+    def step_cap_contact(self) -> float:
+        return 0.08
+
+    @property
+    def mesh_graph(self) -> MultigridMeshGraph:
+        return self._graph
+
+    @property
+    def vertex_degree(self) -> torch.Tensor:
+        return self._deg
+
+    @property
+    def sa_cache(self) -> SAAMGStateCache:
+        return self._sa_cache
+
+    def reset_frame_caches(self) -> None:
+        for st in self._sa_cache._by_graph.values():
+            st.step_in_frame.zero_()
+            st.contact_cooldown.zero_()
+
+    @torch.no_grad()
+    def make_physics_state(
+        self,
+        x_curr: torch.Tensor | None = None,
+        v_curr: torch.Tensor | None = None,
+    ) -> PhysicsState:
+        x_c32 = (
+            self.system.initial_positions.detach().to(device=self._dev, dtype=torch.float32)
+            if x_curr is None
+            else x_curr.detach().to(device=self._dev, dtype=torch.float32)
+        )
+        v_c32 = (
+            self.system.initial_velocity.detach().to(device=self._dev, dtype=torch.float32)
+            if v_curr is None
+            else v_curr.detach().to(device=self._dev, dtype=torch.float32)
+        )
+        inertial32 = x_c32 + float(self.system.dt) * v_c32
+        x64 = inertial32.detach().double()
+        if bool(self.pinned.any()):
+            x64 = torch.where(self.pinned[:, None], x_c32.double(), x64)
+        return PhysicsState(
+            x=x64,
+            x_prev=x_c32.double(),
+            v_prev=v_c32.double(),
+            inertial=inertial32.detach().double(),
+            x_lag=x64.clone(),
+            body_pos=None,
+            body_target=None,
+            pin_targets=None,
+            ctx=None,
+            cached_eval=None,
+        )
+
+    def advance_moving_bodies(self, phys: PhysicsState) -> bool:
+        del phys
+        return False
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> OracleEval:
+        del x_lag
+        x32 = x_f64.detach().to(device=self._dev, dtype=torch.float32)
+        i32 = phys.inertial.detach().to(device=self._dev, dtype=torch.float32)
+        c32 = phys.x_prev.detach().to(device=self._dev, dtype=torch.float32)
+        e32, g32, h6 = self.system.eval_all(x32, i32, c32, need_energy=True, need_grad=True, need_hess=True)
+        assert g32 is not None and h6 is not None
+        e_val = float(self.system.energy_f64(x_f64.detach().double(), phys.inertial, phys.x_prev).item()) if hasattr(
+            self.system, "energy_f64"
+        ) else float(e32.item())
+        return OracleEval(
+            energy=e_val,
+            grad_f64=g32.detach().double().masked_fill(self.pinned[:, None], 0.0),
+            hess6_f32=h6.detach().float(),
+            contact_pack=None,
+        )
+
+    @torch.no_grad()
+    def evaluate_lagged_energy(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> float:
+        del x_lag
+        if hasattr(self.system, "energy_f64"):
+            return float(self.system.energy_f64(x_f64.detach().double(), phys.inertial, phys.x_prev).item())
+        e32, _, _ = self.system.eval_all(
+            x_f64.detach().float(),
+            phys.inertial.detach().float(),
+            phys.x_prev.detach().float(),
+            need_energy=True,
+            need_grad=False,
+            need_hess=False,
+        )
+        return float(e32.item()) if e32 is not None else float("inf")
+
+    @torch.no_grad()
+    def project_feasible(
+        self,
+        phys: PhysicsState,
+        x_base_f64: torch.Tensor,
+        x_prop_f64: torch.Tensor,
+        *,
+        advance_body: bool = False,
+    ) -> ProjectionResult:
+        del advance_body
+        xp = torch.where(self.pinned[:, None], x_base_f64.detach().double(), x_prop_f64.detach().double())
+        zeros = torch.zeros_like(xp)
+        return ProjectionResult(
+            x_dat_f64=xp,
+            body_positions=phys.body_pos,
+            needs_refresh=False,
+            clipped_mask=torch.zeros(self.num_nodes, dtype=torch.bool, device=self._dev),
+            avg_normals_f64=zeros,
+            win_normals_f64=zeros,
+            clip_normals_f64=zeros,
+        )
+
+    def snapshot_context(self, phys: PhysicsState) -> dict[str, Any]:
+        del phys
+        return {}
+
+    def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None:
+        del phys, snap
