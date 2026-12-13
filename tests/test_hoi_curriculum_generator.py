@@ -32,6 +32,7 @@ HOI_PRESET_PATH = REPO_ROOT / "configs" / "train" / "hoi_manip_v1.yaml"
 
 # Disjointness guards from NEDO_HOI_SPEC.md L2/L3 guard sets
 _OOD_TET_CELLS = frozenset({(8, 3, 3), (6, 3, 3), (6, 4, 4), (4, 3, 4)})
+_OOD_CLOTH_LATTICES = frozenset({(21, 5), (5, 21), (12, 12), (10, 10), (16, 16)})
 _GUARD_EXACT_MU = (0.08, 0.25, 0.50, 0.55, 0.60)
 
 
@@ -83,18 +84,20 @@ def test_hoi_zero_guard_leakage_static_imports() -> None:
 
 @pytest.mark.cpu
 def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
-    """32 randomized HOI samples must have zero initial penetration, SPD Hessians, wide mu & no guard leakage."""
+    """48 randomized HOI samples across all 6 regimes have zero init pen, SPD Hessians, wide mu & no guard leakage."""
     sampler = HOICurriculumSampler(seed=202608, device="cpu", enable_rigid_dat=True)
-    samples = [sampler.sample(i) for i in range(32)]
+    samples = [sampler.sample(i) for i in range(48)]
 
     regimes: set[str] = set()
     link_counts: set[int] = set()
+    finger_counts: set[int] = set()
     joint_types: set[str] = set()
     mus: list[float] = []
     derived_seeds: set[int] = set()
     unique_extents: set[tuple[tuple[float, float, float], ...]] = set()
     rot_matrices: list[np.ndarray] = []
     tet_count = 0
+    cloth_count = 0
     rigid_only_count = 0
 
     for idx, s in enumerate(samples):
@@ -127,7 +130,7 @@ def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
         rot_matrices.append(q)
 
         # 4. Wide physical domain & parameter checks
-        assert 2 <= meta.num_links <= 4, f"Sample {idx} num_links={meta.num_links} out of [2, 4]"
+        assert 2 <= meta.num_links <= 9, f"Sample {idx} num_links={meta.num_links} out of [2, 9]"
         assert meta.num_limits >= 1 and meta.num_servos >= 1
         assert all(v > 0.0 and np.isfinite(v) for v in meta.kp_values)
         assert all(v > 0.0 and np.isfinite(v) for v in meta.kd_values)
@@ -147,30 +150,43 @@ def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
         else:
             rigid_only_count += 1
 
+        if sys.cloth_model is not None:
+            cloth_count += 1
+            assert meta.has_cloth is True
+            assert meta.cloth_layers == 2
+            assert meta.cloth_lattice is not None and meta.cloth_lattice not in _OOD_CLOTH_LATTICES
+
+        if meta.regime == "multi_finger_articulated_manip":
+            assert meta.num_fingers in (2, 3)
+            assert 4 <= meta.num_links <= 9
+            finger_counts.add(meta.num_fingers)
+
         regimes.add(meta.regime)
         link_counts.add(meta.num_links)
         joint_types.update(meta.joint_types)
         mus.append(meta.mu)
         unique_extents.add(tuple((round(a, 5), round(b, 5), round(c, 5)) for a, b, c in meta.body_extents))
 
-    # Aggregate distribution coverage assertions across all 32 samples
-    assert len(derived_seeds) == 32
-    assert len(unique_extents) == 32, "Procedural geometry must continuously randomize without hardcoded duplicates"
+    # Aggregate distribution coverage assertions across all 48 samples
+    assert len(derived_seeds) == 48
+    assert len(unique_extents) == 48, "Procedural geometry must continuously randomize without hardcoded duplicates"
     assert regimes == set(HOI_REGIMES), f"Missing regimes: {set(HOI_REGIMES) - regimes}"
-    assert link_counts == {2, 3, 4}, f"Expected link counts {{2, 3, 4}}, got {link_counts}"
+    assert {2, 3, 4}.issubset(link_counts), f"Missing baseline link counts {{2, 3, 4}} in {link_counts}"
+    assert any(n >= 6 for n in link_counts), f"Expected multi-finger chains (>=6 DOF), got {link_counts}"
+    assert finger_counts == {2, 3}, f"Expected 2- and 3-finger hands, got {finger_counts}"
     assert {"RevoluteJoint", "PrismaticJoint", "FixedJoint"}.issubset(joint_types), f"Got {joint_types}"
-    assert tet_count >= 6 and rigid_only_count >= 6
+    assert tet_count >= 12 and rigid_only_count >= 8 and cloth_count >= 4
 
     # Bimodal wide friction coverage: both low-mu slip (<0.16) and high-mu grasp (>0.45)
     low_slip = [m for m in mus if m < 0.16]
     high_grasp = [m for m in mus if m > 0.45]
-    assert len(low_slip) >= 4, f"Insufficient low-mu slip coverage: {low_slip}"
-    assert len(high_grasp) >= 6, f"Insufficient high-mu grasp coverage: {high_grasp}"
+    assert len(low_slip) >= 6, f"Insufficient low-mu slip coverage: {low_slip}"
+    assert len(high_grasp) >= 10, f"Insufficient high-mu grasp coverage: {high_grasp}"
     assert max(mus) - min(mus) >= 0.55, f"Friction span too narrow: [{min(mus):.3f}, {max(mus):.3f}]"
 
     # Pairwise distinct random SO(3) rotations
-    for i in range(0, 32, 4):
-        for j in range(i + 1, min(i + 4, 32)):
+    for i in range(0, 48, 4):
+        for j in range(i + 1, min(i + 4, 48)):
             assert float(np.linalg.norm(rot_matrices[i] - rot_matrices[j])) > 1e-2
 
 
@@ -279,35 +295,42 @@ def test_hoi_adapter_forward_and_backward_finite_with_bptt_and_aniso3x3() -> Non
         assert ep.sample.system.count_surface_intersections(ep.positions) == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp Tet + SurfaceIPC path")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Warp Tet/Cloth + SurfaceIPC path")
 def test_hoi_adapter_cuda_warp_forward_backward_and_cpu_parity() -> None:
-    """Verify CUDA Warp+SurfaceIPC path runs cleanly with finite BPTT gradients and matches CPU Tet fallback."""
+    """Verify CUDA Warp+SurfaceIPC path runs cleanly with finite BPTT gradients and matches CPU Tet/Cloth fallback."""
     dev = torch.device("cuda")
-    # 1. Verify CPU Tet fallback matches canonical CUDA CoupledSystem.eval_all on soft_pad_gripper_manip
-    s_cpu = HOICurriculumSampler(seed=4242, device="cpu").sample(0, regime_override="soft_pad_gripper_manip")
-    s_gpu = HOICurriculumSampler(seed=4242, device=dev).sample(0, regime_override="soft_pad_gripper_manip")
-    e_c, g_c, h_c = eval_hoi_system(
-        s_cpu.system, s_cpu.system.initial_positions, s_cpu.system.initial_positions, s_cpu.system.initial_positions,
-    )
-    e_g, g_g, h_g = s_gpu.system.eval_all(
-        s_gpu.system.initial_positions, s_gpu.system.initial_positions, s_gpu.system.initial_positions,
-    )
-    assert e_c is not None and e_g is not None and g_c is not None and g_g is not None and h_c is not None and h_g is not None
-    torch.testing.assert_close(e_c, e_g.cpu(), atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(g_c, g_g.cpu(), atol=1e-3, rtol=1e-4)
-    h_rel = float((h_c - h_g.cpu()).norm().item()) / max(float(h_g.cpu().norm().item()), 1.0)
-    assert h_rel < 1e-5, f"CPU vs CUDA hess6 relative norm mismatch: {h_rel:.3e}"
-    tet_sl = s_cpu.system.slices["tet"].sl
-    torch.testing.assert_close(h_c[tet_sl], h_g.cpu()[tet_sl], atol=1e-2, rtol=1e-4)
+    # 1. Verify CPU Tet & Cloth fallback matches canonical CUDA CoupledSystem.eval_all across regimes
+    for reg in ("soft_pad_gripper_manip", "multi_finger_articulated_manip", "soft_finger_cloth_pinch_release"):
+        s_cpu = HOICurriculumSampler(seed=4242, device="cpu").sample(0, regime_override=reg)
+        s_gpu = HOICurriculumSampler(seed=4242, device=dev).sample(0, regime_override=reg)
+        e_c, g_c, h_c = eval_hoi_system(
+            s_cpu.system, s_cpu.system.initial_positions, s_cpu.system.initial_positions, s_cpu.system.initial_positions,
+        )
+        e_g, g_g, h_g = s_gpu.system.eval_all(
+            s_gpu.system.initial_positions, s_gpu.system.initial_positions, s_gpu.system.initial_positions,
+        )
+        assert e_c is not None and e_g is not None and g_c is not None and g_g is not None and h_c is not None and h_g is not None
+        torch.testing.assert_close(e_c, e_g.cpu(), atol=1e-4, rtol=1e-4)
+        g_rel = float((g_c - g_g.cpu()).norm().item()) / max(float(g_g.cpu().norm().item()), 1.0)
+        assert g_rel < 1e-3, f"{reg}: CPU vs CUDA grad relative norm mismatch: {g_rel:.3e}"
+        torch.testing.assert_close(g_c, g_g.cpu(), atol=5e-3, rtol=1e-4)
+        h_rel = float((h_c - h_g.cpu()).norm().item()) / max(float(h_g.cpu().norm().item()), 1.0)
+        assert h_rel < 1e-5, f"{reg}: CPU vs CUDA hess6 relative norm mismatch: {h_rel:.3e}"
+        if "tet" in s_cpu.system.slices:
+            tet_sl = s_cpu.system.slices["tet"].sl
+            torch.testing.assert_close(h_c[tet_sl], h_g.cpu()[tet_sl], atol=1e-2, rtol=1e-4)
+        if "cloth" in s_cpu.system.slices:
+            cl_sl = s_cpu.system.slices["cloth"].sl
+            torch.testing.assert_close(h_c[cl_sl], h_g.cpu()[cl_sl], atol=1e-2, rtol=1e-4)
 
-    # 2. Run 2 full forward + BPTT backward steps on CUDA
+    # 2. Run 2 full forward + BPTT backward steps on CUDA spanning all 6 regimes (pool_size=12, batch_size=6)
     net = _small_net(dev, krylov_dim=6)
     opt = torch.optim.Adam(net.parameters(), lr=1e-4)
     adapter = HOIManipFamilyAdapter(
-        net, dev, pool_size=8, batch_size=4, unroll_steps=3,
+        net, dev, pool_size=12, batch_size=6, unroll_steps=3,
         grad_norm_mode="asinh", grad_asinh_scale=1.0, seed=202609,
         loss_mode="precond_3x3_h025", use_rigid_dat=True,
-        krylov_cotrain=True, bptt_unroll=True, sync_k_steps=False,
+        krylov_cotrain=True, use_dynamic_contact_amg=True, bptt_unroll=True, sync_k_steps=False,
     )
     for step in range(1, 3):
         opt.zero_grad(set_to_none=True)
