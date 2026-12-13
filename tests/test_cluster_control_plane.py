@@ -204,9 +204,68 @@ def test_http_control_plane_roundtrip(tmp_path: Path) -> None:
         assert st["ok"] is True
         assert "gpu-130" in st["nodes"]
         assert len(st["workers"]) == 1
+        chk = http_get_json(f"{base}/v1/checkout/0000000000")
+        assert chk["ok"] is True and chk["exists"] is False
         time.sleep(0.05)
     finally:
         stop_evt.set()
         server.shutdown()
         server.server_close()
+        store.close()
+
+
+def test_spread_first_and_lpt_scheduling(tmp_path: Path) -> None:
+    co = _make_checkout(tmp_path, "co_lpt")
+    ckpt = tmp_path / "m.pt"
+    ckpt.write_bytes(b"v1")
+
+    store = ControlPlaneStore(
+        db_path=tmp_path / "state.db",
+        lock_base=tmp_path / "locks",
+        queue_base=tmp_path / "queue",
+        vm_url=None,
+        finalize_fn=lambda p, s, w: {"summary_path": "", "report_path": "", "summary": {}},
+    )
+    try:
+        # Register 2 idle primary slots (slot_idx=0) and 2 secondary slots (slot_idx=1)
+        store.record_heartbeat(
+            {
+                "host": "gpu-130",
+                "gpus": [],
+                "workers": [
+                    {"worker_id": "gpu-130:gpu0:s0", "gpu_idx": 0, "slot_idx": 0, "checkout_dir": str(co), "state": "idle"},
+                    {"worker_id": "gpu-130:gpu1:s0", "gpu_idx": 1, "slot_idx": 0, "checkout_dir": str(co), "state": "idle"},
+                    {"worker_id": "gpu-130:gpu0:s1", "gpu_idx": 0, "slot_idx": 1, "checkout_dir": str(co), "state": "idle"},
+                ],
+            }
+        )
+        # Seed eval_cache history: slow_scene=120s, fast_scene=10s
+        store._conn.execute(
+            "INSERT INTO eval_cache(cache_key, scene_id, ckpt_sha256, solver_tree_sha, shard_json, wall_s, created_at, hits) "
+            "VALUES('k_fast', 'fast_scene', 'old', 'old', '{}', 10.0, 1.0, 0), "
+            "('k_slow', 'slow_scene', 'old', 'old', '{}', 120.0, 1.0, 0)"
+        )
+        store.submit_bench(
+            {
+                "name": "lpt_job",
+                "profile": "extended",
+                "checkout_dir": str(co),
+                "ckpt": str(ckpt),
+                "out_dir": str(tmp_path / "out"),
+                "scene_ids": ["fast_scene", "slow_scene"],
+                "ks": [30],
+                "stage": 2,
+                "ref_cache": str(tmp_path / "refs"),
+                "baselines_cache": str(tmp_path / "base.json"),
+            }
+        )
+        # With 2 pending tasks and 2 idle primary slots, secondary slot (slot_idx=1) must yield!
+        sec = store.claim_eval_task({"worker_id": "gpu-130:gpu0:s1", "checkout_dir": str(co), "slot_idx": 1})
+        assert sec["task"] is None
+
+        # Primary slot (slot_idx=0) must claim slow_scene FIRST (LPT)!
+        p1 = store.claim_eval_task({"worker_id": "gpu-130:gpu0:s0", "checkout_dir": str(co), "slot_idx": 0})
+        assert p1["task"] is not None
+        assert p1["task"]["scene_id"] == "slow_scene"
+    finally:
         store.close()

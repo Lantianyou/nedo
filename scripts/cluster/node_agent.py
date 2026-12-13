@@ -215,16 +215,19 @@ class WarmSlot:
             env=env,
             cwd=checkout_dir,
         )
+        # Register proc immediately so heartbeat `_own_pids()` never misclassifies
+        # this booting warm worker as an external compute process!
+        self.proc = proc
         assert proc.stdout is not None
         ready_line = proc.stdout.readline()
         if not ready_line:
             rc = proc.poll()
+            self._kill_locked()
             raise RuntimeError(f"warm_worker exited during boot (rc={rc})")
         ready = json.loads(ready_line)
         if not ready.get("ready"):
-            proc.kill()
+            self._kill_locked()
             raise RuntimeError(ready.get("error", "warm_worker failed to initialize"))
-        self.proc = proc
         self.checkout_dir = checkout_dir
         self.last_used = time.time()
 
@@ -324,8 +327,9 @@ class NodeAgent:
             self.stop_evt.wait(3.0)
 
     def _slot_loop(self, slot: WarmSlot) -> None:
-        # Stagger start slightly so simultaneous workers don't collide on initial claim
-        self.stop_evt.wait(0.15 * (slot.gpu_idx + slot.slot_idx))
+        # Stagger primary slots (s0) lightly across GPUs, and delay secondary slots (s1+)
+        # so single jobs spread 1-scene-per-GPU across the cluster first.
+        self.stop_evt.wait(slot.slot_idx * 1.2 + slot.gpu_idx * 0.04)
         while not self.stop_evt.is_set():
             if not self._gpu_allowed(slot.gpu_idx):
                 self.stop_evt.wait(1.5)
@@ -333,12 +337,11 @@ class NodeAgent:
             with self._state_lock:
                 has_work = self.pending_tasks > 0
             if not has_work:
-                # Light poll every 1.0s even if heartbeat hasn't updated pending_tasks yet
-                self.stop_evt.wait(0.75)
+                self.stop_evt.wait(0.75 if slot.slot_idx == 0 else 1.5)
             try:
                 claim = http_post_json(
                     f"{self.control_url}/v1/workers/claim",
-                    {"worker_id": slot.worker_id, "checkout_dir": slot.checkout_dir},
+                    {"worker_id": slot.worker_id, "checkout_dir": slot.checkout_dir, "slot_idx": slot.slot_idx},
                     timeout=5.0,
                 )
             except Exception:

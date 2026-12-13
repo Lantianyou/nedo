@@ -1036,16 +1036,20 @@ def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str)
         flush=True,
     )
 
-    last_line = ""
+    last_state: tuple[int, int, int] | None = None
     while job.get("status") not in ("completed", "failed"):
         done = int(job.get("completed_scenes", 0))
         cached_now = int(job.get("cached_scenes", 0))
         running = sum(1 for t in job.get("tasks", []) if t.get("status") == "running")
-        line = f"[nedod-bench] {job_id}: cached={cached_now} done={done}/{tot - cached_now} running={running} ({time.perf_counter() - t0:.1f}s)"
-        if line != last_line:
-            print(line, flush=True)
-            last_line = line
-        time.sleep(1.5)
+        cur_state = (cached_now, done, running)
+        if cur_state != last_state:
+            print(
+                f"[nedod-bench] {job_id}: cached={cached_now} done={done}/{tot - cached_now} "
+                f"running={running} ({time.perf_counter() - t0:.1f}s)",
+                flush=True,
+            )
+            last_state = cur_state
+        time.sleep(1.0)
         job = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/bench/{job_id}", timeout=10.0)
 
     if job.get("status") != "completed":
@@ -1073,8 +1077,23 @@ def _run_bench_via_daemon(args: argparse.Namespace, checkout: str, out_dir: str)
     return 0
 
 
+def _resolve_or_sync_checkout(ref: str, *, use_daemon: bool) -> str:
+    """Fast-path: if `nedod` confirms immutable checkout already exists on NFS, skip SSH sync."""
+    if use_daemon:
+        try:
+            full_sha = subprocess.check_output(
+                ["bash", str(SYNC_SCRIPT), "--resolve-only", ref], text=True
+            ).strip()
+            short_sha = full_sha[:10]
+            chk = http_get_json(f"{DEFAULT_CONTROL_URL.rstrip('/')}/v1/checkout/{short_sha}", timeout=2.0)
+            if chk.get("exists") and chk.get("path"):
+                return str(chk["path"])
+        except Exception:
+            pass
+    return subprocess.check_output(["bash", str(SYNC_SCRIPT), ref], text=True).strip()
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
-    checkout = subprocess.check_output(["bash", str(SYNC_SCRIPT), args.ref], text=True).strip()
     out_dir = args.out or f"/data/shared/runs/unified/bench/{args.name}_{args.profile}"
 
     use_daemon = (
@@ -1084,6 +1103,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         and os.environ.get("NEDOD_DISABLE") != "1"
         and daemon_healthy(DEFAULT_CONTROL_URL)
     )
+    checkout = _resolve_or_sync_checkout(args.ref, use_daemon=use_daemon)
     if use_daemon:
         return _run_bench_via_daemon(args, checkout, out_dir)
 

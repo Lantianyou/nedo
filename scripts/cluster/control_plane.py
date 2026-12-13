@@ -666,25 +666,48 @@ class ControlPlaneStore:
         return self.get_bench_job(job_id)
 
     def claim_eval_task(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Atomically claim one pending scene task, preferring matching `checkout_dir`."""
+        """Atomically claim one pending scene task (LPT order, checkout affinity, spread-first)."""
         worker_id = str(payload["worker_id"])
         preferred_checkout = str(payload.get("checkout_dir", ""))
+        slot_idx = int(payload.get("slot_idx", 0))
         now = time.time()
 
         with self._write_lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                # Spread across distinct physical GPUs before stacking secondary slots (slot_idx > 0):
+                # only hand work to secondary slots when pending tasks exceed currently idle primary slots.
+                if slot_idx > 0:
+                    pending_cnt = int(
+                        self._conn.execute("SELECT COUNT(*) AS c FROM eval_tasks WHERE status='pending'").fetchone()["c"]
+                    )
+                    idle_primary = int(
+                        self._conn.execute(
+                            "SELECT COUNT(*) AS c FROM workers WHERE slot_idx=0 AND state='idle' AND last_seen >= ?",
+                            (now - WORKER_STALE_SEC,),
+                        ).fetchone()["c"]
+                    )
+                    if pending_cnt <= idle_primary:
+                        self._conn.execute("COMMIT")
+                        return {"ok": True, "task": None}
+
+                # Longest Processing Time First (LPT) using historical eval_cache wall_s,
+                # preferring tasks matching this warm worker's checkout_dir.
+                lpt_order = (
+                    "COALESCE((SELECT AVG(c.wall_s) FROM eval_cache c WHERE c.scene_id = t.scene_id), 999.0) DESC, "
+                    "t.created_at ASC"
+                )
                 row = None
                 if preferred_checkout:
                     row = self._conn.execute(
-                        "SELECT t.*, j.params_json FROM eval_tasks t JOIN bench_jobs j ON t.job_id=j.job_id "
-                        "WHERE t.status='pending' AND t.checkout_dir=? ORDER BY t.created_at ASC LIMIT 1",
+                        f"SELECT t.*, j.params_json FROM eval_tasks t JOIN bench_jobs j ON t.job_id=j.job_id "
+                        f"WHERE t.status='pending' AND t.checkout_dir=? ORDER BY {lpt_order} LIMIT 1",
                         (preferred_checkout,),
                     ).fetchone()
                 if row is None:
                     row = self._conn.execute(
-                        "SELECT t.*, j.params_json FROM eval_tasks t JOIN bench_jobs j ON t.job_id=j.job_id "
-                        "WHERE t.status='pending' ORDER BY t.created_at ASC LIMIT 1"
+                        f"SELECT t.*, j.params_json FROM eval_tasks t JOIN bench_jobs j ON t.job_id=j.job_id "
+                        f"WHERE t.status='pending' ORDER BY {lpt_order} LIMIT 1"
                     ).fetchone()
                 if row is None:
                     self._conn.execute("COMMIT")
@@ -1069,6 +1092,15 @@ def make_handler(store: ControlPlaneStore) -> type[BaseHTTPRequestHandler]:
                     res = store.get_bench_job(job_id)
                     code = HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND
                     self._send_json(code, res)
+                elif path.startswith("/v1/checkout/"):
+                    short_sha = path[len("/v1/checkout/") :].strip("/")
+                    co_path = Path("/data/shared/checkouts") / short_sha
+                    ok = (
+                        len(short_sha) >= 7
+                        and all(c in "0123456789abcdef" for c in short_sha.lower())
+                        and (co_path / ".nedo_sha").is_file()
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "exists": ok, "path": str(co_path)})
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"})
             except Exception as exc:
