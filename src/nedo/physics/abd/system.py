@@ -576,6 +576,7 @@ class ABDSystem:
                         )
                         energy = energy + jt.energy
                 else:
+                    capturing_s = q.is_cuda and torch.cuda.is_current_stream_capturing()
                     # Build cheap version key so target/prev/w_bu/w_bv are computed ONCE per frame!
                     live_key = tuple(
                         (
@@ -586,7 +587,7 @@ class ABDSystem:
                         )
                         for s in s_objs
                     )
-                    if srv_p["live_key"] == live_key and srv_p["live_vals"] is not None:
+                    if (not capturing_s) and srv_p["live_key"] == live_key and srv_p["live_vals"] is not None:
                         tgt_s, tvel_s, prev_s, off_s, w_bu_s, w_bv_s = srv_p["live_vals"]
                     else:
                         dt_q, dev_q = q.dtype, q.device
@@ -614,9 +615,10 @@ class ABDSystem:
                         v_bs = -sin_os * u_b0s + cos_os * v_b0s
                         w_bu_s = _direction_weights(u_bs, srv_p["len_b"])
                         w_bv_s = _direction_weights(v_bs, srv_p["len_b"])
-                        srv_p["live_refs"] = tuple((s.target, s.target_vel, s.prev_coord) for s in s_objs)
-                        srv_p["live_key"] = live_key
-                        srv_p["live_vals"] = (tgt_s, tvel_s, prev_s, off_s, w_bu_s, w_bv_s)
+                        if not capturing_s:
+                            srv_p["live_refs"] = tuple((s.target, s.target_vel, s.prev_coord) for s in s_objs)
+                            srv_p["live_key"] = live_key
+                            srv_p["live_vals"] = (tgt_s, tvel_s, prev_s, off_s, w_bu_s, w_bv_s)
 
                     ba_s, bb_s, wa_s = srv_p["body_a"], srv_p["body_b"], srv_p["w_a"]
                     d_as = (wa_s.unsqueeze(-1) * nodes[ba_s]).sum(dim=1)

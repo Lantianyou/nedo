@@ -157,7 +157,7 @@ def c2_unilateral_limit_potential(
             d_hat = torch.where(both_fin, (0.25 * span).clamp(min=1e-6, max=0.05), torch.full_like(val, 0.05))
         else:
             d_hat = _fparam(margin, n, val)
-            if bool((d_hat <= 0.0).any()):
+            if (not (d_hat.is_cuda and torch.cuda.is_current_stream_capturing())) and bool((d_hat <= 0.0).any()):
                 raise ValueError("log barrier requires strictly positive margin (d_hat > 0)")
 
         d_lo = torch.where(lo_fin, val - lo, d_hat)
@@ -1109,21 +1109,51 @@ class JointPDServo(_JointCoordinatePotential):
         )
 
     def set_target(self, target, *, target_vel=None) -> None:
-        """Update target coordinate (and optionally target velocity) in-place."""
+        """Update target coordinate (and optionally target velocity) in-place (CUDA-graph safe)."""
         n = self.body_a.numel()
-        self.target = _fparam(target, n, self.target).clone()
+        t_new = _fparam(target, n, self.target)
+        if self.target.shape == t_new.shape and self.target.device == t_new.device and self.target.dtype == t_new.dtype:
+            self.target.copy_(t_new)
+        else:
+            self.target = t_new.clone()
         if target_vel is not None:
-            self.target_vel = _fparam(target_vel, n, self.target).clone()
+            tv_new = _fparam(target_vel, n, self.target)
+            if (
+                self.target_vel.shape == tv_new.shape
+                and self.target_vel.device == tv_new.device
+                and self.target_vel.dtype == tv_new.dtype
+            ):
+                self.target_vel.copy_(tv_new)
+            else:
+                self.target_vel = tv_new.clone()
 
     def set_prev(self, prev_coord) -> None:
-        """Set previous-step joint coordinate used by the implicit damping term."""
+        """Set previous-step joint coordinate used by the implicit damping term (in-place when allocated)."""
         n = self.body_a.numel()
-        self.prev_coord = _fparam(prev_coord, n, self.target).clone()
+        p_new = _fparam(prev_coord, n, self.target)
+        if (
+            self.prev_coord is not None
+            and self.prev_coord.shape == p_new.shape
+            and self.prev_coord.device == p_new.device
+            and self.prev_coord.dtype == p_new.dtype
+        ):
+            self.prev_coord.copy_(p_new)
+        else:
+            self.prev_coord = p_new.clone()
 
     def step_prev(self, q: torch.Tensor, lengths) -> torch.Tensor:
         """Record the current coordinate from state ``q`` as ``prev_coord`` for the next timestep."""
         c = self.coordinate(q, lengths).detach()
-        self.prev_coord = c.to(dtype=self.target.dtype, device=self.target.device).clone()
+        c_cast = c.to(dtype=self.target.dtype, device=self.target.device)
+        if (
+            self.prev_coord is not None
+            and self.prev_coord.shape == c_cast.shape
+            and self.prev_coord.device == c_cast.device
+            and self.prev_coord.dtype == c_cast.dtype
+        ):
+            self.prev_coord.copy_(c_cast)
+        else:
+            self.prev_coord = c_cast.clone()
         return c
 
     def _theta_offset(self, ref: torch.Tensor) -> torch.Tensor:

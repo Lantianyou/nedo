@@ -3086,6 +3086,10 @@ def dc_spd_project_dense_warp(mat: torch.Tensor) -> torch.Tensor:
     m_dim = int(mat.shape[-1])
     if b == 0 or m_dim == 0:
         return mat
+    if mat.is_cuda and m_dim <= 24:
+        from .persistent_pcg_mega import dc_spd_project_dense_fast
+
+        return dc_spd_project_dense_fast(mat)
     mat_c = mat.detach().to(dtype=torch.float64).contiguous()
     work_a = torch.empty((m_dim, m_dim, b), dtype=torch.float64, device=mat_c.device)
     work_v = torch.empty((m_dim, m_dim, b), dtype=torch.float64, device=mat_c.device)
