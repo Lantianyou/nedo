@@ -510,6 +510,122 @@ def _publish_checkpoint_event(run: _Run, step_idx: int) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Family-Parallel DDP & Stratified Scheduling (P1)
+# ---------------------------------------------------------------------------
+
+# Sensible initial wall-time priors (ms) before step-1 live telemetry arrives.
+_DEFAULT_FAM_MS_PRIOR: dict[str, float] = {
+    "hoi_manip": 2000.0,
+    "proc_cloth": 1200.0,
+    "contact_manip": 700.0,
+    "cloth": 600.0,
+    "coupled": 250.0,
+    "abd": 180.0,
+    "rod": 170.0,
+    "tet": 170.0,
+}
+
+
+def plan_family_shards(
+    families: Sequence[str],
+    fam_ms: dict[str, float],
+    world_size: int,
+) -> list[list[tuple[str, float]]]:
+    """Exact cost-balanced LPT bin-packing of families across `world_size` DDP ranks.
+
+    Any heavy family whose cost exceeds ``1.25 * (total_cost / world_size)`` is
+    split across ``k = min(world_size, ceil(cost / target))`` distinct ranks with
+    equal fraction ``1 / k`` (so per-rank batch is scaled by ``1 / k`` and
+    gradient weight by ``(1 / k) * world_size``). Guarantees:
+      - ``sum(frac for r in assignments for (ff, frac) in r if ff == f) == 1.0``
+      - Each rank receives at least one slice when ``families`` is non-empty.
+      - No two slices of the same family land on the same rank.
+    """
+    w = max(1, int(world_size))
+    fams = list(families)
+    if w == 1 or not fams:
+        return [[(f, 1.0) for f in fams]]
+
+    costs = {f: max(1.0, float(fam_ms.get(f, _DEFAULT_FAM_MS_PRIOR.get(f, 200.0)))) for f in fams}
+    total_cost = sum(costs.values())
+    target = total_cost / float(w)
+
+    # Expand heavy families into k equal slices (capped at world_size)
+    slices: list[tuple[float, str, float]] = []
+    for f in fams:
+        c = costs[f]
+        k = 1
+        if c > 1.25 * target and w > 1:
+            k = min(w, max(2, int(math.ceil(c / max(target, 1.0)))))
+        # Also if fewer families than ranks, split largest families so every rank stays busy
+        frac = 1.0 / float(k)
+        for _ in range(k):
+            slices.append((c * frac, f, frac))
+
+    # If total slices < world_size, split the largest remaining single-slice family
+    while len(slices) < w:
+        # Pick the family with largest per-slice cost and count < w
+        fam_counts: dict[str, int] = {}
+        for _, fn, _ in slices:
+            fam_counts[fn] = fam_counts.get(fn, 0) + 1
+        eligible = [fn for fn in fams if fam_counts.get(fn, 0) < w]
+        if not eligible:
+            break
+        heaviest = max(eligible, key=lambda fn: costs[fn] / max(1, fam_counts.get(fn, 1)))
+        new_k = fam_counts.get(heaviest, 1) + 1
+        slices = [s for s in slices if s[1] != heaviest]
+        frac = 1.0 / float(new_k)
+        for _ in range(new_k):
+            slices.append((costs[heaviest] * frac, heaviest, frac))
+
+    # LPT bin-packing: assign heaviest slices first to lightest rank not already owning that family
+    slices.sort(key=lambda item: (-item[0], item[1]))
+    loads = [0.0] * w
+    assignments: list[list[tuple[str, float]]] = [[] for _ in range(w)]
+    rank_fams: list[set[str]] = [set() for _ in range(w)]
+
+    for slice_cost, f, frac in slices:
+        cand_ranks = [r for r in range(w) if f not in rank_fams[r]]
+        if not cand_ranks:
+            cand_ranks = list(range(w))
+        best_r = min(cand_ranks, key=lambda r: (loads[r], len(assignments[r]), r))
+        assignments[best_r].append((f, frac))
+        rank_fams[best_r].add(f)
+        loads[best_r] += slice_cost
+
+    return assignments
+
+
+def select_stratified_families(
+    families: Sequence[str],
+    step: int,
+    subsample: int,
+    seed: int,
+) -> list[str]:
+    """Deterministic permuted round-robin family selection covering all families every cycle."""
+    fams = list(families)
+    n = len(fams)
+    if subsample <= 0 or subsample >= n:
+        return fams
+    n_chunks = int(math.ceil(n / float(subsample)))
+    zero_step = max(0, int(step) - 1)
+    epoch_idx = zero_step // n_chunks
+    chunk_idx = zero_step % n_chunks
+    rng = np.random.default_rng(int(seed) + 7919 * epoch_idx)
+    perm = [fams[int(i)] for i in rng.permutation(n)]
+    start = chunk_idx * subsample
+    chosen = perm[start : start + subsample]
+    if len(chosen) < subsample:
+        # Wrap around to keep exactly `subsample` distinct families per step
+        for f in perm:
+            if f not in chosen:
+                chosen.append(f)
+                if len(chosen) == subsample:
+                    break
+    return chosen
+
+
 @dataclass
 class _TrainState:
     running: dict[str, _FamilyRunningStats]
@@ -517,6 +633,9 @@ class _TrainState:
     guard: UpdateGuard
     t0: float
     skipped_steps: int = 0
+    fam_ms: dict[str, float] = field(default_factory=dict)
+    fam_ms_window: dict[str, list[float]] = field(default_factory=dict)
+    shard_plan: list[list[tuple[str, float]]] | None = None
 
 
 @dataclass
@@ -527,6 +646,7 @@ class _FamilyGrads:
     grads: dict[str, list[torch.Tensor]] = field(default_factory=dict)
     norms: dict[str, float] = field(default_factory=dict)
     valid_norms: dict[str, float] = field(default_factory=dict)
+    ran_families: list[str] = field(default_factory=list)
     any_valid: bool = False
     all_finite: bool = True
 
@@ -544,13 +664,22 @@ def _record_running(r_stat: _FamilyRunningStats, st: FamilyStats) -> None:
         r_stat.body_pen_verts.append(float(st["body_pen_verts"]))
 
 
-def _family_forward(run: _Run, f: str, step: int) -> tuple[torch.Tensor | None, FamilyStats]:
+def _family_forward(run: _Run, f: str, step: int, *, batch_frac: float = 1.0) -> tuple[torch.Tensor | None, FamilyStats]:
     adapter_step = step + run.args.horizon_step_offset
-    if _prof.ENABLED:
-        with _prof.nvtx_range(f"train.fam.{f}.fwd"):
-            loss_f, st = run.adapters[f].forward_loss(adapter_step)
-    else:
-        loss_f, st = run.adapters[f].forward_loss(adapter_step)
+    ad_any: Any = run.adapters[f]
+    orig_bs: int | None = None
+    if batch_frac < 0.999 and hasattr(ad_any, "batch_size"):
+        orig_bs = int(ad_any.batch_size)
+        ad_any.batch_size = max(1, int(round(orig_bs * batch_frac)))
+    try:
+        if _prof.ENABLED:
+            with _prof.nvtx_range(f"train.fam.{f}.fwd"):
+                loss_f, st = ad_any.forward_loss(adapter_step)
+        else:
+            loss_f, st = ad_any.forward_loss(adapter_step)
+    finally:
+        if orig_bs is not None:
+            ad_any.batch_size = orig_bs
     return loss_f, as_family_stats(st)
 
 
@@ -563,21 +692,40 @@ def _family_backward(run: _Run, f: str, loss_f: torch.Tensor) -> float:
     return gradient_norm(run.params)
 
 
-def _families_forward_backward(run: _Run, state: _TrainState, step: int, need_separate_grads: bool) -> _FamilyGrads:
+def _families_forward_backward(
+    run: _Run,
+    state: _TrainState,
+    step: int,
+    need_separate_grads: bool,
+    *,
+    active_slices: Sequence[tuple[str, float]] | None = None,
+    weight_scales: dict[str, float] | None = None,
+    inplace_accumulate: bool = False,
+) -> _FamilyGrads:
     params = run.params
     out = _FamilyGrads()
-    for f in run.families:
-        loss_f, st = _family_forward(run, f, step)
+    slices = list(active_slices) if active_slices is not None else [(f, 1.0) for f in run.families]
+    acc_list: list[torch.Tensor] | None = [torch.zeros_like(pt) for pt in params] if inplace_accumulate else None
+
+    for f, frac in slices:
+        t_fam = time.perf_counter()
+        loss_f, st = _family_forward(run, f, step, batch_frac=frac)
         out.stats[f] = st
+        out.ran_families.append(f)
         _record_running(state.running[f], st)
 
         if loss_f is None or not bool(torch.isfinite(loss_f)):
-            if need_separate_grads:
+            if need_separate_grads and not inplace_accumulate:
                 out.grads[f] = [torch.zeros_like(pt) for pt in params]
                 out.norms[f] = 0.0
+            elapsed_ms = (time.perf_counter() - t_fam) * 1000.0
+            prev = state.fam_ms.get(f)
+            est_full = elapsed_ms / max(frac, 0.1)
+            state.fam_ms[f] = est_full if prev is None else (0.7 * prev + 0.3 * est_full)
+            state.fam_ms_window.setdefault(f, []).append(elapsed_ms)
             continue
 
-        if need_separate_grads:
+        if need_separate_grads or inplace_accumulate:
             for pt in params:
                 pt.grad = None
         if st.zero_residual_jacobian:
@@ -587,39 +735,80 @@ def _families_forward_backward(run: _Run, state: _TrainState, step: int, need_se
             norm = 0.0
         else:
             norm = _family_backward(run, f, loss_f)
+        elapsed_ms = (time.perf_counter() - t_fam) * 1000.0
+        prev = state.fam_ms.get(f)
+        est_full = elapsed_ms / max(frac, 0.1)
+        state.fam_ms[f] = est_full if prev is None else (0.7 * prev + 0.3 * est_full)
+        state.fam_ms_window.setdefault(f, []).append(elapsed_ms)
+
         if math.isfinite(norm):
             out.valid_norms[f] = norm
             out.any_valid = True
         else:
             out.all_finite = False
-        if need_separate_grads:
+
+        if inplace_accumulate and acc_list is not None:
+            sc = float(weight_scales[f]) if weight_scales is not None else run.fam_weights[f]
+            if f in out.valid_norms and sc > 0.0:
+                g_cur = [pt.grad.detach() if pt.grad is not None else torch.zeros_like(pt) for pt in params]
+                torch._foreach_add_(acc_list, g_cur, alpha=sc)
+        elif need_separate_grads:
             out.norms[f] = out.valid_norms.get(f, 0.0)
             out.grads[f] = [
                 (pt.grad.detach().clone() if f in out.valid_norms and pt.grad is not None else torch.zeros_like(pt))
                 for pt in params
             ]
+
+    if inplace_accumulate and acc_list is not None and out.any_valid and out.all_finite:
+        for pt, acc in zip(params, acc_list):
+            pt.grad = acc
     return out
 
 
-def _combine_family_grads(run: _Run, fg: _FamilyGrads, step: int, measure_conflict: bool) -> None:
-    if measure_conflict and run.env.rank == 0:
+def _sync_ddp_family_ms(run: _Run, state: _TrainState) -> None:
+    """Gather max measured full-batch family wall-time across ranks so all ranks build identical shard plans."""
+    if run.env.world_size <= 1 or not dist.is_available() or not dist.is_initialized():
+        return
+    vec = torch.tensor(
+        [float(state.fam_ms.get(f, 0.0)) for f in run.families],
+        dtype=torch.float32,
+        device=run.env.device,
+    )
+    dist.all_reduce(vec, op=dist.ReduceOp.MAX)
+    vals = vec.cpu().tolist()
+    for f, v in zip(run.families, vals):
+        if v > 0.0:
+            state.fam_ms[f] = float(v)
+
+
+def _combine_family_grads(
+    run: _Run,
+    fg: _FamilyGrads,
+    step: int,
+    measure_conflict: bool,
+    *,
+    weight_scales: dict[str, float] | None = None,
+) -> None:
+    ran = fg.ran_families or run.families
+    if measure_conflict and run.env.rank == 0 and len(ran) == len(run.families):
         rec = _compute_conflict_record(step, fg.grads, run.layer_groups)
         with open(run.out_dir / "grad_conflict.jsonl", "a") as fh:
             fh.write(json.dumps(rec) + "\n")
 
+    base_weights = weight_scales if weight_scales is not None else run.fam_weights
     # Recombine per-family gradients into p.grad using multi-tensor foreach ops (zero extra syncs)
     if run.args.eq_family_grad:
-        active_norms = [v for v in fg.norms.values() if v > GRAD_EPS]
+        active_norms = [v for f, v in fg.norms.items() if f in ran and v > GRAD_EPS]
         mean_norm = (sum(active_norms) / len(active_norms)) if active_norms else 1.0
         scales = {
-            f: (run.fam_weights[f] * (mean_norm / fg.norms[f]) if fg.norms[f] > GRAD_EPS else 0.0)
-            for f in run.families
+            f: (base_weights[f] * (mean_norm / fg.norms[f]) if fg.norms.get(f, 0.0) > GRAD_EPS else 0.0)
+            for f in ran
         }
     else:
-        scales = run.fam_weights
+        scales = {f: base_weights[f] for f in ran}
 
     acc_list = [torch.zeros_like(pt) for pt in run.params]
-    for f in run.families:
+    for f in ran:
         sc = scales[f]
         if sc > 0.0:
             torch._foreach_add_(acc_list, fg.grads[f], alpha=sc)
@@ -645,7 +834,7 @@ def _apply_update(run: _Run, local_ok: bool, local_norm: float, requested_stop: 
 
 
 def _train_step(run: _Run, state: _TrainState, step: int) -> tuple[float, str | None]:
-    """One optimizer step over all families. Returns ``(lr, stop_reason)``."""
+    """One optimizer step over active families. Returns ``(lr, stop_reason)``."""
     args, families = run.args, run.families
     lr = _lr_at(step - 1, args.steps, args.lr_max, args.lr_min, warmup=args.warmup)
     for opt in run.optimizers:
@@ -653,15 +842,69 @@ def _train_step(run: _Run, state: _TrainState, step: int) -> tuple[float, str | 
             pg["lr"] = lr
         opt.zero_grad(set_to_none=True)
 
-    measure_conflict = (len(families) > 1) and (args.conflict_every > 0) and (step % args.conflict_every == 0)
-    # Always separate per-family grads when multiple families run so post-backward family weights work
-    # (pre-backward scaling of loss_f is cancelled by Normalize*Backward).
-    need_separate_grads = len(families) > 1
-    fg = _families_forward_backward(run, state, step, need_separate_grads)
-    if need_separate_grads and fg.any_valid and fg.all_finite:
-        _combine_family_grads(run, fg, step, measure_conflict)
+    use_ddp_shard = (
+        args.family_schedule == "ddp_shard"
+        and run.env.world_size > 1
+        and len(families) > 1
+    )
+    use_stratified = (
+        args.family_schedule == "stratified"
+        and args.family_subsample > 0
+        and args.family_subsample < len(families)
+    )
 
-    local_norm = gradient_norm(run.params) if need_separate_grads else fg.valid_norms.get(families[0], 0.0)
+    active_slices: list[tuple[str, float]]
+    weight_scales: dict[str, float]
+
+    if use_ddp_shard:
+        rebal = max(1, int(args.family_rebalance_every))
+        if state.shard_plan is None or step == 2 or (step > 2 and step % rebal == 0):
+            if step >= 2:
+                _sync_ddp_family_ms(run, state)
+            state.shard_plan = plan_family_shards(families, state.fam_ms, run.env.world_size)
+            if run.env.rank == 0 and (step <= 2 or step % (rebal * 4) == 0):
+                plan_desc = " | ".join(
+                    f"r{r}:" + ",".join(f"{fn}({fr:.2f})" if fr < 0.999 else fn for fn, fr in sl)
+                    for r, sl in enumerate(state.shard_plan)
+                )
+                print(f"[ddp-shard] step={step} {plan_desc}", flush=True)
+        active_slices = state.shard_plan[run.env.rank]
+        # Scale by world_size * frac so GradSync's (1/world_size) * sum_r produces exact sum_f w_f * g_f.
+        w_mult = float(run.env.world_size)
+        weight_scales = {f: run.fam_weights[f] * frac * w_mult for f, frac in active_slices}
+    elif use_stratified:
+        chosen = select_stratified_families(families, step, args.family_subsample, args.seed + 1000 * run.env.rank)
+        active_slices = [(f, 1.0) for f in chosen]
+        sub_w = sum(run.fam_weights[f] for f in chosen)
+        weight_scales = {f: run.fam_weights[f] / max(1e-8, sub_w) for f in chosen}
+    else:
+        active_slices = [(f, 1.0) for f in families]
+        weight_scales = run.fam_weights
+
+    measure_conflict = (
+        (not use_ddp_shard)
+        and (len(active_slices) == len(families))
+        and (len(families) > 1)
+        and (args.conflict_every > 0)
+        and (step % args.conflict_every == 0)
+    )
+    need_separate_grads = len(active_slices) > 1 or use_ddp_shard
+    # Zero-copy in-place foreach accumulation whenever per-family gradient dicts aren't needed.
+    inplace_acc = need_separate_grads and (not measure_conflict) and (not args.eq_family_grad)
+
+    fg = _families_forward_backward(
+        run,
+        state,
+        step,
+        need_separate_grads,
+        active_slices=active_slices,
+        weight_scales=weight_scales,
+        inplace_accumulate=inplace_acc,
+    )
+    if need_separate_grads and (not inplace_acc) and fg.any_valid and fg.all_finite:
+        _combine_family_grads(run, fg, step, measure_conflict, weight_scales=weight_scales)
+
+    local_norm = gradient_norm(run.params) if need_separate_grads else fg.valid_norms.get(active_slices[0][0], 0.0)
     local_ok = fg.any_valid and fg.all_finite and math.isfinite(local_norm)
     requested = (
         run.env.rank == 0 and args.screen_patience > 0 and step % 5 == 0 and (run.events / "stop.json").exists()
@@ -670,7 +913,7 @@ def _train_step(run: _Run, state: _TrainState, step: int) -> tuple[float, str | 
     if not global_ok:
         state.skipped_steps += 1
 
-    for f in families:
+    for f in fg.ran_families:
         contributes = local_ok and global_ok and (not need_separate_grads or run.fam_weights[f] > 0)
         state.signals[f].record(fg.valid_norms.get(f), contributes, fg.stats[f])
     stop_reason = state.guard.observe(global_ok) or ("screen_patience" if pruned else None)
@@ -737,6 +980,11 @@ def _log_step(run: _Run, state: _TrainState, step: int, lr: float, stop_reason: 
     parts = []
     for f in run.families:
         fam_rec[f], part = _family_log_record(f, state.running[f], reports[f])
+        ms_vals = state.fam_ms_window.pop(f, [])
+        if ms_vals:
+            fam_rec[f]["step_ms"] = round(float(np.mean(ms_vals)), 1)
+        elif f in state.fam_ms:
+            fam_rec[f]["step_ms"] = round(float(state.fam_ms[f]), 1)
         parts.append(part)
     with open(run.out_dir / "train.jsonl", "a") as fh:
         fh.write(json.dumps(rec) + "\n")

@@ -122,6 +122,14 @@ daemon-deploy *args="":
 train-1gpu name *args="":
     {{py}} scripts/cluster/submit.py train --name {{name}} --lane auto-1gpu -- {{args}}
 
+# Fast 2-stage funnel benchmark: ~15s Stage-0 K=30 screen, auto-promotes winners to full Stage-2
+bench-funnel name ckpt profile="extended":
+    {{py}} scripts/cluster/submit.py bench --name {{name}} --profile {{profile}} --ckpt {{ckpt}} --funnel
+
+# Instant (<20ms, 0 SSH) live benchmark leaderboard from nedod SQLite WAL
+nedod-leaderboard *args="":
+    {{py}} scripts/cluster/submit.py leaderboard {{args}}
+
 # Push jj revset or git ref to immutable NFS checkout (/data/shared/checkouts/<sha>)
 sync ref="HEAD":
     {{py}} scripts/cluster/submit.py sync --ref {{ref}}
