@@ -1259,7 +1259,12 @@ def rodrigues_so3_np(omega: np.ndarray) -> np.ndarray:
 
 def polar_rotation_np(a_mat: np.ndarray) -> np.ndarray:
     """Closest proper rotation matrix ``R in SO(3)`` to a 3x3 float64 matrix."""
-    u, _s, vh = np.linalg.svd(a_mat)
+    if not np.isfinite(a_mat).all():
+        return np.eye(3, dtype=np.float64)
+    try:
+        u, _s, vh = np.linalg.svd(a_mat)
+    except np.linalg.LinAlgError:
+        return np.eye(3, dtype=np.float64)
     r = u @ vh
     if np.linalg.det(r) < 0.0:
         u[:, 2] = -u[:, 2]
