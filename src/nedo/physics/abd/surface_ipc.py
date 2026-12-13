@@ -1239,6 +1239,16 @@ class UnifiedSurfaceIPC:
         # Fast per-frame cache hit (x_lag == x_prev is constant across all K iters & line-search trials!)
         x_lag_f64: torch.Tensor | None = None
         if candidates is None:
+            raw_key = (x_lag_global.data_ptr(), x_lag_global._version, x_lag_global.device, x_lag_global.shape)
+            cached_raw = getattr(self, "_lag_cache_raw_key", None)
+            if cached_raw == raw_key and self._lag_cache_state_f64 is not None:
+                st = self._lag_cache_state_f64
+                if dt == torch.float64:
+                    return st
+                return FrictionLagState(
+                    st.vt_stencil_verts, st.vt_weights.to(dtype=dt), st.vt_normals.to(dtype=dt), st.vt_loads.to(dtype=dt),
+                    st.ee_stencil_verts, st.ee_weights.to(dtype=dt), st.ee_normals.to(dtype=dt), st.ee_loads.to(dtype=dt),
+                )
             x_lag_f64 = x_lag_global.detach().to(device=dev, dtype=torch.float64)
             if (
                 self._lag_cache_x64 is not None
@@ -1247,6 +1257,8 @@ class UnifiedSurfaceIPC:
                 and self._lag_cache_x64.shape == x_lag_f64.shape
                 and bool(torch.equal(self._lag_cache_x64, x_lag_f64))
             ):
+                self._lag_cache_raw_key = raw_key
+                self._lag_cache_raw_ref = x_lag_global
                 st = self._lag_cache_state_f64
                 if dt == torch.float64:
                     return st
@@ -1318,6 +1330,9 @@ class UnifiedSurfaceIPC:
         state = FrictionLagState(vt_sv, vt_w, vt_n, vt_l, ee_sv, ee_w, ee_n, ee_l)
         if candidates is None and x_lag_f64 is not None:
             self._lag_cache_x64 = x_lag_f64.clone()
+            self._lag_cache_surf_f64 = x_surf.detach().clone()
+            self._lag_cache_raw_key = (x_lag_global.data_ptr(), x_lag_global._version, x_lag_global.device, x_lag_global.shape)
+            self._lag_cache_raw_ref = x_lag_global
             self._lag_cache_state_f64 = state
             if dt != torch.float64:
                 return FrictionLagState(
@@ -1470,6 +1485,7 @@ class UnifiedSurfaceIPC:
         need_grad: bool = True,
         need_hess: bool = True,
         need_full_hess: bool = False,
+        need_edges: bool = True,
         project_spd: bool = True,
     ) -> SurfaceContactTerms:
         """Evaluate exact two-way C^2 VT+EE IPC (+ smooth friction) energy, grad, hess6 & 12x12 ABD blocks."""
@@ -1488,12 +1504,39 @@ class UnifiedSurfaceIPC:
             disp_surf64: torch.Tensor | None = None
             x_prev64: torch.Tensor | None = None
             if mu > 0.0 and x_prev_global is not None:
-                x_prev64 = x_prev_global.detach().to(device=dev, dtype=torch.float64)
+                xp_key = (x_prev_global.data_ptr(), x_prev_global._version, x_prev_global.device, x_prev_global.shape)
                 lag_state = friction_lag
-                if lag_state is None:
-                    x_lag = x_prev64 if x_lag_global is None else x_lag_global.detach().to(device=dev, dtype=torch.float64)
-                    lag_state = self.build_friction_lag(x_lag, candidates=candidates)
-                disp_surf64 = x_surf64 - self.embed_surface(x_prev64)
+                if (
+                    lag_state is None
+                    and x_lag_global is None
+                    and candidates is None
+                    and getattr(self, "_lag_cache_raw_key", None) == xp_key
+                    and self._lag_cache_state_f64 is not None
+                ):
+                    lag_state = self._lag_cache_state_f64
+                    x_prev_surf64 = getattr(self, "_lag_cache_surf_f64", None)
+                    x_prev64 = self._lag_cache_x64
+                else:
+                    x_prev64 = x_prev_global.detach().to(device=dev, dtype=torch.float64)
+                    if lag_state is None:
+                        x_lag = (
+                            x_prev64
+                            if x_lag_global is None
+                            else x_lag_global.detach().to(device=dev, dtype=torch.float64)
+                        )
+                        lag_state = self.build_friction_lag(x_lag, candidates=candidates)
+                        if x_lag_global is None and candidates is None:
+                            self._lag_cache_raw_key = xp_key
+                            self._lag_cache_raw_ref = x_prev_global
+                    x_prev_surf64 = (
+                        getattr(self, "_lag_cache_surf_f64", None)
+                        if (x_lag_global is None and candidates is None and getattr(self, "_lag_cache_raw_key", None) == xp_key)
+                        else None
+                    )
+                if x_prev_surf64 is None:
+                    assert x_prev64 is not None
+                    x_prev_surf64 = self.embed_surface(x_prev64)
+                disp_surf64 = x_surf64 - x_prev_surf64
 
             if (not need_grad) and (not need_hess):
                 e64 = ws.eval_energy_only(
@@ -1528,6 +1571,7 @@ class UnifiedSurfaceIPC:
                 spd_eps=float(self.config.spd_eps),
                 fast_f32_spd=False,
                 want_contact_pack=want_cp,
+                need_edges=need_edges,
                 candidates=candidates,
             )
 
@@ -1542,11 +1586,16 @@ class UnifiedSurfaceIPC:
 
             if want_cp and cp_tuple is not None:
                 self._last_cp_cache = (
+                    (x_global.data_ptr(), x_global._version, x_global.device, x_global.shape),
+                    None if x_prev_global is None else (x_prev_global.data_ptr(), x_prev_global._version, x_prev_global.device, x_prev_global.shape),
+                    x_global,
+                    x_prev_global,
                     x64.clone(),
                     None if x_prev64 is None else x_prev64.clone(),
                     cp_tuple[0],
                     cp_tuple[1],
                     cp_tuple[2],
+                    cp_tuple[3],
                 )
 
             return SurfaceContactTerms(

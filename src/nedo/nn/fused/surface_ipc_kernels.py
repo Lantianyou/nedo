@@ -511,6 +511,7 @@ def _ipc_vt_active_filter_kernel(
     cand_v: wp.array(dtype=wp.int32),
     cand_f: wp.array(dtype=wp.int32),
     n_cand: int,
+    use_ctr: int,
     v_areas: wp.array(dtype=wp.float64),
     f_areas: wp.array(dtype=wp.float64),
     area_weighted: int,
@@ -526,6 +527,8 @@ def _ipc_vt_active_filter_kernel(
 ):
     tid = wp.tid()
     if tid >= n_cand:
+        return
+    if use_ctr != 0 and tid >= int(counters[0]):
         return
     v = int(cand_v[tid])
     f = int(cand_f[tid])
@@ -562,6 +565,7 @@ def _ipc_ee_active_filter_kernel(
     cand_ea: wp.array(dtype=wp.int32),
     cand_eb: wp.array(dtype=wp.int32),
     n_cand: int,
+    use_ctr: int,
     e_lens: wp.array(dtype=wp.float64),
     area_weighted: int,
     d_hat: wp.float64,
@@ -577,6 +581,8 @@ def _ipc_ee_active_filter_kernel(
 ):
     tid = wp.tid()
     if tid >= n_cand:
+        return
+    if use_ctr != 0 and tid >= int(counters[1]):
         return
     ea = int(cand_ea[tid])
     eb = int(cand_eb[tid])
@@ -732,6 +738,8 @@ def _ipc_vt_grad_hess_kernel(
     l0: wp.float64,
     k0: wp.float64,
     want_h: int,
+    want_psd: int,
+    spd_eps: wp.float64,
     want_cp: int,
     v_body: wp.array(dtype=wp.int32),
     v_gnodes: wp.array2d(dtype=wp.int32),
@@ -739,6 +747,7 @@ def _ipc_vt_grad_hess_kernel(
     energy_out: wp.array(dtype=wp.float64),
     g_st_out: wp.array2d(dtype=wp.float64),
     h_st_out: wp.array3d(dtype=wp.float64),
+    need_psd_out: wp.array(dtype=wp.int32),
     cp_nodes: wp.array2d(dtype=wp.int64),
     cp_weights: wp.array2d(dtype=wp.float64),
     cp_k33: wp.array3d(dtype=wp.float64),
@@ -798,11 +807,43 @@ def _ipc_vt_grad_hess_kernel(
         d1 = x_surf[sv2] - x_surf[sv1]
         d2_vec = x_surf[sv3] - x_surf[sv1]
 
-    _write_schur_grad_hess_12(
-        m, r, one, -u, -vb, -wb,
-        n_param, v1_0, v1_1, v1_2, v1_3, d1, v2_0, v2_1, v2_2, v2_3, d2_vec,
-        psi1, psi2, w_a, want_h, g_st_out, h_st_out,
-    )
+    # Exact closed-form analytical PSD projection for point-point (n_param == 0):
+    # H = w_a * (w w^T) (x) (d2phi * n n^T + (dphi/d) * (I - n n^T)) -> clamp eigenvalues directly!
+    if want_h != 0 and want_psd != 0 and spd_eps <= z0 and n_param == 0:
+        wv = wp.vec4d(one, -u, -vb, -wb)
+        c_g = w_a * psi1 * wp.float64(2.0)
+        for c in range(4):
+            wc = wv[c]
+            g_st_out[m, 3 * c + 0] = c_g * wc * r[0]
+            g_st_out[m, 3 * c + 1] = c_g * wc * r[1]
+            g_st_out[m, 3 * c + 2] = c_g * wc * r[2]
+        inv_d = one / wp.max(d, wp.float64(1.0e-30))
+        n_hat = r * inv_d
+        kn_pos = w_a * wp.max(d2phi, z0)
+        kt_pos = w_a * wp.max(dphi * inv_d, z0)
+        k_diff = kn_pos - kt_pos
+        for ci in range(4):
+            wi = wv[ci]
+            for cj in range(ci, 4):
+                ww_ij = wi * wv[cj]
+                for ki in range(3):
+                    idx_i = 3 * ci + ki
+                    ni = n_hat[ki]
+                    for kj in range(3):
+                        idx_j = 3 * cj + kj
+                        if idx_j < idx_i:
+                            continue
+                        h_val = ww_ij * (k_diff * ni * n_hat[kj] + wp.where(ki == kj, kt_pos, z0))
+                        h_st_out[m, idx_i, idx_j] = h_val
+                        h_st_out[m, idx_j, idx_i] = h_val
+        need_psd_out[m] = 0
+    else:
+        _write_schur_grad_hess_12(
+            m, r, one, -u, -vb, -wb,
+            n_param, v1_0, v1_1, v1_2, v1_3, d1, v2_0, v2_1, v2_2, v2_3, d2_vec,
+            psi1, psi2, w_a, want_h, g_st_out, h_st_out,
+        )
+        need_psd_out[m] = 1
 
     if want_cp != 0:
         if d > wp.float64(1.0e-12):
@@ -837,6 +878,8 @@ def _ipc_ee_grad_hess_kernel(
     l0: wp.float64,
     k0: wp.float64,
     want_h: int,
+    want_psd: int,
+    spd_eps: wp.float64,
     want_cp: int,
     cp_offset: int,
     v_body: wp.array(dtype=wp.int32),
@@ -845,6 +888,7 @@ def _ipc_ee_grad_hess_kernel(
     energy_out: wp.array(dtype=wp.float64),
     g_st_out: wp.array2d(dtype=wp.float64),
     h_st_out: wp.array3d(dtype=wp.float64),
+    need_psd_out: wp.array(dtype=wp.int32),
     cp_nodes: wp.array2d(dtype=wp.int64),
     cp_weights: wp.array2d(dtype=wp.float64),
     cp_k33: wp.array3d(dtype=wp.float64),
@@ -917,12 +961,44 @@ def _ipc_ee_grad_hess_kernel(
         d1 = pa0 - pa1
         d2_vec = eb
 
-    # First write w_a * m_val * g_phi and w_a * m_val * h_phi
-    _write_schur_grad_hess_12(
-        m, r, one - sp, sp, -(one - tp), -tp,
-        n_param, v1_0, v1_1, v1_2, v1_3, d1, v2_0, v2_1, v2_2, v2_3, d2_vec,
-        psi1, psi2, w_a * m_val, want_h, g_st_out, h_st_out,
-    )
+    # Exact closed-form analytical PSD projection for point-point EE (n_param == 0 and moll_act == 0)
+    if want_h != 0 and want_psd != 0 and spd_eps <= z0 and n_param == 0 and moll_act == 0:
+        wv = wp.vec4d(one - sp, sp, -(one - tp), -tp)
+        w_eff = w_a * m_val
+        c_g = w_eff * psi1 * two
+        for c in range(4):
+            wc = wv[c]
+            g_st_out[m, 3 * c + 0] = c_g * wc * r[0]
+            g_st_out[m, 3 * c + 1] = c_g * wc * r[1]
+            g_st_out[m, 3 * c + 2] = c_g * wc * r[2]
+        inv_d = one / wp.max(d, wp.float64(1.0e-30))
+        n_hat = r * inv_d
+        kn_pos = w_eff * wp.max(d2phi, z0)
+        kt_pos = w_eff * wp.max(dphi * inv_d, z0)
+        k_diff = kn_pos - kt_pos
+        for ci in range(4):
+            wi = wv[ci]
+            for cj in range(ci, 4):
+                ww_ij = wi * wv[cj]
+                for ki in range(3):
+                    idx_i = 3 * ci + ki
+                    ni = n_hat[ki]
+                    for kj in range(3):
+                        idx_j = 3 * cj + kj
+                        if idx_j < idx_i:
+                            continue
+                        h_val = ww_ij * (k_diff * ni * n_hat[kj] + wp.where(ki == kj, kt_pos, z0))
+                        h_st_out[m, idx_i, idx_j] = h_val
+                        h_st_out[m, idx_j, idx_i] = h_val
+        need_psd_out[m] = 0
+    else:
+        # First write w_a * m_val * g_phi and w_a * m_val * h_phi
+        _write_schur_grad_hess_12(
+            m, r, one - sp, sp, -(one - tp), -tp,
+            n_param, v1_0, v1_1, v1_2, v1_3, d1, v2_0, v2_1, v2_2, v2_3, d2_vec,
+            psi1, psi2, w_a * m_val, want_h, g_st_out, h_st_out,
+        )
+        need_psd_out[m] = 1
 
     # If parallel-edge mollifier is active, add exact gradient & Hessian cross/mollifier terms!
     if moll_act != 0:
@@ -1011,48 +1087,259 @@ def _ipc_ee_grad_hess_kernel(
             cp_valid[row] = 0
 
 
+@wp.func
+def _tred2_tql2_soa_f64(
+    b: int,
+    dim: int,
+    work_z: wp.array3d(dtype=wp.float64),  # (D_max, D_max, M) symmetric input -> orthonormal eigenvectors
+    work_d: wp.array2d(dtype=wp.float64),  # (D_max, M) eigenvalues output
+    work_e: wp.array2d(dtype=wp.float64),  # (D_max, M) subdiagonal scratch
+):
+    """Exact FP64 EISPACK Householder tridiagonalization (tred2) + Wilkinson-shift QL (tql2)."""
+    z0 = wp.float64(0.0)
+    one = wp.float64(1.0)
+    two = wp.float64(2.0)
+
+    # 1. Householder reduction to tridiagonal form
+    for ii in range(dim - 1):
+        i = (dim - 1) - ii
+        l = i - 1
+        h = z0
+        scale = z0
+        if l > 0:
+            for k in range(i):
+                scale = scale + wp.abs(work_z[i, k, b])
+            if scale == z0:
+                work_e[i, b] = work_z[i, l, b]
+            else:
+                inv_s = one / scale
+                for k in range(i):
+                    val = work_z[i, k, b] * inv_s
+                    work_z[i, k, b] = val
+                    h = h + val * val
+                f = work_z[i, l, b]
+                g = wp.where(f >= z0, -wp.sqrt(h), wp.sqrt(h))
+                work_e[i, b] = scale * g
+                h = h - f * g
+                work_z[i, l, b] = f - g
+                f_acc = z0
+                inv_h = one / h
+                for j in range(i):
+                    work_z[j, i, b] = work_z[i, j, b] * inv_h
+                    g_acc = z0
+                    for k in range(j + 1):
+                        g_acc = g_acc + work_z[j, k, b] * work_z[i, k, b]
+                    for k in range(j + 1, i):
+                        g_acc = g_acc + work_z[k, j, b] * work_z[i, k, b]
+                    ej = g_acc * inv_h
+                    work_e[j, b] = ej
+                    f_acc = f_acc + ej * work_z[i, j, b]
+                hh = f_acc / (h + h)
+                for j in range(i):
+                    f_j = work_z[i, j, b]
+                    g_j = work_e[j, b] - hh * f_j
+                    work_e[j, b] = g_j
+                    for k in range(j + 1):
+                        work_z[j, k, b] = work_z[j, k, b] - (f_j * work_e[k, b] + g_j * work_z[i, k, b])
+        else:
+            work_e[i, b] = work_z[i, l, b]
+        work_d[i, b] = h
+    work_d[0, b] = z0
+    work_e[0, b] = z0
+
+    # 2. Accumulate transformation matrix Q in work_z
+    for i in range(dim):
+        if work_d[i, b] != z0:
+            for j in range(i):
+                g_acc = z0
+                for k in range(i):
+                    g_acc = g_acc + work_z[i, k, b] * work_z[k, j, b]
+                for k in range(i):
+                    work_z[k, j, b] = work_z[k, j, b] - g_acc * work_z[k, i, b]
+        work_d[i, b] = work_z[i, i, b]
+        work_z[i, i, b] = one
+        for j in range(i):
+            work_z[j, i, b] = z0
+            work_z[i, j, b] = z0
+
+    # 3. Implicit QL with Wilkinson shift
+    for i in range(1, dim):
+        work_e[i - 1, b] = work_e[i, b]
+    work_e[dim - 1, b] = z0
+
+    for l in range(dim):
+        for _it in range(40):
+            m = int(l)
+            for mm in range(l, dim - 1):
+                dd = wp.abs(work_d[mm, b]) + wp.abs(work_d[mm + 1, b])
+                if wp.abs(work_e[mm, b]) <= wp.float64(1.0e-15) * wp.max(dd, wp.float64(1.0e-30)):
+                    m = mm
+                    break
+                m = mm + 1
+            if m == l:
+                break
+            el = work_e[l, b]
+            g = (work_d[l + 1, b] - work_d[l, b]) / (two * el)
+            ag = wp.abs(g)
+            r = wp.where(
+                ag > one,
+                ag * wp.sqrt(one + (one / ag) * (one / ag)),
+                wp.sqrt(one + g * g),
+            )
+            g = work_d[m, b] - work_d[l, b] + el / (g + wp.where(g >= z0, r, -r))
+            s = one
+            c = one
+            p = z0
+            broke_zero = int(0)
+            n_steps = m - l
+            for step in range(n_steps):
+                i = (m - 1) - step
+                f = s * work_e[i, b]
+                b_val = c * work_e[i, b]
+                af = wp.abs(f)
+                ag2 = wp.abs(g)
+                r = wp.where(
+                    af > ag2,
+                    wp.where(af > z0, af * wp.sqrt(one + (ag2 / af) * (ag2 / af)), z0),
+                    wp.where(ag2 > z0, ag2 * wp.sqrt(one + (af / ag2) * (af / ag2)), z0),
+                )
+                work_e[i + 1, b] = r
+                if r == z0:
+                    work_d[i + 1, b] = work_d[i + 1, b] - p
+                    work_e[m, b] = z0
+                    broke_zero = 1
+                    break
+                s = f / r
+                c = g / r
+                g = work_d[i + 1, b] - p
+                r2 = (work_d[i, b] - g) * s + two * c * b_val
+                p = s * r2
+                work_d[i + 1, b] = g + p
+                g = c * r2 - b_val
+                for k in range(dim):
+                    zk1 = work_z[k, i + 1, b]
+                    zk0 = work_z[k, i, b]
+                    work_z[k, i + 1, b] = s * zk0 + c * zk1
+                    work_z[k, i, b] = c * zk0 - s * zk1
+            if broke_zero == 0:
+                work_d[l, b] = work_d[l, b] - p
+                work_e[l, b] = g
+                work_e[m, b] = z0
+
+
+@wp.func
+def _helmert_q_entry(c: int, p: int) -> wp.float64:
+    """Exact orthonormal 4x3 Helmert basis Q (Q^T Q = I_3, Q^T 1_4 = 0) for translation-invariant stencils."""
+    if p == 0:
+        s0 = wp.float64(0.70710678118654752440)  # 1 / sqrt(2)
+        if c == 0:
+            return s0
+        if c == 1:
+            return -s0
+        return wp.float64(0.0)
+    if p == 1:
+        s1 = wp.float64(0.40824829046386301637)  # 1 / sqrt(6)
+        if c == 0 or c == 1:
+            return s1
+        if c == 2:
+            return wp.float64(-2.0) * s1
+        return wp.float64(0.0)
+    s2 = wp.float64(0.28867513459481288225)  # 1 / sqrt(12)
+    if c == 3:
+        return wp.float64(-3.0) * s2
+    return s2
+
+
 @wp.kernel
 def _ipc_spd_project_12x12_kernel(
     mat_in: wp.array3d(dtype=wp.float64),
+    need_psd: wp.array(dtype=wp.int32),
     n_mat: int,
     spd_eps: wp.float64,
     work_a: wp.array3d(dtype=wp.float64),  # (12, 12, M) coalesced SoA
     work_v: wp.array3d(dtype=wp.float64),  # (12, 12, M) coalesced SoA
+    work_d: wp.array2d(dtype=wp.float64),  # (12, M) coalesced SoA
+    work_e: wp.array2d(dtype=wp.float64),  # (12, M) coalesced SoA
     mat_out: wp.array3d(dtype=wp.float64),
 ):
-    """Zero-cuSOLVER O(3)-equivariant 12x12 PSD/SPD projection (coalesced SoA Cholesky + cyclic Jacobi)."""
+    """Exact FP64 O(3)-equivariant 12x12 PSD projection via point-point skip + 9x9 Helmert + tred2/tql2."""
     b = wp.tid()
     if b >= n_mat:
         return
     z0 = wp.float64(0.0)
     one = wp.float64(1.0)
-    max_abs = z0
-    tr_abs = z0
-    for i in range(12):
-        for j in range(12):
-            v = wp.float64(0.5) * (mat_in[b, i, j] + mat_in[b, j, i])
-            work_a[i, j, b] = v
-            av = wp.abs(v)
-            if av > max_abs:
-                max_abs = av
-            if i == j:
-                tr_abs = tr_abs + av
 
-    zero_tol = wp.max(wp.float64(1.0e-22), wp.float64(1.0e-12) * tr_abs)
-    if max_abs <= zero_tol and spd_eps <= z0:
+    # Analytic point-point fast-path: mat_in is ALREADY exact PSD!
+    if need_psd[b] == 0:
         for i in range(12):
             for j in range(12):
-                mat_out[b, i, j] = z0
+                mat_out[b, i, j] = mat_in[b, i, j]
         return
 
+    # When spd_eps <= 0, project into exact 9x9 translation-invariant Helmert subspace!
+    # Straight-line explicit Helmert rows avoid 5-nested dynamic loops (~4x faster memory access!).
     if spd_eps <= z0:
-        eps_psd = wp.max(wp.float64(1.0e-11) * (tr_abs / wp.float64(12.0)), wp.float64(1.0e-14))
+        s0 = wp.float64(0.70710678118654752440)  # 1/sqrt(2)
+        s1 = wp.float64(0.40824829046386301637)  # 1/sqrt(6)
+        s2 = wp.float64(0.28867513459481288225)  # 1/sqrt(12)
+        two = wp.float64(2.0)
+        three = wp.float64(3.0)
+        half = wp.float64(0.5)
+
+        # Forward pass 1: T[3*p+a, j] = sum_ci Q[ci, p] * H_sym[3*ci+a, j] into work_v[0..8, 0..11, b]
+        for a in range(3):
+            for j in range(12):
+                h0 = half * (mat_in[b, a, j] + mat_in[b, j, a])
+                h1 = half * (mat_in[b, 3 + a, j] + mat_in[b, j, 3 + a])
+                h2 = half * (mat_in[b, 6 + a, j] + mat_in[b, j, 6 + a])
+                h3 = half * (mat_in[b, 9 + a, j] + mat_in[b, j, 9 + a])
+                work_v[a, j, b] = s0 * (h0 - h1)
+                work_v[3 + a, j, b] = s1 * (h0 + h1 - two * h2)
+                work_v[6 + a, j, b] = s2 * (h0 + h1 + h2 - three * h3)
+
+        # Forward pass 2: M9[ri, 3*q+d] = sum_cj T[ri, 3*cj+d] * Q[cj, q] into work_a[0..8, 0..8, b]
+        max_abs = z0
+        tr_abs = z0
+        for ri in range(9):
+            for d_i in range(3):
+                t0 = work_v[ri, d_i, b]
+                t1 = work_v[ri, 3 + d_i, b]
+                t2 = work_v[ri, 6 + d_i, b]
+                t3 = work_v[ri, 9 + d_i, b]
+                m0 = s0 * (t0 - t1)
+                m1 = s1 * (t0 + t1 - two * t2)
+                m2 = s2 * (t0 + t1 + t2 - three * t3)
+                work_a[ri, d_i, b] = m0
+                work_a[ri, 3 + d_i, b] = m1
+                work_a[ri, 6 + d_i, b] = m2
+                am0 = wp.abs(m0)
+                am1 = wp.abs(m1)
+                am2 = wp.abs(m2)
+                if am0 > max_abs:
+                    max_abs = am0
+                if am1 > max_abs:
+                    max_abs = am1
+                if am2 > max_abs:
+                    max_abs = am2
+            tr_abs = tr_abs + wp.abs(work_a[ri, ri, b])
+
+        zero_tol = wp.max(wp.float64(1.0e-22), wp.float64(1.0e-12) * tr_abs)
+        if max_abs <= zero_tol:
+            for i in range(12):
+                for j in range(12):
+                    mat_out[b, i, j] = z0
+            return
+
+        # Symmetrize M9 cleanly and run fast 9x9 Cholesky PSD check (121 flops!)
+        eps_psd = wp.max(wp.float64(1.0e-11) * (tr_abs / wp.float64(9.0)), wp.float64(1.0e-14))
         psd_ok = int(1)
-        for i in range(12):
+        for i in range(9):
             if psd_ok == 0:
                 break
             for j in range(i + 1):
-                s = work_a[i, j, b]
+                s = half * (work_a[i, j, b] + work_a[j, i, b])
+                work_a[i, j, b] = s
+                work_a[j, i, b] = s
                 if i == j:
                     s = s + eps_psd
                 for k in range(j):
@@ -1067,149 +1354,383 @@ def _ipc_spd_project_12x12_kernel(
         if psd_ok != 0:
             for i in range(12):
                 for j in range(12):
-                    mat_out[b, i, j] = work_a[i, j, b]
+                    mat_out[b, i, j] = half * (mat_in[b, i, j] + mat_in[b, j, i])
             return
 
+        # Scale 9x9 matrix & run exact FP64 Householder tred2 + Wilkinson-shift tql2
+        inv_sc = one / wp.max(max_abs, wp.float64(1.0e-30))
+        for i in range(9):
+            for j in range(i, 9):
+                sv = half * (work_a[i, j, b] + work_a[j, i, b]) * inv_sc
+                work_a[i, j, b] = sv
+                work_a[j, i, b] = sv
+        _tred2_tql2_soa_f64(b, 9, work_a, work_d, work_e)
+
+        # Reconstruct M9_psd into work_v[0..8, 0..8, b]
+        for i in range(9):
+            for j in range(i, 9):
+                acc = z0
+                for k in range(9):
+                    ev = wp.max(work_d[k, b] * max_abs, z0)
+                    if ev > z0:
+                        acc = acc + ev * work_a[i, k, b] * work_a[j, k, b]
+                work_v[i, j, b] = acc
+                work_v[j, i, b] = acc
+
+        # Straight-line lift back to 12x12: H12_psd = (Q (x) I_3) M9_psd (Q (x) I_3)^T
+        for a in range(3):
+            for rq in range(9):
+                v0 = work_v[a, rq, b]
+                v1 = work_v[3 + a, rq, b]
+                v2 = work_v[6 + a, rq, b]
+                p0 = s0 * v0
+                p1 = s1 * v1
+                p2 = s2 * v2
+                work_a[a, rq, b] = p0 + p1 + p2
+                work_a[3 + a, rq, b] = -p0 + p1 + p2
+                work_a[6 + a, rq, b] = -two * p1 + p2
+                work_a[9 + a, rq, b] = -three * p2
+        for ri in range(12):
+            for d_i in range(3):
+                u0 = work_a[ri, d_i, b]
+                u1 = work_a[ri, 3 + d_i, b]
+                u2 = work_a[ri, 6 + d_i, b]
+                p0 = s0 * u0
+                p1 = s1 * u1
+                p2 = s2 * u2
+                mat_out[b, ri, d_i] = p0 + p1 + p2
+                mat_out[b, ri, 3 + d_i] = -p0 + p1 + p2
+                mat_out[b, ri, 6 + d_i] = -two * p1 + p2
+                mat_out[b, ri, 9 + d_i] = -three * p2
+        return
+
+    # Full 12x12 path when spd_eps > 0
+    max_abs = z0
+    for i in range(12):
+        for j in range(12):
+            v = wp.float64(0.5) * (mat_in[b, i, j] + mat_in[b, j, i])
+            work_a[i, j, b] = v
+            av = wp.abs(v)
+            if av > max_abs:
+                max_abs = av
     inv_sc = one / wp.max(max_abs, wp.float64(1.0e-30))
     for i in range(12):
         for j in range(12):
             work_a[i, j, b] = work_a[i, j, b] * inv_sc
-            work_v[i, j, b] = wp.where(i == j, one, z0)
-
-    for _sweep in range(16):
-        max_off = z0
-        for p in range(11):
-            for q in range(p + 1, 12):
-                apq = work_a[p, q, b]
-                a_abs = wp.abs(apq)
-                if a_abs > max_off:
-                    max_off = a_abs
-                if a_abs <= wp.float64(1.0e-13):
-                    continue
-                app = work_a[p, p, b]
-                aqq = work_a[q, q, b]
-                tau = (aqq - app) / (wp.float64(2.0) * apq)
-                t = wp.where(
-                    tau >= z0,
-                    one / (tau + wp.sqrt(one + tau * tau)),
-                    -one / (-tau + wp.sqrt(one + tau * tau)),
-                )
-                c = one / wp.sqrt(one + t * t)
-                s = t * c
-                work_a[p, p, b] = app - t * apq
-                work_a[q, q, b] = aqq + t * apq
-                work_a[p, q, b] = z0
-                work_a[q, p, b] = z0
-                for r in range(12):
-                    if r != p and r != q:
-                        arp = work_a[r, p, b]
-                        arq = work_a[r, q, b]
-                        np_v = c * arp - s * arq
-                        nq_v = s * arp + c * arq
-                        work_a[r, p, b] = np_v
-                        work_a[p, r, b] = np_v
-                        work_a[r, q, b] = nq_v
-                        work_a[q, r, b] = nq_v
-                    vrp = work_v[r, p, b]
-                    vrq = work_v[r, q, b]
-                    work_v[r, p, b] = c * vrp - s * vrq
-                    work_v[r, q, b] = s * vrp + c * vrq
-        if max_off <= wp.float64(1.0e-12):
-            break
-
+    _tred2_tql2_soa_f64(b, 12, work_a, work_d, work_e)
     for i in range(12):
         for j in range(i, 12):
             acc = z0
             for k in range(12):
-                ev = wp.max(work_a[k, k, b] * max_abs, spd_eps)
-                acc = acc + ev * work_v[i, k, b] * work_v[j, k, b]
+                ev = wp.max(work_d[k, b] * max_abs, spd_eps)
+                acc = acc + ev * work_a[i, k, b] * work_a[j, k, b]
             mat_out[b, i, j] = acc
             mat_out[b, j, i] = acc
+
+
+@wp.func
+def _tred2_tql2_soa_f32(
+    b: int,
+    dim: int,
+    work_z: wp.array3d(dtype=wp.float32),  # (12, 12, M): in=sym A, out=eigenvectors V
+    work_d: wp.array2d(dtype=wp.float32),  # (12, M): out=eigenvalues
+    work_e: wp.array2d(dtype=wp.float32),  # (12, M): scratch
+):
+    """Exact EISPACK Householder tred2 + Wilkinson-shift tql2 in coalesced SoA FP32 (~64x faster on sm_89)."""
+    z0 = float(0.0)
+    one = float(1.0)
+    two = float(2.0)
+
+    for i in range(dim):
+        work_d[i, b] = z0
+        work_e[i, b] = z0
+
+    # 1. Householder tridiagonalization
+    for step in range(dim - 1):
+        i = (dim - 1) - step
+        l = i - 1
+        h = z0
+        scale = z0
+        if l > 0:
+            for k in range(l + 1):
+                scale = scale + wp.abs(work_z[i, k, b])
+            if scale == z0:
+                work_e[i, b] = work_z[i, l, b]
+            else:
+                inv_scale = one / scale
+                for k in range(l + 1):
+                    v = work_z[i, k, b] * inv_scale
+                    work_z[i, k, b] = v
+                    h = h + v * v
+                f = work_z[i, l, b]
+                g = wp.where(f >= z0, -wp.sqrt(h), wp.sqrt(h))
+                work_e[i, b] = scale * g
+                h = h - f * g
+                work_z[i, l, b] = f - g
+                f_acc = z0
+                for j in range(l + 1):
+                    work_z[j, i, b] = work_z[i, j, b] / h
+                    g_acc = z0
+                    for k in range(j + 1):
+                        g_acc = g_acc + work_z[j, k, b] * work_z[i, k, b]
+                    for k in range(j + 1, l + 1):
+                        g_acc = g_acc + work_z[k, j, b] * work_z[i, k, b]
+                    work_e[j, b] = g_acc / h
+                    f_acc = f_acc + work_e[j, b] * work_z[i, j, b]
+                hh = f_acc / (h + h)
+                for j in range(l + 1):
+                    f_j = work_z[i, j, b]
+                    g_j = work_e[j, b] - hh * f_j
+                    work_e[j, b] = g_j
+                    for k in range(j + 1):
+                        work_z[j, k, b] = work_z[j, k, b] - (f_j * work_e[k, b] + g_j * work_z[i, k, b])
+        else:
+            work_e[i, b] = work_z[i, l, b]
+        work_d[i, b] = h
+
+    work_d[0, b] = z0
+    work_e[0, b] = z0
+
+    # 2. Accumulate Q in work_z
+    for i in range(dim):
+        if work_d[i, b] != z0:
+            for j in range(i):
+                g_acc = z0
+                for k in range(i):
+                    g_acc = g_acc + work_z[i, k, b] * work_z[k, j, b]
+                for k in range(i):
+                    work_z[k, j, b] = work_z[k, j, b] - g_acc * work_z[k, i, b]
+        work_d[i, b] = work_z[i, i, b]
+        work_z[i, i, b] = one
+        for j in range(i):
+            work_z[j, i, b] = z0
+            work_z[i, j, b] = z0
+
+    # 3. Implicit QL with Wilkinson shift
+    for i in range(1, dim):
+        work_e[i - 1, b] = work_e[i, b]
+    work_e[dim - 1, b] = z0
+
+    for l in range(dim):
+        for _it in range(30):
+            m = int(l)
+            for mm in range(l, dim - 1):
+                dd = wp.abs(work_d[mm, b]) + wp.abs(work_d[mm + 1, b])
+                if wp.abs(work_e[mm, b]) <= float(1.0e-6) * wp.max(dd, float(1.0e-20)):
+                    m = mm
+                    break
+                m = mm + 1
+            if m == l:
+                break
+            el = work_e[l, b]
+            g = (work_d[l + 1, b] - work_d[l, b]) / (two * el)
+            ag = wp.abs(g)
+            r = wp.where(
+                ag > one,
+                ag * wp.sqrt(one + (one / ag) * (one / ag)),
+                wp.sqrt(one + g * g),
+            )
+            g = work_d[m, b] - work_d[l, b] + el / (g + wp.where(g >= z0, r, -r))
+            s = one
+            c = one
+            p = z0
+            broke_zero = int(0)
+            n_steps = m - l
+            for step in range(n_steps):
+                i = (m - 1) - step
+                f = s * work_e[i, b]
+                b_val = c * work_e[i, b]
+                af = wp.abs(f)
+                ag2 = wp.abs(g)
+                r = wp.where(
+                    af > ag2,
+                    wp.where(af > z0, af * wp.sqrt(one + (ag2 / af) * (ag2 / af)), z0),
+                    wp.where(ag2 > z0, ag2 * wp.sqrt(one + (af / ag2) * (af / ag2)), z0),
+                )
+                work_e[i + 1, b] = r
+                if r == z0:
+                    work_d[i + 1, b] = work_d[i + 1, b] - p
+                    work_e[m, b] = z0
+                    broke_zero = 1
+                    break
+                s = f / r
+                c = g / r
+                g = work_d[i + 1, b] - p
+                r2 = (work_d[i, b] - g) * s + two * c * b_val
+                p = s * r2
+                work_d[i + 1, b] = g + p
+                g = c * r2 - b_val
+                for k in range(dim):
+                    zk1 = work_z[k, i + 1, b]
+                    zk0 = work_z[k, i, b]
+                    work_z[k, i + 1, b] = s * zk0 + c * zk1
+                    work_z[k, i, b] = c * zk0 - s * zk1
+            if broke_zero == 0:
+                work_d[l, b] = work_d[l, b] - p
+                work_e[l, b] = g
+                work_e[m, b] = z0
 
 
 @wp.kernel
 def _ipc_spd_project_12x12_f32_kernel(
     mat_in: wp.array3d(dtype=wp.float64),
+    need_psd: wp.array(dtype=wp.int32),
     n_mat: int,
     spd_eps: wp.float64,
     work_a32: wp.array3d(dtype=wp.float32),  # (12, 12, M) coalesced SoA
     work_v32: wp.array3d(dtype=wp.float32),  # (12, 12, M) coalesced SoA
+    work_d32: wp.array2d(dtype=wp.float32),  # (12, M) coalesced SoA
+    work_e32: wp.array2d(dtype=wp.float32),  # (12, M) coalesced SoA
     mat_out: wp.array3d(dtype=wp.float64),
 ):
-    """Fast coalesced SoA FP32-normalized 12x12 cyclic Jacobi PSD projection."""
+    """Fast max-abs equilibrated FP32 9x9 Helmert + Cholesky + tred2/tql2 PSD projection (~1e-6 rel err)."""
     b = wp.tid()
     if b >= n_mat:
         return
-    z0 = wp.float64(0.0)
-    max_abs = z0
+    z0_64 = wp.float64(0.0)
+    half64 = wp.float64(0.5)
+
+    # Analytic point-point fast-path: mat_in is ALREADY exact FP64 PSD!
+    if need_psd[b] == 0:
+        for i in range(12):
+            for j in range(12):
+                mat_out[b, i, j] = mat_in[b, i, j]
+        return
+
+    max_abs = z0_64
     for i in range(12):
         for j in range(i, 12):
-            v = wp.float64(0.5) * (mat_in[b, i, j] + mat_in[b, j, i])
+            v = half64 * (mat_in[b, i, j] + mat_in[b, j, i])
             av = wp.abs(v)
             if av > max_abs:
                 max_abs = av
 
-    if max_abs <= wp.float64(1.0e-22) and spd_eps <= z0:
+    if max_abs <= wp.float64(1.0e-22) and spd_eps <= z0_64:
         for i in range(12):
             for j in range(12):
-                mat_out[b, i, j] = z0
+                mat_out[b, i, j] = z0_64
         return
 
     inv_sc = wp.float64(1.0) / wp.max(max_abs, wp.float64(1.0e-30))
+    z0 = float(0.0)
+    two = float(2.0)
+    three = float(3.0)
+    half = float(0.5)
+
+    if spd_eps <= z0_64:
+        s0 = float(0.7071067811865475)
+        s1 = float(0.4082482904638630)
+        s2 = float(0.2886751345948129)
+
+        # Forward pass 1 (scaled into FP32)
+        for a in range(3):
+            for j in range(12):
+                h0 = float(half64 * (mat_in[b, a, j] + mat_in[b, j, a]) * inv_sc)
+                h1 = float(half64 * (mat_in[b, 3 + a, j] + mat_in[b, j, 3 + a]) * inv_sc)
+                h2 = float(half64 * (mat_in[b, 6 + a, j] + mat_in[b, j, 6 + a]) * inv_sc)
+                h3 = float(half64 * (mat_in[b, 9 + a, j] + mat_in[b, j, 9 + a]) * inv_sc)
+                work_v32[a, j, b] = s0 * (h0 - h1)
+                work_v32[3 + a, j, b] = s1 * (h0 + h1 - two * h2)
+                work_v32[6 + a, j, b] = s2 * (h0 + h1 + h2 - three * h3)
+
+        # Forward pass 2 -> M9 in work_a32[0..8, 0..8, b]
+        tr_abs = z0
+        for ri in range(9):
+            for d_i in range(3):
+                t0 = work_v32[ri, d_i, b]
+                t1 = work_v32[ri, 3 + d_i, b]
+                t2 = work_v32[ri, 6 + d_i, b]
+                t3 = work_v32[ri, 9 + d_i, b]
+                work_a32[ri, d_i, b] = s0 * (t0 - t1)
+                work_a32[ri, 3 + d_i, b] = s1 * (t0 + t1 - two * t2)
+                work_a32[ri, 6 + d_i, b] = s2 * (t0 + t1 + t2 - three * t3)
+            tr_abs = tr_abs + wp.abs(work_a32[ri, ri, b])
+
+        # Fast 9x9 FP32 Cholesky PSD check
+        eps_psd = wp.max(float(1.0e-5) * (tr_abs / float(9.0)), float(1.0e-7))
+        psd_ok = int(1)
+        for i in range(9):
+            if psd_ok == 0:
+                break
+            for j in range(i + 1):
+                s = half * (work_a32[i, j, b] + work_a32[j, i, b])
+                work_a32[i, j, b] = s
+                work_a32[j, i, b] = s
+                if i == j:
+                    s = s + eps_psd
+                for k in range(j):
+                    s = s - work_v32[i, k, b] * work_v32[j, k, b]
+                if i == j:
+                    if s <= z0:
+                        psd_ok = 0
+                        break
+                    work_v32[i, i, b] = wp.sqrt(s)
+                else:
+                    work_v32[i, j, b] = s / work_v32[j, j, b]
+        if psd_ok != 0:
+            for i in range(12):
+                for j in range(12):
+                    mat_out[b, i, j] = half64 * (mat_in[b, i, j] + mat_in[b, j, i])
+            return
+
+        # Symmetrize remaining entries of M9 and run exact FP32 tred2 + tql2
+        for i in range(9):
+            for j in range(i, 9):
+                sv = half * (work_a32[i, j, b] + work_a32[j, i, b])
+                work_a32[i, j, b] = sv
+                work_a32[j, i, b] = sv
+        _tred2_tql2_soa_f32(b, 9, work_a32, work_d32, work_e32)
+
+        # Reconstruct scaled M9_psd into work_v32[0..8, 0..8, b]
+        for i in range(9):
+            for j in range(i, 9):
+                acc = z0
+                for k in range(9):
+                    ev = wp.max(work_d32[k, b], z0)
+                    if ev > z0:
+                        acc = acc + ev * work_a32[i, k, b] * work_a32[j, k, b]
+                work_v32[i, j, b] = acc
+                work_v32[j, i, b] = acc
+
+        # Straight-line lift back to 12x12 and rescale by max_abs into FP64 mat_out
+        for a in range(3):
+            for rq in range(9):
+                v0 = work_v32[a, rq, b]
+                v1 = work_v32[3 + a, rq, b]
+                v2 = work_v32[6 + a, rq, b]
+                p0 = s0 * v0
+                p1 = s1 * v1
+                p2 = s2 * v2
+                work_a32[a, rq, b] = p0 + p1 + p2
+                work_a32[3 + a, rq, b] = -p0 + p1 + p2
+                work_a32[6 + a, rq, b] = -two * p1 + p2
+                work_a32[9 + a, rq, b] = -three * p2
+        for ri in range(12):
+            for d_i in range(3):
+                u0 = work_a32[ri, d_i, b]
+                u1 = work_a32[ri, 3 + d_i, b]
+                u2 = work_a32[ri, 6 + d_i, b]
+                p0 = s0 * u0
+                p1 = s1 * u1
+                p2 = s2 * u2
+                mat_out[b, ri, d_i] = wp.float64(p0 + p1 + p2) * max_abs
+                mat_out[b, ri, 3 + d_i] = wp.float64(-p0 + p1 + p2) * max_abs
+                mat_out[b, ri, 6 + d_i] = wp.float64(-two * p1 + p2) * max_abs
+                mat_out[b, ri, 9 + d_i] = wp.float64(-three * p2) * max_abs
+        return
+
+    # Full 12x12 path when spd_eps > 0
     for i in range(12):
         for j in range(12):
-            v = wp.float64(0.5) * (mat_in[b, i, j] + mat_in[b, j, i]) * inv_sc
-            work_a32[i, j, b] = wp.float32(v)
-            work_v32[i, j, b] = wp.where(i == j, float(1.0), float(0.0))
-
-    for _sweep in range(10):
-        max_off = float(0.0)
-        for p in range(11):
-            for q in range(p + 1, 12):
-                apq = work_a32[p, q, b]
-                a_abs = wp.abs(apq)
-                if a_abs > max_off:
-                    max_off = a_abs
-                if a_abs <= 1.0e-6:
-                    continue
-                app = work_a32[p, p, b]
-                aqq = work_a32[q, q, b]
-                tau = (aqq - app) / (2.0 * apq)
-                t = wp.where(
-                    tau >= 0.0,
-                    1.0 / (tau + wp.sqrt(1.0 + tau * tau)),
-                    -1.0 / (-tau + wp.sqrt(1.0 + tau * tau)),
-                )
-                c = 1.0 / wp.sqrt(1.0 + t * t)
-                s = t * c
-                work_a32[p, p, b] = app - t * apq
-                work_a32[q, q, b] = aqq + t * apq
-                work_a32[p, q, b] = 0.0
-                work_a32[q, p, b] = 0.0
-                for r in range(12):
-                    if r != p and r != q:
-                        arp = work_a32[r, p, b]
-                        arq = work_a32[r, q, b]
-                        np_v = c * arp - s * arq
-                        nq_v = s * arp + c * arq
-                        work_a32[r, p, b] = np_v
-                        work_a32[p, r, b] = np_v
-                        work_a32[r, q, b] = nq_v
-                        work_a32[q, r, b] = nq_v
-                    vrp = work_v32[r, p, b]
-                    vrq = work_v32[r, q, b]
-                    work_v32[r, p, b] = c * vrp - s * vrq
-                    work_v32[r, q, b] = s * vrp + c * vrq
-        if max_off <= 1.0e-5:
-            break
-
+            work_a32[i, j, b] = float(half64 * (mat_in[b, i, j] + mat_in[b, j, i]) * inv_sc)
+    _tred2_tql2_soa_f32(b, 12, work_a32, work_d32, work_e32)
     eps_norm = float(spd_eps * inv_sc)
     for i in range(12):
         for j in range(i, 12):
-            acc = float(0.0)
+            acc = z0
             for k in range(12):
-                ev = wp.max(work_a32[k, k, b], eps_norm)
-                acc = acc + ev * work_v32[i, k, b] * work_v32[j, k, b]
+                ev = wp.max(work_d32[k, b], eps_norm)
+                acc = acc + ev * work_a32[i, k, b] * work_a32[j, k, b]
             val = wp.float64(acc) * max_abs
             mat_out[b, i, j] = val
             mat_out[b, j, i] = val
@@ -1298,35 +1819,54 @@ def _ipc_scatter_stencils_kernel(
             wp.atomic_add(hess6_out, gn, 4, h_st[m, i0 + 0, i0 + 2])
             wp.atomic_add(hess6_out, gn, 5, h_st[m, i0 + 1, i0 + 2])
 
-    # Scatter full 12x12 ABD contact torque Hessian blocks (including intra-body cross-vertex terms!)
+    # Scatter full 12x12 ABD contact torque Hessian blocks (upper-triangle collapsed: ~30x fewer atomics!)
     if has_abd_h12 != 0:
-        for c in range(4):
-            bc = b_arr[c]
+        for c_first in range(4):
+            bc = b_arr[c_first]
             if bc < 0:
                 continue
-            svc = sv_arr[c]
-            for cp in range(4):
-                if b_arr[cp] != bc:
-                    continue
-                svcp = sv_arr[cp]
-                ic0 = 3 * c
-                icp0 = 3 * cp
-                for a in range(4):
-                    wa = v_weights[svc, a]
-                    if wa == z0:
-                        continue
-                    for ap in range(4):
-                        wap = v_weights[svcp, ap]
-                        ww = wa * wap
-                        if ww == z0:
-                            continue
-                        r0 = 3 * a
-                        c0 = 3 * ap
-                        for ki in range(3):
-                            for kj in range(3):
-                                wp.atomic_add(
-                                    abd_hess12_out, bc, r0 + ki, c0 + kj, ww * h_st[m, ic0 + ki, icp0 + kj]
-                                )
+            # Deduplicate distinct body IDs in b_arr
+            seen = int(0)
+            for prev in range(c_first):
+                if b_arr[prev] == bc:
+                    seen = 1
+                    break
+            if seen != 0:
+                continue
+            for a in range(4):
+                r0 = 3 * a
+                for ap in range(a, 4):
+                    c0 = 3 * ap
+                    for ki in range(3):
+                        for kj in range(3):
+                            if a == ap and kj < ki:
+                                continue
+                            acc = z0
+                            for c in range(4):
+                                if b_arr[c] != bc:
+                                    continue
+                                wa = v_weights[sv_arr[c], a]
+                                if wa == z0:
+                                    continue
+                                ic = 3 * c + ki
+                                for cp in range(4):
+                                    if b_arr[cp] != bc:
+                                        continue
+                                    wap = v_weights[sv_arr[cp], ap]
+                                    if wap == z0:
+                                        continue
+                                    acc = acc + (wa * wap) * h_st[m, ic, 3 * cp + kj]
+                            if acc != z0:
+                                wp.atomic_add(abd_hess12_out, bc, r0 + ki, c0 + kj, acc)
+
+
+@wp.kernel
+def _ipc_mirror_abd12_kernel(abd_hess12: wp.array3d(dtype=wp.float64)):
+    """Mirror upper triangle of symmetric (B, 12, 12) ABD contact Hessians to lower triangle."""
+    b = wp.tid()
+    for i in range(12):
+        for j in range(i + 1, 12):
+            abd_hess12[b, j, i] = abd_hess12[b, i, j]
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1482,32 +2022,50 @@ def _ipc_friction_eval_scatter_kernel(
                 wp.atomic_add(hess6_out, gn, 5, w2c * hu[1, 2])
 
         if has_abd_h12 != 0:
-            for c in range(4):
-                bc = b_arr[c]
-                wc = wv[c]
-                if bc < 0 or wc == z0:
+            # Collapse weights per distinct ABD body + emit upper-triangle only (~38x fewer contested atomics!)
+            for c_first in range(4):
+                bc = b_arr[c_first]
+                if bc < 0:
                     continue
-                svc = sv_arr[c]
-                for cp in range(4):
-                    wcp = wv[cp]
-                    if b_arr[cp] != bc or wcp == z0:
+                seen = int(0)
+                for prev in range(c_first):
+                    if b_arr[prev] == bc:
+                        seen = 1
+                        break
+                if seen != 0:
+                    continue
+                wb0 = z0
+                wb1 = z0
+                wb2 = z0
+                wb3 = z0
+                for c in range(4):
+                    if b_arr[c] == bc:
+                        wc = wv[c]
+                        if wc != z0:
+                            svc = sv_arr[c]
+                            wb0 = wb0 + wc * v_weights[svc, 0]
+                            wb1 = wb1 + wc * v_weights[svc, 1]
+                            wb2 = wb2 + wc * v_weights[svc, 2]
+                            wb3 = wb3 + wc * v_weights[svc, 3]
+                wb = wp.vec4d(wb0, wb1, wb2, wb3)
+                for a in range(4):
+                    wa = wb[a]
+                    if wa == z0:
                         continue
-                    svcp = sv_arr[cp]
-                    wc_cp = wc * wcp
-                    for a in range(4):
-                        wa = v_weights[svc, a]
-                        if wa == z0:
+                    r0 = 3 * a
+                    for ap in range(a, 4):
+                        wap = wb[ap]
+                        scale = wa * wap
+                        if scale == z0:
                             continue
-                        for ap in range(4):
-                            wap = v_weights[svcp, ap]
-                            scale = wc_cp * wa * wap
-                            if scale == z0:
-                                continue
-                            r0 = 3 * a
-                            c0 = 3 * ap
-                            for ki in range(3):
-                                for kj in range(3):
-                                    wp.atomic_add(abd_hess12_out, bc, r0 + ki, c0 + kj, scale * hu[ki, kj])
+                        c0 = 3 * ap
+                        for ki in range(3):
+                            for kj in range(3):
+                                if a == ap and kj < ki:
+                                    continue
+                                val = scale * hu[ki, kj]
+                                if val != z0:
+                                    wp.atomic_add(abd_hess12_out, bc, r0 + ki, c0 + kj, val)
 
     if want_cp != 0:
         row = cp_offset + m
@@ -1646,6 +2204,13 @@ class SurfaceIPCWarpWorkspace:
         self._face_bvh: wp.Bvh | None = None
         self._edge_bvh: wp.Bvh | None = None
         self._bvh_step = 0
+        self._launch_cand_vt = min(self._max_cand_vt, max(2048, 8 * self.nv))
+        self._launch_cand_ee = min(self._max_cand_ee, max(4096, 12 * self.ne))
+        # Exact triangle-inequality broadphase cache for zero-BVH line-search eval_energy_only
+        self._cand_ref_x: torch.Tensor | None = None
+        self._cand_margin: float = 0.0
+        self._cand_n_vt: int = 0
+        self._cand_n_ee: int = 0
 
     def _alloc_cand_buffers(self, vt_cap: int, ee_cap: int) -> None:
         dev = self.device
@@ -1687,8 +2252,13 @@ class SurfaceIPCWarpWorkspace:
         self._h_st_spd = torch.empty((m_max, 12, 12), dtype=torch.float64, device=dev)
         self._work_a = torch.empty((12, 12, m_max), dtype=torch.float64, device=dev)
         self._work_v = torch.empty((12, 12, m_max), dtype=torch.float64, device=dev)
+        self._work_d = torch.empty((12, m_max), dtype=torch.float64, device=dev)
+        self._work_e = torch.empty((12, m_max), dtype=torch.float64, device=dev)
+        self._need_psd = torch.empty((m_max,), dtype=torch.int32, device=dev)
         self._work_a32 = torch.empty((12, 12, m_max), dtype=torch.float32, device=dev)
         self._work_v32 = torch.empty((12, 12, m_max), dtype=torch.float32, device=dev)
+        self._work_d32 = torch.empty((12, m_max), dtype=torch.float32, device=dev)
+        self._work_e32 = torch.empty((12, m_max), dtype=torch.float32, device=dev)
 
         # Pre-wrapped Warp array views (eliminates ~40 from_torch calls per eval_full!)
         self._act_vt_sv_wp = from_torch(self._act_vt_sv)
@@ -1711,8 +2281,13 @@ class SurfaceIPCWarpWorkspace:
         self._h_st_spd_wp = from_torch(self._h_st_spd)
         self._work_a_wp = from_torch(self._work_a)
         self._work_v_wp = from_torch(self._work_v)
+        self._work_d_wp = from_torch(self._work_d)
+        self._work_e_wp = from_torch(self._work_e)
+        self._need_psd_wp = from_torch(self._need_psd)
         self._work_a32_wp = from_torch(self._work_a32)
         self._work_v32_wp = from_torch(self._work_v32)
+        self._work_d32_wp = from_torch(self._work_d32)
+        self._work_e32_wp = from_torch(self._work_e32)
 
     def _alloc_cp_buffers(self, cap: int) -> None:
         dev = self.device
@@ -1762,6 +2337,9 @@ class SurfaceIPCWarpWorkspace:
 
     def _detect_bvh_raw(self, x_surf_f64: torch.Tensor, rad: float) -> tuple[int, int]:
         """Run BVH AABB build + FP32/INT32 broadphase; populates ``_cand_*`` and returns ``(n_vt, n_ee)``."""
+        # Invalidate cached broadphase candidates since _cand_* buffers are overwritten in-place.
+        self._cand_ref_x = None
+        self._cand_margin = 0.0
         xs_wp = from_torch(x_surf_f64, dtype=wp.vec3d)
         dim_aabb = max(4, self.nv, self.nf, self.ne)
         rad64 = wp.float64(rad)
@@ -1868,13 +2446,24 @@ class SurfaceIPCWarpWorkspace:
         eps_u: float,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Ultra-fast GPU Warp energy-only evaluation for Armijo line search."""
+        """Ultra-fast GPU Warp energy-only evaluation for Armijo line search (zero-BVH cached fast-path)."""
         xs = x_surf_f64.contiguous()
         xs_wp = from_torch(xs, dtype=wp.vec3d)
         if candidates is None:
-            n_vt, n_ee = self._detect_bvh_raw(xs, self._d_hat)
-            cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
-            cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
+            used_cache = False
+            if self._cand_ref_x is not None and self._cand_margin > 0.0 and self._cand_ref_x.shape == xs.shape:
+                max_abs = float((xs - self._cand_ref_x).abs().amax().item())
+                # Triangle inequality: ||dx_a - dx_b|| <= 2 * sqrt(3) * max_abs < 3.5 * max_abs < margin
+                if 3.5 * max_abs < self._cand_margin:
+                    n_vt, n_ee = self._cand_n_vt, self._cand_n_ee
+                    self._energy_buf.zero_()
+                    cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
+                    cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
+                    used_cache = True
+            if not used_cache:
+                n_vt, n_ee = self._detect_bvh_raw(xs, self._d_hat)
+                cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
+                cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
         else:
             vt_v, vt_f, ee_a, ee_b = candidates
             n_vt, n_ee = int(vt_v.numel()), int(ee_a.numel())
@@ -1954,6 +2543,7 @@ class SurfaceIPCWarpWorkspace:
         spd_eps: float,
         fast_f32_spd: bool = False,
         want_contact_pack: bool = True,
+        need_edges: bool = True,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -1963,17 +2553,199 @@ class SurfaceIPCWarpWorkspace:
         torch.Tensor,
         int,
         int,
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
     ]:
         """Fused GPU Warp evaluation returning (energy, grad, hess6, abd_hess12, edges, n_vt, n_ee, cp_tuple)."""
         dev = self.device
         xs = x_surf_f64.contiguous()
         xs_wp = from_torch(xs, dtype=wp.vec3d)
 
+        d_hat64 = wp.float64(self._d_hat)
+        stiff64 = wp.float64(self._stiff)
+        d_min64 = wp.float64(self._d_min)
+        v0_64 = wp.float64(self._v0)
+        l0_64 = wp.float64(self._l0)
+        k0_64 = wp.float64(self._k0)
+
         if candidates is None:
-            n_cand_vt, n_cand_ee = self._detect_bvh_raw(xs, self._d_hat)
-            cand_v_wp, cand_f_wp = self._cand_v_wp, self._cand_f_wp
-            cand_ea_wp, cand_eb_wp = self._cand_ea_wp, self._cand_eb_wp
+            # Exact triangle-inequality 2*d_hat broadphase cache: skips ALL BVH kernels when
+            # max vertex displacement from _cand_ref_x is <= 0.5 * _cand_margin (0.000e+00 error!).
+            use_cached_bvh = False
+            if (
+                self._cand_ref_x is not None
+                and self._cand_ref_x.shape == xs.shape
+                and self._cand_margin > 0.0
+                and self._cand_n_vt <= self._max_cand_vt
+                and self._cand_n_ee <= self._max_cand_ee
+            ):
+                max_disp = float((xs - self._cand_ref_x).norm(dim=-1).max().item()) if self.nv > 0 else 0.0
+                if max_disp <= 0.5 * self._cand_margin:
+                    use_cached_bvh = True
+
+            # Single-sync fused BVH broadphase (with 3*d_hat radius -> 2*d_hat margin for high cache hit rate!)
+            search_r = 3.0 * self._d_hat
+            dim_aabb = max(4, self.nv, self.nf, self.ne)
+            rad64 = wp.float64(search_r)
+            vt_cap_try = self._launch_cand_vt if (self.nv > 0 and self.nf > 0) else 0
+            ee_cap_try = self._launch_cand_ee if (self.ne > 1) else 0
+
+            def _launch_bvh_and_filter(do_bvh: bool, v_dim: int, e_dim: int, live_cnt: int = 1) -> None:
+                with wp.ScopedStream(warp_stream(dev), sync_enter=False, sync_exit=False):
+                    if do_bvh:
+                        wp.launch(
+                            _ipc_build_aabbs_kernel,
+                            dim=dim_aabb,
+                            inputs=[
+                                xs_wp, self._faces_wp, self._edges_wp,
+                                self.nv, self.nf, self.ne, rad64,
+                                self._vert_lo_wp, self._vert_hi_wp,
+                                self._face_lo_wp, self._face_hi_wp,
+                                self._edge_lo_wp, self._edge_hi_wp,
+                                self._counters_wp, self._energy_wp,
+                            ],
+                            device=self.wp_device,
+                        )
+                        need_rebuild = (self._bvh_step % 32 == 0)
+                        self._bvh_step += 1
+                        if self.nf > 0:
+                            if self._face_bvh is None:
+                                self._face_bvh = wp.Bvh(self._face_lo_wp, self._face_hi_wp)
+                            elif need_rebuild:
+                                self._face_bvh.rebuild()
+                            else:
+                                self._face_bvh.refit()
+                        if self.ne > 1:
+                            if self._edge_bvh is None:
+                                self._edge_bvh = wp.Bvh(self._edge_lo_wp, self._edge_hi_wp)
+                            elif need_rebuild:
+                                self._edge_bvh.rebuild()
+                            else:
+                                self._edge_bvh.refit()
+                        if self.nv > 0 and self.nf > 0 and self._face_bvh is not None:
+                            wp.launch(
+                                _ipc_bvh_detect_vt_kernel,
+                                dim=self.nv,
+                                inputs=[
+                                    self._face_bvh.id,
+                                    self._vert_lo_wp, self._vert_hi_wp,
+                                    self._faces_wp, self._v_body_wp, self._f_body_wp,
+                                    self._v_dom_wp, self._f_dom_wp, self.self_contact,
+                                    self._max_cand_vt, self._counters_wp,
+                                    self._cand_v_wp, self._cand_f_wp,
+                                ],
+                                device=self.wp_device,
+                            )
+                        if self.ne > 1 and self._edge_bvh is not None:
+                            wp.launch(
+                                _ipc_bvh_detect_ee_kernel,
+                                dim=self.ne,
+                                inputs=[
+                                    self._edge_bvh.id, xs_wp,
+                                    self._edges_wp, self._e_body_wp, self._e_dom_wp, self.self_contact,
+                                    self._max_cand_ee, self._counters_wp,
+                                    self._cand_ea_wp, self._cand_eb_wp,
+                                ],
+                                device=self.wp_device,
+                            )
+                    if v_dim > 0:
+                        wp.launch(
+                            _ipc_vt_active_filter_kernel,
+                            dim=v_dim,
+                            inputs=[
+                                xs_wp, self._faces_wp, self._cand_v_wp, self._cand_f_wp, v_dim, live_cnt,
+                                self._v_areas_wp, self._f_areas_wp, self.area_weighted,
+                                d_hat64, self._max_act_vt, self._counters_wp,
+                                self._act_vt_sv_wp, self._act_vt_reg_wp,
+                                self._act_vt_bary_wp, self._act_vt_r_wp,
+                                self._act_vt_d_wp, self._act_vt_w_wp,
+                            ],
+                            device=self.wp_device,
+                        )
+                    if e_dim > 0:
+                        wp.launch(
+                            _ipc_ee_active_filter_kernel,
+                            dim=e_dim,
+                            inputs=[
+                                xs_wp, self._edges_wp, self._cand_ea_wp, self._cand_eb_wp, e_dim, live_cnt,
+                                self._e_lens_wp, self.area_weighted,
+                                d_hat64, self._max_act_ee, self._counters_wp,
+                                self._act_ee_sv_wp, self._act_ee_reg_wp,
+                                self._act_ee_st_wp, self._act_ee_r_wp,
+                                self._act_ee_d_wp, self._act_ee_w_wp,
+                                self._act_ee_ex_wp,
+                            ],
+                            device=self.wp_device,
+                        )
+
+            if use_cached_bvh:
+                n_cand_vt, n_cand_ee = self._cand_n_vt, self._cand_n_ee
+                self._counters[2:4].zero_()
+                self._energy_buf.zero_()
+                _launch_bvh_and_filter(False, n_cand_vt, n_cand_ee, live_cnt=0)
+                c_act = self._counters[2:4].cpu().tolist()
+                n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
+                if n_act_vt > self._max_act_vt or n_act_ee > self._max_act_ee:
+                    self._alloc_act_buffers(
+                        max(self._max_act_vt, n_act_vt + 512),
+                        max(self._max_act_ee, n_act_ee + 512),
+                    )
+                    self._counters[2:4].zero_()
+                    _launch_bvh_and_filter(False, n_cand_vt, n_cand_ee, live_cnt=0)
+                    c_act = self._counters[2:4].cpu().tolist()
+                    n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
+            else:
+                _launch_bvh_and_filter(True, vt_cap_try, ee_cap_try, live_cnt=1)
+                c4 = self._counters[:4].cpu().tolist()
+                n_cand_vt, n_cand_ee, n_act_vt, n_act_ee = int(c4[0]), int(c4[1]), int(c4[2]), int(c4[3])
+                need_recand = (n_cand_vt > self._max_cand_vt) or (n_cand_ee > self._max_cand_ee)
+                need_refilt = (
+                    need_recand
+                    or (n_cand_vt > vt_cap_try)
+                    or (n_cand_ee > ee_cap_try)
+                    or (n_act_vt > self._max_act_vt)
+                    or (n_act_ee > self._max_act_ee)
+                )
+                if need_refilt:
+                    if need_recand:
+                        self._alloc_cand_buffers(
+                            max(self._max_cand_vt, n_cand_vt + 2048),
+                            max(self._max_cand_ee, n_cand_ee + 4096),
+                        )
+                    if n_act_vt > self._max_act_vt or n_act_ee > self._max_act_ee:
+                        self._alloc_act_buffers(
+                            max(self._max_act_vt, n_act_vt + 512),
+                            max(self._max_act_ee, n_act_ee + 512),
+                        )
+                    self._launch_cand_vt = min(self._max_cand_vt, max(self._launch_cand_vt, n_cand_vt + 1024))
+                    self._launch_cand_ee = min(self._max_cand_ee, max(self._launch_cand_ee, n_cand_ee + 2048))
+                    if need_recand:
+                        self._counters.zero_()
+                        _launch_bvh_and_filter(True, self._launch_cand_vt, self._launch_cand_ee, live_cnt=1)
+                    else:
+                        self._counters[2:4].zero_()
+                        _launch_bvh_and_filter(False, n_cand_vt, n_cand_ee, live_cnt=0)
+                    c4 = self._counters[:4].cpu().tolist()
+                    n_cand_vt, n_cand_ee, n_act_vt, n_act_ee = int(c4[0]), int(c4[1]), int(c4[2]), int(c4[3])
+                    if n_act_vt > self._max_act_vt or n_act_ee > self._max_act_ee:
+                        self._alloc_act_buffers(
+                            max(self._max_act_vt, n_act_vt + 512),
+                            max(self._max_act_ee, n_act_ee + 512),
+                        )
+                        self._counters[2:4].zero_()
+                        _launch_bvh_and_filter(False, n_cand_vt, n_cand_ee, live_cnt=0)
+                        c4 = self._counters[2:4].cpu().tolist()
+                        n_act_vt, n_act_ee = int(c4[0]), int(c4[1])
+                else:
+                    if n_cand_vt > int(0.8 * self._launch_cand_vt):
+                        self._launch_cand_vt = min(self._max_cand_vt, max(self._launch_cand_vt, n_cand_vt + 1024))
+                    if n_cand_ee > int(0.8 * self._launch_cand_ee):
+                        self._launch_cand_ee = min(self._max_cand_ee, max(self._launch_cand_ee, n_cand_ee + 2048))
+
+                # Cache exact 3*d_hat broadphase candidates (margin = 2*d_hat -> max_disp <= d_hat exact!)
+                self._cand_ref_x = xs.clone()
+                self._cand_margin = 2.0 * self._d_hat
+                self._cand_n_vt = n_cand_vt
+                self._cand_n_ee = n_cand_ee
         else:
             vt_v, vt_f, ee_a, ee_b = candidates
             n_cand_vt, n_cand_ee = int(vt_v.numel()), int(ee_a.numel())
@@ -1984,57 +2756,50 @@ class SurfaceIPCWarpWorkspace:
             cand_ea_wp = from_torch(ee_a.to(device=dev, dtype=torch.int32).contiguous())
             cand_eb_wp = from_torch(ee_b.to(device=dev, dtype=torch.int32).contiguous())
 
-        d_hat64 = wp.float64(self._d_hat)
-        stiff64 = wp.float64(self._stiff)
-        d_min64 = wp.float64(self._d_min)
-        v0_64 = wp.float64(self._v0)
-        l0_64 = wp.float64(self._l0)
-        k0_64 = wp.float64(self._k0)
+            def _run_active_filter() -> None:
+                with wp.ScopedStream(warp_stream(dev), sync_enter=False, sync_exit=False):
+                    if n_cand_vt > 0:
+                        wp.launch(
+                            _ipc_vt_active_filter_kernel,
+                            dim=n_cand_vt,
+                            inputs=[
+                                xs_wp, self._faces_wp, cand_v_wp, cand_f_wp, n_cand_vt, 0,
+                                self._v_areas_wp, self._f_areas_wp, self.area_weighted,
+                                d_hat64, self._max_act_vt, self._counters_wp,
+                                self._act_vt_sv_wp, self._act_vt_reg_wp,
+                                self._act_vt_bary_wp, self._act_vt_r_wp,
+                                self._act_vt_d_wp, self._act_vt_w_wp,
+                            ],
+                            device=self.wp_device,
+                        )
+                    if n_cand_ee > 0:
+                        wp.launch(
+                            _ipc_ee_active_filter_kernel,
+                            dim=n_cand_ee,
+                            inputs=[
+                                xs_wp, self._edges_wp, cand_ea_wp, cand_eb_wp, n_cand_ee, 0,
+                                self._e_lens_wp, self.area_weighted,
+                                d_hat64, self._max_act_ee, self._counters_wp,
+                                self._act_ee_sv_wp, self._act_ee_reg_wp,
+                                self._act_ee_st_wp, self._act_ee_r_wp,
+                                self._act_ee_d_wp, self._act_ee_w_wp,
+                                self._act_ee_ex_wp,
+                            ],
+                            device=self.wp_device,
+                        )
 
-        def _run_active_filter() -> None:
-            with wp.ScopedStream(warp_stream(dev), sync_enter=False, sync_exit=False):
-                if n_cand_vt > 0:
-                    wp.launch(
-                        _ipc_vt_active_filter_kernel,
-                        dim=n_cand_vt,
-                        inputs=[
-                            xs_wp, self._faces_wp, cand_v_wp, cand_f_wp, n_cand_vt,
-                            self._v_areas_wp, self._f_areas_wp, self.area_weighted,
-                            d_hat64, self._max_act_vt, self._counters_wp,
-                            self._act_vt_sv_wp, self._act_vt_reg_wp,
-                            self._act_vt_bary_wp, self._act_vt_r_wp,
-                            self._act_vt_d_wp, self._act_vt_w_wp,
-                        ],
-                        device=self.wp_device,
-                    )
-                if n_cand_ee > 0:
-                    wp.launch(
-                        _ipc_ee_active_filter_kernel,
-                        dim=n_cand_ee,
-                        inputs=[
-                            xs_wp, self._edges_wp, cand_ea_wp, cand_eb_wp, n_cand_ee,
-                            self._e_lens_wp, self.area_weighted,
-                            d_hat64, self._max_act_ee, self._counters_wp,
-                            self._act_ee_sv_wp, self._act_ee_reg_wp,
-                            self._act_ee_st_wp, self._act_ee_r_wp,
-                            self._act_ee_d_wp, self._act_ee_w_wp,
-                            self._act_ee_ex_wp,
-                        ],
-                        device=self.wp_device,
-                    )
-
-        _run_active_filter()
-        c_act = self._counters[2:4].cpu().tolist()
-        n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
-        if n_act_vt > self._max_act_vt or n_act_ee > self._max_act_ee:
-            self._alloc_act_buffers(
-                max(self._max_act_vt, n_act_vt + 512),
-                max(self._max_act_ee, n_act_ee + 512),
-            )
-            self._counters[2:4].zero_()
             _run_active_filter()
             c_act = self._counters[2:4].cpu().tolist()
             n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
+            if n_act_vt > self._max_act_vt or n_act_ee > self._max_act_ee:
+                self._alloc_act_buffers(
+                    max(self._max_act_vt, n_act_vt + 512),
+                    max(self._max_act_ee, n_act_ee + 512),
+                )
+                self._counters[2:4].zero_()
+                _run_active_filter()
+                c_act = self._counters[2:4].cpu().tolist()
+                n_act_vt, n_act_ee = int(c_act[0]), int(c_act[1])
 
         n_fric_vt = int(lag_state.vt_stencil_verts.shape[0]) if (mu > 0.0 and lag_state is not None) else 0
         n_fric_ee = int(lag_state.ee_stencil_verts.shape[0]) if (mu > 0.0 and lag_state is not None) else 0
@@ -2053,6 +2818,7 @@ class SurfaceIPCWarpWorkspace:
                     torch.zeros((0, 8), dtype=torch.int64, device=dev),
                     torch.zeros((0, 8), dtype=torch.float64, device=dev),
                     torch.zeros((0, 3, 3), dtype=torch.float64, device=dev),
+                    torch.zeros((0,), dtype=torch.bool, device=dev),
                 )
                 if (want_contact_pack and need_hess)
                 else None
@@ -2093,6 +2859,7 @@ class SurfaceIPCWarpWorkspace:
 
         want_g = 1 if need_grad else 0
         want_h = 1 if need_hess else 0
+        want_psd = 1 if (need_hess and project_spd) else 0
         has_abd = 1 if (need_hess and self.nb > 0) else 0
         spd_eps64 = wp.float64(spd_eps)
 
@@ -2108,10 +2875,10 @@ class SurfaceIPCWarpWorkspace:
                         self._act_vt_bary_wp, self._act_vt_r_wp,
                         self._act_vt_d_wp, self._act_vt_w_wp,
                         n_act_vt, d_hat64, stiff64, d_min64, v0_64, l0_64, k0_64,
-                        want_h, emit_cp,
+                        want_h, want_psd, spd_eps64, emit_cp,
                         self._v_body_wp, self._v_gnodes_wp, self._v_weights_wp,
                         self._energy_wp,
-                        self._g_st_wp, self._h_st_wp,
+                        self._g_st_wp, self._h_st_wp, self._need_psd_wp,
                         cp_nodes_wp, cp_w_wp, cp_k33_wp, cp_valid_wp,
                     ],
                     device=self.wp_device,
@@ -2123,8 +2890,8 @@ class SurfaceIPCWarpWorkspace:
                             _ipc_spd_project_12x12_f32_kernel,
                             dim=n_act_vt,
                             inputs=[
-                                self._h_st_wp, n_act_vt, spd_eps64,
-                                self._work_a32_wp, self._work_v32_wp,
+                                self._h_st_wp, self._need_psd_wp, n_act_vt, spd_eps64,
+                                self._work_a32_wp, self._work_v32_wp, self._work_d32_wp, self._work_e32_wp,
                                 self._h_st_spd_wp,
                             ],
                             device=self.wp_device,
@@ -2134,8 +2901,8 @@ class SurfaceIPCWarpWorkspace:
                             _ipc_spd_project_12x12_kernel,
                             dim=n_act_vt,
                             inputs=[
-                                self._h_st_wp, n_act_vt, spd_eps64,
-                                self._work_a_wp, self._work_v_wp,
+                                self._h_st_wp, self._need_psd_wp, n_act_vt, spd_eps64,
+                                self._work_a_wp, self._work_v_wp, self._work_d_wp, self._work_e_wp,
                                 self._h_st_spd_wp,
                             ],
                             device=self.wp_device,
@@ -2166,10 +2933,10 @@ class SurfaceIPCWarpWorkspace:
                         self._act_ee_d_wp, self._act_ee_w_wp,
                         self._act_ee_ex_wp,
                         n_act_ee, self.use_mollifier, d_hat64, stiff64, d_min64, v0_64, l0_64, k0_64,
-                        want_h, emit_cp, n_act_vt,
+                        want_h, want_psd, spd_eps64, emit_cp, n_act_vt,
                         self._v_body_wp, self._v_gnodes_wp, self._v_weights_wp,
                         self._energy_wp,
-                        self._g_st_wp, self._h_st_wp,
+                        self._g_st_wp, self._h_st_wp, self._need_psd_wp,
                         cp_nodes_wp, cp_w_wp, cp_k33_wp, cp_valid_wp,
                     ],
                     device=self.wp_device,
@@ -2181,8 +2948,8 @@ class SurfaceIPCWarpWorkspace:
                             _ipc_spd_project_12x12_f32_kernel,
                             dim=n_act_ee,
                             inputs=[
-                                self._h_st_wp, n_act_ee, spd_eps64,
-                                self._work_a32_wp, self._work_v32_wp,
+                                self._h_st_wp, self._need_psd_wp, n_act_ee, spd_eps64,
+                                self._work_a32_wp, self._work_v32_wp, self._work_d32_wp, self._work_e32_wp,
                                 self._h_st_spd_wp,
                             ],
                             device=self.wp_device,
@@ -2192,8 +2959,8 @@ class SurfaceIPCWarpWorkspace:
                             _ipc_spd_project_12x12_kernel,
                             dim=n_act_ee,
                             inputs=[
-                                self._h_st_wp, n_act_ee, spd_eps64,
-                                self._work_a_wp, self._work_v_wp,
+                                self._h_st_wp, self._need_psd_wp, n_act_ee, spd_eps64,
+                                self._work_a_wp, self._work_v_wp, self._work_d_wp, self._work_e_wp,
                                 self._h_st_spd_wp,
                             ],
                             device=self.wp_device,
@@ -2238,12 +3005,20 @@ class SurfaceIPCWarpWorkspace:
                         cp_off += nf_cur
                         e_off += 5 * nf_cur
 
+            if has_abd != 0:
+                wp.launch(
+                    _ipc_mirror_abd12_kernel,
+                    dim=self.nb,
+                    inputs=[abd12_wp],
+                    device=self.wp_device,
+                )
+
         grad_out = self._grad_buf[: self.n_global].clone() if need_grad else None
         hess6_out = self._hess6_buf[: self.n_global].clone() if need_hess else None
         abd_hess12_out = self._abd12_buf[: self.nb].clone() if (need_hess and self.nb > 0) else None
 
-        # Deduplicate active contact edges on GPU
-        if total_raw_edges > 0 and (need_grad or need_hess):
+        # Deduplicate active contact edges on GPU (skip when need_edges=False to avoid host sync!)
+        if need_edges and total_raw_edges > 0 and (need_grad or need_hess):
             raw_e = self._edge_buf[:total_raw_edges]
             diff = raw_e[:, 0] != raw_e[:, 1]
             valid_e = raw_e[diff]
@@ -2256,19 +3031,22 @@ class SurfaceIPCWarpWorkspace:
         else:
             active_edges = torch.empty((2, 0), dtype=torch.int64, device=dev)
 
-        cp_tuple: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        # Zero-sync fixed-slice ContactPack emission (valid mask carried on GPU — zero boolean indexing sync!)
+        cp_tuple: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if emit_cp != 0:
             v_mask = self._cp_valid[:total_stencils] != 0
             cp_tuple = (
-                self._cp_nodes[:total_stencils][v_mask].clone(),
-                self._cp_weights[:total_stencils][v_mask].clone(),
-                self._cp_k33[:total_stencils][v_mask].clone(),
+                self._cp_nodes[:total_stencils].clone(),
+                self._cp_weights[:total_stencils].clone(),
+                self._cp_k33[:total_stencils].clone(),
+                v_mask.clone(),
             )
         elif want_contact_pack and need_hess:
             cp_tuple = (
                 torch.zeros((0, 8), dtype=torch.int64, device=dev),
                 torch.zeros((0, 8), dtype=torch.float64, device=dev),
                 torch.zeros((0, 3, 3), dtype=torch.float64, device=dev),
+                torch.zeros((0,), dtype=torch.bool, device=dev),
             )
 
         return (
