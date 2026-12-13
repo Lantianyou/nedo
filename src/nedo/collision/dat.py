@@ -430,59 +430,6 @@ class RigidDATResult:
     min_deform_fraction: float           # Minimum fraction among deformable vertices (1.0 if none)
 
 
-def _rodrigues_so3(omega: torch.Tensor) -> torch.Tensor:
-    """Exact SO(3) exponential map ``exp([omega]_x)`` for 3-vector ``omega`` (shape ``(3,)``)."""
-    theta2 = (omega * omega).sum()
-    eye = torch.eye(3, dtype=omega.dtype, device=omega.device)
-    wx, wy, wz = omega[0], omega[1], omega[2]
-    z = torch.zeros_like(wx)
-    k = torch.stack((
-        torch.stack((z, -wz, wy)),
-        torch.stack((wz, z, -wx)),
-        torch.stack((-wy, wx, z)),
-    ))
-    if float(theta2.item()) < 1e-16:
-        return eye + k + 0.5 * (k @ k)
-    theta = torch.sqrt(theta2)
-    s = torch.sin(theta) / theta
-    c = (1.0 - torch.cos(theta)) / theta2
-    return eye + s * k + c * (k @ k)
-
-
-def _polar_rotation(a_mat: torch.Tensor) -> torch.Tensor:
-    """Closest proper rotation matrix ``R in SO(3)`` to a 3x3 affine matrix ``A``."""
-    u, _s, vh = torch.linalg.svd(a_mat)
-    r = u @ vh
-    if float(torch.linalg.det(r).item()) < 0.0:
-        u_fix = u.clone()
-        u_fix[:, 2] = -u_fix[:, 2]
-        r = u_fix @ vh
-    return r
-
-
-def _so3_log(r_mat: torch.Tensor) -> torch.Tensor:
-    """Exact logarithm ``log(R) in so(3)`` returning axis-angle vector ``omega (3,)``."""
-    tr = float(torch.trace(r_mat).item())
-    cos_t = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
-    vee = 0.5 * torch.stack((
-        r_mat[2, 1] - r_mat[1, 2],
-        r_mat[0, 2] - r_mat[2, 0],
-        r_mat[1, 0] - r_mat[0, 1],
-    ))
-    sin_t = float(vee.norm().item())
-    if sin_t < 1e-12:
-        if cos_t >= 0.0:
-            return vee
-        # Near pi rotation: extract axis from symmetric part (R + I) / 2
-        sym = 0.5 * (r_mat + torch.eye(3, dtype=r_mat.dtype, device=r_mat.device))
-        col = int(torch.argmax(torch.diagonal(sym)).item())
-        axis = sym[:, col]
-        axis = axis / axis.norm().clamp_min(1e-12)
-        return axis * float(torch.pi)
-    theta = float(torch.atan2(torch.tensor(sin_t, dtype=torch.float64), torch.tensor(cos_t, dtype=torch.float64)).item())
-    return vee * (theta / sin_t)
-
-
 def _project_halfspaces_pgs(
     xi_0: torch.Tensor,
     normals_a: torch.Tensor,

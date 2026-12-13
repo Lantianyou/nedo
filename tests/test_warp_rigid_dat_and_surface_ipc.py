@@ -14,7 +14,6 @@ from nedo.collision.rigid_dat_kernels import project_halfspaces_pgs_np
 from nedo.nn.dynamic_contact_amg import extract_surface_ipc_contact_pack
 
 
-@pytest.mark.cpu
 def test_nnls_6dof_halfspace_projection_matches_pgs_cpu() -> None:
     """Pure-NumPy dual NNLS 6-DOF contact-pivot QP matches reference PyTorch PGS to ~1e-12."""
     rng = np.random.default_rng(12345)
@@ -35,7 +34,6 @@ def test_nnls_6dof_halfspace_projection_matches_pgs_cpu() -> None:
         )
 
 
-@pytest.mark.cpu
 def test_abd_batched_joints_and_energy_only_exact_parity_cpu() -> None:
     """Batched RevoluteJoint + JointLimit + JointPDServo and need_grad=False match unbatched ABD to <=1e-12."""
     prob = build_story_dex_hand_inhand_reorient(device=torch.device("cpu"))
@@ -75,11 +73,9 @@ def test_abd_batched_joints_and_energy_only_exact_parity_cpu() -> None:
 
 
 @pytest.mark.cuda
-def test_warp_rigid_dat_and_surface_ipc_parity_cuda() -> None:
+def test_warp_rigid_dat_and_surface_ipc_parity_cuda(cuda_device: torch.device) -> None:
     """GPU Warp RigidConsistentDAT & UnifiedSurfaceIPC match PyTorch float64 references within <= 1e-6."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    dev = torch.device("cuda:0")
+    dev = cuda_device
     prob = build_story_soft_fingers_cloth_fold(device=dev)
     sys = prob.system
     ipc = sys.surface_ipc_engine
