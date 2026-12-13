@@ -240,6 +240,7 @@ def solve_subspace_4d_anchored(
     w_c: float = 0.02,
     reg_eps: float = 1e-6,
     compute_critics: bool = False,
+    use_fused: bool = True,
 ) -> SubspaceSolveOutput:
     """0-HVP 4D Scale-Anchored Secant Micro-Subspace `[z_fine, z_coarse, p_vcycle, s_prev]`.
 
@@ -253,7 +254,29 @@ def solve_subspace_4d_anchored(
     with torch.no_grad():
         V_det = torch.stack([v.detach().double().masked_fill(pin_m, 0.0) for v in basis_v], dim=-1)
         BV_det = secant_op.apply_batched(V_det)
-        hv_list = [BV_det[:, :, j] for j in range(4)]
+
+    # Zero-cuSOLVER, block-reduced Triton + Warp fast path on CUDA inference (no autograd needed)
+    needs_grad = compute_critics or any(v.requires_grad for v in basis_v)
+    if use_fused and (not needs_grad) and g64.device.type == "cuda":
+        from .kernels import solve_subspace_4d_fused
+
+        p_fused, coeffs_t = solve_subspace_4d_fused(
+            V_det,
+            BV_det,
+            g64,
+            pinned.to(dtype=torch.uint8),
+            w_d=w_d,
+            w_c=w_c,
+            reg_eps=reg_eps,
+        )
+        return SubspaceSolveOutput(
+            p_f64=p_fused,
+            coeffs=[float(ci) for ci in coeffs_t.detach().cpu().tolist()],
+            q_nn_norm=None,
+            q_vc_norm=None,
+        )
+
+    hv_list = [BV_det[:, :, j] for j in range(4)]
 
     A, v64 = _build_exact_bilinear_A(basis_v, hv_list, pinned)
     A = 0.5 * (A + A.T)
