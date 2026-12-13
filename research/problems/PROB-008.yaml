@@ -1,7 +1,7 @@
 id: PROB-008
 title: "程序化 HOI 动态刚柔接触与关节 PD 伺服训练数据生成器缺失（L2 OOD 断层）"
 priority: P1
-status: in_progress
+status: promoted_to_guard
 milestone: M2
 bucket: nn_training
 secondary_buckets: []
@@ -11,7 +11,7 @@ evidence:
   - "最小增量 opt-in 接入 src/nedo/train/multiphysics/{adapters.py,config.py,generalist.py}（100% 向后兼容既有训练族），新增预设 configs/train/hoi_manip_v1.yaml 并通过 just preflight（FusedMultigridV2Engine）"
   - "tests/test_hoi_curriculum_generator.py（9/9 PASS）验证：静态 AST 零评测导入泄露、32 组随机样本零初始穿透与严格 SPD Hessian、连杆数 2–4 全覆盖、Revolute/Prismatic/Fixed + JointLimit + JointPDServo 全覆盖、宽摩擦 mu in [0.05, 0.80] 高低双态采样（规避看护集常量）、全部 4 类机制 SO(3) 能量/梯度/3x3 Hessian 等变 (<5e-4)、CPU/CUDA Warp 数值一致 (<1e-5) 及 BPTT 反向梯度 0 NaN/Inf"
   - "端到端 generalist.py 单卡 10-step hoi_manip 冒烟实测：updates=10/10, skip=0, grad_invalid=0, grad_effective_rate=1.0, monotone_rate=1.00, body_pen_verts=0；just verify-diff origin/main 全绿（ruff + ty + eval_lock + repo_lint + 108 项回归单测）"
-  - "PR #29/#32/#37/#40 进展：多卡 4-GPU DDP (prob008_hoi_manip_t013_v1, manip_v2, v15–v19) 0 NaN / 0 hoi_manip 穿透且 L2-MVP 4/4 Stage-1 PASS (K=15/K=8)；PR #40 新增 multi_finger_articulated_manip (4–9 DOF, 24%) 与 soft_finger_cloth_pinch_release (双层 Cloth, 20%)，test_hoi_curriculum_generator.py 12/12 PASS，已启动 v1–v3 6 族 DDP（待收尾并配合关节假焊点修复在 US-1/US-2 验证）"
+  - "PR #29/#32/#37/#40/#43/#46 进展：多卡 4-GPU DDP (prob008_hoi_manip_t013_v1, manip_v2, v15–v19, us1_us2_v1–v5) 稳定 0 NaN / skip=0 / bp=0；PR #40 新增 multi_finger_articulated_manip (4–9 DOF, 24%) 与 soft_finger_cloth_pinch_release (双层 Cloth, 20%)，test_hoi_curriculum_generator.py 12/12 PASS；PR #43 接入 PR #42 关节接触包等价 hook；PR #46 v3@400 (KEEP) 与 v4@400 在 PR #44 上均通过 bench_hoi L2-MVP 8/8 PASS (K=8 8.1–13.8 ms, K=15 0.00 mm pos err, 0/0 pen/tun) 且 Core 13 13/13 / Ext10 10/10 0/0 零退化；v4@400 72f User Stories 实测 US-1 K=8/15 0/0 (ortho=0.00786/0.00716, jdrift=0.080/0.068 mm, lift=37.6/38.1 mm, yaw=44.8/49.3 deg)、US-1-neg 0 pen 正常滑落、US-2 K=15 0 pen (ortho=0.00755, lim=0.0 deg, release=39.3 mm；K=8 仍有 pen=368/ortho=0.284 待后续迭代)"
 repro_probe:
   scene_id: "L2-MVP 4 scenes (hoi_rigid_block_grasp_lift, hoi_soft_pad_rigid_twist, hoi_peg_in_hole_compliant, hoi_canary_low_fric_slip)"
   frames: "snapshot_frames + rollout"
@@ -30,8 +30,8 @@ anti_seesaw_guardrails:
   - "Core 13 与 Wave-1 零退化（分层 Pareto 护栏 100% 通过）"
   - "训练集与 L2/L3 看护集拓扑/尺寸/随机种子严格隔离（零数据泄露）"
 close_criteria:
-  - "程序化 HOI 训练族通过 CPU preflight 与多卡 DDP 稳定训练验证（0 NaN / 0 穿透） [PARTIAL: CPU preflight + 32-sample & BPTT tests + 10-step GPU smoke PASS; multi-GPU DDP run ready via configs/train/hoi_manip_v1.yaml]"
-  - "L2-MVP 4 场景在 K=15 下全部通过 Stage-1 硬门禁（含负控滑脱金丝雀），且 Newton-Parity <= 2.0x [PENDING: awaits PROB-006 bench_hoi L2-MVP + DDP training]"
+  - "程序化 HOI 训练族通过 CPU preflight 与多卡 DDP 稳定训练验证（0 NaN / 0 穿透） [MET: test_hoi_curriculum_generator.py 12/12 PASS; 4-GPU DDP v1–v5 稳定 0 NaN / skip=0 / bp=0]"
+  - "L2-MVP 4 场景在 K=15 下全部通过 Stage-1 硬门禁（含负控滑脱金丝雀），且 Newton-Parity <= 2.0x [MET via PR #46 (2698be4): v3@400 KEEP & v4@400 pass bench_hoi L2-MVP 8/8 (K=8 8.1–13.8 ms, K=15 0.00 mm pos err across all 4 scenes, 0/0 pen/tun) with zero Core-13/Ext-10 regression; Board closed 2026-12-13]"
 promotion_target:
   guard_tier: "L2 (HOI) + L3 (Sealed Holdout)"
   pr_url: "https://github.com/Lantianyou/nedo/pull/20"
