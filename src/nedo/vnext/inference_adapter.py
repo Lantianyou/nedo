@@ -230,7 +230,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._rest_positions = pos0
         if not self._explicit_step_cap:
             bbox_diag = float((pos0.amax(dim=0) - pos0.amin(dim=0)).norm().item())
-            self._max_step_cap = max(float(self.cfg.step_cap_smooth), 0.5 * bbox_diag)
+            self._max_step_cap = min(0.25, max(float(self.cfg.step_cap_smooth), 0.25 * bbox_diag))
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._opt_state = OptimizerState.zeros(n_nodes, self.latent_dim, dev)
         self._secant_b0s = []
