@@ -10,6 +10,7 @@ from .checkpoint import (
     save_npco_v2_checkpoint,
     tensor_state_sha256,
 )
+from .multiscale import MultiScaleOptimizer
 from .npco import (
     ModelEMA,
     NPCOv2Net,
@@ -23,6 +24,7 @@ __all__ = [
     "CoarseGlobalAttention",
     "MeanGraphBlock",
     "ModelEMA",
+    "MultiScaleOptimizer",
     "NPCO_V2_SCHEMA_VERSION",
     "NPCOv2Net",
     "ProposalNetwork",
