@@ -80,6 +80,20 @@ just gpu-run -- python -m research.official_lopt.reference --scene basketball --
 - `accepted_energy` 给出接受样本的分位数。`peak_proposal` 包含梯度失败批次的有效提议。上下文依次是槽位、衣物、更新前帧号、更新前迭代号、迭代预算。窗口新峰值附带历史更新在自由顶点各坐标上的 RMS 和模型输出的三轴尺度，固定点不参与 RMS。峰值观测只能定位异常，归因仍需对照实验。
 - 元数据记录实际配置、随机种子、EMA 衰减、各优化器的参数名和源码摘要。`--curriculum official` 仍按命令行重设学习率和训练长度，比较配方时应核对配置与分组。发布权重与同配方重训对照是两个不同基线。
 
+### 首次异常现场捕获与离线重放
+
+`training_incidents` 只从日志定位异常，无法单独复算失败批次。在 `research.official_lopt.train` 上传入可选参数 `--capture-first-incident` 后，训练会在**首次**出现非 `horizon` 异常重置（`invalid_proposal`、`nonfinite_gradient` 或 `bad_edges`）时，在 `batch.iterate_and_backward` 返回后、且在 `pool.reset` / `optim.step` / `pool.accept_many` 修改状态之前，一次性保存现场快照到 `$TRAIN/first_incident/`（包含 `snapshot.pt` 和严格 JSON `manifest.json`）。正常步和捕获后的后续步不做模型深拷贝，不影响 500k 步长训；未发生异常时不写捕获目录并在 `summary.json` 中记录 `"first_incident_capture": null`。
+
+在仓库根目录用集群 GPU 独立离线重放（参数可传训练目录 `$TRAIN` 或单独的 `first_incident` 目录；可选 `--execution live|dynamic`、`--strict-determinism`、`--allow-code-drift`、`--out "$REPORT_DIR/incident_replay.json"`）：
+
+```bash
+just gpu-run -- python -m research.official_lopt.incident "$TRAIN" --out "$REPORT_DIR/incident_replay.json"
+```
+
+- **核对内容**：校验 `snapshot.pt` SHA-256、官方锁定源码与配置摘要、步号、`selected`、复用 `Exposure` 复算的 `exposure_sha256`、网络权重与全部选定槽位的步前状态哈希（含 `body_contact`、`collision_snapshot` 接触对、`vertex_mass` 和活动梯度缓存）；若父目录存在 `meta.json` / `attempts.jsonl` / `summary.json`，同时核对所捕步确为日志中的首次异常。随后用与训练相同的 `_build_training_batch` 独立重算该单步，比较异常类别、逐槽重置原因、`finite_gradient` 及候选能量、提议位置、参数梯度与帧末边长统计的数值漂移。
+- **退出码与状态**：输出带 `diagnostic_only=true` 的严格 JSON。`status` 为 `reproduced_exact`（逐位一致）或 `reproduced_with_drift`（同类同槽复现但存在浮点漂移，附完整漂移指标）时 `reproduced=true`、退出码 `0`；未能复现同类同槽异常或 `finite_gradient` 不一致时诚实标记 `status=not_reproduced`、`reproduced=false` 并列出 `mismatch_reasons`，退出码 `1`；缺失或篡改证据、输入/日志校验失败退出码 `2`。
+- **支持范围与限制**：当前为**单步步前现场重算**（`single-step-pre-incident-v1`），支持 `train.py` 全部 8 种架构及三类异常（含同一步混合异常），无需原始数据集即可离线复算该步；但只捕获每个训练段的首次异常，不从第 0 步重新训练，不回放异常步之后的优化器/EMA 更新，也不能仅凭单步复现证明上游多步轨迹逐位一致。由于默认 Warp/CUDA 归约非逐位确定，跨次或跨 `--execution live`/`dynamic` 运行可能出现数值漂移或边界阈值附近 `not_reproduced`，结果均如实记录。
+
 ## 旧数据的单次诊断
 
 将官方发布权重的原生结果、候选原生结果、冷启动结果分别放在三个独立目录。原生结果来自 `native.py`，冷启动结果来自 `matched_eval.py cold`。同一场景只能有一份记录。所有候选记录须固定同一编号权重、步数和 `online` 或 `ema` 选择。

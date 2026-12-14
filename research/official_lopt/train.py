@@ -24,6 +24,11 @@ if str(REPO_ROOT) not in sys.path:
 OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 
 from research.official_lopt import prepared
+from research.official_lopt.incident import (
+    INCIDENT_DIRNAME,
+    finalize_incident_capture,
+    maybe_capture_incident_pre_step,
+)
 from research.official_lopt.models import build_model, count_params
 from research.official_lopt.protocol import PINS, validate_source
 from research.official_lopt.sampling import OFFICIAL, SPLIT, Exposure, scheduled_slots, training_inputs
@@ -331,6 +336,11 @@ def main() -> None:
     p.add_argument("--log-every", type=int, default=500)
     p.add_argument("--save-every", type=int, default=20000)
     p.add_argument("--resume", type=Path, default=None)
+    p.add_argument(
+        "--capture-first-incident",
+        action="store_true",
+        help="Capture pre-step state on the first abnormal reset (invalid_proposal/nonfinite_gradient/bad_edges) for offline replay.",
+    )
     args = p.parse_args()
     if args.post_rms and (args.arch not in ("equiv_v4", "equiv_v5") or args.local_scale_mode == "none"):
         p.error("--post-rms requires equiv_v4 or equiv_v5 with local scaling")
@@ -338,7 +348,13 @@ def main() -> None:
         p.error("expected positive steps and intervals, and 0 <= ema-decay < 1")
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    if any((out / n).exists() for n in ("meta.json", "train.jsonl", "attempts.jsonl", "summary.json", "checkpoint.pt")) or any(out.glob("weights_*.pt")):
+    if (
+        any(
+            (out / n).exists()
+            for n in ("meta.json", "train.jsonl", "attempts.jsonl", "summary.json", "checkpoint.pt", INCIDENT_DIRNAME)
+        )
+        or any(out.glob("weights_*.pt"))
+    ):
         p.error("use a fresh --out directory for each segment, including --resume")
 
     sys.path.insert(0, str(OFFICIAL_ROOT))
@@ -465,6 +481,7 @@ def main() -> None:
         "sequences": len(pool.dataset),
         "step": start,
         "total_steps": args.steps,
+        "capture_first_incident": bool(args.capture_first_incident),
     }
     if args.registered_recipe:
         from research.official_lopt import recipe, study
@@ -478,6 +495,8 @@ def main() -> None:
 
     exposure = Exposure()
     book = Accounting(meta)
+    capture_enabled = bool(args.capture_first_incident)
+    first_incident_capture: dict[str, Any] | None = None
     with (out / "attempts.jsonl").open("x") as attempts, (out / "train.jsonl").open("x") as windows:
         for step in range(start + 1, args.steps + 1):
             scale = contact_scale(cfg, step)
@@ -490,12 +509,31 @@ def main() -> None:
                 selected = torch.randperm(len(pool.episodes), generator=generator)[:cfg.train.batch_size].tolist()
             before = capture_slots(pool, selected)
             exposure_sha256 = exposure.fingerprint(before)
+            body_stiffness = cfg.physics.body_contact_stiffness * scale
+            cloth_stiffness = cfg.physics.cloth_contact_stiffness * scale
             completed, losses, finite = batch.iterate_and_backward(
                 pool.episodes,
                 selected,
-                body_stiffness=cfg.physics.body_contact_stiffness * scale,
-                cloth_stiffness=cfg.physics.cloth_contact_stiffness * scale,
+                body_stiffness=body_stiffness,
+                cloth_stiffness=cloth_stiffness,
             )
+            pending_incident = None
+            if capture_enabled:
+                pending_incident = maybe_capture_incident_pre_step(
+                    step=step,
+                    selected=selected,
+                    pool=pool,
+                    network=network,
+                    completed=completed,
+                    losses=losses,
+                    finite=finite,
+                    scale=scale,
+                    body_stiffness=body_stiffness,
+                    cloth_stiffness=cloth_stiffness,
+                    exposure_sha256=exposure_sha256,
+                    meta=meta,
+                    cfg=cfg,
+                )
             accepted_ids = {index for index, _ in completed}
             for index in selected:
                 if index not in accepted_ids:
@@ -514,6 +552,11 @@ def main() -> None:
             event = step_record(step, before, pool, completed, losses, finite)
             event["exposure_sha256"] = exposure_sha256
             _measure_peak(event, book.window_peak, completed, before)
+            if pending_incident is not None:
+                first_incident_capture = finalize_incident_capture(out, pending_incident, event)
+                capture_enabled = False
+            elif capture_enabled and event["anomalies"]:
+                raise RuntimeError(f"step {step}: missed pre-step incident capture for {event['reset']}")
             attempts.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
             book.add(event)
             if event["anomalies"] or step % args.save_every == 0:
@@ -564,6 +607,7 @@ def main() -> None:
                    ("meta.json", "attempts.jsonl", "train.jsonl", f"weights_{args.steps:06d}.pt")},
         "seconds": round(time.monotonic() - started, 2),
         "weights_latest": str(out / "weights_latest.pt"),
+        "first_incident_capture": first_incident_capture,
     }
     with (out / "summary.json").open("x") as f:
         json.dump(summary, f, indent=2, allow_nan=False)
