@@ -359,6 +359,7 @@ def test_custom_checkpoint_perturbation_zero_control_and_backend(tmp_path, arch,
         pytest.skip("official assets are provisioned on the cluster")
     ckpt = tmp_path / f"{arch}_weights_000004.pt"
     digest = _make_synthetic_checkpoint(ckpt, arch, model_config, step=4)
+    (tmp_path / "metadata.json").write_text(json.dumps({"sha": "a" * 40}))
 
     out_ema = tmp_path / f"{arch}_ema"
     proc = subprocess.run(
@@ -407,6 +408,22 @@ def test_custom_checkpoint_perturbation_zero_control_and_backend(tmp_path, arch,
     assert trials["zero"]["trace_sha256"] == trials["baseline"]["trace_sha256"]
     assert trials["ulp-1"]["injection"]["changed_components"] > 0
     assert trials["division"]["injection"]["changed_components"] > 0
+    from research.official_lopt.acceptance import _identity
+    from research.official_lopt.probe_audit import audit_probe
+
+    registered = dict(
+        ulps=[1], probe_steps=4, spec=dict(steps=4, kind="ema"), revision="a" * 40, probe_code=inputs["code"]
+    )
+    trained = dict(weights_sha256=digest, identity=_identity(inputs["model"], (digest, "ema", 4)), path=str(ckpt))
+    recomputed = audit_probe(out_ema, registered, trained)
+    assert recomputed["response"]["ulp-1"] == trials["ulp-1"]["summary"]
+    with pytest.raises(ValueError):
+        audit_probe(out_ema, dict(registered, spec=dict(steps=4, kind="online")), trained)
+    with (out_ema / "zero/trace.jsonl").open("ab") as trace:
+        trace.write(b"\n")
+    with pytest.raises(ValueError, match="trace"):
+        audit_probe(out_ema, registered, trained)
+
     for trial in trials.values():
         assert trial["rollout"]["runtime"]["backend"] == [expected]
         assert trial["rollout"]["runtime"]["native_unmodified_path"] is False

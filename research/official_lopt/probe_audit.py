@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from research.official_lopt.acceptance import ENGINES
+from research.official_lopt.acceptance import ENGINES, _identity
 from research.official_lopt.perturbation import summarize
 from research.official_lopt.protocol import PINS, native_maxima, parse, schedule, sha
 from scripts.research.official_cli_control import CASE, SPEC
@@ -91,10 +91,25 @@ def audit_probe(root, reg, trained):
         original_sha256=SPEC["plan_sha256"],
         plan_sha256=plan,
         weights=trained["weights_sha256"],
+        weights_path=trained["path"],
+        weights_kind=reg["spec"]["kind"],
+        step=reg["spec"]["steps"],
+        arch=trained["identity"]["arch"],
+        backend=ENGINES[trained["identity"]["arch"]],
+        release_checkpoint=False,
+        native_unmodified_path=False,
         cublas=":4096:8",
     )
+    model = inputs["model"]
+    target = trained["weights_sha256"], reg["spec"]["kind"], reg["spec"]["steps"]
     if (
-        report["inputs"] != inputs
+        _identity(model, target) != trained["identity"]
+        or model["weights"] != trained["path"]
+        or model["is_release"] is not False
+        or model["train_sha"] != reg["revision"]
+        or model["expected_backend"] != expected["backend"]
+        or (model["arch"] != "official" and inputs["code"]["models.py"] != model["model_source_sha256"])
+        or report["inputs"] != inputs
         or report["zero_reproduced"] is not True
         or set(trials) != set(arms)
         or (root / "failure.json").exists()
@@ -103,13 +118,20 @@ def audit_probe(root, reg, trained):
         or inputs["code"]["perturbation.py"] != sha(Path(__file__).with_name("perturbation.py"))
         or any(
             inputs["code"][f"official_{m}.py"] != reg["probe_code"][f"official_{m}.py"]
-            for m in ("cli_control", "determinism", "perturbation")
+            for m in ("cli_control", "determinism", "perturbation", "checkpoint")
         )
     ):
         raise ValueError("wrong perturbation inputs, incomplete or failed probe")
     response = {}
     for name, ulps in arms.items():
         t = trials[name]
+        runtime = t["rollout"]["runtime"]
+        if (
+            runtime["model"] != model
+            or runtime["expected_backend"] != expected["backend"]
+            or runtime["native_unmodified_path"] is not False
+        ):
+            raise ValueError(f"{name}: wrong model or backend")
         response[name] = _trial(root / name, t, name, ulps, steps, plan, trained)
         if name != "baseline":
             verify_pair(trials["baseline"], t, zero=name == "zero")

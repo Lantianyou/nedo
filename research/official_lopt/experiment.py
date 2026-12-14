@@ -182,7 +182,7 @@ def collect_file(remote, target):
 
 
 def training(reg, root, store, *, collect=False):
-    from research.official_lopt.eval_official import checkpoint
+    from scripts.research.official_checkpoint import load_verified_checkpoint, resolve_checkpoint_spec
 
     spec = reg["spec"]
     steps = spec["steps"]
@@ -199,7 +199,8 @@ def training(reg, root, store, *, collect=False):
         row = training_log.audit(folder)
         if not row["weights_verified"] or not row["optimizer_steps"]:
             raise ValueError(f"missing numbered checkpoint or no optimizer updates: {name}")
-        _, meta = checkpoint(folder / weights, spec["kind"], steps)
+        checkpoint = resolve_checkpoint_spec((folder / weights).absolute(), row["weights_sha256"], spec["kind"], steps)
+        _, meta = load_verified_checkpoint(checkpoint)
         identity = study._identity(meta, (row["weights_sha256"], spec["kind"], steps))
         if (
             identity["arch"] != arm["arch"]
