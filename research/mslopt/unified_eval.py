@@ -1289,6 +1289,8 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Output directory for per-row JSONL and summary JSON",
     )
+    parser.add_argument("--search", choices=("continuous_quad_cubic", "discrete_armijo", "first_accept_quad_backtrack"))
+    parser.add_argument("--search-budget", type=int, help="Maximum trial energy evaluations, at least two")
     parser.add_argument("--cap-only", action="store_true", help="Remove search but retain global cap")
     parser.add_argument("--device", type=str, default="cuda", help="Evaluation device (e.g. cuda, cpu)")
     parser.add_argument("--count", type=int, default=6, help="Procedural samples per family")
@@ -1367,6 +1369,14 @@ def main(argv: list[str] | None = None) -> int:
         fusion=str(args.fusion),
     )
 
+    if args.search is not None or args.search_budget is not None:
+        if args.cap_only or args.no_ls or (args.search_budget is not None and args.search_budget < 2):
+            raise ValueError("Search overrides require line search and at least two trials")
+        cfg = solver_spec.solver.cfg
+        solver_spec.solver.cfg = dataclasses.replace(
+            cfg, ls_mode=args.search or cfg.ls_mode, max_ls_evals=args.search_budget or cfg.max_ls_evals,
+        )
+        solver_spec.solver_config = dataclasses.asdict(solver_spec.solver.cfg)
     # Sampling must be independent of model initialization.
     torch.manual_seed(int(args.seed))
     cases = build_eval_cases(
@@ -1436,6 +1446,8 @@ def main(argv: list[str] | None = None) -> int:
         "variant": args.variant,
         "no_ls": not effective_policy["use_line_search"],
         "cap_only": bool(args.cap_only),
+        "search": args.search,
+        "search_budget": args.search_budget,
         "step_policy": effective_policy,
         "seed": int(args.seed),
         "count_per_family": int(args.count),
