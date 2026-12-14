@@ -75,7 +75,7 @@ def run_shard_local(
                 ckpt,
                 device=device,
                 name=name,
-                use_ema=True,
+                use_ema="auto",
                 cfg_overrides=overrides,
             )
         )

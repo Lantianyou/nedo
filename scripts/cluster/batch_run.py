@@ -35,8 +35,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -106,10 +108,41 @@ def _validate_out_flag(raw: Any) -> str | None:
     return raw
 
 
+def _is_worktree_dirty(repo_root: Path = ROOT) -> bool:
+    """Return True when the local git working tree has uncommitted or untracked non-ignored files."""
+    proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    return bool(proc.stdout.strip())
+
+
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a spawned subprocess group cleanly, escalating to SIGKILL if needed."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5.0)
+
+
 def load_manifest(
     path: Path,
     *,
     default_timeout: int = 600,
+    default_stall_timeout: int | None = None,
     name_override: str | None = None,
 ) -> dict[str, Any]:
     """Load, validate, and normalize a batch manifest into canonical form."""
@@ -136,6 +169,10 @@ def load_manifest(
     top_timeout = int(top.get("timeout", default_timeout))
     if not (1 <= top_timeout <= 14400):
         raise ValueError(f"Invalid default timeout {top_timeout}; expected 1..14400 seconds")
+    top_stall_raw = top.get("stall_timeout", default_stall_timeout)
+    top_stall_timeout = None if top_stall_raw is None else int(top_stall_raw)
+    if top_stall_timeout is not None and not (1 <= top_stall_timeout <= 14400):
+        raise ValueError(f"Invalid default stall_timeout {top_stall_timeout}; expected 1..14400 seconds")
 
     seen: set[str] = set()
     points: list[dict[str, Any]] = []
@@ -162,18 +199,25 @@ def load_manifest(
         timeout = int(entry.get("timeout", top_timeout))
         if not (1 <= timeout <= 14400):
             raise ValueError(f"Point {name} timeout {timeout} out of bounds (1..14400)")
+        pt_stall_raw = entry.get("stall_timeout", top_stall_timeout)
+        stall_timeout = None if pt_stall_raw is None else int(pt_stall_raw)
+        if stall_timeout is not None and not (1 <= stall_timeout <= timeout):
+            raise ValueError(
+                f"Point {name} stall_timeout {stall_timeout} out of bounds (1..{timeout})"
+            )
 
-        points.append(
-            {
-                "name": name,
-                "script": script,
-                "module": module,
-                "args": pt_args,
-                "env": pt_env,
-                "out_flag": out_flag,
-                "timeout": timeout,
-            }
-        )
+        pt_record: dict[str, Any] = {
+            "name": name,
+            "script": script,
+            "module": module,
+            "args": pt_args,
+            "env": pt_env,
+            "out_flag": out_flag,
+            "timeout": timeout,
+        }
+        if stall_timeout is not None:
+            pt_record["stall_timeout"] = stall_timeout
+        points.append(pt_record)
 
     return {"name": batch_name, "points": points}
 
@@ -272,22 +316,56 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
         )
         start = time.monotonic()
         timed_out = False
+        stalled = False
+        point_timeout = int(point["timeout"])
+        stall_timeout = point.get("stall_timeout")
+        stall_limit = None if stall_timeout is None else float(stall_timeout)
         with (out / "run.log").open("w", encoding="utf-8") as log_file:
-            try:
-                proc = subprocess.run(
-                    command,
-                    cwd=ROOT,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    timeout=int(point["timeout"]),
-                    check=False,
-                )
-                rc = int(proc.returncode)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                rc = 124
-                log_file.write(f"\n[batch_run] TIMEOUT after {point['timeout']}s\n")
+            proc = subprocess.Popen(
+                command,
+                cwd=ROOT,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            last_output_ts = start
+            last_size = 0
+            deadline = start + float(point_timeout)
+            rc = 1
+            while True:
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0.0:
+                    timed_out = True
+                    rc = 124
+                    _kill_process_group(proc)
+                    log_file.write(f"\n[batch_run] TIMEOUT after {point_timeout}s\n")
+                    log_file.flush()
+                    break
+                if stall_limit is not None:
+                    cur_size = os.fstat(log_file.fileno()).st_size
+                    if cur_size > last_size:
+                        last_size = cur_size
+                        last_output_ts = now
+                    elif (now - last_output_ts) >= stall_limit:
+                        stalled = True
+                        timed_out = True
+                        rc = 124
+                        _kill_process_group(proc)
+                        log_file.write(
+                            f"\n[batch_run] STALLED (no log output for {int(stall_limit)}s)\n"
+                        )
+                        log_file.flush()
+                        break
+                    wait_step = min(remaining, max(0.05, min(1.0, stall_limit / 4.0)))
+                else:
+                    wait_step = remaining
+                try:
+                    rc = int(proc.wait(timeout=wait_step))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         elapsed_s = round(time.monotonic() - start, 3)
         tail = ""
         if rc != 0 and (out / "run.log").is_file():
@@ -299,6 +377,7 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
             "path": str(out),
             "rc": rc,
             "timed_out": timed_out,
+            "stalled": stalled,
             "elapsed_s": elapsed_s,
             "finished": time.time(),
             "cached": False,
@@ -309,14 +388,83 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
         return event
 
 
+def reattach_worker(job_dir: Path, point_name: str, expected_job: str) -> dict[str, Any]:
+    """Wait on the remote point's ``lease`` flock (no polling) and return its ``exit.json``."""
+    out = job_dir / point_name
+    lease_path = out / "lease"
+    exit_path = out / "exit.json"
+    if not lease_path.is_file():
+        raise FileNotFoundError(f"No lease file found to reattach at {lease_path}")
+    with lease_path.open("a+") as job_lock:
+        fcntl.flock(job_lock, fcntl.LOCK_EX)
+        if not exit_path.is_file():
+            raise FileNotFoundError(f"Worker released lease without writing {exit_path}")
+        event = json.loads(exit_path.read_text(encoding="utf-8"))
+        if event.get("job") != expected_job or event.get("name") != point_name:
+            raise ValueError(
+                f"exit.json mismatch at {exit_path}: expected ({expected_job}, {point_name}), "
+                f"got ({event.get('job')}, {event.get('name')})"
+            )
+        return {**event, "reattached": True}
+
+
+def _reattach_remote_worker(
+    host: str,
+    checkout: str,
+    job_dir: Path,
+    point_name: str,
+    expected_job: str,
+    timeout_s: int,
+) -> dict[str, Any] | None:
+    cmd = shlex.join(
+        [
+            "timeout",
+            "--kill-after=10s",
+            str(timeout_s + 30),
+            submit.REMOTE_PYTHON,
+            "-u",
+            "scripts/cluster/batch_run.py",
+            "--reattach",
+            str(job_dir),
+            point_name,
+            expected_job,
+        ]
+    )
+    remote_cmd = f"cd {shlex.quote(checkout)} && {cmd}"
+    proc = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=20",
+            "-o",
+            "ServerAliveCountMax=3",
+            host,
+            remote_cmd,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s + 90,
+        check=False,
+    )
+    return _parse_worker_event(proc.stdout)
+
+
 def _run_remote_worker(
     host: str,
     checkout: str,
     request: dict[str, Any],
     timeout_s: int,
+    *,
+    max_reattach: int = 3,
+    reattach_backoff_s: float = 5.0,
 ) -> dict[str, Any]:
     cmd = shlex.join(
         [
+            "nohup",
             "timeout",
             "--kill-after=10s",
             str(timeout_s + 30),
@@ -328,7 +476,8 @@ def _run_remote_worker(
         ]
     )
     # Refresh NFS parent directory cache before cd as belt-and-suspenders against negative dentry cache.
-    remote_cmd = f"ls -A /data/shared/checkouts >/dev/null 2>&1 || true; cd {shlex.quote(checkout)} && {cmd}"
+    # Detach stdin from SSH and ignore SIGHUP so transient SSH drops never kill in-flight GPU jobs.
+    remote_cmd = f"ls -A /data/shared/checkouts >/dev/null 2>&1 || true; cd {shlex.quote(checkout)} && {cmd} </dev/null"
     proc = subprocess.run(
         [
             "ssh",
@@ -351,6 +500,24 @@ def _run_remote_worker(
     event = _parse_worker_event(proc.stdout)
     if event is not None:
         return event
+
+    # SSH transport drops (rc=255) leave the detached remote worker running under `lease`.
+    # Re-attach via blocking flock wait rather than misreporting failure or duplicating work.
+    if proc.returncode == 255 and max_reattach > 0:
+        plan = request["plan"]
+        point_name = str(plan["points"][int(request["index"])]["name"])
+        expected_job = str(plan["job"])
+        job_dir = Path(str(request.get("store") or STORE)) / expected_job
+        waiter = threading.Event()
+        for attempt in range(max_reattach):
+            if attempt > 0 and reattach_backoff_s > 0.0:
+                waiter.wait(reattach_backoff_s)
+            recovered = _reattach_remote_worker(
+                host, checkout, job_dir, point_name, expected_job, timeout_s
+            )
+            if recovered is not None:
+                return recovered
+
     detail = (proc.stdout + "\n" + proc.stderr).strip()[-1800:]
     raise RuntimeError(f"{host} worker exited {proc.returncode} without event: {detail}")
 
@@ -367,7 +534,7 @@ def _fetch_existing_results(job_dir: Path, point_names: list[str]) -> dict[str, 
         "  if p.is_file():\n"
         "    try:\n"
         "      d = json.loads(p.read_text())\n"
-        "      if d.get('rc') == 0:\n"
+        "      if d.get('rc') == 0 and not d.get('timed_out') and not d.get('stalled'):\n"
         "        found[n] = {**d, 'cached': True}\n"
         "    except Exception:\n"
         "      pass\n"
@@ -411,12 +578,15 @@ def _write_remote_summary(job_dir: Path, report: dict[str, Any]) -> None:
     )
 
 
-def collect_artifacts(job_dir: Path, dest_dir: Path) -> Path:
-    """Mirror lightweight job artifacts (excluding checkpoints) from NFS to a local directory."""
+def _stream_tar_subset(job_dir: Path, dest_dir: Path, members: list[str]) -> None:
+    if not members:
+        return
     dest_dir.mkdir(parents=True, exist_ok=True)
+    quoted_members = " ".join(shlex.quote(m) for m in members)
     remote_tar = (
         f"cd {shlex.quote(str(job_dir))} && "
-        "tar -czf - --exclude='*.pt' --exclude='*.pth' --exclude='*.ckpt' --exclude='*.safetensors' ."
+        "tar -czf - --ignore-failed-read --exclude='*.pt' --exclude='*.pth' "
+        f"--exclude='*.ckpt' --exclude='*.safetensors' {quoted_members}"
     )
     ssh_proc = subprocess.Popen(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", submit.LOCK_HOST, remote_tar],
@@ -435,6 +605,31 @@ def collect_artifacts(job_dir: Path, dest_dir: Path) -> Path:
         ssh_rc = ssh_proc.wait()
         if ssh_rc != 0:
             raise RuntimeError(f"Artifact stream from {submit.LOCK_HOST}:{job_dir} failed (exit {ssh_rc})")
+
+
+def collect_artifacts(
+    job_dir: Path,
+    dest_dir: Path,
+    *,
+    succeeded_names: list[str] | None = None,
+    failed_names: list[str] | None = None,
+) -> Path:
+    """Mirror lightweight job artifacts (excluding checkpoints) from NFS to a local directory.
+
+    When ``succeeded_names`` / ``failed_names`` are supplied, ONLY clean ``rc == 0`` (non-timed-out)
+    points are mirrored into ``dest_dir/`` alongside top-level ``summary.json`` and ``results.jsonl``;
+    failed or timed-out points are quarantined under ``dest_dir/_failed/`` so downstream evaluators
+    cannot accidentally ingest partial outputs.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if succeeded_names is None and failed_names is None:
+        _stream_tar_subset(job_dir, dest_dir, ["."])
+        return dest_dir
+
+    clean_members = ["summary.json", "results.jsonl", *(succeeded_names or [])]
+    _stream_tar_subset(job_dir, dest_dir, clean_members)
+    if failed_names:
+        _stream_tar_subset(job_dir, dest_dir / "_failed", list(failed_names))
     return dest_dir
 
 
@@ -447,8 +642,11 @@ def dispatch(
     max_gpus: int = 22,
     pool: str = "auto",
     timeout: int = 600,
+    stall_timeout: int | None = None,
     replicate: str = "",
     sync: bool = True,
+    snapshot: bool = False,
+    allow_dirty_head: bool = False,
     force: bool = False,
     fail_fast: bool = False,
     dry_run: bool = False,
@@ -463,15 +661,34 @@ def dispatch(
         raise ValueError(f"pool must be one of auto|ddp|eval, got {pool}")
 
     start_wall = time.monotonic()
-    normalized = load_manifest(manifest_path, default_timeout=timeout, name_override=name_override)
+    normalized = load_manifest(
+        manifest_path,
+        default_timeout=timeout,
+        default_stall_timeout=stall_timeout,
+        name_override=name_override,
+    )
     points: list[dict[str, Any]] = normalized["points"]
     batch_name: str = normalized["name"]
 
-    sha = subprocess.check_output(
-        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
-        cwd=ROOT,
-        text=True,
-    ).strip()
+    if ref == "HEAD" and not snapshot and not allow_dirty_head and _is_worktree_dirty(ROOT):
+        raise RuntimeError(
+            "Working tree has uncommitted changes while dispatching ref='HEAD'. "
+            "Commit your changes, pass --snapshot to run dirty worktree edits, "
+            "or pass --allow-dirty-head to run committed HEAD explicitly."
+        )
+
+    if snapshot:
+        sha = subprocess.check_output(
+            ["bash", str(submit.SYNC_SCRIPT), "--resolve-only", "--snapshot", ref],
+            cwd=ROOT,
+            text=True,
+        ).strip()
+    else:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
 
     plan_payload = {
         "name": batch_name,
@@ -489,6 +706,7 @@ def dispatch(
             "job": job,
             "name": batch_name,
             "sha": sha,
+            "snapshot": snapshot,
             "store": str(job_dir),
             "planned": len(points),
             "max_gpus": max_gpus,
@@ -498,8 +716,9 @@ def dispatch(
 
     setup_start = time.monotonic()
     if sync:
+        sync_cmd = ["bash", str(submit.SYNC_SCRIPT), *(("--snapshot",) if snapshot else ()), ref]
         checkout = subprocess.check_output(
-            ["bash", str(submit.SYNC_SCRIPT), ref],
+            sync_cmd,
             cwd=ROOT,
             text=True,
         ).strip()
@@ -613,8 +832,14 @@ def dispatch(
             pass
 
     ordered = [results_by_idx[i] for i in sorted(results_by_idx)]
-    succeeded = sum(1 for r in ordered if r.get("rc") == 0)
-    failed_names = [r["name"] for r in ordered if r.get("rc") != 0]
+    succeeded_names = [
+        r["name"]
+        for r in ordered
+        if r.get("rc") == 0 and not r.get("timed_out") and not r.get("stalled")
+    ]
+    succeeded_set = set(succeeded_names)
+    succeeded = len(succeeded_names)
+    failed_names = [r["name"] for r in ordered if r["name"] not in succeeded_set]
     pending_names = [points[i]["name"] for i in range(len(points)) if i not in results_by_idx]
     status = "complete" if (not run_error and not failed_names and not pending_names) else "failed"
 
@@ -622,7 +847,10 @@ def dispatch(
         "job": job,
         "name": batch_name,
         "sha": sha,
+        "snapshot": snapshot,
         "status": status,
+        "execution_status": status,
+        "scientific_status": "unverified_execution_only",
         "store": str(job_dir),
         "board_task": board_task,
         "planned": len(points),
@@ -642,8 +870,15 @@ def dispatch(
         report["summary_write_error"] = str(exc)
 
     if collect_dir is not None and ordered:
-        collect_artifacts(job_dir, collect_dir)
+        collect_artifacts(
+            job_dir,
+            collect_dir,
+            succeeded_names=succeeded_names,
+            failed_names=failed_names,
+        )
         report["collected_to"] = str(collect_dir)
+        if failed_names:
+            report["failed_quarantined_to"] = str(collect_dir / "_failed")
 
     if board_task is not None:
         outcome = "complete" if status == "complete" else "failed"
@@ -665,7 +900,14 @@ def main(argv: list[str] | None = None) -> int:
     if raw[:1] == ["--worker"]:
         if len(raw) != 2:
             raise SystemExit("--worker expects a single JSON payload argument")
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         event = worker(json.loads(raw[1]))
+        print(EVENT_PREFIX + json.dumps(event, allow_nan=False), flush=True)
+        return 0
+    if raw[:1] == ["--reattach"]:
+        if len(raw) != 4:
+            raise SystemExit("--reattach expects <job_dir> <point_name> <expected_job>")
+        event = reattach_worker(Path(raw[1]), raw[2], raw[3])
         print(EVENT_PREFIX + json.dumps(event, allow_nan=False), flush=True)
         return 0
 
@@ -677,8 +919,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-gpus", type=int, default=22, help="Max concurrent GPUs to use (1..22, default: 22)")
     ap.add_argument("--pool", choices=["auto", "ddp", "eval"], default="auto", help="GPU pool preference")
     ap.add_argument("--timeout", type=int, default=600, help="Default per-point timeout in seconds")
+    ap.add_argument(
+        "--stall-timeout",
+        type=int,
+        default=None,
+        help="Optional log-inactivity timeout in seconds (kills hung GPU kernels early)",
+    )
     ap.add_argument("--replicate", default="", help="Distinguish intentional repeats in job digest")
     ap.add_argument("--no-sync", action="store_true", help="Skip sync_sha.sh (checkout must already exist)")
+    ap.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Package uncommitted dirty worktree edits into an ephemeral snapshot (like just gpu-run)",
+    )
+    ap.add_argument(
+        "--allow-dirty-head",
+        action="store_true",
+        help="Explicitly allow dispatching committed HEAD even when the working tree has uncommitted edits",
+    )
     ap.add_argument("--force", action="store_true", help="Re-run even if point already has rc=0 exit.json")
     ap.add_argument("--fail-fast", action="store_true", help="Stop launching new points after first failure")
     ap.add_argument("--plan", action="store_true", help="Validate manifest and print job plan without running")
@@ -694,8 +952,11 @@ def main(argv: list[str] | None = None) -> int:
         max_gpus=args.max_gpus,
         pool=args.pool,
         timeout=args.timeout,
+        stall_timeout=args.stall_timeout,
         replicate=args.replicate,
         sync=not args.no_sync,
+        snapshot=args.snapshot,
+        allow_dirty_head=args.allow_dirty_head,
         force=args.force,
         fail_fast=args.fail_fast,
         dry_run=args.plan,

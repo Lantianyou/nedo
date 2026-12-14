@@ -5,7 +5,7 @@ import argparse
 import dataclasses
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -80,6 +80,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--core-ref-cache", type=Path, default=Path("/data/shared/ref_caches/bench_unified"))
     parser.add_argument("--ext-ref-cache", type=Path, default=Path("/data/shared/ref_caches/bench_v2_extended"))
     parser.add_argument("--hoi-ref-cache", type=Path, default=Path("/data/shared/bench_hoi_v1/ref_cache"))
+    parser.add_argument(
+        "--weight-branch",
+        type=str,
+        default="auto",
+        choices=("auto", "ema", "online"),
+        help="Weight branch to load from checkpoint ('ema' fails loudly if missing; 'auto' prefers EMA)",
+    )
     parser.add_argument("--device", type=str, default="cuda")
     return parser
 
@@ -119,8 +126,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    branch_map: dict[str, bool | Literal["auto"]] = {
+        "auto": "auto",
+        "ema": True,
+        "online": False,
+    }
     dev = torch.device(args.device)
-    model, base_cfg, meta = load_npco_v2_checkpoint(args.checkpoint, device=dev, use_ema=True, eval_mode=True)
+    model, base_cfg, meta = load_npco_v2_checkpoint(
+        args.checkpoint,
+        device=dev,
+        use_ema=branch_map[args.weight_branch],
+        eval_mode=True,
+    )
     assert isinstance(base_cfg, NPCOv2Config)
     cfg_full = resolve_eval_npco_solver_config(base_cfg, args, device=dev)
 

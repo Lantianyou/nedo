@@ -107,17 +107,27 @@ def inspect_cmd(
     from ..network.checkpoint import NPCO_V2_SCHEMA_VERSION, load_npco_v2_checkpoint
     from ..network.npco import count_parameters
 
-    model, cfg, meta = load_npco_v2_checkpoint(weights, device="cpu", use_ema=True, eval_mode=True)
+    model, cfg, meta = load_npco_v2_checkpoint(weights, device="cpu", use_ema="auto", eval_mode=True)
     step = int(meta.get("step", 0))
     used_ema = bool(meta.get("used_ema", False))
-    extra_meta = {k: v for k, v in meta.items() if k not in ("step", "used_ema")}
+    has_ema = bool(meta.get("has_ema", False))
+    weight_branch = str(meta.get("weight_branch", "network"))
+    weights_sha256 = str(meta.get("weights_sha256", ""))
+    extra_meta = {
+        k: v
+        for k, v in meta.items()
+        if k not in ("step", "used_ema", "has_ema", "weight_branch", "weights_sha256")
+    }
     info = {
         "path": str(weights),
         "sha256": _sha256_file(weights),
+        "weights_sha256": weights_sha256,
         "arch": "npco_v2",
         "schema_version": NPCO_V2_SCHEMA_VERSION,
         "step": step,
         "used_ema": used_ema,
+        "has_ema": has_ema,
+        "weight_branch": weight_branch,
         "parameters": count_parameters(model),
         "config": asdict(cfg),
         "metadata": extra_meta,

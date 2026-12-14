@@ -105,9 +105,19 @@ class TrainStepMetrics:
     escalations: int
     wall_ms: float
     family_losses: dict[str, float] = field(default_factory=dict)
+    exploded_episodes: int = 0
+    nonfinite_loss_episodes: int = 0
+    nonfinite_grad_skipped: bool = False
+    optimizer_step_applied: bool = True
+    optimizer_steps_total: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        raw = asdict(self)
+        for key in ("loss_total", "loss_acc", "loss_prop", "loss_feas", "grad_norm", "lr", "tier0_accept_rate", "wall_ms"):
+            val = raw.get(key)
+            if isinstance(val, float) and not math.isfinite(val):
+                raw[key] = None
+        return raw
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -145,6 +155,7 @@ class NPCOv2Trainer:
         # Shared base seed across ranks keeps sampled K budgets synchronized (no straggler skew).
         self._rng = random.Random(int(train_cfg.seed) + 17)
         self.step = 0
+        self.optimizer_steps = 0
 
     def _is_distributed(self) -> bool:
         return self.world_size > 1 and dist.is_available() and dist.is_initialized()
@@ -189,6 +200,8 @@ class NPCOv2Trainer:
         budget = SolverBudget(K=k_budget, max_escalations=self.train_cfg.max_escalations_train)
 
         valid_eps = 0
+        exploded_eps = 0
+        nonfinite_loss_eps = 0
         sum_loss = 0.0
         sum_acc = 0.0
         sum_prop = 0.0
@@ -198,7 +211,6 @@ class NPCOv2Trainer:
         esc_tot = 0
         fam_loss_acc: dict[str, list[float]] = {}
 
-        scale_inv = 1.0 / float(max(1, len(episodes)))
         for ep in episodes:
             oracle = ep.oracle
             phys = ep.make_state()
@@ -213,12 +225,14 @@ class NPCOv2Trainer:
                 ep.on_complete(res.phys, res.telemetry.exploded)
 
             if res.telemetry.exploded:
+                exploded_eps += 1
                 continue
             loss_bd = self.solver.compute_frame_loss(res, oracle.pinned)
             if loss_bd.total is None or not bool(torch.isfinite(loss_bd.total)):
+                nonfinite_loss_eps += 1
                 continue
 
-            (loss_bd.total * scale_inv).backward()
+            loss_bd.total.backward()
             lv = float(loss_bd.total.detach().item())
             sum_loss += lv
             sum_acc += loss_bd.loss_acc
@@ -227,17 +241,25 @@ class NPCOv2Trainer:
             fam_loss_acc.setdefault(ep.family, []).append(lv)
             valid_eps += 1
 
-        # Sanitize any non-finite local grads before optional DDP reduction & clipping
+        # Normalize gradients by the actual number of valid episodes (never shrink effective LR on skips)
+        # and sanitize any non-finite local grads before optional DDP reduction & clipping.
         local_finite = valid_eps > 0
+        nonfinite_grad_skipped = False
         if local_finite:
+            inv_valid = 1.0 / float(valid_eps)
             for p in self.model.parameters():
-                if p.grad is not None and not bool(torch.isfinite(p.grad).all()):
+                if p.grad is None:
+                    continue
+                if not bool(torch.isfinite(p.grad).all()):
                     local_finite = False
+                    nonfinite_grad_skipped = True
                     break
+                p.grad.mul_(inv_valid)
         if not local_finite:
             self.optimizer.zero_grad(set_to_none=True)
 
         grad_norm_val = 0.0
+        optimizer_step_applied = False
         is_dist = self._is_distributed()
         if is_dist:
             dev = self._model_device()
@@ -252,6 +274,9 @@ class NPCOv2Trainer:
                     float(t0_all_tot),
                     float(esc_tot),
                     float(valid_eps if local_finite else 0),
+                    float(exploded_eps),
+                    float(nonfinite_loss_eps),
+                    1.0 if nonfinite_grad_skipped else 0.0,
                 ],
                 dtype=torch.float64,
                 device=dev,
@@ -266,6 +291,9 @@ class NPCOv2Trainer:
             t0_all_tot = int(round(float(stats[6].item())))
             esc_tot = int(round(float(stats[7].item())))
             valid_eps = int(round(float(stats[8].item())))
+            exploded_eps = int(round(float(stats[9].item())))
+            nonfinite_loss_eps = int(round(float(stats[10].item())))
+            nonfinite_grad_skipped = int(round(float(stats[11].item()))) > 0
 
             if valid_ranks > 0:
                 inv_ranks = 1.0 / float(valid_ranks)
@@ -285,7 +313,13 @@ class NPCOv2Trainer:
                     if math.isfinite(grad_norm_val):
                         self.optimizer.step()
                         self.ema.update(self.model)
+                        self.optimizer_steps += 1
+                        optimizer_step_applied = True
+                    else:
+                        nonfinite_grad_skipped = True
+                        self.optimizer.zero_grad(set_to_none=True)
                 else:
+                    nonfinite_grad_skipped = True
                     self.optimizer.zero_grad(set_to_none=True)
         elif local_finite:
             gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.train_cfg.grad_clip)
@@ -293,16 +327,31 @@ class NPCOv2Trainer:
             if math.isfinite(grad_norm_val):
                 self.optimizer.step()
                 self.ema.update(self.model)
+                self.optimizer_steps += 1
+                optimizer_step_applied = True
+            else:
+                nonfinite_grad_skipped = True
+                self.optimizer.zero_grad(set_to_none=True)
 
         self.step += 1
-        denom = float(max(1, valid_eps))
         fam_means = {k: sum(v) / float(len(v)) for k, v in fam_loss_acc.items()}
+        if valid_eps > 0:
+            denom = float(valid_eps)
+            loss_total = sum_loss / denom
+            loss_acc = sum_acc / denom
+            loss_prop = sum_prop / denom
+            loss_feas = sum_feas / denom
+        else:
+            loss_total = float("nan")
+            loss_acc = float("nan")
+            loss_prop = float("nan")
+            loss_feas = float("nan")
         return TrainStepMetrics(
             step=self.step,
-            loss_total=sum_loss / denom,
-            loss_acc=sum_acc / denom,
-            loss_prop=sum_prop / denom,
-            loss_feas=sum_feas / denom,
+            loss_total=loss_total,
+            loss_acc=loss_acc,
+            loss_prop=loss_prop,
+            loss_feas=loss_feas,
             grad_norm=grad_norm_val,
             lr=lr,
             valid_episodes=valid_eps,
@@ -310,6 +359,11 @@ class NPCOv2Trainer:
             escalations=esc_tot,
             wall_ms=(time.perf_counter() - t0) * 1000.0,
             family_losses=fam_means,
+            exploded_episodes=exploded_eps,
+            nonfinite_loss_episodes=nonfinite_loss_eps,
+            nonfinite_grad_skipped=nonfinite_grad_skipped,
+            optimizer_step_applied=optimizer_step_applied,
+            optimizer_steps_total=self.optimizer_steps,
         )
 
     def _check_early_stop(self, events_dir: Path | None, out_path: Path | None) -> bool:
@@ -380,11 +434,15 @@ class NPCOv2Trainer:
             history.append(m)
             if is_rank0 and metrics_file is not None:
                 with metrics_file.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(m.to_dict()) + "\n")
+                    fh.write(json.dumps(m.to_dict(), allow_nan=False) + "\n")
             if is_rank0 and on_step is not None:
                 on_step(m)
             should_save = (m.step % max(1, self.train_cfg.save_interval) == 0) or (m.step == steps)
             if is_rank0 and out_path is not None and should_save:
+                ckpt_meta = {
+                    "families": list(self.pool.families),
+                    "optimizer_steps": int(self.optimizer_steps),
+                }
                 save_npco_v2_checkpoint(
                     out_path / f"weights_ema_{m.step:06d}.pt",
                     self.model,
@@ -392,7 +450,7 @@ class NPCOv2Trainer:
                     ema=self.ema,
                     optimizer=self.optimizer,
                     step=m.step,
-                    metadata={"families": list(self.pool.families)},
+                    metadata=ckpt_meta,
                 )
                 save_npco_v2_checkpoint(
                     out_path / "weights_latest.pt",
@@ -401,7 +459,7 @@ class NPCOv2Trainer:
                     ema=self.ema,
                     optimizer=self.optimizer,
                     step=m.step,
-                    metadata={"families": list(self.pool.families)},
+                    metadata=ckpt_meta,
                 )
                 if events_dir is not None:
                     self._publish_checkpoint_event(events_dir, m.step)

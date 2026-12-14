@@ -46,7 +46,8 @@ just verify-diff
 just batch-run research/demo/manifest.json --task "$task_id" --max-gpus 22 --collect-dir ~/.local/share/nedo/reviews/demo
 ```
 
-- **动态工作窃取（work stealing）**：不必把点数凑成与空卡数相等。40 个点遇到 12 张空卡会立即起 12 个 worker，任一卡跑完立刻接下一个点；遇并发占卡（`busy`）自动归队重派；重跑同一 manifest 自动跳过 `rc == 0` 的已完成点（`--force` 或 `--replicate` 强制重跑）。
+- **动态工作窃取（work stealing）**：不必把点数凑成与空卡数相等。40 个点遇到 12 张空卡会立即起 12 个 worker，任一卡跑完立刻接下一个点；遇并发占卡（`busy`）自动归队重派；重跑同一 manifest 自动跳过 `rc == 0` 且未超时的已完成点（`--force` 或 `--replicate` 强制重跑）。
+- **防呆护栏（dirty 检查 / 断连恢复 / 卡死检测 / 失败隔离）**：默认拒绝在 dirty 工作树上直接跑 `HEAD`（开发态传 `--snapshot` 打包脏工作树，或显式 `--allow-dirty-head`）；远端 worker 忽略 `SIGHUP`，遇到 SSH 断连（`rc=255`）自动基于 `lease` 文件锁重连回收 `exit.json` 而不重复派发；可配 `--stall-timeout`（或在 manifest 中设 `stall_timeout`）提前终止无日志输出的卡死 GPU 内核；`--collect-dir` 仅将干净完成的点镜像至主目录，失败/超时点隔离在 `_failed/`；且调度层始终区分 `execution_status` 与科学验收（统一用 `nedo.benchmark.acceptance` 做五轴固定分母验收，禁止自写幸存者子集统计）。
 - **Manifest 格式**：支持点数组，或带公共默认字段的对象（`name`、`script` 或 `module`、`common_args`、`out_flag`、`env`、`timeout`、`points`）。参数支持 `{out}`、`{name}`、`{slot}` 占位符；默认自动追加 `--out <nfs_point_dir>`（设 `"out_flag": null` 可关闭）。
 - **自动同步与汇总**：默认调用 `sync_sha.sh`（同步并在 `gpu-130`/`gpu-131`/`gpu-133` 并行刷新 NFS 目录缓存，避免新 checkout 的跨节点负缓存 `ENOENT`）；结束后原子写入 `/data/shared/runs/unified/batch/<job>/summary.json` 与 `results.jsonl`，传 `--collect-dir` 自动流式拉回轻量日志与结果（跳过 `*.pt`）。
 - **共享参考资产**：跨会话复用的只读权重、基线代码和固定评测清单统一放在 `/data/shared/assets/`（附 `inputs.sha256` 与索引 `README.md`，例如 `/data/shared/assets/tiny_nedo_ref/`），禁止跨会话依赖 `/tmp/`。

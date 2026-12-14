@@ -35,6 +35,9 @@ class NPCOv2Config:
     latent_dim: int = 16
     use_learned_vcycle: bool = True
     subspace_mode: SubspaceMode = "anchored_4d"
+    # Explicit structural invariants (defaults preserve exact parity with bundled checkpoints)
+    decouple_direction_scale: bool = False
+    keep_latent_across_frames: bool = False
 
     # 0-HVP Surrogate-Anchored Secant Micro-Subspace (single unified trust weights: train == eval)
     secant_mem: int = 6
