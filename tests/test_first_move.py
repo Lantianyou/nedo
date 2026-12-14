@@ -41,3 +41,40 @@ def test_features_separate_magnitude_and_pins(fm):
     o = SimpleNamespace(inertia_diag=torch.tensor([2.0, 2.0, 500.0]))
     assert fm.mass_features(o, d).exp().item() == pytest.approx(2)
     assert fm.GRID.count(1.0) == 1 and sorted(fm.GRID) == list(fm.GRID)
+
+
+def test_head_export_and_memory(fm):
+    import json
+
+    runner = importlib.import_module("first_eval")
+    saved = json.loads(Path(runner.__file__).with_name("first_weights.json").read_text())
+    g = torch.tensor([[0.2, -0.8, 0.1], [-0.3, 0.0, 0.0]], dtype=torch.float64)
+    d = -0.02 * g
+    delta = 80 * d
+    for key in ("ratio_cloth", "response_cloth", "residual", "prior"):
+        w = saved["heads"][key]
+        assert w["proc_cloth"] == w["tet"]
+        head = runner.tensors(w["proc_cloth"])
+        s = runner.correct(head, g, d, delta)
+        z = torch.full((14,), torch.nan, dtype=g.dtype)
+        z[11:] = fm.features(g, d, delta)[:3]
+        torch.testing.assert_close(s, runner.evaluate_head(z, head))
+        log = torch.zeros((1, 3))
+        for sync in (True, False):
+            new, mem = runner.adjust(d, log, s, sync)
+            torch.testing.assert_close(new, d * s.float().exp())
+            torch.testing.assert_close(mem, log + s.float() if sync else log)
+    torch.testing.assert_close(runner.correct("secant", g, d, delta).exp(), torch.tensor(1 / 1.6, dtype=g.dtype))
+
+
+def test_no_hidden_observations(fm):
+    import json
+
+    runner = importlib.import_module("first_eval")
+    rec = json.loads(Path(runner.__file__).with_name("first_weights.json").read_text())
+    g = torch.tensor([[0.2, -0.8, 0.1], [-0.3, 0.0, 0.0]], dtype=torch.float64)
+    d = -0.02 * g
+    o = SimpleNamespace(pinned=torch.tensor([False, False]))
+    for key in ("shape_net", "raw_net"):
+        h = runner.tensors(rec["heads"][key]["proc_cloth"])
+        assert runner.static(o, g, d, h, None).isfinite()
