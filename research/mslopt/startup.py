@@ -17,6 +17,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unified_eval as ue  # noqa: E402
 from response import predict_log_gain  # noqa: E402
+from transition import history  # noqa: E402
 
 from nedo.solver.unified import UnifiedSolver  # noqa: E402
 
@@ -68,6 +69,12 @@ class Prefix:
         oracle, phys = self.oracle, self.phys
         assert oracle is not None and phys is not None
         g, d = grad.double(), dx.double()
+        if self.method == "transition" and iteration == 1:
+            # Only the realized state, no candidate evaluation on this step.
+            assert self.weights is not None
+            h = history(previous.double(), g, last.double(), d)
+            s = (h @ self.weights[4:-1] + self.weights[-1]).float()
+            return dx * s.exp(), next_log + s
         if self.method == "energy":
             # Two actual objective evaluations per calibrated step.
             e0 = oracle.evaluate_lagged_energy(phys, phys.x, x_lag=phys.x)
@@ -80,9 +87,10 @@ class Prefix:
             self.extra_grads += 1
             if not trial.direct_fast_path:
                 raise RuntimeError("Gradient probes require a gradient-only oracle")
-            if self.method == "learned":
+            if self.method in ("learned", "online", "transition"):
                 # No explicit step cap, line minimizer, acceptance test or retry.
-                log_gain = predict_log_gain(g, d, trial.grad_f64 - g, self.weights).float()
+                assert self.weights is not None
+                log_gain = predict_log_gain(g, d, trial.grad_f64 - g, self.weights[:4]).float()
                 return dx * log_gain.exp(), next_log + log_gain
             obj = "residual" if self.method == "minres" else "energy"
             a = secant_factor(g, d, trial.grad_f64 - g, objective=obj)
@@ -118,7 +126,9 @@ def main(argv=None):
     p.add_argument("--variant", choices=("1205", "1208", "ms"), default="1208")
     p.add_argument("--checkpoint", type=Path)
     p.add_argument(
-        "--method", choices=("ls", "plain", "probe", "minres", "energy", "history", "learned"), required=True
+        "--method",
+        choices=("ls", "plain", "probe", "minres", "energy", "history", "learned", "online", "transition"),
+        required=True,
     )
     p.add_argument("--scale", type=float, default=1e-4)
     p.add_argument("--damping", type=float, default=1.0)
@@ -146,11 +156,22 @@ def main(argv=None):
     )
     net = spec.solver.direct_model
     weights = None
-    if args.method == "learned":
+    if args.method in ("learned", "online", "transition"):
         if args.no_sync or args.damping != 1.0:
             p.error("The learned head always updates memory and has no damping")
-        head = json.loads(Path(__file__).with_name("response.json").read_text())
-        weights = torch.tensor(head["weights"], device=device, dtype=torch.float64)
+        if args.method == "learned":
+            head = json.loads(Path(__file__).with_name("response.json").read_text())
+            values = head["weights"]
+        else:
+            head = json.loads(Path(__file__).with_name("transition.json").read_text())
+            if spec.checkpoint_sha256 != head["sha256"] or args.seed in head["train_seeds"]:
+                p.error("Wrong backbone or overlapping seed for the online study")
+            values = head["first"]
+            if args.method == "transition":
+                if args.steps != 2:
+                    p.error("Use --steps 2 for the history-only second transition")
+                values = values + head["second"]
+        weights = torch.tensor(values, device=device, dtype=torch.float64)
     prefix = Prefix(net, args.method, args.scale, args.steps, args.damping, not args.no_sync, weights)
     solver = PrefixSolver(prefix, spec.solver.cfg)
     plain = args.method != "ls"

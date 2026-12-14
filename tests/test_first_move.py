@@ -78,3 +78,28 @@ def test_no_hidden_observations(fm):
     for key in ("shape_net", "raw_net"):
         h = runner.tensors(rec["heads"][key]["proc_cloth"])
         assert runner.static(o, g, d, h, None).isfinite()
+
+
+def test_second_transition_uses_no_new_probe(fm):
+    import json
+
+    wrapper = importlib.import_module("startup")
+    cfg = json.loads(Path(wrapper.__file__).with_name("transition.json").read_text())
+    weights = torch.tensor(cfg["first"] + cfg["second"], dtype=torch.float64)
+
+    def net(g, prev, last, log, pin, graph, it):
+        return -g * 0.3, log + 0.1
+
+    prefix = wrapper.Prefix(net, "transition", 0.01, 2, 1.0, True, weights)
+    g = torch.tensor([[0.3, 0.2, -0.7], [0.1, 0.5, 0.25]])
+    prev = g.roll(1, 1)
+    last = -prev * 0.3
+    log = torch.zeros(1, 3)
+    prefix.oracle = object()
+    prefix.phys = object()
+    d, mem = prefix(g, prev, last, log, None, None, 1)
+    assert torch.isfinite(d).all() and prefix.extra_grads == 0 and prefix.extra_energies == 0
+    torch.testing.assert_close(d / (-0.3 * g), (mem - 0.1).exp().expand_as(d))
+    h = wrapper.history(prev.double(), g.double(), last.double(), d.double())
+    torch.testing.assert_close(h, wrapper.history(2 * prev.double(), 2 * g.double(), 4 * last.double(), 4 * d.double()))
+    torch.testing.assert_close(prefix(g, prev, last, log, None, None, 2), net(g, prev, last, log, None, None, 2))
