@@ -611,6 +611,9 @@ def test_official_cli_control_requires_full_diagnostic_trace_and_keeps_peak(tmp_
         {"step": 60, "edge_max": 51, "bad_edge_fraction": 0.06},
         {"step": 120, "edge_max": 2, "bad_edge_fraction": 0},
     ]
+    required, terms = telemetry("basketball")
+    for row in rows:
+        row.update(dict.fromkeys(required - row.keys(), 0), energy=dict.fromkeys(terms, 1.0))
 
     def run(cmd, check):
         from pathlib import Path
@@ -623,13 +626,139 @@ def test_official_cli_control_requires_full_diagnostic_trace_and_keeps_peak(tmp_
         _write(work / "result.json", dict(case="basketball", status="complete", failure=None,
                 weights=str(cli.WEIGHTS.resolve()), steps=120, total_steps=120))
         (work / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-        frames = np.zeros((13, 4, 3))
+        frames = np.zeros((13, 4, 3), dtype=np.float32)
         np.savez(work / "rollout.npz", saved_steps=np.arange(0, 121, 10), positions=frames, body_positions=frames)
 
     monkeypatch.setattr(cli.subprocess, "run", run)
     result = cli.trial(tmp_path / "ok", plan, 120)
     assert result["first_limit"] == 60 and result["maxima"]["bad_edge_fraction"] == 0.06
+    assert "seconds" not in result["metrics"][0]
+    assert cli.compare(result, result)["reproduced"] and not cli.compare(result, result)["edge_limits_passed"]
+    del rows[-1]["energy"]["stitch"]
+    with pytest.raises(ValueError, match="incomplete rollout"):
+        cli.trial(tmp_path / "missing-term", plan, 120)
+    rows[-1]["energy"]["stitch"] = 1.0
     rows.pop(0)
     with pytest.raises(ValueError, match="incomplete rollout"):
         cli.trial(tmp_path / "incomplete", plan, 120)
     assert (tmp_path / "incomplete" / "metrics.jsonl").is_file()
+
+
+def test_diagnostic_replay_checks_middle_frames_mass_and_all_physical_metrics():
+    import copy
+
+    from scripts.research.official_cli_control import compare
+
+    run = dict(
+        initial="initial",
+        body="body",
+        runtime=dict(mass="same", gpu="1", cuda_graph=True, captures=1),
+        frames=[{"step": i, "sha256": str(i)} for i in (0, 10, 20)],
+        metrics=[dict(step=20, energy=dict(stitch=0.5))],
+        first_limit=None,
+    )
+    other = copy.deepcopy(run)
+    other["frames"][1]["sha256"] = "different"
+    assert compare(run, other)["first_different_frames"] == 10
+    assert not compare(run, other)["reproduced"]
+    other = copy.deepcopy(run)
+    other["metrics"][0]["energy"]["stitch"] += 0.1
+    assert compare(run, other)["first_different_metrics"] == 20
+    other = copy.deepcopy(run)
+    other["runtime"]["mass"] = "new"
+    assert compare(run, other)["mass_changed"] and not compare(run, other)["reproduced"]
+    other["runtime"]["cuda_graph"] = False
+    with pytest.raises(ValueError, match="different worker"):
+        compare(run, other)
+    with pytest.raises(ValueError, match="inputs diverged"):
+        compare(run, dict(run, body="different"))
+    with pytest.raises(ValueError, match="schedules"):
+        compare(run, dict(run, frames=run["frames"][:-1]))
+
+
+def test_debug_mode_boundary_and_contact_capacity():
+    from scripts.research.official_determinism import first_operator, one_pair_per_thread
+
+    entry = dict(op="index_add_", input="a", output="b")
+    assert first_operator([entry], [entry]) is None
+    for field in ("op", "input", "output"):
+        other = dict(entry, **{field: "x"})
+        diff = first_operator([entry, entry], [entry, other])
+        assert diff["field"] == field and diff["index"] == 1
+    assert first_operator([entry], [])["field"] == "length"
+    view = SimpleNamespace(shape=(4_194_304,))
+    inputs = [None] * 4 + [view, view, None, 524288, "grad"]
+    count, updated = one_pair_per_thread(524288, inputs)
+    assert updated[-2] == count == view.shape[0]
+    assert inputs[-2] == 524288 and updated[-1] == "grad"
+    with pytest.raises(ValueError, match="layout"):
+        one_pair_per_thread(1, inputs)
+
+
+def test_training_replay_catches_transient_divergence_and_truncation():
+    from scripts.research.official_training_replay import first_difference
+
+    one = dict(
+        step=1, weights="1", updated="2", mass="m", resets=[], selected=[0], exposure="e", candidate="x",
+        accepted=[0], losses="l", gradients="g",
+    )
+    two = dict(one, step=2, weights="2", updated="3")
+    run = dict(info={"gpu": "one"}, trace=[one, two], final="3")
+    assert first_difference(run, run, 2) is None
+    for key in ("exposure", "losses", "gradients"):
+        other = dict(run, trace=[dict(one, **{key: "other"}), two])
+        assert first_difference(run, other, 2) == dict(step=1, field=key)
+    with pytest.raises(ValueError, match="incomplete training"):
+        first_difference(run, dict(run, trace=[two]), 2)
+    with pytest.raises(ValueError, match="runtime"):
+        first_difference(run, dict(run, info={"gpu": "two"}), 2)
+
+
+@pytest.mark.cuda
+def test_official_deterministic_graph_pair_and_debugmode(tmp_path):
+    import subprocess
+    import sys
+
+    from research.official_lopt.protocol import ROOT
+
+    if not ROOT.is_dir():
+        pytest.skip("pinned official assets are provisioned on the cluster")
+    for module, argv in (
+        ("official_determinism", ["--mode", "geometry"]),
+        ("official_cli_control", ["--mode", "both", "--steps", "10"]),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-m", f"scripts.research.{module}", *argv, "--out", str(tmp_path / module)],
+            capture_output=True, text=True, timeout=180,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads((tmp_path / "official_cli_control/control.json").read_text())
+    assert data["comparison"]["reproduced"] and data["comparison"]["mass_changed"] is False
+    assert all(r["runtime"]["captures"] > 0 for r in data["trials"])
+
+
+@pytest.mark.cuda
+def test_official_training_replays_through_optimizer_graph(tmp_path):
+    import subprocess
+    import sys
+
+    from research.official_lopt.protocol import ROOT
+
+    if not ROOT.is_dir():
+        pytest.skip("pinned official assets are provisioned on the cluster")
+    output = tmp_path / "train"
+    # Two optimizer warmups, capture, then a replay.
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "scripts.research.official_training_replay", "--steps", "4",
+            "--out", str(output),
+        ],
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads((output / "comparison.json").read_text())
+    assert report["first_difference"] is None and report["final_weights_match"]
+    trial = json.loads((output / "trial-1.json").read_text())
+    assert trial["info"]["config"]["train"]["steps"] == 500_000
+    assert trial["info"]["arithmetic"]["fuse_fp"] is False
+    assert trial["parity_checks"] >= 8 and trial["max_relative_error"] <= 1e-5
