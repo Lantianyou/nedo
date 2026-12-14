@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Compare candidate pure-neural Learned Optimizers against Official NeDO on all 15 official scenes."""
+"""Strict, zero-loophole Official 15-scene NeDO comparison reporter.
+
+Health gate (per scene):
+  - ``status == "complete"`` AND ``steps == total_steps``
+  - finite ``bad_edge_max <= 0.05``
+  - finite ``edge_max <= 50.0``
+
+Unhealthy/failed scenes are NEVER included in geometric means. Every model is
+compared strictly on the PAIRED intersection of scenes where both baseline and
+candidate are healthy (with full failure & regression accounting printed first).
+"""
 from __future__ import annotations
 
 import argparse
@@ -10,12 +20,30 @@ from typing import Any
 
 from research.official_lopt.eval_official import ALL_OFFICIAL_SCENES
 
+BAD_EDGE_LIMIT = 0.05
+EDGE_MAX_LIMIT = 50.0
+
 
 def _geomean(vals: list[float], floor: float = 1e-6) -> float:
     clean = [v for v in vals if math.isfinite(v)]
     if not clean:
         return float("nan")
     return float(math.exp(sum(math.log(max(v, floor)) for v in clean) / len(clean)))
+
+
+def scene_health(row: dict[str, Any]) -> tuple[bool, str]:
+    """Return ``(is_healthy, reason)`` under strict physical integrity gates."""
+    if row.get("status") != "complete":
+        return False, f"status={row.get('status')} ({row.get('steps', 0)}/{row.get('total_steps', 0)})"
+    if int(row.get("steps", 0)) < int(row.get("total_steps", 0)):
+        return False, f"short_rollout={row.get('steps', 0)}/{row.get('total_steps', 0)}"
+    bad_e = float(row.get("bad_edge_max", float("nan")))
+    edge_max = float(row.get("edge_max", float("nan")))
+    if not math.isfinite(bad_e) or bad_e > BAD_EDGE_LIMIT:
+        return False, f"bad_edge_max={bad_e:.4f}"
+    if not math.isfinite(edge_max) or edge_max > EDGE_MAX_LIMIT:
+        return False, f"edge_max={edge_max:.2f}"
+    return True, "ok"
 
 
 def load_run_dir(run_dir: Path) -> dict[str, dict[str, Any]]:
@@ -28,47 +56,107 @@ def load_run_dir(run_dir: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def summarize_run(name: str, scenes: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    completed = sum(1 for r in scenes.values() if r.get("status") == "complete")
-    cloth_rows = [r for r in scenes.values() if r.get("family") == "cloth"]
-    tet_rows = [r for r in scenes.values() if r.get("family") == "tet"]
+def _probe_g(row: dict[str, Any], k: str | None = None) -> float:
+    key = str(row["iterations"]) if k is None else k
+    ps = (row.get("probe_summary") or {}).get(key)
+    if not ps:
+        return float("nan")
+    return float(ps.get("gm_rel_grad", float("nan")))
+
+
+def _probe_mono(row: dict[str, Any], k: str | None = None) -> float:
+    key = str(row["iterations"]) if k is None else k
+    ps = (row.get("probe_summary") or {}).get(key)
+    if not ps:
+        return float("nan")
+    return float(ps.get("monotone_rate", float("nan")))
+
+
+def summarize_paired(
+    name: str,
+    scenes: dict[str, dict[str, Any]],
+    baseline: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
     n_params = next((r["model"]["n_params"] for r in scenes.values() if "model" in r), -1)
 
-    def _group_k(rows: list[dict[str, Any]], k: str | None = None) -> dict[str, float]:
-        g_vals, mono_vals, h1_vals, h5_vals = [], [], [], []
-        for r in rows:
-            key = str(r["iterations"]) if k is None else k
-            ps = (r.get("probe_summary") or {}).get(key)
-            if ps:
-                g_vals.append(float(ps["gm_rel_grad"]))
-                mono_vals.append(float(ps["monotone_rate"]))
-                h1_vals.append(float(ps["hit_1pct_rate"]))
-                h5_vals.append(float(ps["hit_5pct_rate"]))
+    healthy_names: list[str] = []
+    unhealthy: dict[str, str] = {}
+    for sc in ALL_OFFICIAL_SCENES:
+        r = scenes.get(sc)
+        if r is None:
+            unhealthy[sc] = "missing"
+            continue
+        ok, why = scene_health(r)
+        if ok:
+            healthy_names.append(sc)
+        else:
+            unhealthy[sc] = why
+
+    # Strictly paired healthy scenes (both baseline and candidate healthy)
+    paired_names = [
+        sc for sc in healthy_names if sc in baseline and scene_health(baseline[sc])[0]
+    ]
+    paired_rows = [scenes[sc] for sc in paired_names]
+    paired_base = [baseline[sc] for sc in paired_names]
+    cloth_paired = [(scenes[sc], baseline[sc]) for sc in paired_names if scenes[sc]["family"] == "cloth"]
+    tet_paired = [(scenes[sc], baseline[sc]) for sc in paired_names if scenes[sc]["family"] == "tet"]
+
+    def _pair_stats(pairs: list[tuple[dict[str, Any], dict[str, Any]]], k: str | None = None) -> dict[str, Any]:
+        c_vals, b_vals, mono_vals = [], [], []
+        wins, losses = 0, 0
+        for rc, rb in pairs:
+            gc, gb = _probe_g(rc, k), _probe_g(rb, k)
+            if math.isfinite(gc) and math.isfinite(gb):
+                c_vals.append(gc)
+                b_vals.append(gb)
+                if gc < gb:
+                    wins += 1
+                elif gc > gb:
+                    losses += 1
+            mc = _probe_mono(rc, k)
+            if math.isfinite(mc):
+                mono_vals.append(mc)
         return {
-            "gm_rel_grad": _geomean(g_vals),
+            "n_probed": len(c_vals),
+            "gm_rel_grad": _geomean(c_vals),
+            "base_gm_rel_grad": _geomean(b_vals),
+            "wins": wins,
+            "losses": losses,
             "monotone": sum(mono_vals) / len(mono_vals) if mono_vals else float("nan"),
-            "hit_1pct": sum(h1_vals) / len(h1_vals) if h1_vals else float("nan"),
-            "hit_5pct": sum(h5_vals) / len(h5_vals) if h5_vals else float("nan"),
         }
+
+    all_pairs = list(zip(paired_rows, paired_base, strict=True))
+
+    # Timing strictly on paired healthy scenes (uses steady_ms_per_step when available)
+    ms_c = [float(r.get("steady_ms_per_step", r["ms_per_step"])) for r in paired_rows]
+    ms_b = [float(r.get("steady_ms_per_step", r["ms_per_step"])) for r in paired_base]
+    faster_count = sum(1 for c, b in zip(ms_c, ms_b, strict=True) if c < b)
+
+    # Worst-case physical integrity across ALL present scenes (never hiding blowups!)
+    present = list(scenes.values())
+    bad_e_vals = [float(r.get("bad_edge_max", float("nan"))) for r in present if math.isfinite(float(r.get("bad_edge_max", float("nan"))))]
+    edge_max_vals = [float(r.get("edge_max", float("nan"))) for r in present if math.isfinite(float(r.get("edge_max", float("nan"))))]
+    depth_vals = [float(r.get("body_max_depth_mm", 0.0)) for r in present if math.isfinite(float(r.get("body_max_depth_mm", 0.0)))]
 
     return {
         "name": name,
-        "n_scenes": len(scenes),
-        "completed": completed,
         "n_params": n_params,
-        "ms_per_step_mean": sum(r.get("steady_ms_per_step", r["ms_per_step"]) for r in scenes.values())
-        / max(len(scenes), 1),
-        "bad_edge_max": max((r["bad_edge_max"] for r in scenes.values()), default=float("nan")),
-        "body_depth_max_mm": max((r["body_max_depth_mm"] for r in scenes.values()), default=0.0),
-        "all_defK": _group_k(list(scenes.values()), None),
-        "cloth_defK": _group_k(cloth_rows, None),
-        "tet_defK": _group_k(tet_rows, None),
-        "all_K5": _group_k(list(scenes.values()), "5"),
-        "all_K15": _group_k(list(scenes.values()), "15"),
-        "all_K30": _group_k(list(scenes.values()), "30"),
-        "tet_K5": _group_k(tet_rows, "5"),
-        "tet_K15": _group_k(tet_rows, "15"),
-        "tet_K30": _group_k(tet_rows, "30"),
+        "n_present": len(scenes),
+        "healthy_pass": len(healthy_names),
+        "unhealthy": unhealthy,
+        "paired_count": len(paired_names),
+        "all_defK": _pair_stats(all_pairs, None),
+        "cloth_defK": _pair_stats(cloth_paired, None),
+        "tet_defK": _pair_stats(tet_paired, None),
+        "all_K5": _pair_stats(all_pairs, "5"),
+        "all_K15": _pair_stats(all_pairs, "15"),
+        "all_K30": _pair_stats(all_pairs, "30"),
+        "ms_mean": sum(ms_c) / len(ms_c) if ms_c else float("nan"),
+        "base_ms_mean": sum(ms_b) / len(ms_b) if ms_b else float("nan"),
+        "faster_scenes": faster_count,
+        "bad_edge_max_all": max(bad_e_vals) if bad_e_vals else float("nan"),
+        "edge_max_all": max(edge_max_vals) if edge_max_vals else float("nan"),
+        "body_depth_max_mm_all": max(depth_vals) if depth_vals else 0.0,
     }
 
 
@@ -88,28 +176,44 @@ def main() -> None:
             label = Path(path_s).name
         loaded.append((label, load_run_dir(Path(path_s))))
 
-    summaries = [summarize_run(lbl, sc) for lbl, sc in loaded]
+    base_scenes = loaded[0][1]
+    summaries = [summarize_paired(lbl, sc, base_scenes) for lbl, sc in loaded]
+
     print(
-        f"{'Model':24s} {'Params':>8s} {'Pass':>5s} {'defK_g':>8s} {'cloth_g':>8s} "
-        f"{'tet_g':>8s} {'K5_g':>8s} {'K15_g':>8s} {'K30_g':>8s} {'mono':>6s} {'ms/f':>7s} {'badE':>6s}"
+        f"{'Model':22s} {'Params':>7s} {'Clean':>5s} {'defK_g(vsB)':>16s} {'cloth_g':>8s} "
+        f"{'tet_g':>8s} {'W/L':>5s} {'K5_g':>7s} {'K30_g':>7s} {'ms/f(fast)':>12s} "
+        f"{'badE':>6s} {'edgeMax':>9s} {'depMM':>6s}"
     )
-    print("-" * 112)
+    print("-" * 134)
     for s in summaries:
+        a = s["all_defK"]
+        c = s["cloth_defK"]
+        t = s["tet_defK"]
+        wl = f"{a['wins']}/{a['losses']}"
+        def_str = f"{a['gm_rel_grad']:.4f}({a['base_gm_rel_grad']:.4f})"
+        ms_str = f"{s['ms_mean']:5.2f}({s['faster_scenes']:2d}/{s['paired_count']:<2d})"
         print(
-            f"{s['name']:24s} {s['n_params']:8,d} {s['completed']:2d}/{s['n_scenes']:<2d} "
-            f"{s['all_defK']['gm_rel_grad']:8.4f} {s['cloth_defK']['gm_rel_grad']:8.4f} "
-            f"{s['tet_defK']['gm_rel_grad']:8.4f} {s['all_K5']['gm_rel_grad']:8.4f} "
-            f"{s['all_K15']['gm_rel_grad']:8.4f} {s['all_K30']['gm_rel_grad']:8.4f} "
-            f"{s['all_defK']['monotone']:6.3f} {s['ms_per_step_mean']:7.2f} {s['bad_edge_max']:6.3f}"
+            f"{s['name']:22s} {s['n_params']:7,d} {s['healthy_pass']:2d}/15 "
+            f"{def_str:>16s} {c['gm_rel_grad']:8.4f} {t['gm_rel_grad']:8.4f} {wl:>5s} "
+            f"{s['all_K5']['gm_rel_grad']:7.4f} {s['all_K30']['gm_rel_grad']:7.4f} {ms_str:>12s} "
+            f"{s['bad_edge_max_all']:6.3f} {s['edge_max_all']:9.2f} {s['body_depth_max_mm_all']:6.2f}"
         )
 
+    print("\nUnhealthy / failed scenes per model (excluded from paired geomeans):")
+    for s in summaries:
+        if s["unhealthy"]:
+            items = ", ".join(f"{k}: {v}" for k, v in sorted(s["unhealthy"].items()))
+            print(f"  {s['name']:22s} -> {items}")
+        else:
+            print(f"  {s['name']:22s} -> NONE (15/15 strictly healthy)")
+
     if args.per_scene and loaded:
-        print("\nPer-scene breakdown (default K gm_rel_grad | ms/f | status):")
-        header = f"{'Scene':22s} {'Fam':5s} {'K':>2s} " + " ".join(f"{lbl:>20s}" for lbl, _ in loaded)
+        print("\nPer-scene breakdown (default K gm_rel_grad | steady ms/f | health):")
+        header = f"{'Scene':22s} {'Fam':5s} {'K':>2s} " + " ".join(f"{lbl:>22s}" for lbl, _ in loaded)
         print(header)
         print("-" * len(header))
         for scene in ALL_OFFICIAL_SCENES:
-            r0 = loaded[0][1].get(scene)
+            r0 = base_scenes.get(scene)
             if not r0:
                 continue
             k_str = str(r0["iterations"])
@@ -117,12 +221,13 @@ def main() -> None:
             for _, sc in loaded:
                 r = sc.get(scene)
                 if not r:
-                    cols.append(f"{'MISSING':>20s}")
+                    cols.append(f"{'MISSING':>22s}")
                 else:
-                    g = (r.get("probe_summary") or {}).get(k_str, {}).get("gm_rel_grad", float("nan"))
-                    tag = "OK" if r["status"] == "complete" else "FAIL"
-                    ms = r.get("steady_ms_per_step", r["ms_per_step"])
-                    cols.append(f"{g:7.4f} {ms:6.2f}ms {tag:>4s}")
+                    ok, _ = scene_health(r)
+                    g = _probe_g(r, k_str)
+                    ms = float(r.get("steady_ms_per_step", r["ms_per_step"]))
+                    tag = "OK" if ok else "FAIL"
+                    cols.append(f"{g:7.4f} {ms:6.2f}ms {tag:>6s}")
             print(f"{scene:22s} {r0['family']:5s} {r0['iterations']:2d} " + " ".join(cols))
 
     if args.json_out is not None:

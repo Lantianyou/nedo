@@ -214,3 +214,58 @@ def test_equiv_v3_overflow_immunity_at_extreme_gradient() -> None:
     )
     assert bool(torch.isfinite(u).all())
     assert bool(torch.isfinite(next_ls).all())
+
+
+def test_report_excludes_crashed_and_exploded_scenes() -> None:
+    """Verify report.py never includes crashed or edge-exploded scenes in paired geomeans."""
+    from research.official_lopt.report import scene_health, summarize_paired
+
+    ok_base = {
+        "scene": "ballet",
+        "family": "cloth",
+        "iterations": 5,
+        "status": "complete",
+        "steps": 100,
+        "total_steps": 100,
+        "bad_edge_max": 0.0,
+        "edge_max": 2.5,
+        "body_max_depth_mm": 1.0,
+        "ms_per_step": 3.0,
+        "model": {"n_params": 100},
+        "probe_summary": {"5": {"gm_rel_grad": 0.2, "monotone_rate": 1.0}},
+    }
+    ok_tet = {
+        **ok_base,
+        "scene": "teapot-random",
+        "family": "tet",
+        "iterations": 30,
+        "probe_summary": {"30": {"gm_rel_grad": 0.5, "monotone_rate": 1.0}},
+    }
+    crashed_tet = {
+        **ok_tet,
+        "status": "failed",
+        "steps": 30,
+        "probe_summary": {"30": {"gm_rel_grad": 0.0005, "monotone_rate": 1.0}},
+    }
+    exploded_tet = {
+        **ok_tet,
+        "status": "complete",
+        "bad_edge_max": 0.99,
+        "edge_max": 9000.0,
+        "probe_summary": {"30": {"gm_rel_grad": 0.001, "monotone_rate": 1.0}},
+    }
+    assert scene_health(ok_tet)[0] is True
+    assert scene_health(crashed_tet)[0] is False
+    assert scene_health(exploded_tet)[0] is False
+
+    base = {"ballet": ok_base, "teapot-random": ok_tet}
+    s_crash = summarize_paired("crashed", {"ballet": ok_base, "teapot-random": crashed_tet}, base)
+    assert s_crash["healthy_pass"] == 1
+    assert s_crash["paired_count"] == 1
+    # Must reflect ONLY healthy `ballet` (0.2), NOT artificially dragged down by crashed 0.0005!
+    assert abs(s_crash["all_defK"]["gm_rel_grad"] - 0.2) < 1e-6
+
+    s_expl = summarize_paired("exploded", {"ballet": ok_base, "teapot-random": exploded_tet}, base)
+    assert s_expl["healthy_pass"] == 1
+    assert s_expl["bad_edge_max_all"] == pytest.approx(0.99)
+    assert abs(s_expl["all_defK"]["gm_rel_grad"] - 0.2) < 1e-6

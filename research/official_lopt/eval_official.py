@@ -417,9 +417,11 @@ def evaluate_scene(
     body_depth_vals = [r["body_max_depth_mm"] for r in metrics_rows if "body_max_depth_mm" in r]
     body_depth_max = max(body_depth_vals) if body_depth_vals else 0.0
     total_energies = [
-        float(r["energy"].get("total", float("nan")))
+        float(r["energy"]["total"])
+        if "total" in r["energy"]
+        else float(sum(float(v) for v in r["energy"].values()))
         for r in metrics_rows
-        if isinstance(r.get("energy"), dict)
+        if isinstance(r.get("energy"), dict) and len(r["energy"]) > 0
     ]
 
     # Aggregate per-K convergence probes
