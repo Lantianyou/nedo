@@ -28,7 +28,7 @@ def read(root):
             key = m["seed"], r["family"], r["index"]
             if key in group or set(r["rows"]) != set(m["keys"]):
                 raise ValueError("Duplicated scene or missing intervention")
-            group[key] = r
+            group[key] = dict(r, frames=m.get("frames", 0))
     return summary, groups
 
 
@@ -75,10 +75,97 @@ def pair(a, b, seeds):
     )
 
 
+def sequence_stats(group, frames):
+    # Frames within the same trajectory are correlated. Bootstrap whole
+    # seed groups and preserve missing frames as failures after an abort.
+    out = {}
+    for fam in ("all", "proc_cloth", "tet"):
+        keys = sorted(k for k in group if fam == "all" or k[1] == fam)
+        rows = [group[k] for k in keys]
+        methods = list(rows[0]["rows"])
+        # Initial positions, pins and FP64 energy must match bitwise. Each
+        # trajectory freshly computes the Warp FP32 gradient (atomic sums).
+        base = np.array([[r["rows"][m][0]["base"] for m in methods] for r in rows])
+        gap = np.abs(base - base[:, 0:1])
+        grad_delta = float(np.max(gap[:, :, 1] / np.maximum(1e-30, base[:, 0:1, 1])))
+        if not np.isfinite(base).all() or np.any(gap[:, :, [0, 2, 3]]) or grad_delta > 1e-6:
+            raise ValueError("Unmatched start")
+        out[fam] = {}
+        total = {}
+        for method in methods:
+            data = np.full((len(keys), frames, 4, 4), np.nan)
+            for idx, row in enumerate(rows):
+                for i, step in enumerate(row["rows"][method]):
+                    data[idx, i] = [step[k] for k in ("base", "first", "g8", "g30")]
+            valid = (
+                np.isfinite(data).all((2, 3)) & (data[:, :, :, 2].max(2) <= 1e3) & (data[:, :, :, 3].max(2) <= 1e-10)
+            )
+            e0 = data[:, :, 0, 0]
+            g0 = data[:, :, 0, 1]
+            ratios = np.where(valid[:, :, None], data[:, :, :, 1] / np.maximum(g0[:, :, None], 1e-30), 1e6)
+            up = data[:, :, :, 0] > e0[:, :, None] + 1e-12 * np.maximum(1.0, np.abs(e0[:, :, None]))
+            good = (ratios <= 0.01) & ~up & valid[:, :, None]
+            hits = good[:, :, 3]
+            total[method] = hits
+            out[fam][method] = dict(
+                max_init_grad_drift=grad_delta,
+                scenes=len(rows),
+                frames=frames,
+                n=len(rows) * frames,
+                bad=int((~valid).sum()),
+                broken_scenes=int((~valid).any(1).sum()),
+                up1=int(up[:, :, 1].sum()),
+                up30=int(up[:, :, 3].sum()),
+                hit8=int(good[:, :, 2].sum()),
+                hit30=int(hits.sum()),
+                med8=float(np.median(ratios[:, :, 2])),
+                med30=float(np.median(ratios[:, :, 3])),
+                all_hit=int(hits.all(1).sum()),
+                per_frame=hits.sum(0).tolist(),
+                up_by_frame=up[:, :, 1].sum(0).tolist(),
+                bad_by_frame=(~valid).sum(0).tolist(),
+                retained_obs=np.isfinite(data[:, :, 1, :]).all(2).sum(0).tolist(),
+            )
+        for m, x in total.items():
+            diff = x.astype(int) - total["probe"].astype(int)
+            seeds = np.array([k[0] for k in keys])
+            sums = np.array([diff[seeds == s].sum() for s in np.unique(seeds)])
+            sampled = np.random.default_rng(420).choice(sums, size=(5000, len(sums))).sum(1)
+            out[fam][m].update(net_hits=int(diff.sum()), seed_ci=np.quantile(sampled, [0.025, 0.975]).tolist())
+    return out
+
+
+def fits(root):
+    summary = json.loads((root / "summary.json").read_text())
+    if summary["failed"]:
+        raise ValueError("Training runs failed")
+    inputs = [json.loads(f.read_text()) for f in sorted(root.glob("*/memory.json"))]
+    if len(inputs) != summary["succeeded"] or any(row["sha"] != summary["sha"] for row in inputs):
+        raise ValueError("Training events missing")
+    coeff = {f"{r['mode']}_{r['seed']}": r["weights"] for r in inputs}
+    result = dict(
+        git_sha=summary["sha"],
+        job=summary["job"],
+        wall_s=summary["wall_s"],
+        gpu_s=summary["gpu_s"],
+        n=inputs[0]["n"],
+        runs=inputs,
+    )
+    (root / "memory_weights.json").write_text(json.dumps(coeff, indent=2, allow_nan=False) + "\n")
+    (root / "memory_summary.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+
+
 def report(root):
     meta, groups = read(root)
     result: dict = dict(git_sha=meta["sha"], job=meta["job"], wall_s=meta["wall_s"], gpu_s=meta["gpu_s"], explosions=0)
     for mode, group in groups.items():
+        if mode in ("roll", "writes"):
+            roll = sequence_stats(group, next(iter(group.values()))["frames"])
+            result[mode] = roll
+            result["explosions"] += sum(v["broken_scenes"] for v in roll["all"].values())
+            for m, z in roll["all"].items():
+                print(m, z)
+            continue
         result[mode] = {}
         for fam in ("all", "proc_cloth", "tet"):
             keys = sorted(k for k in group if fam == "all" or k[1] == fam)
@@ -109,4 +196,9 @@ def report(root):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("root", type=Path)
-    report(p.parse_args().root)
+    p.add_argument("--fit", action="store_true")
+    args = p.parse_args()
+    if args.fit:
+        fits(args.root)
+    else:
+        report(args.root)

@@ -304,6 +304,20 @@ def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30, pure=False
     return clean(dict(zip(data, torch.stack(list(data.values())).tolist(), strict=True)))
 
 
+WRITES = ("probe", "response", "lock", "prime", "prime_lock", "carry_all", "pure_reset", "pure_carry")
+
+
+def memory_controls(mode, step):
+    """Primer observes once in the first follow-up frame. Lock stops writes."""
+    if mode not in {*WRITES, "fresh2"}:
+        raise ValueError(mode)
+    primer = mode in ("prime", "prime_lock") and step == 0
+    probes = 2 if mode == "fresh2" else int(primer or mode == "probe")
+    read = mode in ("response", "lock", "prime", "prime_lock") and not primer
+    write = mode in ("response", "prime") or primer
+    return probes, read, write
+
+
 def multi_frame(c, st, end, stored, net, w, weights, mode, frames):
     """Close the loop without a teacher. Each frame uses its own state."""
     o = c.oracle
@@ -313,25 +327,27 @@ def multi_frame(c, st, end, stored, net, w, weights, mode, frames):
     latent = write @ stored
     physics = advance(o, st, end, c.dt)
     trace = []
-    for _ in range(frames):
+    for frame_idx in range(frames):
         a = start(o, physics)
         before = measure(o, physics, a)
-        if mode == "carry_all":
+        if mode in ("carry_all", "pure_carry"):
             a = a._replace(prev=carry[0], last=carry[1], log=carry[2])
-        count = {"fresh2": 2, "probe": 1, "response": 0, "carry_all": 0}[mode]
+        if mode == "pure_reset":
+            a = a._replace(log=torch.full_like(a.log, math.log(net.initial_scale)))
+        count, do_read, do_write = memory_controls(mode, frame_idx)
         measures = [before]
         for i in range(30 - count):
             d, log = propose(o, net, a, i)
             gain = None
             if i < count:
                 gain = observed(o, physics, a, d, w)
-            elif i == 0 and mode == "response":
+            elif i == 0 and do_read:
                 gain = read @ read_features(a.g, d.double(), n) + latent + bias
-            elif i == 1:
+            elif i == 1 and not mode.startswith("pure_"):
                 gain = handoff(a, d, w)
             old = a
             a = commit(o, physics, a, d, log, gain)
-            if i == 0 and mode == "response":
+            if i == 0 and do_write:
                 latent = write @ write_features(old.g, a.last.double(), a.g, gain, n)
             if i == 0 or i + 1 + count in (8, 30):
                 measures.append(measure(o, physics, a))
@@ -339,7 +355,7 @@ def multi_frame(c, st, end, stored, net, w, weights, mode, frames):
         trace.append(values)
         if any(any(v is None for v in row) or row[2] > 1e3 or row[3] > 1e-10 for row in values.values()):
             break
-        if mode == "carry_all":
+        if mode in ("carry_all", "pure_carry"):
             carry = (a.prev, a.last, a.log)
         physics = advance(o, physics, a, c.dt)
     return trace
@@ -359,11 +375,9 @@ def evaluate(args, net, w):
     with (args.out / "branches.jsonl").open("w") as out:
         for j, (c, (st, prefix, end, stored)) in enumerate(zip(cases, anchors, strict=True)):
             o = c.oracle
-            if args.mode == "roll":
-                rows = {
-                    m: multi_frame(c, st, end, stored, net, w, weights, m, args.frames)
-                    for m in ("probe", "fresh2", "response", "carry_all")
-                }
+            if args.mode in ("roll", "writes"):
+                modes = WRITES if args.mode == "writes" else ("probe", "fresh2", "response", "carry_all")
+                rows = {m: multi_frame(c, st, end, stored, net, w, weights, m, args.frames) for m in modes}
                 swap = None
                 e, g = measure(o, st, prefix[0])[:2].tolist()
             elif args.mode in ("orientation", "pure"):
@@ -399,7 +413,9 @@ def main():
     p.add_argument("--inputs", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--mode", choices=(*CHANNELS, "within", "across", "pure", "orientation", "roll"), required=True)
+    p.add_argument(
+        "--mode", choices=(*CHANNELS, "within", "across", "pure", "orientation", "roll", "writes"), required=True
+    )
     p.add_argument("--count", type=int, default=16)
     p.add_argument("--frames", type=int, default=8)
     a = p.parse_args()

@@ -78,3 +78,14 @@ def test_permutation_undo(mem):
     b, t = mem.spatial_proposal(o, pointwise, a, 2, "graph")
     torch.testing.assert_close(d, b)
     torch.testing.assert_close(s, t)
+
+
+def test_sequence_memory_controls(mem):
+    at = mem.memory_controls
+    assert at("prime", 0) == at("prime_lock", 0) == (1, False, True)
+    assert at("lock", 0) == (0, True, False)
+    for i in range(1, 8):
+        assert at("lock", i) == at("prime_lock", i) == (0, True, False)
+        assert at("response", i) == at("prime", i) == (0, True, True)
+        assert at("pure_carry", i) == at("pure_reset", i) == (0, False, False)
+        assert at("probe", i) == (1, False, False)
