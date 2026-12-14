@@ -1467,6 +1467,284 @@ class EquivOptV4(EquivOptV3):
 
 
 # ---------------------------------------------------------------------------
+# 7. EquivOptV5: Anisotropic Curvature-Projected O(3)-Equivariant + 6-Scalar Unaliased Feedback
+# ---------------------------------------------------------------------------
+
+
+def _global_feedback_v5_single(
+    raw_g: torch.Tensor,
+    last_g: torch.Tensor,
+    last_u: torch.Tensor,
+) -> torch.Tensor:
+    """6 exact O(3)-invariant, scale-invariant, overflow-safe global feedback scalars (1, 1, 6).
+
+    Adds ``log(||dg|| / ||last_g||)`` (eliminating tiny-step vs 2x-overshoot aliasing where
+    ``||g|| == ||last_g||``) and ``cos(g, last_u)`` (exact 1D step-optimality residual).
+    """
+    g_p = raw_g.abs().amax().clamp_min(1e-30)
+    lg_p = last_g.abs().amax().clamp_min(1e-30)
+    lu_p = last_u.abs().amax().clamp_min(1e-30)
+
+    g_s = raw_g / g_p
+    lg_s = last_g / lg_p
+    lu_s = last_u / lu_p
+
+    g_n_s = g_s.square().sum().add(1e-24).sqrt()
+    lg_n_s = lg_s.square().sum().add(1e-24).sqrt()
+    lu_n_s = lu_s.square().sum().add(1e-24).sqrt()
+
+    has_hist = ((last_u.abs().amax() > 1e-12) & (last_g.abs().amax() > 1e-30)).to(raw_g.dtype)
+    log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    cos_g_lg = has_hist * ((g_s * lg_s).sum() / (g_n_s * lg_n_s))
+    cos_g_lu = has_hist * ((g_s * lu_s).sum() / (g_n_s * lu_n_s))
+
+    dg = raw_g - last_g
+    dg_p = dg.abs().amax().clamp_min(1e-30)
+    dg_s = dg / dg_p
+    dg_n_s = dg_s.square().sum().add(1e-24).sqrt()
+    log_dg_ratio = has_hist * _soft_clip((dg_p.log() + dg_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    cos_dg_lu = has_hist * ((dg_s * lu_s).sum() / (dg_n_s * lu_n_s))
+
+    return torch.stack((has_hist, log_g_ratio, log_dg_ratio, cos_g_lg, cos_dg_lu, cos_g_lu)).view(1, 1, 6)
+
+
+def _global_feedback_v5_packed(
+    raw_g: torch.Tensor,
+    last_g: torch.Tensor,
+    last_u: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Per-mesh 6 exact O(3)-invariant, scale-invariant global feedback scalars (B, 1, 6)."""
+    g_raw_p = torch.segment_reduce(raw_g.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    lg_raw_p = torch.segment_reduce(last_g.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    lu_raw_p = torch.segment_reduce(last_u.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+
+    g_p = g_raw_p.clamp_min(1e-30)
+    lg_p = lg_raw_p.clamp_min(1e-30)
+    lu_p = lu_raw_p.clamp_min(1e-30)
+
+    g_s = raw_g / g_p[node_ids, None]
+    lg_s = last_g / lg_p[node_ids, None]
+    lu_s = last_u / lu_p[node_ids, None]
+
+    g_n_s = torch.segment_reduce(g_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+    lg_n_s = torch.segment_reduce(lg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+    lu_n_s = torch.segment_reduce(lu_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+
+    has_hist = ((lu_raw_p > 1e-12) & (lg_raw_p > 1e-30)).to(raw_g.dtype)
+    log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    dot_g_lg = torch.segment_reduce((g_s * lg_s).sum(-1), "sum", lengths=lengths, unsafe=True)
+    cos_g_lg = has_hist * (dot_g_lg / (g_n_s * lg_n_s))
+    dot_g_lu = torch.segment_reduce((g_s * lu_s).sum(-1), "sum", lengths=lengths, unsafe=True)
+    cos_g_lu = has_hist * (dot_g_lu / (g_n_s * lu_n_s))
+
+    dg = raw_g - last_g
+    dg_p = torch.segment_reduce(dg.abs().amax(-1), "max", lengths=lengths, unsafe=True).clamp_min(1e-30)
+    dg_s = dg / dg_p[node_ids, None]
+    dg_n_s = torch.segment_reduce(dg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+    log_dg_ratio = has_hist * _soft_clip((dg_p.log() + dg_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    dot_dg_lu = torch.segment_reduce((dg_s * lu_s).sum(-1), "sum", lengths=lengths, unsafe=True)
+    cos_dg_lu = has_hist * (dot_dg_lu / (dg_n_s * lu_n_s))
+
+    return torch.stack((has_hist, log_g_ratio, log_dg_ratio, cos_g_lg, cos_dg_lu, cos_g_lu), dim=-1).unsqueeze(1)
+
+
+class EquivOptV5(EquivOptV4):
+    """Anisotropic curvature-projected, unaliased-feedback O(3)-equivariant Learned Optimizer.
+
+    Upgrades EquivOptV4 with two physically motivated, zero-traditional-algorithm signals:
+    1. 7-vector exact O(3)-equivariant input basis adding:
+       - ``v4 = (v0 · u_dg) u_dg``: stiff-curvature / contact-normal projection of gradient
+         (linearly spans both stiff normal ``g_||`` and soft tangent ``g_perp = g - g_||``)
+       - ``v5 = (v0 · u_lu) u_lu``: last-step-aligned projection for oscillation cancellation
+       - ``v6 = log(1 + ||g_n||) * u_g``: log-compressed gradient preventing high-stiffness
+         contact spikes from drowning out soft neighbors during graph diffusion.
+    2. 6-scalar unaliased global feedback adding ``log(||dg|| / ||last_g||)`` and
+       ``cos(g, last_u)`` to cleanly separate undershoot, optimal step, and 2x overshoot.
+    """
+
+    def __init__(
+        self,
+        width: int = 48,
+        n_vecs: int = 8,
+        depth: int = 2,
+        two_hop: bool = True,
+        local_scale_mode: str = "damped",
+        local_scale_cap: float = 2.5,
+        dir_cap: float = 1.0,
+        initial_scale: float = 1e-4,
+        post_rms: bool = False,
+    ) -> None:
+        super().__init__(
+            width=width,
+            n_vecs=n_vecs,
+            depth=depth,
+            two_hop=two_hop,
+            local_scale_mode=local_scale_mode,
+            local_scale_cap=local_scale_cap,
+            dir_cap=dir_cap,
+            initial_scale=initial_scale,
+            post_rms=post_rms,
+        )
+        # 7 input vectors -> n_vecs (no bias -> exact O(3) equivariant)
+        self.vec_in = nn.Linear(7, n_vecs, bias=False)
+        # 6 unaliased global feedback scalars into scale_head
+        self.scale_head = nn.Sequential(nn.Linear(width + 6, width), nn.SiLU(), nn.Linear(width, 1))
+        nn.init.zeros_(self.scale_head[-1].weight)
+        nn.init.constant_(self.scale_head[-1].bias, math.log(3.0))
+
+    def _build_inputs(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+        u_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        u_iso = u_scale.mean(dim=-1, keepdim=True)
+        g_n = raw_g / g_rms
+        lg_n = last_g / g_rms
+        lu_n = last_u / u_iso
+        dg_n = g_n - lg_n
+
+        v0 = _radial_soft_clip(g_n, 10.0)
+        v1 = _radial_soft_clip(lg_n, 10.0)
+        v2 = _radial_soft_clip(lu_n, 10.0)
+        v3 = _radial_soft_clip(dg_n, 10.0)
+
+        n0 = _safe_vec_norm(g_n).clamp_min(1e-12)
+        n1 = _safe_vec_norm(lg_n).clamp_min(1e-12)
+        n2 = _safe_vec_norm(lu_n).clamp_min(1e-12)
+        n3 = _safe_vec_norm(dg_n).clamp_min(1e-12)
+
+        u0 = g_n / n0
+        u1 = lg_n / n1
+        u2 = lu_n / n2
+        u3 = dg_n / n3
+
+        # Exact O(3)-equivariant anisotropic curvature & step projections + log-compressed gradient
+        v4 = (v0 * u3).sum(-1, keepdim=True) * u3
+        v5 = (v0 * u2).sum(-1, keepdim=True) * u2
+        v6 = u0 * (1.0 + n0).log().clamp_max(6.0)
+        vecs = torch.stack((v0, v1, v2, v3, v4, v5, v6), dim=1)
+
+        m0 = v0.square().sum(-1, keepdim=True).add(1e-12).sqrt()
+        m1 = v1.square().sum(-1, keepdim=True).add(1e-12).sqrt()
+        m2 = v2.square().sum(-1, keepdim=True).add(1e-12).sqrt()
+        m3 = v3.square().sum(-1, keepdim=True).add(1e-12).sqrt()
+
+        l0 = _soft_clip(n0.log(), 6.0)
+        l1 = _soft_clip(n1.log(), 6.0)
+        l2 = _soft_clip(n2.log(), 6.0)
+        l3 = _soft_clip(n3.log(), 6.0)
+        l_sec = _soft_clip((n3.log() - (n2 + 1e-4).log()), 6.0)
+
+        c01 = (u0 * u1).sum(-1, keepdim=True)
+        c02 = (u0 * u2).sum(-1, keepdim=True)
+        c03 = (u0 * u3).sum(-1, keepdim=True)
+        c12 = (u1 * u2).sum(-1, keepdim=True)
+        c13 = (u1 * u3).sum(-1, keepdim=True)
+        c23 = (u2 * u3).sum(-1, keepdim=True)
+
+        scalars = torch.cat((l0, l1, l2, l3, l_sec, m0, m1, m2, m3, c01, c02, c03, c12, c13, c23), dim=-1)
+        return scalars, vecs, v0
+
+    def _infer_step(
+        self,
+        gradient: torch.Tensor,
+        last_gradient: torch.Tensor,
+        last_update: torch.Tensor,
+        previous_log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        neighbors: torch.Tensor,
+        row_ptr: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from nedo.nn.network import MeshGraph
+
+        mask = pinned[None, :, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        lg = last_gradient.masked_fill(mask, 0)
+        lu = last_update.masked_fill(mask, 0)
+        g_rms = _free_rms_single(raw_g, pinned)
+        tiny = torch.finfo(last_update.dtype).tiny
+        u_scale = previous_log_scale.exp().clamp_min(tiny)
+        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, MeshGraph(neighbors, row_ptr))
+        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
+        fb = _global_feedback_v5_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
+        controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp() * scaled_dir.unsqueeze(0)
+        return update, log_scale, raw_g
+
+    def forward(
+        self,
+        *,
+        gradient: torch.Tensor,
+        history: Any,
+        pinned: torch.Tensor,
+        graph: Any,
+    ) -> tuple[torch.Tensor, Any]:
+        if not self.training and self._compiled_infer is not None:
+            update, log_scale, raw_g = self._compiled_infer(
+                gradient,
+                history.last_gradient,
+                history.last_update,
+                history.log_scale,
+                pinned,
+                graph.neighbors,
+                graph.row_ptr,
+            )
+            return update, _make_history(raw_g, update, log_scale)
+
+        mask = pinned[None, :, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        lg = history.last_gradient.masked_fill(mask, 0)
+        lu = history.last_update.masked_fill(mask, 0)
+        g_rms = _free_rms_single(raw_g, pinned)
+        tiny = torch.finfo(history.last_update.dtype).tiny
+        u_scale = history.log_scale.exp().clamp_min(tiny)
+        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
+        scaled_dir = _NormalizeBackward.apply(scaled_dir.unsqueeze(0))
+        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
+        fb = _global_feedback_v5_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
+        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
+        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp() * scaled_dir
+        return update, _make_history(raw_g, update, log_scale)
+
+    def forward_packed_raw(
+        self,
+        gradient: torch.Tensor,
+        last_gradient: torch.Tensor,
+        last_update: torch.Tensor,
+        previous_log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+        graph: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mask = pinned[:, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        lg = last_gradient.masked_fill(mask, 0)
+        lu = last_update.masked_fill(mask, 0)
+        g_rms = _free_rms_packed(raw_g, pinned, lengths, node_ids)
+        tiny = torch.finfo(last_update.dtype).tiny
+        u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
+        scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_scale)
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
+        scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
+        pooled = _pool_mean(ns, lengths, node_ids)[:, None]
+        fb = _global_feedback_v5_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
+        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
+        return update, log_scale, raw_g
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -1488,6 +1766,8 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV3(**kwargs)
     if arch == "equiv_v4":
         return EquivOptV4(**kwargs)
+    if arch == "equiv_v5":
+        return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")
 
 

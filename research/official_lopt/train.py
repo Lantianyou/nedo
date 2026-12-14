@@ -277,7 +277,7 @@ def main() -> None:
         "--arch",
         type=str,
         required=True,
-        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3", "equiv_v4"),
+        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3", "equiv_v4", "equiv_v5"),
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
@@ -320,7 +320,7 @@ def main() -> None:
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
         }
-    elif args.arch in ("equiv_v2", "equiv_v3", "equiv_v4"):
+    elif args.arch in ("equiv_v2", "equiv_v3", "equiv_v4", "equiv_v5"):
         model_cfg = {
             "width": args.width,
             "n_vecs": args.n_vecs,
@@ -331,7 +331,7 @@ def main() -> None:
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
         }
-        if args.arch == "equiv_v4" and args.post_rms:
+        if args.arch in ("equiv_v4", "equiv_v5") and args.post_rms:
             model_cfg["post_rms"] = True
     else:
         model_cfg = {

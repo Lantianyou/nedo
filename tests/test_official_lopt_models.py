@@ -11,6 +11,7 @@ from research.official_lopt.models import (
     EquivOptV2,
     EquivOptV3,
     EquivOptV4,
+    EquivOptV5,
     EquivVectorScalarOpt,
     LocalScaleGlobalGNN,
     count_params,
@@ -264,6 +265,45 @@ def test_equiv_v4_post_rms_equivariance_and_packed_parity() -> None:
     u_r, ls_r, _ = net.forward_packed_raw(grad @ q.T, last_g @ q.T, last_u @ q.T, ls, pinned, lengths, node_ids, g)
     assert float((u_r - (u_p @ q.T)).abs().max()) < 1e-5
     assert float((ls_r - ls_p).abs().max()) < 1e-5
+
+
+def test_equiv_v5_equivariance_overflow_and_step0_grads() -> None:
+    """Verify EquivOptV5 exact O(3) equivariance, 1e30 overflow immunity, and step-0 gradients."""
+    torch.manual_seed(11)
+    net = EquivOptV5(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped").train()
+    g = _DummyGraph.grid(4, 4)
+    n = 16
+    grad = torch.randn(n, 3) * 3.0
+    lengths = torch.tensor([n])
+    node_ids = torch.zeros(n, dtype=torch.long)
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[0] = True
+
+    # Step-0 non-zero finite gradients
+    u0, _, _ = net.forward_packed_raw(
+        grad, torch.zeros_like(grad), torch.zeros_like(grad), torch.full((1, 1, 3), -9.2), pinned, lengths, node_ids, g
+    )
+    (grad * u0).sum().backward()
+    cw = net.coeff_head[-1].weight.grad
+    assert cw is not None and bool(torch.isfinite(cw).all()) and float(cw.abs().max()) > 1e-6
+
+    # Exact O(3) equivariance + 1e30 overflow immunity
+    net.eval()
+    _randomize_last_layers(net, seed=12)
+    last_g = torch.randn(n, 3)
+    last_u = torch.randn(n, 3) * 1e-3
+    ls = torch.full((1, 1, 3), -4.0)
+    with torch.no_grad():
+        u_p, ls_p, _ = net.forward_packed_raw(grad, last_g, last_u, ls, pinned, lengths, node_ids, g)
+        q = _random_o3_matrix(seed=23)
+        u_r, ls_r, _ = net.forward_packed_raw(grad @ q.T, last_g @ q.T, last_u @ q.T, ls, pinned, lengths, node_ids, g)
+        assert float((u_r - (u_p @ q.T)).abs().max()) < 1e-5
+        assert float((ls_r - ls_p).abs().max()) < 1e-5
+
+        grad_big = grad.clone()
+        grad_big[3] *= 1e30
+        u_big, ls_big, _ = net.forward_packed_raw(grad_big, last_g * 1e5, last_u, ls, pinned, lengths, node_ids, g)
+        assert bool(torch.isfinite(u_big).all()) and bool(torch.isfinite(ls_big).all())
 
 
 def test_report_excludes_crashed_and_exploded_scenes() -> None:
