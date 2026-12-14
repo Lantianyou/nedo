@@ -29,6 +29,8 @@ just batch-run "$STUDY/batch.json" --collect-dir "$STUDY/results"
   --results "$STUDY/results" > "$STUDY/report.json"
 ```
 
+断连或回收失败时，按[长任务恢复流程](../PLAYBOOKS.md#长任务与断连恢复)只读重建本地镜像。保留原登记和原始失败记录。
+
 做 A/B 时，在登记命令上显式加 `--weights "$CLUSTER_WEIGHTS" --sha256 "$SHA256" --kind ema --step 10000`，或按事前约定选 `online`。路径须为各节点可见的绝对路径。摘要应来自选定的编号权重。先确定选择规则和重复次数，再看结果。当选了多个候选、步数或种子，保留所有登记和失败记录，用独立留出集再验证。当前场景已经被研究使用，不能作为未知分布的证明。
 
 - 每轮 15 个配对任务，默认至少 3 轮。每个任务在同一块卡上用两个独立进程跑完整原生轨迹，轮换两臂顺序。除联合动力学场景 `kick` 外还要在同卡重建两套 FP32 求解器，禁用融合路径和 TF32，跑 8 个固定冷启动问题。原生轨迹、冻结帧和诊断路径的结果分开存放。
@@ -65,9 +67,11 @@ just gpu-run -- python -m research.official_lopt.reference --scene basketball --
 
 ```bash
 .venv/bin/python -m research.official_lopt.training_log "$TRAIN"
+.venv/bin/python -m scripts.research.training_incidents "$TRAIN" > "$REPORT_DIR/incidents.json"
 ```
 
 - 每个训练段使用新的输出目录。恢复训练时提供原来的 `--resume` 和相同的模型、课程、步数与调度配置。恢复点、来源摘要和起始重置数写入新段。新的计数只覆盖当前段，不能替中断前的记录背书。
+- `training_incidents` 会先完整重放日志，再按服装和重置原因汇总，列出每个异常的步号、槽位、帧号、迭代位置和候选能量。输出文件写在独立报告目录中。异常次数没有除以各物体实际参与的次数，不能解读为每件服装的故障率。非有限梯度是整批观测，不能由被重置的槽位反推致因。
 - `attempts.jsonl` 每次尝试一行。`selected` 与 `proposal_energy` 按位置对应。被官方接口过滤的提议记为 `null`。接口没有暴露能量、位置和尺度检查各自的失败原因，因此统一标为 `invalid_proposal`。
 - `nonfinite_gradient` 表示该批梯度非有限，已产生提议的槽位全部重置。`bad_edges` 表示优化器已经接收该提议，帧末检查才触发重置。`horizon` 表示片段正常结束。每个窗口都核对四类重置之和与官方池计数。
 - `accepted` 是整个窗口参与更新的样本数。`optimizer_steps` 统计实际调用次数。`loss_mean` 先对每次更新的接受样本求均值，再对更新求均值。`energy_per_selected_on_updates` 用这些更新中所有选中样本数作分母。两者都衡量提议后的能量，不表示能量下降量。

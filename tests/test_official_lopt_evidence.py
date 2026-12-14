@@ -21,6 +21,7 @@ from research.official_lopt.protocol import (
 )
 from research.official_lopt.train import _measure_peak
 from research.official_lopt.training_log import LEGACY, Accounting, audit, capture_slots, check_job, step_record
+from scripts.research.training_incidents import incidents
 
 
 def _episode():
@@ -102,9 +103,18 @@ def test_training_audit_replays_resets_and_skips(tmp_path):
     assert result["weights_verified"]
     assert result["training_status"] == "review_required"
     assert result["segment_resets"] == dict(horizon=1, invalid_proposal=2, nonfinite_gradient=2, bad_edges=1)
+    report = incidents(tmp_path)
+    assert report["abnormal_resets"] == 5
+    assert report["by_garment"] == {"dress": {"invalid_proposal": 2, "nonfinite_gradient": 2, "bad_edges": 1}}
+    bad, invalid, *_ = report["events"]
+    assert bad == dict(step=11, slot=0, garment="dress", frame=1, iteration=9, budget=10,
+                       reason="bad_edges", proposal_energy=99)
+    assert invalid["reason"] == "invalid_proposal" and invalid["proposal_energy"] is None
     weights.write_bytes(b"different")
     with pytest.raises(ValueError, match="artifact changed"):
         audit(tmp_path)
+    with pytest.raises(ValueError, match="artifact changed"):
+        incidents(tmp_path)
     weights.unlink()
     assert not audit(tmp_path)["weights_verified"]
     _write(tmp_path / "train.jsonl", {**row, "accepted": 6})
