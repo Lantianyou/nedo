@@ -18,7 +18,7 @@ from first_move import block_feature, mass_features, physical, stats
 from learn_first import evaluate_head, tensors
 from response import features
 
-BUDGETS = (1, 2, 3, 5, 6, 7, 8, 15, 28, 29, 30)
+BUDGETS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 27, 28, 29, 30)
 # Controller, active steps, synchronize memory, multiplier on initial proposal.
 METHODS = {
     "bare": (None, 0, True, 1),
