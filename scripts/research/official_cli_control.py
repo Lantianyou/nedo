@@ -74,7 +74,6 @@ def trial(folder: Path, plan: Path, steps: int, mode="native", eager=False) -> d
             for name in ("plan.yaml", "result.json", "metrics.jsonl", "determinism.json"):
                 if (work / name).exists():
                     shutil.copyfile(work / name, folder / name)
-        result = parse((folder / "result.json").read_bytes())
         runtime = None
         if mode != "native":
             runtime = parse((folder / "determinism.json").read_bytes())
@@ -90,62 +89,68 @@ def trial(folder: Path, plan: Path, steps: int, mode="native", eager=False) -> d
                 or runtime["warp_run_to_run"] != (sorted(RECORDS) if mode in ("warp", "both") else [])
             ):
                 raise ValueError("wrong deterministic worker or coverage")
-        rows = [parse(line) for line in (folder / "metrics.jsonl").read_bytes().splitlines()]
-        metrics, terms = telemetry(CASE)
-        if (
-            result["status"] != "complete"
-            or result["case"] != CASE
-            or result["failure"]
-            or result["weights"] != str(WEIGHTS.resolve())
-            or result["steps"] != steps
-            or result["total_steps"] != steps
-            or sha(folder / "plan.yaml") != sha(plan)
-            or [r["step"] for r in rows] != schedule(steps, SPEC["check_stride"])
-            or any(
-                type(row["step"]) is not int
-                or not metrics <= row.keys()
-                or any(not number(row[k]) or row[k] < 0 for k in metrics)
-                or set(row["energy"]) != terms
-                or not all(number(v) for v in row["energy"].values())
-                or row["bad_edge_fraction"] > 1
-                or row["edge_p99"] > row["edge_max"]
-                for row in rows
-            )
+        return inspect_rollout(folder, work, plan, steps, runtime)
+
+
+def inspect_rollout(folder, work, plan, steps, runtime):
+    """Validate official JSON and saved tensors, also for in-process diagnostic runs."""
+    result = parse((folder / "result.json").read_bytes())
+    rows = [parse(line) for line in (folder / "metrics.jsonl").read_bytes().splitlines()]
+    metrics, terms = telemetry(CASE)
+    if (
+        result["status"] != "complete"
+        or result["case"] != CASE
+        or result["failure"]
+        or result["weights"] != str(WEIGHTS.resolve())
+        or result["steps"] != steps
+        or result["total_steps"] != steps
+        or sha(folder / "plan.yaml") != sha(plan)
+        or [r["step"] for r in rows] != schedule(steps, SPEC["check_stride"])
+        or any(
+            type(row["step"]) is not int
+            or not metrics <= row.keys()
+            or any(not number(row[k]) or row[k] < 0 for k in metrics)
+            or set(row["energy"]) != terms
+            or not all(number(v) for v in row["energy"].values())
+            or row["bad_edge_fraction"] > 1
+            or row["edge_p99"] > row["edge_max"]
+            for row in rows
+        )
+    ):
+        raise ValueError("wrong CLI inputs or incomplete rollout")
+    with np.load(work / "rollout.npz", allow_pickle=False) as f:
+        saved = f["saved_steps"].tolist()
+        if steps == SPEC["total_steps"]:
+            native_checks(CASE, result, rows, saved)
+        if any(type(i) is not int for i in saved) or saved != [0, *schedule(steps, SPEC["save_stride"])]:
+            raise ValueError("incomplete saved trajectory")
+        cloth, body = f["positions"], f["body_positions"]
+        if any(
+            a.ndim != 3
+            or a.shape[2] != 3
+            or not a.size
+            or len(a) != len(saved)
+            or a.dtype != np.float32
+            or not np.isfinite(a).all()
+            for a in (cloth, body)
         ):
-            raise ValueError("wrong CLI inputs or incomplete rollout")
-        with np.load(work / "rollout.npz", allow_pickle=False) as f:
-            saved = f["saved_steps"].tolist()
-            if steps == SPEC["total_steps"]:
-                native_checks(CASE, result, rows, saved)
-            if any(type(i) is not int for i in saved) or saved != [0, *schedule(steps, SPEC["save_stride"])]:
-                raise ValueError("incomplete saved trajectory")
-            cloth, body = f["positions"], f["body_positions"]
-            if any(
-                a.ndim != 3
-                or a.shape[2] != 3
-                or not a.size
-                or len(a) != len(saved)
-                or a.dtype != np.float32
-                or not np.isfinite(a).all()
-                for a in (cloth, body)
-            ):
-                raise ValueError("invalid trajectory")
+            raise ValueError("invalid trajectory")
 
-            def digest(array):
-                return hashlib.sha256(array.tobytes()).hexdigest()
+        def digest(array):
+            return hashlib.sha256(array.tobytes()).hexdigest()
 
-            return dict(
-                runtime=runtime,
-                initial=digest(cloth[0]),
-                first_saved=digest(cloth[1]),
-                last=digest(cloth[-1]),
-                body=digest(body),
-                frames=[dict(step=step, sha256=digest(frame)) for step, frame in zip(saved, cloth, strict=True)],
-                metrics=[{k: v for k, v in row.items() if k != "seconds"} for row in rows],
-                metrics_sha256=sha(folder / "metrics.jsonl"),
-                maxima=native_maxima(rows),
-                first_limit=next((r["step"] for r in rows if not passes_edges(r)), None),
-            )
+        return dict(
+            runtime=runtime,
+            initial=digest(cloth[0]),
+            first_saved=digest(cloth[1]),
+            last=digest(cloth[-1]),
+            body=digest(body),
+            frames=[dict(step=step, sha256=digest(frame)) for step, frame in zip(saved, cloth, strict=True)],
+            metrics=[{k: v for k, v in row.items() if k != "seconds"} for row in rows],
+            metrics_sha256=sha(folder / "metrics.jsonl"),
+            maxima=native_maxima(rows),
+            first_limit=next((r["step"] for r in rows if not passes_edges(r)), None),
+        )
 
 
 def compare(left, right):
@@ -173,6 +178,21 @@ def compare(left, right):
     return result
 
 
+def diagnostic_plan(original, out, steps, eager):
+    plan = original
+    if steps != SPEC["total_steps"] or eager:
+        config = yaml.safe_load(original.read_text())
+        for key in ("base_config", "sequence"):
+            config[key] = str((original.parent / config[key]).resolve())
+        config["steps"] = steps
+        if eager:
+            config["solver"]["cuda_graph"] = False
+        plan = out / original.name
+        with plan.open("x") as f:
+            yaml.safe_dump(config, f, sort_keys=False)
+    return plan
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", default=5280, type=int)
@@ -187,18 +207,8 @@ def main():
     sys.path.insert(0, str(ROOT))
     validate_source()
     original = plan_for(CASE)
-    plan = original
     args.out.mkdir(parents=True, exist_ok=True)
-    if args.steps != SPEC["total_steps"] or args.eager:
-        config = yaml.safe_load(original.read_text())
-        for key in ("base_config", "sequence"):
-            config[key] = str((original.parent / config[key]).resolve())
-        config["steps"] = args.steps
-        if args.eager:
-            config["solver"]["cuda_graph"] = False
-        plan = args.out / original.name
-        with plan.open("x") as f:
-            yaml.safe_dump(config, f, sort_keys=False)
+    plan = diagnostic_plan(original, args.out, args.steps, args.eager)
     inputs = dict(
         diagnostic_only=True,
         mode=args.mode,
