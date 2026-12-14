@@ -103,3 +103,48 @@ def test_second_transition_uses_no_new_probe(fm):
     h = wrapper.history(prev.double(), g.double(), last.double(), d.double())
     torch.testing.assert_close(h, wrapper.history(2 * prev.double(), 2 * g.double(), 4 * last.double(), 4 * d.double()))
     torch.testing.assert_close(prefix(g, prev, last, log, None, None, 2), net(g, prev, last, log, None, None, 2))
+
+
+def test_online_training_recovers_known_length_without_labels(fm):
+    training = importlib.import_module("transition")
+
+    class Quadratic:
+        def __init__(self, curvature):
+            self.curvature = curvature
+
+        def evaluate_direct_step(self, state, x, *, need_energy):
+            assert not need_energy
+            # The component orthogonal to d smooths the cosine at the optimum.
+            g = self.curvature * x + x.new_tensor([[1.0, 0.2, 0.0]])
+            return SimpleNamespace(grad_f64=g, direct_fast_path=True)
+
+    d = torch.tensor([[-1.0, 0.0, 0.0]], dtype=torch.float64)
+    rows = []
+    with torch.random.fork_rng(devices=[]):
+        for log_c in torch.linspace(-2.0, 2.0, 64, dtype=torch.float64):
+            rows.append((Quadratic(log_c.exp()), None, d * 0.0, d, log_c.view(1)))
+        w, errors = training.fit(rows, 64, 12)
+    # The optimum is alpha = 1/c, independently of the orthogonal component.
+    torch.testing.assert_close(w, w.new_tensor([-1.0, 0.0]), rtol=0, atol=0.03)
+    assert errors[-1] < 0.05 * errors[0]
+
+
+def test_first_reference_changes_magnitude_only(fm):
+    from nedo.network.multiscale import MultiScaleOptimizer
+    from nedo.numerics.coarsening import MeshGraph
+
+    g = torch.tensor([[0.15, 0.03, 0.2], [0.2, -0.1, 0.3]])
+    graph = MeshGraph(neighbors=torch.tensor([1, 0]), row_ptr=torch.tensor([0, 1, 2]))
+    model = MultiScaleOptimizer(width=32, levels=1)
+    with torch.no_grad():
+        model.direction_head[-1].bias.fill_(0.5)
+        zero = torch.zeros_like(g)
+
+        def proposal(log):
+            return model(g, zero, zero, g.new_full((1, 3), log), torch.tensor([False, True]), graph, 0)
+
+        a, sa = proposal(0.0)
+        b, sb = proposal(-9.0)
+        assert a.norm() > 0
+        torch.testing.assert_close(a * g.new_tensor(-9.0).exp(), b, atol=1e-9, rtol=1e-5)
+        torch.testing.assert_close(sa - 9.0, sb)

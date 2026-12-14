@@ -53,8 +53,9 @@ def read(folder):
                 raise ValueError("Hidden safeguards")
             methods[name][key] = r
     ref = methods["ls1"]
+    n_budgets = len({k[3] for k in ref})
     expected = sum(
-        json.loads((folder / p["name"] / "study.json").read_text())["args"]["count"] * 2 * 4
+        json.loads((folder / p["name"] / "study.json").read_text())["args"]["count"] * 2 * n_budgets
         for p in plan["points"]
         if p["name"].startswith("ls1_")
     )
@@ -76,7 +77,7 @@ def read(folder):
         wall_s=batch["wall_s"],
         gpu_s=batch["gpu_s"],
         sha256=weights["sha256"],
-        n=expected // 4,
+        n=expected // n_budgets,
         gdiff=gd,
         ediff=ed,
         explosions=sum(r["exploded"] for v in methods.values() for r in v.values()),
@@ -120,7 +121,10 @@ def report(root, campaign="native"):
         ids = sorted(k[:3] for k in methods["ls1"] if k[3] == "k1" and (fam == "all" or k[1] == fam))
         seeds = np.array([k[0] for k in ids])
         print(fam, "up1 up2  med1 med2 med8 hits8 med30 p90 hits30 up30 >1 fail ms")
-        for budget in ("k1", "k2", "g8", "g30"):
+        budgets = ["k1", "k2", "g8", "g30"]
+        if (*ids[0], "g60") in methods["ls1"]:
+            budgets.append("g60")
+        for budget in budgets:
             rec = {name: summarize([rows[(*k, budget)] for k in ids]) for name, rows in methods.items()}
             for name, a in rec.items():
                 w = info[fam]["methods"].setdefault(name, {})
@@ -131,7 +135,7 @@ def report(root, campaign="native"):
                 print(
                     f"{name:12} {w['k1']['up']:3} {w['k2']['up']:3} {w['k1']['med']:5.2f} {w['k2']['med']:5.2f} {w['g8']['med']:6.4f} {w['g8']['hits']:3} {x['med']:6.4g} {x['p90']:6.3f} {x['hits']:3} {x['up']:3} {x['above1']:3} {x['failed']:2} {x['ms']:5.1f}"
                 )
-            if budget in ("g8", "g30"):
+            if budget in ("g8", "g30", "g60"):
                 for name, a in rec.items():
                     for other, b in rec.items():
                         if name == other:
@@ -140,6 +144,32 @@ def report(root, campaign="native"):
                         ratios = np.maximum(a[1], 1e-15) / np.maximum(b[1], 1e-15)
                         result["paired_median"] = float(np.median(ratios))
                         info[fam]["paired"].setdefault(f"{name}/{other}", {})[budget] = result
+            if budget in ("g30", "g60") and fam == "all":
+                reference = [methods["ls1"][(*k, "g30")] for k in ids]
+                base = summarize(reference)
+                audit = info.setdefault("vs_ls30", {})
+                for name, a in rec.items():
+                    current = [methods[name][(*k, budget)] for k in ids]
+                    off = np.flatnonzero(a[2] != base[2])
+                    changed = [
+                        dict(
+                            seed=ids[i][0],
+                            case=current[i]["sample_id"],
+                            regime=current[i]["case_meta"]["regime"],
+                            old=float(base[1][i]),
+                            new=float(a[1][i]),
+                            gained=bool(a[2][i]),
+                        )
+                        for i in off
+                    ]
+                    ms = np.array([v["wall_ms"] for v in current])
+                    ms0 = np.array([v["wall_ms"] for v in reference])
+                    audit.setdefault(name, {})[budget] = dict(
+                        **compare(a, base, seeds),
+                        changed=changed,
+                        faster=int((ms < ms0).sum()),
+                        time_ratio=float(np.median(ms / ms0)),
+                    )
     (root / f"{campaign}_results.json").write_text(json.dumps(info, indent=2, allow_nan=False) + "\n")
 
 
