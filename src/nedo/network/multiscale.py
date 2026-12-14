@@ -35,7 +35,7 @@ from ..numerics.coarsening import COARSEN_PASSES, MeshGraph, MultigridMeshGraph
 MIN_LOG_SCALE = -20.0
 EARLY_LEVEL2_ITERS = 5
 VALID_LEVELS = (1, 2, 3)
-VALID_FUSIONS = ("always", "early", "gated")
+VALID_FUSIONS = ("always", "early", "gated", "early_all", "early_fine")
 _HIERARCHY_CACHE_MAXSIZE = 128
 
 
@@ -396,9 +396,16 @@ class MultiScaleGraphBlock(nn.Module):
         gate1: torch.Tensor | None = None,
         gate2: torch.Tensor | None = None,
         use_level2: bool = True,
+        fine_control: bool = False,
     ) -> torch.Tensor:
         v = self.norm1(x)
-        delta = self.projection(_neighbor_mean_batched(graph, v))
+        fine_mean = _neighbor_mean_batched(graph, v)
+        delta = self.projection(fine_mean)
+        if fine_control:
+            # Same projections, parameters and hop count as both coarse branches.
+            for first, second in ((self.c1_proj1, self.c1_proj2), (self.c2_proj1, self.c2_proj2)):
+                if first is not None and second is not None:
+                    delta = delta + second(_neighbor_mean_batched(graph, F.silu(first(fine_mean))))
 
         if (
             self.c1_proj1 is not None
@@ -464,6 +471,8 @@ class MultiScaleOptimizer(nn.Module):
             - ``"always"``: all configured coarse levels active on every iteration.
             - ``"early"``: disables only the coarsest (level-2) branch of a 3-level model after the first
               5 iterations (active for ``iteration < 5``, disabled for ``iteration >= 5``).
+            - ``"early_all"``: disable both residual branches after the first five proposals.
+            - ``"early_fine"``: same schedule and weights, but both branches use fine neighbors.
             - ``"gated"``: per-state sigmoid gates predicted from normalized gradient, gradient change,
               actual displacement, and intra-cluster coherence (zero scene/material IDs).
         depth: Number of message-passing blocks (default ``1``).
@@ -848,7 +857,10 @@ class MultiScaleOptimizer(nn.Module):
             u_hat = soft_clip(prev_step / update_scale)
             features = torch.cat((g_hat, g_prev_hat, u_hat), dim=-1)
 
-            hierarchy = get_topology_hierarchy(graph, self.levels) if self.levels >= 2 else None
+            early = iteration < EARLY_LEVEL2_ITERS
+            fine_control = self.fusion == "early_fine" and early
+            use_coarse = self.fusion != "early_fine" and (self.fusion != "early_all" or early)
+            hierarchy = get_topology_hierarchy(graph, self.levels) if self.levels >= 2 and use_coarse else None
             use_level2 = not (self.fusion == "early" and self.levels == 3 and iteration >= EARLY_LEVEL2_ITERS)
 
             gates: torch.Tensor | None = None
@@ -863,7 +875,9 @@ class MultiScaleOptimizer(nn.Module):
             for idx, block in enumerate(self.blocks):
                 g1 = gates[:, idx, 0].view(batch, 1, 1) if gates is not None else None
                 g2 = gates[:, idx, 1].view(batch, 1, 1) if (gates is not None and self.levels >= 3) else None
-                hidden = block(hidden, graph, hierarchy, gate1=g1, gate2=g2, use_level2=use_level2)
+                hidden = block(
+                    hidden, graph, hierarchy, gate1=g1, gate2=g2, use_level2=use_level2, fine_control=fine_control
+                )
 
             normalized = self.output_norm(hidden)
             direction = _normalize_backward(torch.tanh(self.direction_head(normalized)))

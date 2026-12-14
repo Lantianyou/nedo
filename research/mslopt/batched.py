@@ -136,7 +136,7 @@ def resolve_variant_model(
     initial_scale: float,
     seed: int,
 ) -> tuple[nn.Module, VariantModelSpec]:
-    """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a5``."""
+    """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a7``."""
     MultiScaleOptimizer = _import_multiscale_optimizer()
     torch.manual_seed(int(seed))
     random.seed(int(seed))
@@ -152,6 +152,8 @@ def resolve_variant_model(
         levels, fusion, actual_width, target_params = 3, "early", width, None
     elif variant == "a4":
         levels, fusion, actual_width, target_params = 3, "gated", width, None
+    elif variant in ("a6", "a7"):
+        levels, fusion, actual_width, target_params = 3, ("early_all" if variant == "a6" else "early_fine"), width, None
     elif variant == "a5":
         levels, fusion = 1, "always"
         ref_a4 = MultiScaleOptimizer(
@@ -753,6 +755,8 @@ def train_variant(
         return bdata.TRAIN_SEED_BASE + int(seed) * 10_000 + reset_counter * 13
 
     def _sample_k_horizon(remaining: int) -> int:
+        if run_metadata.get("first_five"):
+            return 5
         k_h = horizon_rng.choice(TRAIN_K_HORIZONS)
         if steps < 40 and remaining > 0:
             k_h = min(k_h, max(5, steps // 2))
@@ -899,9 +903,9 @@ def train_variant(
                     b_idx = torch.tensor(bad_slots, dtype=torch.long, device=device)
                     x[b_idx] = pool.candidate[b_idx].detach()
                     grad[b_idx] = pool.compute_grads(x)[b_idx].detach()
-                    last_grad[b_idx].zero_()
-                    last_step[b_idx].zero_()
-                    log_scale[b_idx].fill_(math.log(spec.initial_scale))
+                    last_grad[b_idx] = 0
+                    last_step[b_idx] = 0
+                    log_scale[b_idx] = math.log(spec.initial_scale)
 
                 # End of sampled iteration horizon -> commit frame or reset fresh cloth
                 if iteration >= k_horizon:
@@ -1322,8 +1326,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--variant",
         type=str,
         required=True,
-        choices=["a0", "a1", "a2", "a3", "a4", "a5", "references"],
-        help="Variant to train+eval (a0..a5) or frozen external reference suite (references)",
+        choices=["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "references"],
+        help="Variant to train+eval (a0..a7) or frozen external reference suite (references)",
     )
     p.add_argument("--width", type=int, default=96, help="Base hidden width (default: 96)")
     p.add_argument("--depth", type=int, default=1, help="Graph block depth (default: 1)")
@@ -1353,6 +1357,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["standard", "fast", "smoke"],
         help="Held-out evaluation suite size (standard=144, fast=72, smoke=6 samples)",
     )
+    p.add_argument("--freeze-backbone", action="store_true", help="Train only new residual and gate weights")
+    p.add_argument("--first-five", action="store_true", help="Train only the first five steps of each frame")
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate model/checkpoint directly")
     p.add_argument("--checkpoint", type=Path, default=None, help="Optional checkpoint .pt to load for --eval-only")
     p.add_argument("--cpu-threads", type=int, default=None, help="Optional torch.set_num_threads override on CPU")
@@ -1466,6 +1472,16 @@ def main(argv: list[str] | None = None) -> int:
             model.load_state_dict(sd, strict=True)
             warm_info["loaded_checkpoint"] = str(args.checkpoint)
 
+        if args.freeze_backbone:
+            if spec.levels == 1 or not warm_info["warm_started"]:
+                raise ValueError("Freezing requires an initialized backbone and new branches")
+            if spec.fusion in ("early_all", "early_fine") and not (args.first_five or args.eval_only):
+                raise ValueError("Frozen early-only branches require --first-five")
+            keys = model.backbone_keys()
+            for name, param in model.named_parameters():
+                param.requires_grad_(name not in keys)
+        run_meta.update(freeze_backbone=args.freeze_backbone, first_five=args.first_five,
+                        trainable=sum(p.numel() for p in model.parameters() if p.requires_grad))
         model = model.to(device=device)
         effective_lr = (
             float(args.lr)
