@@ -547,6 +547,49 @@ class CoupledSystemOracle:
     ) -> None:
         del phys, x_final_f64, body_final
 
+    @torch.no_grad()
+    def apply_exact_hvp_batched(self, phys: PhysicsState, V_f64: torch.Tensor) -> torch.Tensor | None:
+        """Exact batched FP64 Warp HVP when all active terms are covered; ``None`` otherwise."""
+        sys = self.system
+        if (
+            getattr(sys, "abd", None) is not None
+            or getattr(sys, "rod", None) is not None
+            or getattr(sys, "surface_ipc_engine", None) is not None
+            or bool(getattr(sys, "body_vertex_couplings", ()))
+        ):
+            return None
+        tet = getattr(sys, "tet", None)
+        if tet is not None and float(getattr(tet, "ground_stiffness", 0.0)) > 0.0:
+            return None
+        static = getattr(self, "_exact_hvp_static", None)
+        if static is None:
+            from ..kernels.exact_hvp import build_exact_hvp_static
+
+            cloth = getattr(sys, "cloth_model", None)
+            slices = getattr(sys, "slices", {})
+            static = build_exact_hvp_static(
+                num_nodes=self.num_nodes,
+                pinned=self.pinned,
+                device=self._dev,
+                cloth_model=cloth,
+                cloth_offset=int(slices["cloth"].start) if (cloth is not None and "cloth" in slices) else 0,
+                tet_system=tet,
+                tet_offset=int(slices["tet"].start) if (tet is not None and "tet" in slices) else 0,
+                vertex_springs=list(getattr(sys, "vertex_spring_couplings", ())),
+            )
+            self._exact_hvp_static = static
+        from ..kernels.exact_hvp import apply_warp_exact_hvp_batched
+
+        return apply_warp_exact_hvp_batched(
+            static,
+            phys.x,
+            phys.x_prev,
+            V_f64,
+            x_lag_f64=phys.x_lag,
+            contacts=None,
+            layout="N3B",
+        )
+
 
 class SceneOracle:
     """Canonical ``PhysicsOracle`` unifying NeDO cloth/tet ``Model`` + ``Energy`` + ``DAT`` + ``JointBody``.
@@ -1602,6 +1645,46 @@ class SceneOracle:
             else:
                 self._reuse_snapshot = None
         return x_next, v_next, terms
+
+    @torch.no_grad()
+    def apply_exact_hvp_batched(self, phys: PhysicsState, V_f64: torch.Tensor) -> torch.Tensor | None:
+        """Exact batched FP64 Warp HVP for pure cloth scenes (without Stitch/JointBody/Tet)."""
+        if (
+            self.joint is not None
+            or self.model.tets is not None
+            or isinstance(self.energy, self._stitch_energy_cls)
+            or self.attachment_targets_fn is not None
+            or (isinstance(phys.ctx, dict) and phys.ctx.get("attachment_targets") is not None)
+        ):
+            return None
+        static = getattr(self, "_exact_hvp_static", None)
+        if static is None:
+            from ..kernels.exact_hvp import build_exact_hvp_static
+
+            static = build_exact_hvp_static(
+                num_nodes=self._n,
+                pinned=self._pinned,
+                device=self._dev,
+                cloth_model=self.model,
+                cloth_offset=0,
+            )
+            self._exact_hvp_static = static
+        from ..kernels.exact_hvp import apply_warp_exact_hvp_batched, pack_cloth_dynamic_contacts
+
+        ctx = phys.ctx if isinstance(phys.ctx, dict) else {}
+        body_contact = ctx.get("body_contact")
+        snap = ctx.get("collision_snapshot")
+        cloth_pairs = snap.contacts if snap is not None else None
+        contacts = pack_cloth_dynamic_contacts(self.model, body_contact, cloth_pairs, self._dev)
+        return apply_warp_exact_hvp_batched(
+            static,
+            phys.x,
+            phys.x_prev,
+            V_f64,
+            x_lag_f64=phys.x_lag,
+            contacts=contacts,
+            layout="N3B",
+        )
 
     def step_frame(
         self,

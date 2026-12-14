@@ -5,12 +5,14 @@ from .config import (
     DATJacMode,
     DATNormalMode,
     GraphDispatchMode,
+    HistorySubspaceMode,
     LSMode,
     NPCOv2Config,
     SolverBudget,
     StepPolicy,
     SubspaceMode,
 )
+from .history_subspace import HistorySubspaceResult, try_history_subspace_step
 from .oracle import (
     CoupledSystemOracle,
     FoundationSolverOracle,
@@ -56,6 +58,8 @@ __all__ = [
     "FrameSolveResult",
     "FrameTelemetry",
     "GraphDispatchMode",
+    "HistorySubspaceMode",
+    "HistorySubspaceResult",
     "LSMode",
     "LineSearchOutcome",
     "LineSearchResult",
@@ -85,4 +89,5 @@ __all__ = [
     "run_line_search_1d",
     "solve_subspace_2d_num",
     "solve_subspace_4d_anchored",
+    "try_history_subspace_step",
 ]

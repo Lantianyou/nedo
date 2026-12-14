@@ -54,6 +54,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit override for AMG refresh interval (defaults to checkpoint config)",
     )
+    parser.add_argument(
+        "--exact-subspace-hvp",
+        action="store_true",
+        help="Use batched Warp FP64 exact HVP inside the 2D/4D micro-subspace when supported by the oracle",
+    )
+    parser.add_argument(
+        "--history-subspace",
+        action="store_true",
+        help="Enable strictly causal cross-frame historical subspace warm-start (C7) at k=0",
+    )
+    parser.add_argument(
+        "--history-subspace-mode",
+        type=str,
+        default=None,
+        choices=("safeguarded", "conservative"),
+        help="Safeguard mode for cross-frame history subspace warm-start",
+    )
     parser.add_argument("--include-pure-tier0", action="store_true", help="Also evaluate Pure Tier-0 (max_escalations=0)")
     parser.add_argument(
         "--include-no-gnn",
@@ -89,6 +106,12 @@ def resolve_eval_npco_solver_config(
         if args.amg_refresh_interval < 1:
             raise ValueError(f"--amg-refresh-interval must be >= 1, got {args.amg_refresh_interval}")
         overrides["amg_refresh_interval"] = int(args.amg_refresh_interval)
+    if getattr(args, "exact_subspace_hvp", False):
+        overrides["use_exact_subspace_hvp"] = True
+    if getattr(args, "history_subspace", False):
+        overrides["use_history_subspace"] = True
+    if getattr(args, "history_subspace_mode", None) is not None:
+        overrides["history_subspace_mode"] = str(args.history_subspace_mode)
     return dataclasses.replace(base_cfg, **overrides)
 
 

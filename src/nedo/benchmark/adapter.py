@@ -12,9 +12,15 @@ from typing import Any
 
 import torch
 
-from ..bench_v2.problem import BenchProblem, FrameControl, StepContext
+from ..bench_v2.problem import BenchProblem, ClothIPCProblem, CoupledSmoothProblem, FrameControl, StepContext
 from ..bench_v2.solvers import StepOutcome, _DATTracker, _init_candidate
 from ..kernels.dynamic_contact import HOIFusedPhysicsEngine
+from ..kernels.exact_hvp import (
+    ExactHVPStaticData,
+    apply_warp_exact_hvp_batched,
+    build_exact_hvp_static,
+    pack_cloth_dynamic_contacts,
+)
 from ..network.checkpoint import load_npco_v2_checkpoint
 from ..network.npco import ProposalNetwork
 from ..numerics.coarsening import MultigridMeshGraph, build_graph
@@ -118,6 +124,73 @@ class BenchProblemOracle:
             if isinstance(eng, HOIFusedPhysicsEngine) and bool(eng.supports_problem):
                 self._hoi_fused = eng
                 self._hoi_cpack = eng.build_static_contact_pack()
+
+        self._exact_hvp_static: ExactHVPStaticData | None = self._build_exact_hvp_static_if_eligible(problem)
+
+    def _build_exact_hvp_static_if_eligible(self, problem: BenchProblem) -> ExactHVPStaticData | None:
+        """Build cached Warp FP64 Exact HVP data ONLY when 100% of active terms are covered."""
+        if isinstance(problem, ClothIPCProblem):
+            return build_exact_hvp_static(
+                num_nodes=problem.num_nodes,
+                pinned=problem.pinned,
+                device=self._dev,
+                cloth_model=problem.model,
+                cloth_offset=0,
+            )
+        if isinstance(problem, CoupledSmoothProblem):
+            sys = problem.system
+            if (
+                getattr(sys, "abd", None) is not None
+                or getattr(sys, "rod", None) is not None
+                or getattr(sys, "surface_ipc_engine", None) is not None
+                or bool(getattr(sys, "body_vertex_couplings", ()))
+            ):
+                return None
+            tet = getattr(sys, "tet", None)
+            if tet is not None and float(getattr(tet, "ground_stiffness", 0.0)) > 0.0:
+                return None
+            cloth = getattr(sys, "cloth_model", None)
+            slices = getattr(sys, "slices", {})
+            return build_exact_hvp_static(
+                num_nodes=problem.num_nodes,
+                pinned=problem.pinned,
+                device=self._dev,
+                cloth_model=cloth,
+                cloth_offset=int(slices["cloth"].start) if (cloth is not None and "cloth" in slices) else 0,
+                tet_system=tet,
+                tet_offset=int(slices["tet"].start) if (tet is not None and "tet" in slices) else 0,
+                vertex_springs=list(getattr(sys, "vertex_spring_couplings", ())),
+            )
+        return None
+
+    @property
+    def supports_exact_hvp(self) -> bool:
+        return self._exact_hvp_static is not None
+
+    @torch.no_grad()
+    def apply_exact_hvp_batched(self, phys: PhysicsState, V_f64: torch.Tensor) -> torch.Tensor | None:
+        """Compute exact batched FP64 Warp HVP ``H(x; x_lag) @ V``; returns ``None`` on uncovered scenes."""
+        if self._exact_hvp_static is None:
+            return None
+        contacts = None
+        if isinstance(self.problem, ClothIPCProblem):
+            ctx = phys.ctx
+            body_contact = ctx.body_contact if ctx is not None else None
+            cloth_pairs = (
+                ctx.collision_snapshot.contacts
+                if (ctx is not None and ctx.collision_snapshot is not None)
+                else None
+            )
+            contacts = pack_cloth_dynamic_contacts(self.problem.model, body_contact, cloth_pairs, self._dev)
+        return apply_warp_exact_hvp_batched(
+            self._exact_hvp_static,
+            phys.x,
+            phys.x_prev,
+            V_f64,
+            x_lag_f64=phys.x_lag,
+            contacts=contacts,
+            layout="N3B",
+        )
 
     @property
     def num_nodes(self) -> int:

@@ -74,6 +74,7 @@ class OptimizerState:
     step_in_frame: int = 0
     secant_s: list[torch.Tensor] = field(default_factory=list)
     secant_y: list[torch.Tensor] = field(default_factory=list)
+    frame_dx_history: list[torch.Tensor] = field(default_factory=list)
 
     @classmethod
     def zeros(cls, n_nodes: int, latent_dim: int, device: torch.device) -> OptimizerState:
@@ -100,6 +101,25 @@ class OptimizerState:
         self.step_in_frame = 0
         self.secant_s.clear()
         self.secant_y.clear()
+
+    def record_frame_delta(
+        self,
+        dx_f64: torch.Tensor,
+        pinned: torch.Tensor,
+        *,
+        max_window: int = 8,
+    ) -> None:
+        """Append committed frame displacement ``x_final - x_prev`` to causal cross-frame buffer."""
+        if max_window <= 0:
+            return
+        d64 = dx_f64.detach().double().masked_fill(pinned[:, None], 0.0)
+        if not bool(torch.isfinite(d64).all()):
+            return
+        if float(d64.norm().item()) <= 1e-12:
+            return
+        self.frame_dx_history.append(d64.clone())
+        while len(self.frame_dx_history) > int(max_window):
+            self.frame_dx_history.pop(0)
 
     def detach_graph(self) -> None:
         """Detach autograd graph for truncated BPTT boundaries (W=1 or W>1)."""
@@ -181,6 +201,9 @@ class FrameTelemetry:
     energy_evals: int = 0
     grad_evals: int = 0
     fd_hvps: int = 0
+    exact_hvps: int = 0
+    history_subspace_attempts: int = 0
+    history_subspace_accepts: int = 0
     tier0_first_try_accepts: int = 0
     tier0_accepts: int = 0
     tier0_rejects: int = 0

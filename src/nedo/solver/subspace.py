@@ -200,22 +200,27 @@ def solve_subspace_2d_num(
     secant_op: SurrogateAnchoredSecantOp,
     *,
     reg_eps: float = 1e-6,
+    precomputed_hv: torch.Tensor | None = None,
 ) -> SubspaceSolveOutput:
-    """Strict No-GNN control: 0-HVP 2D Secant Subspace in ``span[p_vcycle, s_prev]``.
+    """Strict No-GNN control: 2D Subspace in ``span[p_vcycle, s_prev]``.
 
-    Preserves autograd on ``p_vcycle`` when ``p_vcycle.requires_grad`` is True and enforces
-    identical finiteness & strict descent safeguards in training and inference.
+    Uses ``precomputed_hv`` (e.g. exact batched Warp FP64 HVP) when provided, falling back to
+    0-HVP ``secant_op.apply_batched``. Preserves autograd on ``p_vcycle`` when ``requires_grad``
+    is True and enforces identical finiteness & strict descent safeguards in training and inference.
     """
     pin_m = pinned[:, None]
     g64 = g_f64.detach().double().masked_fill(pin_m, 0.0)
     basis_v = [p_vcycle, s_prev.detach()]
 
     with torch.no_grad():
-        V_det = torch.stack(
-            [v.detach().double().masked_fill(pin_m, 0.0) for v in basis_v],
-            dim=-1,
-        )
-        BV_det = secant_op.apply_batched(V_det)
+        if precomputed_hv is not None:
+            BV_det = precomputed_hv.detach().double().masked_fill(pin_m[:, :, None], 0.0)
+        else:
+            V_det = torch.stack(
+                [v.detach().double().masked_fill(pin_m, 0.0) for v in basis_v],
+                dim=-1,
+            )
+            BV_det = secant_op.apply_batched(V_det)
     hv_list = [BV_det[:, :, 0], BV_det[:, :, 1]]
 
     A, v64 = _build_exact_bilinear_A(basis_v, hv_list, pinned)
@@ -287,12 +292,15 @@ def solve_subspace_4d_anchored(
     use_fused: bool = True,
     return_coeffs_cpu: bool = True,
     precomputed_b0v: torch.Tensor | None = None,
+    precomputed_hv: torch.Tensor | None = None,
     workspace: Secant4DFusedWorkspace | None = None,
 ) -> SubspaceSolveOutput:
-    """0-HVP 4D Scale-Anchored Secant Micro-Subspace ``[z_fine, z_coarse, p_vcycle, s_prev]``.
+    """4D Scale-Anchored Micro-Subspace ``[z_fine, z_coarse, p_vcycle, s_prev]``.
 
-    Uses identical scale-anchored trust ``(w_d, w_c)``, singular-matrix handling, NaN/Inf guards,
-    and strict descent fallback to ``p_vcycle`` in both training and evaluation.
+    Uses ``precomputed_hv`` (exact batched Warp FP64 HVP) when provided, otherwise 0-HVP
+    ``secant_op.apply_batched``. Uses identical scale-anchored trust ``(w_d, w_c)``,
+    singular-matrix handling, NaN/Inf guards, and strict descent fallback to ``p_vcycle``
+    in both training and evaluation.
     """
     pin_m = pinned[:, None]
     g64 = g_f64.detach().double().masked_fill(pin_m, 0.0)
@@ -300,7 +308,10 @@ def solve_subspace_4d_anchored(
 
     with torch.no_grad():
         V_det = torch.stack([v.detach().double().masked_fill(pin_m, 0.0) for v in basis_v], dim=-1)
-        BV_det = secant_op.apply_batched(V_det, precomputed_b0v=precomputed_b0v)
+        if precomputed_hv is not None:
+            BV_det = precomputed_hv.detach().double().masked_fill(pin_m[:, :, None], 0.0)
+        else:
+            BV_det = secant_op.apply_batched(V_det, precomputed_b0v=precomputed_b0v)
 
     # Zero-cuSOLVER, block-reduced Triton + Warp fast path on CUDA inference (no autograd needed)
     needs_grad = compute_critics or any(v.requires_grad for v in basis_v)
