@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
+from research.official_lopt.metrics import diagnostic_mean as _geomean
 from research.official_lopt.protocol import COLD_SCENES, SCENES, diagnostic_json
 from research.official_lopt.training_log import check_job
 
@@ -17,13 +18,6 @@ ALL_OFFICIAL_SCENES = tuple(SCENES)
 
 BAD_EDGE_LIMIT = 0.05
 EDGE_MAX_LIMIT = 50.0
-
-
-def _geomean(vals: list[float], floor: float = 1e-6) -> float:
-    clean = [v for v in vals if math.isfinite(v)]
-    if not clean:
-        return float("nan")
-    return float(math.exp(sum(math.log(max(v, floor)) for v in clean) / len(clean)))
 
 
 def scene_health(row: dict[str, Any]) -> tuple[bool, str]:

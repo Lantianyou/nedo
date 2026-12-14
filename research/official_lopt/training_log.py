@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import re
@@ -11,13 +10,15 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "official-training-v1"
+from research.official_lopt.protocol import parse, sha
+from research.official_lopt.sampling import OFFICIAL, SPLIT, compare_exposures, scheduled_slots
+
+SCHEMA = "official-training-v2"
+LEGACY = "official-training-v1"
 REASONS = ("invalid_proposal", "nonfinite_gradient", "bad_edges", "horizon")
 
 
-def digest(path: Path) -> str:
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+digest = sha
 
 
 def check_job(folder: Path) -> None:
@@ -26,11 +27,11 @@ def check_job(folder: Path) -> None:
     exit_file = folder / "exit.json"
     if not metadata.exists() and not exit_file.exists():
         return  # Standalone runs have no cluster wrapper.
-    status = json.loads(exit_file.read_text())
+    status = parse(exit_file.read_text())
     if status["rc"] != 0 or status["timed_out"] is not False:
         raise ValueError(f"failed batch in {folder}: rc={status['rc']} timed_out={status['timed_out']}")
     if metadata.exists():
-        submitted = json.loads(metadata.read_text())
+        submitted = parse(metadata.read_text())
         if any(submitted[k] != status[k] for k in ("job", "name", "slot")) or status["finished"] < submitted["started"]:
             raise ValueError(f"stale exit record in {folder}")
 
@@ -95,6 +96,8 @@ class Accounting:
             or meta["start_resets"] < 0
         ):
             raise ValueError("invalid training bounds")
+        if meta.get("schema") == SCHEMA and meta["sampling"] not in (OFFICIAL,SPLIT):
+            raise ValueError("unknown sampling mode")
         self.meta = meta
         self.step = meta["step"]
         self.total: Counter[str] = Counter()
@@ -118,6 +121,12 @@ class Accounting:
             or not reasons.keys() <= {str(i) for i in slots}
         ):
             raise ValueError(f"step {step}: invalid attempt or discontinuity")
+        if self.meta.get("schema") == SCHEMA:
+            if not re.fullmatch("[a-f0-9]{64}", event["exposure_sha256"]):
+                raise ValueError("invalid exposure hash")
+            if self.meta["sampling"] == SPLIT and slots != scheduled_slots(
+                self.meta["seed"],step,self.meta["pool_size"],self.meta["batch_size"]):
+                raise ValueError(f"step {step}: wrong batch schedule")
         accepted = []
         proposal = {}
         for slot, value in zip(slots, values, strict=True):
@@ -208,7 +217,7 @@ class Accounting:
         t = self.total
         issues = [key for key in ("invalid_proposal", "nonfinite_steps", "bad_edges") if t[key]]
         return {
-            "schema": SCHEMA,
+            "schema": self.meta["schema"],
             "execution": "complete",
             "start_step": self.meta["step"],
             "steps": self.step,
@@ -228,16 +237,16 @@ class Accounting:
 def audit(folder: Path) -> dict:
     """Replay the full segment, checking window boundaries, totals and artifact hashes."""
     check_job(folder)
-    meta = json.loads((folder / "meta.json").read_text())
-    if meta.get("schema") != SCHEMA:
+    meta = parse((folder / "meta.json").read_text())
+    if meta.get("schema") not in (SCHEMA, LEGACY):
         raise ValueError("legacy log has no per-attempt evidence")
-    summary = json.loads((folder / "summary.json").read_text())
+    summary = parse((folder / "summary.json").read_text())
     book = Accounting(meta)
     with (folder / "attempts.jsonl").open() as raw, (folder / "train.jsonl").open() as windows:
         for line in raw:
-            book.add(json.loads(line))
+            book.add(parse(line))
             if book.step == 1 or book.step % meta["log_every"] == 0 or book.step == meta["total_steps"]:
-                row = json.loads(windows.readline())
+                row = parse(windows.readline())
                 if any(row[k] != v for k, v in book.close_window(row["resets"]).items()):
                     raise ValueError(f"step {book.step}: window disagrees with attempts")
         if windows.readline():
@@ -249,6 +258,12 @@ def audit(folder: Path) -> dict:
         if summary[key] != meta[key]:
             raise ValueError(f"summary disagrees with metadata: {key}")
         expected[key] = meta[key]
+    if meta["schema"] == SCHEMA:
+        expected["sampling"] = meta["sampling"]
+        for field in ("source_sha256","data_sha256","trainer_sha256","sampler_sha256","train_yaml_sha256"):
+            if not re.fullmatch("[a-f0-9]{64}", meta[field]):
+                raise ValueError(f"invalid {field}")
+            expected[field] = meta[field]
     expected["ema_decay"] = meta["ema_decay"]
     expected["model_source_sha256"] = meta["model_source_sha256"]
     weights = f"weights_{book.step:06d}.pt"
@@ -269,7 +284,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     try:
-        result = audit(parser.parse_args().folder)
+        parser.add_argument("--pair",type=Path)
+        args = parser.parse_args()
+        result = audit(args.folder)
+        if args.pair:
+            other = audit(args.pair)
+            if result["schema"] != SCHEMA or other["schema"] != SCHEMA:
+                raise ValueError("legacy logs cannot establish equal training exposure")
+            with (args.folder/"attempts.jsonl").open() as left, (args.pair/"attempts.jsonl").open() as right:
+                result["exposure_comparison"] = compare_exposures(left,right)
+            if not result["exposure_comparison"]["same_exposure"]:
+                result["review_reasons"].append("different training exposure")
+            if other["review_reasons"] or other["start_step"] or not other["weights_verified"]:
+                result["review_reasons"].append("paired training requires review")
     except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
         parser.exit(2, f"training evidence invalid: {exc}\n")
     print(json.dumps(result, indent=2, allow_nan=False))

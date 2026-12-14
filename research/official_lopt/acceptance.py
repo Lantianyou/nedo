@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import statistics
 from pathlib import Path
 
+from research.official_lopt.metrics import probe_stats, score
 from research.official_lopt.protocol import (
     COLD_SCENES,
     PINS,
@@ -17,6 +17,7 @@ from research.official_lopt.protocol import (
     finite_tree,
     native_checks,
     native_maxima,
+    parse,
     passes_edges,
 )
 from research.official_lopt.training_log import audit, check_job, digest
@@ -57,13 +58,14 @@ def _identity(model: dict, expected: tuple) -> dict:
     identity = {k: model[k] for k in ("arch", "model_config", "n_params", "step", "weights_kind", "checkpoint_sha256")}
     if model["arch"] != "official":
         identity["model_source_sha256"] = model["model_source_sha256"]
+    identity["provenance"] = model.get("provenance")
     identity["ema_decay"] = model.get("ema_decay")
     return identity
 
 
 def read_native(folder: Path, name: str, expected: tuple) -> tuple[dict, dict, bool]:
     path = _unique(folder, name, "native.json")
-    row = json.loads(path.read_text())
+    row = parse(path.read_text())
     spec = SCENES[name]
     model = _identity(row["model"], expected)
     if (
@@ -75,7 +77,7 @@ def read_native(folder: Path, name: str, expected: tuple) -> tuple[dict, dict, b
         or (row["compiled"] and model["arch"] == "official")
     ):
         raise ValueError(f"{name}: native runtime mismatch")
-    result = json.loads((path.parent / f"{name}.result.json").read_text())
+    result = parse((path.parent / f"{name}.result.json").read_text())
     raw = (path.parent / f"{name}.metrics.jsonl").read_bytes()
     if (
         hashlib.sha256(raw).hexdigest() != row["metrics_sha256"]
@@ -83,25 +85,12 @@ def read_native(folder: Path, name: str, expected: tuple) -> tuple[dict, dict, b
         or any(row[k] != v for k, v in result.items())
     ):
         raise ValueError(f"{name}: inconsistent raw rollout artifacts")
-    rows = [json.loads(line) for line in raw.splitlines()]
+    rows = [parse(line) for line in raw.splitlines()]
     native_checks(name, result, rows, row["saved_frames"])
     maxima = native_maxima(rows)
     if row["maxima"] != maxima or row["edge_pass"] is not passes_edges(maxima):
         raise ValueError(f"{name}: maxima or edge verdict differs from trace")
     return model, maxima, row["compiled"]
-
-
-def _probe_stats(probes, k):
-    rows = [p["by_k"][str(k)] for p in probes]
-    norms = [v["grad_norm"] for v in rows]
-    return {
-        "mean_abs_gk": statistics.fmean(norms),
-        "worst_abs_gk": max(norms),
-        "mean_relative_gk": statistics.fmean(v["rel_grad"] for v in rows),
-        "mean_ek": statistics.fmean(v["energy"] for v in rows),
-        "energy_increases": sum(not v["endpoint_nonincrease"] for v in rows),
-        "stationary_starts": sum(v["stationary_start"] for v in rows),
-    }
 
 
 def compare(native: Path, baseline: Path, cold: Path, expected: tuple, training: Path | None = None) -> dict:
@@ -111,6 +100,7 @@ def compare(native: Path, baseline: Path, cold: Path, expected: tuple, training:
         raise ValueError("training segment does not match evaluation checkpoint")
     physical = {}
     paired = {}
+    records = {}
     issues = []
     candidate = release = compiled = None
     for name in SCENES:
@@ -140,12 +130,13 @@ def compare(native: Path, baseline: Path, cold: Path, expected: tuple, training:
     if next(cold.rglob("*.invalid.json"), None) is not None:
         raise ValueError("invalid probe evidence present")
     for name in COLD_SCENES:
-        data = json.loads(_unique(cold, name, "cold.json").read_text())
+        data = parse(_unique(cold, name, "cold.json").read_text())
+        records[name] = data
         cold_checks(name, data)
         if _identity(data["model"], expected) != candidate or _identity(data["baseline"], RELEASE) != release:
             raise ValueError(f"{name}: cold and native models disagree")
         paired[name] = {
-            str(k): {label: _probe_stats(data[label], k) for label in ("release", "candidate")} for k in budgets(name)
+            str(k): {label: probe_stats(data[label], k) for label in ("release", "candidate")} for k in budgets(name)
         }
         default = paired[name][str(SCENES[name]["iterations"])]
         for label, stats in default.items():
@@ -167,6 +158,7 @@ def compare(native: Path, baseline: Path, cold: Path, expected: tuple, training:
         "review_reasons": issues,
         "native": physical,
         "cold": paired,
+        "score": score(records),
     }
 
 

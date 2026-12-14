@@ -10,7 +10,6 @@ import argparse
 import hashlib
 import io
 import json
-import math
 import sys
 import time
 from dataclasses import replace
@@ -37,6 +36,7 @@ from research.official_lopt.eval_official import (  # noqa: E402
     _load_model,
     _probe_frame_convergence,
 )
+from research.official_lopt.metrics import diagnostic_mean as _geomean
 from research.official_lopt.protocol import (  # noqa: E402
     COLD_SCENES,
     PINS,
@@ -48,13 +48,6 @@ from research.official_lopt.protocol import (  # noqa: E402
     plan_for,
     validate_source,
 )
-
-
-def _geomean(vals: list[float], floor: float = 1e-6) -> float:
-    clean = [v for v in vals if math.isfinite(v)]
-    if not clean:
-        return float("nan")
-    return float(math.exp(sum(math.log(max(v, floor)) for v in clean) / len(clean)))
 
 
 def _build_scene_solver(scene_name: str, network: torch.nn.Module, device: torch.device, *, use_cuda_graph: bool):

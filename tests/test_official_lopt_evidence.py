@@ -17,9 +17,10 @@ from research.official_lopt.protocol import (
     native_maxima,
     schedule,
     sha,
+    telemetry,
 )
 from research.official_lopt.train import _measure_peak
-from research.official_lopt.training_log import SCHEMA, Accounting, audit, capture_slots, check_job, step_record
+from research.official_lopt.training_log import LEGACY, Accounting, audit, capture_slots, check_job, step_record
 
 
 def _episode():
@@ -50,7 +51,7 @@ def _attempt(step, finite=True):
 
 def _meta():
     return dict(
-        schema=SCHEMA,
+        schema=LEGACY,
         step=10,
         total_steps=12,
         pool_size=3,
@@ -152,11 +153,11 @@ def _make_native(folder, name, model):
     saved = [0, *schedule(n, spec["save_stride"])]
     rows = []
     for i in schedule(n, spec["check_stride"]):
-        row = dict(step=i, energy={"total": 1.0}, edge_max=2.0, bad_edge_fraction=0.0)
-        if spec["family"] == "tet":
-            row.update(inverted_fraction=0.0, min_signed_volume=0.1)
+        metrics, energy = telemetry(name)
+        row = dict.fromkeys(metrics, 0)
+        row.update(step=i, energy=dict.fromkeys(energy,1.0), edge_max=2.0)
         if name == "kick":
-            row.update(body_target_max_mm=0.75, energy={"pair_contact": 0.25})
+            row.update(iterations=spec["iterations"], body_target_max_mm=0.75)
         rows.append(row)
     metrics = folder / f"{name}.metrics.jsonl"
     metrics.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -241,7 +242,7 @@ def test_complete_evidence_is_not_a_win(tmp_path):
     corrupt("ballet.cold.json", lambda r: r["model"].update(weights_kind="ema"), "wrong checkpoint")
     corrupt("ballet.cold.json", lambda r: r["candidate"].pop(), "incomplete frames")
     corrupt("ballet.cold.json", lambda r: r["candidate"][0]["by_k"]["1"].update(rel_grad=0.0), "inconsistent")
-    corrupt("ballet.cold.json", lambda r: r["candidate"][0].update(g0=float("nan")), "invalid probe")
+    corrupt("ballet.cold.json", lambda r: r["candidate"][0].update(g0=float("nan")), "nonfinite evidence")
     corrupt("kick.native.json", lambda r: r["maxima"].update(edge_max=0.0), "maxima")
     corrupt("kick.native.json", lambda r: r["saved_frames"].pop(), "recorded frame")
     corrupt("kick.result.json", lambda r: r.update(status="failed"), "inconsistent raw")

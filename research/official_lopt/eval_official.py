@@ -26,6 +26,7 @@ OFFICIAL_CKPT = OFFICIAL_ROOT / "checkpoints" / "2026-12-08.pt"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
+from research.official_lopt.metrics import diagnostic_mean as _geomean
 from research.official_lopt.protocol import SCENES, diagnostic_json, finite_tree, sha
 
 ALL_OFFICIAL_SCENES = tuple(SCENES)
@@ -49,7 +50,9 @@ def checkpoint(weights_path: Path, weights_kind: str, expected_step: int | None 
     key = {"online": "network", "ema": "ema_state_dict"}[weights_kind]
     if not raw.get(key):
         raise ValueError(f"{weights_path}: missing {key}")
-    step = int(raw.get("step", -1))
+    step = raw.get("step", -1)
+    if type(step) is not int:
+        raise ValueError("checkpoint step must be an integer")
     if expected_step is not None and step != expected_step:
         raise ValueError(f"expected step {expected_step}, found {step}")
     arch = raw.get("arch", "official")
@@ -65,6 +68,11 @@ def checkpoint(weights_path: Path, weights_kind: str, expected_step: int | None 
     source = weights_path.parent / "metadata.json"
     if arch != "official":
         info["model_source_sha256"] = sha(Path(__file__).with_name("models.py"))
+    if "provenance" in raw:
+        provenance = raw["provenance"]
+        if provenance["model_source_sha256"] != info.get("model_source_sha256"):
+            raise ValueError("model implementation differs from training checkpoint")
+        info["provenance"] = provenance
     if "ema_decay" in raw:
         info["ema_decay"] = float(raw["ema_decay"])
     if source.is_file():
@@ -207,13 +215,6 @@ def _probe_frame_convergence(
                 "finite": False,
             }
     return {"frame": int(state.frame), "e0": e0, "g0": g0, "by_k": by_k}
-
-
-def _geomean(vals: list[float], floor: float = 1e-6) -> float:
-    clean = [v for v in vals if math.isfinite(v)]
-    if not clean:
-        return float("nan")
-    return float(math.exp(sum(math.log(max(v, floor)) for v in clean) / len(clean)))
 
 
 @torch.no_grad()

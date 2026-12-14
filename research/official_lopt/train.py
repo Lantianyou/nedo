@@ -22,10 +22,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
-if str(OFFICIAL_ROOT) not in sys.path:
-    sys.path.insert(0, str(OFFICIAL_ROOT))
 
 from research.official_lopt.models import build_model, count_params
+from research.official_lopt.protocol import PINS, validate_source
+from research.official_lopt.sampling import OFFICIAL, SPLIT, Exposure, scheduled_slots, training_inputs
 from research.official_lopt.training_log import SCHEMA, Accounting, capture_slots, digest, step_record
 
 
@@ -263,6 +263,7 @@ def _save_payload(
     optimizers: dict[str, torch.optim.Optimizer],
     pool: Any,
     generator: torch.Generator,
+    provenance: dict,
     cfg: Any,
     ema_decay: float,
 ) -> Path:
@@ -272,6 +273,7 @@ def _save_payload(
         if not torch.stack([torch.isfinite(t).all() for t in model.state_dict().values()]).all():
             raise FloatingPointError(f"step {step}: nonfinite {label} checkpoint")
     weights_payload = {
+        "provenance": provenance,
         "arch": arch,
         "model_config": model_config,
         "curriculum": curriculum,
@@ -306,6 +308,7 @@ def main() -> None:
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
+    p.add_argument("--sampling", choices=(SPLIT, OFFICIAL), default=SPLIT)
     p.add_argument("--seed", type=int, default=317)
     p.add_argument("--curriculum", type=str, default="official", choices=("official", "rich"))
     p.add_argument("--width", type=int, default=48)
@@ -333,6 +336,10 @@ def main() -> None:
     if any((out / n).exists() for n in ("meta.json", "train.jsonl", "attempts.jsonl", "summary.json", "checkpoint.pt")) or any(out.glob("weights_*.pt")):
         p.error("use a fresh --out directory for each segment, including --resume")
 
+    sys.path.insert(0, str(OFFICIAL_ROOT))
+    validate_source()
+    if digest(OFFICIAL_ROOT / "train.yaml") != PINS["train_yaml_sha256"]:
+        raise ValueError("unexpected training config")
     from nedo.config import load_checkpoint, resolve_device
     from nedo.train import load_train_config
     from nedo.train.pool import EpisodePool
@@ -377,6 +384,13 @@ def main() -> None:
             "initial_scale": 1e-4,
         }
 
+    provenance = {
+        "sampling": args.sampling, "source_sha256": PINS["source_sha256"],
+        "sampler_sha256": digest(Path(__file__).with_name("sampling.py")),
+        "trainer_sha256": digest(Path(__file__)),
+        "model_source_sha256": digest(Path(__file__).with_name("models.py")) if args.arch != "official" else None,
+        "data_sha256": training_inputs(cfg.data), "train_yaml_sha256": PINS["train_yaml_sha256"],
+    }
     device = resolve_device()
     torch.manual_seed(args.seed)
     generator = torch.Generator().manual_seed(args.seed)
@@ -391,6 +405,8 @@ def main() -> None:
     if args.resume is not None:
         resume_digest = digest(args.resume)
         ckpt = load_checkpoint(args.resume)
+        if ckpt.get("provenance") != provenance:
+            raise ValueError("resume requires identical sampler, code and data provenance")
         if (ckpt["arch"] != args.arch or ckpt["model_config"] != model_cfg
                 or ckpt["curriculum"] != args.curriculum or ckpt.get("ema_decay", args.ema_decay) != args.ema_decay
                 or ckpt["config"] != cfg.to_dict()
@@ -416,9 +432,7 @@ def main() -> None:
     meta = {
         "event": "start",
         "schema": SCHEMA,
-        "trainer_sha256": digest(Path(__file__)),
-        "model_source_sha256": digest(Path(__file__).with_name("models.py")) if args.arch != "official" else None,
-        "train_yaml_sha256": digest(OFFICIAL_ROOT / "train.yaml"),
+        **provenance,
         "config": cfg.to_dict(),
         "seed": args.seed,
         "ema_decay": args.ema_decay,
@@ -446,6 +460,7 @@ def main() -> None:
     with (out / "meta.json").open("x") as f:
         json.dump(meta, f, indent=2, allow_nan=False)
 
+    exposure = Exposure()
     book = Accounting(meta)
     with (out / "attempts.jsonl").open("x") as attempts, (out / "train.jsonl").open("x") as windows:
         for step in range(start + 1, args.steps + 1):
@@ -453,8 +468,12 @@ def main() -> None:
             rate = learning_rate(cfg.train, step)
             optim.set_lr(rate)
 
-            selected = torch.randperm(len(pool.episodes), generator=generator)[: cfg.train.batch_size].tolist()
+            if args.sampling == SPLIT:
+                selected = scheduled_slots(args.seed, step, len(pool.episodes), cfg.train.batch_size)
+            else:
+                selected = torch.randperm(len(pool.episodes), generator=generator)[:cfg.train.batch_size].tolist()
             before = capture_slots(pool, selected)
+            exposure_sha256 = exposure.fingerprint(before)
             completed, losses, finite = batch.iterate_and_backward(
                 pool.episodes,
                 selected,
@@ -477,6 +496,7 @@ def main() -> None:
                 for index, _ in completed:
                     pool.reset(index, step)
             event = step_record(step, before, pool, completed, losses, finite)
+            event["exposure_sha256"] = exposure_sha256
             _measure_peak(event, book.window_peak, completed, before)
             attempts.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
             book.add(event)
@@ -512,6 +532,7 @@ def main() -> None:
                     optimizers=optimizers,
                     pool=pool,
                     generator=generator,
+                    provenance=provenance,
                     cfg=cfg,
                     ema_decay=args.ema_decay,
                 )

@@ -9,16 +9,10 @@ interface so every architecture runs natively inside Official ``Solver``,
 from __future__ import annotations
 
 import math
-import sys
-from pathlib import Path
 from typing import Any
 
 import torch
 from torch import nn
-
-OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
-if OFFICIAL_ROOT.exists() and str(OFFICIAL_ROOT) not in sys.path:
-    sys.path.insert(0, str(OFFICIAL_ROOT))
 
 MIN_LOG_SCALE = -20.0
 
