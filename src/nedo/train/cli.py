@@ -540,7 +540,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Train NeDO NPCO v2 unified multi-family learned optimizer",
     )
-    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for checkpoints and metrics")
+    parser.add_argument(
+        "--out-dir", "--out", dest="out_dir", type=Path, required=True, help="Output directory for checkpoints and metrics"
+    )
     parser.add_argument("--steps", type=int, default=800, help="Total optimizer steps")
     parser.add_argument("--episodes-per-step", type=int, default=6, help="Balanced episodes accumulated per step")
     parser.add_argument("--horizon", type=int, default=20, help="Online rollout horizon before episode reset")
@@ -597,8 +599,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-lr", type=float, default=1e-4, help="Final cosine LR")
     parser.add_argument("--k-choices", type=str, default="8,15", help="Comma-separated K budgets sampled per step")
     parser.add_argument("--max-escalations-train", type=int, default=0, help="Tier-1 escalations allowed in training")
-    parser.add_argument("--save-interval", type=int, default=100, help="Checkpoint save interval")
-    parser.add_argument("--log-interval", type=int, default=20, help="Log print interval")
+    parser.add_argument(
+        "--save-interval", "--save-every", dest="save_interval", type=int, default=100, help="Checkpoint save interval"
+    )
+    parser.add_argument(
+        "--log-interval", "--log-every", dest="log_interval", type=int, default=20, help="Log print interval"
+    )
+    parser.add_argument(
+        "--auto-bench",
+        type=str,
+        default=None,
+        help="Optional cluster checkpoint screening mode metadata (handled externally by cluster control plane)",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Random seed")
     parser.add_argument("--device", type=str, default="cuda", help="Training device")
     return parser

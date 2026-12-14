@@ -7,8 +7,6 @@ Runs on CPU (~6s) as part of ``just check-fast``.
 from __future__ import annotations
 
 import math
-import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -17,25 +15,16 @@ from hypothesis import strategies as st
 
 from nedo.bench_hoi.scenes_hoi import L2_MVP_SCENE_IDS, build_hoi_scene
 from nedo.energy.cloth_hessian import friction_hessian_sym6
-from nedo.nn.dynamic_contact_amg import _psd_safeguard3x3, _spd_project_12x12
-from nedo.nn.multigrid import MIN_LOG_SCALE, MultigridOptimizer
-from nedo.nn.nonlinear_krylov_proto import powell_damped_secant, quad_cubic_step_length
-from nedo.nn.sa_amg import (
+from nedo.numerics.coarsening import build_graph
+from nedo.numerics.dynamic_contact_amg import _psd_safeguard3x3, _spd_project_12x12
+from nedo.numerics.metric import precond_grad_sym3x3, solve_sym3x3_blocks
+from nedo.numerics.sa_amg import (
     ExactCliqueTopology,
-    SAAMGStateCache,
     _eigh3x3_fast,
     build_exact_coupled_surrogate,
-    sa_amg_lbfgs_step,
 )
 from nedo.physics.abd.servo import c2_unilateral_limit_potential, implicit_pd_servo_potential
 from nedo.physics.abd.surface_ipc import friction_potential_derivatives, ipc_barrier_derivatives
-from nedo.state import History
-from nedo.train.multiphysics.krylov_cotrain import precond_grad_sym3x3, solve_sym3x3_blocks
-
-_AUTORESEARCH_DIR = str(Path(__file__).resolve().parents[1] / "scripts" / "research")
-if _AUTORESEARCH_DIR not in sys.path:
-    sys.path.insert(0, _AUTORESEARCH_DIR)
-import autoresearch as _ar  # noqa: E402
 
 _PROP_SETTINGS = settings(
     max_examples=25,
@@ -95,7 +84,7 @@ def _make_grid_graph(nx: int, ny: int, *, spacing: float = 0.08):
                 v = i * ny + (j + 1)
                 edges.extend([(u, v), (v, u)])
     e_t = torch.tensor(edges, dtype=torch.long).T.contiguous()
-    graph = MultigridOptimizer().build_graph(e_t, n)
+    graph = build_graph(e_t, n, multigrid=True)
     return graph, x_rest
 
 
@@ -106,7 +95,7 @@ def _make_rod_graph(n: int, *, spacing: float = 0.05):
     for i in range(n - 1):
         edges.extend([(i, i + 1), (i + 1, i)])
     e_t = torch.tensor(edges, dtype=torch.long).T.contiguous()
-    graph = MultigridOptimizer().build_graph(e_t, n)
+    graph = build_graph(e_t, n, multigrid=True)
     return graph, x_rest
 
 
@@ -130,312 +119,12 @@ def _make_3d_lattice_graph(nx: int, ny: int, nz: int):
                         v = (ni * ny + nj) * nz + nk
                         edges.extend([(u, v), (v, u)])
     e_t = torch.tensor(edges, dtype=torch.long).T.contiguous()
-    graph = MultigridOptimizer().build_graph(e_t, n)
+    graph = build_graph(e_t, n, multigrid=True)
     return graph, x_rest
 
 
 # ---------------------------------------------------------------------------
-# 1. Step-scale FP32 underflow & SA-AMG log_scale drift guard (d858433, 973bdb1)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    raw_log_scale=st.floats(min_value=-200.0, max_value=200.0, allow_nan=False, allow_infinity=False),
-    max_log_scale=st.floats(min_value=-4.0, max_value=6.0, allow_nan=False, allow_infinity=False),
-)
-def test_prop_step_scale_fp32_underflow_and_clamp_bounds(raw_log_scale: float, max_log_scale: float) -> None:
-    """Commits d858433 & 973bdb1: clamped log_scale never underflows exp() to 0.0 in FP32 or drifts above cap."""
-    net = MultigridOptimizer(width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=0).eval()
-    net.max_log_scale = max_log_scale
-    ls = torch.full((1, 1, 3), raw_log_scale, dtype=torch.float32)
-    clamped = net._clamp_scale(ls)
-    exp_s = torch.exp(clamped)
-    assert bool(torch.isfinite(clamped).all())
-    assert bool(torch.isfinite(exp_s).all())
-    assert float(clamped.min().item()) >= MIN_LOG_SCALE - 1e-6
-    assert float(clamped.max().item()) <= max_log_scale + 1e-6
-    assert float(exp_s.min().item()) > 0.0
-
-
-# ---------------------------------------------------------------------------
-# 2. Momentum conservation: dG noise floor & external-force latch (135d627, 1ff698a, 92adcc3)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    n=st.integers(min_value=4, max_value=24),
-    seed=st.integers(min_value=0, max_value=10_000),
-    forced_axis=st.integers(min_value=0, max_value=2),
-    ext_mult=st.floats(min_value=8.0, max_value=100.0, allow_nan=False, allow_infinity=False),
-    tiny_noise=st.floats(min_value=0.0, max_value=1e-6, allow_nan=False, allow_infinity=False),
-    is_boundary=st.booleans(),
-)
-def test_prop_momentum_dg_noise_floor_and_real_external_force_latch(
-    n: int,
-    seed: int,
-    forced_axis: int,
-    ext_mult: float,
-    tiny_noise: float,
-    is_boundary: bool,
-) -> None:
-    """Commits 135d627, 1ff698a & 92adcc3: tiny dG noise never latches ext_force_seen; real external force latches only off frame boundaries."""
-    gen = torch.Generator().manual_seed(seed)
-    inertia = torch.ones((n,), dtype=torch.float32) * 2.0
-    pinned = torch.zeros((n,), dtype=torch.bool)
-
-    g_raw = torch.randn((1, n, 3), generator=gen)
-    g_raw = g_raw - g_raw.mean(dim=1, keepdim=True)
-    s_prev = torch.randn((1, n, 3), generator=gen) * 0.02 + 0.05
-    # Pure internal step + tiny numerical noise below noise floor
-    g_prev_clean = g_raw - inertia[None, :, None] * s_prev
-    g_noisy = g_raw.clone()
-    g_noisy[:, 0, :] += tiny_noise
-    u_in = torch.randn((1, n, 3), generator=gen) * 0.05
-    hist_clean = History(
-        last_gradient=g_prev_clean,
-        last_update=s_prev,
-        log_scale=torch.zeros((1, 1, 3)),
-        latent=None,
-        ext_force_seen=torch.zeros((3,), dtype=torch.bool),
-    )
-    _, ext_noisy = MultigridOptimizer._apply_momentum_conservation_single(
-        u_in, g_noisy, inertia, pinned, history=hist_clean, is_frame_boundary=torch.tensor(False)
-    )
-    assert ext_noisy is not None
-    assert not bool(ext_noisy.any()), f"Tiny noise {tiny_noise} falsely latched ext_force_seen={ext_noisy}"
-
-    # Scale external force strictly above the 5 * dP_abs and dG noise floor thresholds
-    dp_abs = (inertia[:, None] * s_prev[0].abs()).sum(dim=0)
-    ext_force = ext_mult * float(dp_abs.max().item()) + 1.0 + 0.05 * float(g_raw[0].abs().sum().item())
-
-    # 1-axis unilateral external force (e.g. ground plane) must NOT permanently latch ext_force_seen,
-    # while skipping momentum projection on forced_axis.
-    g_uni = g_raw.clone()
-    g_uni[:, :, forced_axis] += ext_force / float(n)
-    u_uni, ext_uni = MultigridOptimizer._apply_momentum_conservation_single(
-        u_in, g_uni, inertia, pinned, history=hist_clean, is_frame_boundary=torch.tensor(is_boundary)
-    )
-    assert ext_uni is not None and bool(torch.isfinite(u_uni).all())
-    assert not bool(ext_uni.any()), "1-axis unilateral contact must not permanently latch ext_force_seen"
-    if not is_boundary:
-        assert float((u_uni[:, :, forced_axis] - u_in[:, :, forced_axis]).abs().max().item()) < 1e-6
-
-    # Multi-axis bilateral world constraint (>=2 axes simultaneously) must latch ONLY when not on frame boundary
-    other_axis = (forced_axis + 1) % 3
-    free_axis = (forced_axis + 2) % 3
-    g_multi = g_uni.clone()
-    g_multi[:, :, other_axis] += ext_force / float(n)
-    u_multi, ext_multi = MultigridOptimizer._apply_momentum_conservation_single(
-        u_in, g_multi, inertia, pinned, history=hist_clean, is_frame_boundary=torch.tensor(is_boundary)
-    )
-    assert ext_multi is not None and bool(torch.isfinite(u_multi).all())
-    if is_boundary:
-        assert not bool(ext_multi.any())
-    else:
-        assert bool(ext_multi[forced_axis].item()) and bool(ext_multi[other_axis].item())
-        assert not bool(ext_multi[free_axis].item())
-
-
-# ---------------------------------------------------------------------------
-# 3. Krylov empty-buffer cross-frame leak & K>m wraparound (82b6844)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    m=st.integers(min_value=2, max_value=6),
-    nv=st.integers(min_value=6, max_value=20),
-    seed=st.integers(min_value=0, max_value=10_000),
-    ptr_idx=st.integers(min_value=0, max_value=10),
-)
-def test_prop_krylov_empty_buffer_no_cross_frame_leak_and_wraparound(
-    m: int, nv: int, seed: int, ptr_idx: int
-) -> None:
-    """Commit 82b6844: invalid ring-buffer slots never leak into u_sub, and K>m wraparound never amplifies residual."""
-    torch.manual_seed(seed)
-    net = MultigridOptimizer(
-        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=0, hessian_features="diag3x3", krylov_dim=m
-    ).eval()
-    pinned = torch.zeros(nv, dtype=torch.bool)
-    pinned[0] = True
-    g = torch.randn((1, nv, 3), dtype=torch.float32)
-    g[:, pinned] = 0.0
-    h6 = torch.zeros((nv, 6), dtype=torch.float32)
-    h6[:, :3] = 100.0
-
-    # Poisoned garbage in S_m, Y_m with valid=False must produce zero u_sub and untouched g_rem
-    hist = History(
-        last_gradient=g.clone(),
-        last_update=torch.zeros_like(g),
-        log_scale=torch.zeros((1, 1, 3)),
-        latent=None,
-        krylov_s=torch.randn((m, nv, 3), dtype=torch.float64) * 1e3,
-        krylov_y=torch.randn((m, nv, 3), dtype=torch.float64) * 1e5,
-        krylov_valid=torch.zeros((m,), dtype=torch.bool),
-        krylov_ptr=torch.tensor([ptr_idx % m], dtype=torch.long),
-    )
-    _, _, valid_out, _, _, _, _, u_sub, g_rem, d_inv_sqrt = net._krylov_prepare_single(
-        g, pinned, hist, positions=None, hessian6=h6
-    )
-    assert not bool(valid_out.any())
-    assert float(u_sub.abs().max().item()) == 0.0
-    assert torch.allclose(g_rem, g[0].double().masked_fill(pinned[:, None], 0.0), atol=1e-12)
-
-    # K > m wraparound: push m+3 steps and verify non-amplification on every step
-    stiff = torch.linspace(10.0, 500.0, nv, dtype=torch.float64)
-    h6[:, :3] = stiff.float()[:, None]
-    x = torch.randn((nv, 3), dtype=torch.float64) * 0.05
-    x[pinned] = 0.0
-    for _step in range(m + 3):
-        g_cur = (stiff[:, None] * x).float()[None]
-        s_m, y_m, v_m, ptr_m, _, _, _, u_sub, g_rem, d_inv_sqrt = net._krylov_prepare_single(
-            g_cur, pinned, hist, positions=None, hessian6=h6
-        )
-        assert bool(torch.isfinite(u_sub).all()) and bool(torch.isfinite(g_rem).all())
-        assert float(u_sub.abs().max().item()) <= 0.04 + 1e-12
-        g_d = float((d_inv_sqrt * g_cur[0].double().masked_fill(pinned[:, None], 0.0)).norm().item())
-        gr_d = float((d_inv_sqrt * g_rem).norm().item())
-        assert gr_d <= g_d * (1.0 + 1e-6) + 1e-12
-        step_dx = (-0.01 * g_cur[0].double() / stiff[:, None]).masked_fill(pinned[:, None], 0.0)
-        x = x + step_dx
-        hist = History(
-            last_gradient=g_cur,
-            last_update=step_dx.float()[None],
-            log_scale=torch.zeros((1, 1, 3)),
-            latent=None,
-            krylov_s=s_m,
-            krylov_y=y_m,
-            krylov_valid=v_m,
-            krylov_ptr=ptr_m,
-        )
-
-
-# ---------------------------------------------------------------------------
-# 4. Krylov stale asymmetric eviction & exact SPD Galerkin descent (b87d988, 794c46d, c0cc81a, 56a7630)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    nv=st.integers(min_value=8, max_value=20),
-    seed=st.integers(min_value=0, max_value=10_000),
-    log10_scale=st.floats(min_value=-2.0, max_value=5.0, allow_nan=False, allow_infinity=False),
-)
-def test_prop_krylov_spd_galerkin_descends_and_scale_invariant(nv: int, seed: int, log10_scale: float) -> None:
-    """Commits c0cc81a, 794c46d & 56a7630: clean SPD secant subspace produces scale-invariant Galerkin descent."""
-    torch.manual_seed(seed)
-    m = 4
-    net = MultigridOptimizer(
-        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=0, hessian_features="diag3x3", krylov_dim=m
-    ).eval()
-    pinned = torch.zeros(nv, dtype=torch.bool)
-    pinned[0] = True
-    stiff = torch.linspace(1.0, 20.0, nv, dtype=torch.float64) * (10.0**log10_scale)
-    h6 = torch.zeros((nv, 6), dtype=torch.float32)
-    h6[:, :3] = stiff.float()[:, None]
-
-    # Build 3 exact H-orthogonal secant pairs spanning the error x_err
-    s_raw = torch.randn((3, nv, 3), dtype=torch.float64) * 1e-3
-    s_raw[:, pinned] = 0.0
-    s_m = torch.zeros((m, nv, 3), dtype=torch.float64)
-    y_m = torch.zeros((m, nv, 3), dtype=torch.float64)
-    for i in range(3):
-        yi = s_raw[i] * stiff[:, None]
-        inv_h = (s_raw[i] * yi).sum().clamp_min(1e-24).rsqrt()
-        s_m[i] = s_raw[i] * inv_h
-        y_m[i] = yi * inv_h
-    coeffs = torch.tensor([0.3, -0.2, 0.15], dtype=torch.float64)
-    x_err = (coeffs[:, None, None] * s_raw).sum(dim=0)
-    g = (x_err * stiff[:, None]).float()[None]
-    # Nonzero in-frame previous step consistent with the SPD quadratic so frame-boundary reset does not wipe valid
-    s_prev = (0.1 * s_raw[0]).float()[None]
-    g_prev = ((x_err - 0.1 * s_raw[0]) * stiff[:, None]).float()[None]
-    valid = torch.tensor([True, True, True, False], dtype=torch.bool)
-    hist = History(
-        last_gradient=g_prev,
-        last_update=s_prev,
-        log_scale=torch.zeros((1, 1, 3)),
-        latent=None,
-        krylov_s=s_m,
-        krylov_y=y_m,
-        krylov_valid=valid,
-        krylov_ptr=torch.tensor([3], dtype=torch.long),
-    )
-    _, _, _, _, _, _, _, u_sub, g_rem, d_inv_sqrt = net._krylov_prepare_single(
-        g, pinned, hist, positions=None, hessian6=h6
-    )
-    assert bool(torch.isfinite(u_sub).all())
-    g_d = float((d_inv_sqrt * g[0].double().masked_fill(pinned[:, None], 0.0)).norm().item())
-    gr_d = float((d_inv_sqrt * g_rem).norm().item())
-    assert gr_d < 0.25 * g_d + 1e-10
-    assert float((u_sub * g[0].double()).sum().item()) <= 1e-12
-
-
-# ---------------------------------------------------------------------------
-# 5. Krylov trust-region & posterior overshoot backtrack (9b571cf, 314bc8f, 794c46d, 1c2437c, 56a7630)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    n=st.integers(min_value=4, max_value=24),
-    seed=st.integers(min_value=0, max_value=10_000),
-    is_boundary=st.booleans(),
-    overshoot_mult=st.floats(min_value=2.0, max_value=20.0, allow_nan=False, allow_infinity=False),
-)
-def test_prop_krylov_trust_and_backtrack_frame_boundary_and_retraction(
-    n: int, seed: int, is_boundary: bool, overshoot_mult: float
-) -> None:
-    """Commits 9b571cf, 314bc8f, 794c46d & 1c2437c: backtrack retracts on same-frame valley overshoot and never fires on frame boundary."""
-    gen = torch.Generator().manual_seed(seed)
-    net = MultigridOptimizer(
-        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=0, hessian_features="diag3x3", krylov_dim=4
-    ).eval()
-    pinned = torch.zeros(n, dtype=torch.bool)
-    pinned[0] = True
-
-    s_prev = torch.randn((1, n, 3), generator=gen) * 0.01
-    s_prev[:, pinned] = 0.0
-    if float(s_prev.norm()) < 1e-5:
-        s_prev[0, 1, 0] = 0.01
-    # Construct strong valley crossing: g_prev points along -s_prev (downhill), g_cur points along +overshoot_mult * s_prev
-    g_prev = -10.0 * s_prev
-    g_cur = (10.0 * overshoot_mult) * s_prev
-    u_prop = -0.5 * s_prev
-    log_scale = torch.zeros((1, 1, 3), dtype=torch.float32)
-    hist = History(
-        last_gradient=g_prev,
-        last_update=s_prev,
-        log_scale=log_scale,
-        latent=None,
-    )
-    p_newton = (-0.01 * g_cur[0]).masked_fill(pinned[:, None], 0.0)
-    u_out, ls_out, did_bt, _ = net._apply_krylov_trust_and_backtrack_single(
-        u_prop,
-        log_scale,
-        g_cur,
-        hist,
-        pinned,
-        p_newton,
-        has_valid_krylov=torch.tensor(False),
-        is_frame_boundary=torch.tensor(is_boundary),
-    )
-    assert bool(torch.isfinite(u_out).all()) and bool(torch.isfinite(ls_out).all())
-    assert bool((u_out[:, pinned] == 0.0).all())
-    if is_boundary:
-        assert not bool(did_bt.item()), "Frame boundary must never trigger backtrack along previous frame's step"
-    else:
-        assert bool(did_bt.item()), "Strong same-frame valley crossing with >25% gradient spike must backtrack"
-        # Retraction points strictly opposite s_prev and never overshoots past -s_prev
-        dot_s = float((u_out * s_prev).sum().item())
-        assert dot_s < 0.0
-        assert float(u_out.norm().item()) <= float(s_prev.norm().item()) * (1.0 + 1e-4)
-
-
-# ---------------------------------------------------------------------------
-# 6 & 7. SA-AMG 1D rod degree filter & 2D planar O(3) normal detection (52e6cf5, ceba199, 6d2d72e)
+# 1 & 2. SA-AMG 1D rod degree filter & 2D planar O(3) normal detection (52e6cf5, ceba199, 6d2d72e)
 # ---------------------------------------------------------------------------
 
 
@@ -585,60 +274,8 @@ def test_prop_extreme_contrast_planar_barrier_never_false_triggers(
     assert not bool(ca_ext.item()), "Extreme contrast kappa_tr > 1e7 must suppress planar_barrier false trigger"
 
 
-@_PROP_SETTINGS
-@given(
-    seed=st.integers(min_value=0, max_value=10_000),
-    log10_contrast=st.floats(min_value=7.5, max_value=9.0, allow_nan=False, allow_infinity=False),
-    n_valid=st.integers(min_value=0, max_value=6),
-)
-def test_prop_extreme_contrast_symmetry_gated_lbfgs_safety(
-    seed: int, log10_contrast: float, n_valid: int
-) -> None:
-    """Commits 859aa7b (PR #10) & 2dae71f (PR #31): under kappa_tr > 1e7, asymmetric shock secants stay finite and descending."""
-    torch.manual_seed(seed)
-    graph, x_rest = _make_3d_lattice_graph(2, 2, 2)
-    n = int(x_rest.shape[0])
-    m = 8
-    pinned = torch.zeros(n, dtype=torch.bool)
-    pinned[0] = True
-    m_diag = torch.ones(n, dtype=torch.float32)
-    stiff = torch.full((n,), 1e2, dtype=torch.float64)
-    stiff[1] = 1e2 * (10.0**log10_contrast)
-    h6 = torch.zeros((n, 6), dtype=torch.float32)
-    h6[:, :3] = (stiff + 1.0).float()[:, None]
-    g = torch.randn((n, 3), dtype=torch.float32) * stiff.sqrt().float()[:, None]
-    g[pinned] = 0.0
-
-    # Deliberately asymmetric shock secants
-    s_m = torch.randn((m, n, 3), dtype=torch.float64) * 1e-3
-    y_m = torch.randn((m, n, 3), dtype=torch.float64) * 1e2
-    s_m[:, pinned] = 0.0
-    y_m[:, pinned] = 0.0
-    valid = torch.zeros((m,), dtype=torch.bool)
-    if n_valid > 0:
-        valid[:n_valid] = True
-    cache = SAAMGStateCache()
-    u, _ = sa_amg_lbfgs_step(
-        raw_gradient=g,
-        hessian6=h6,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,
-        x_rest=x_rest,
-        S_m=s_m,
-        Y_m=y_m,
-        valid=valid,
-        ptr=torch.tensor([n_valid % m], dtype=torch.long),
-        is_frame_boundary=torch.tensor(False),
-        cache=cache,
-    )
-    assert bool(torch.isfinite(u).all())
-    assert bool((u[pinned] == 0.0).all())
-    assert float((u.double() * g.double()).sum().item()) <= 1e-8
-
-
 # ---------------------------------------------------------------------------
-# 11. ClothIPC C^2 tangential friction SPD 3x3 Hessian (34d8f77, PR #23 PROB-003)
+# ClothIPC C^2 tangential friction SPD 3x3 Hessian (34d8f77, PR #23 PROB-003)
 # ---------------------------------------------------------------------------
 
 
@@ -756,7 +393,7 @@ def test_prop_hoi_bench_adjacency_exact_cliques_and_zero_spurious_balljoints(sce
     """Commit f4bb445 (PR #29): HOIBenchProblem.adjacency contains strictly structural edges — zero spurious BallJoints."""
     problem = _get_hoi_problem(scene_id)
     n = int(problem.initial_positions.shape[0])
-    graph = MultigridOptimizer().build_graph(problem.adjacency, n)
+    graph = build_graph(problem.adjacency, n, multigrid=True)
     for seed in (0, 17, 42):
         q = _o3_matrix(seed, allow_reflection=True, dtype=torch.float64)
         x_rot = (problem.initial_positions.double() @ q.T).float()
@@ -805,57 +442,7 @@ def test_prop_hoi_fixed_lag_energy_matches_grad_fd(scene_id: str, seed: int) -> 
 
 
 # ---------------------------------------------------------------------------
-# 16. Negative-curvature-only Powell secant damping & 1D quadratic step (17f55e1, PR #30)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    n=st.integers(min_value=4, max_value=24),
-    seed=st.integers(min_value=0, max_value=10_000),
-    damp=st.floats(min_value=0.05, max_value=0.4, allow_nan=False, allow_infinity=False),
-)
-def test_prop_powell_damped_secant_preserves_spd_and_rescues_indefinite(
-    n: int, seed: int, damp: float
-) -> None:
-    """Commit 17f55e1 (PR #30): powell_damped_secant leaves SPD secants untouched and strictly rescues negative curvature."""
-    gen = torch.Generator().manual_seed(seed)
-    s = torch.randn((n, 3), generator=gen, dtype=torch.float64)
-    if float(s.norm()) < 1e-4:
-        s[0, 0] = 1.0
-    hs = (torch.rand((n, 1), generator=gen, dtype=torch.float64) + 0.5) * s  # s^T hs > 0
-
-    # Negative-curvature-only mode (damp=0.0, PR #30 fix): ANY valid SPD secant (s^T y > 0) is untouched bit-for-bit
-    y_spd = 0.01 * hs + torch.randn((n, 3), generator=gen, dtype=torch.float64) * 1e-4
-    if float((s * y_spd).sum()) <= 0.0:
-        y_spd = 0.01 * hs
-    y_out_nc, sy_nc = powell_damped_secant(s, y_spd, hs, damp=0.0)
-    assert torch.equal(y_out_nc, y_spd)
-    assert torch.isclose(sy_nc, (s * y_spd).sum(), rtol=1e-12, atol=1e-12)
-
-    # General Powell mode (damp > 0): secants with s^T y >= damp * s^T H s are untouched bit-for-bit
-    y_above = (damp + 0.1) * hs
-    y_out_ab, sy_ab = powell_damped_secant(s, y_above, hs, damp=damp)
-    assert torch.equal(y_out_ab, y_above)
-    assert torch.isclose(sy_ab, (s * y_above).sum(), rtol=1e-12, atol=1e-12)
-
-    # Indefinite / negative-curvature secant (s^T y <= 0) must be rescued to s^T y_out >= damp * s^T H s > 0
-    y_neg = -0.5 * hs
-    y_resc, sy_neg = powell_damped_secant(s, y_neg, hs, damp=damp)
-    assert not torch.equal(y_resc, y_neg)
-    assert torch.isclose(sy_neg, (s * y_resc).sum(), rtol=1e-10, atol=1e-10)
-    assert float(sy_neg.item()) >= damp * float((s * hs).sum().item()) * (1.0 - 1e-6)
-    assert float(sy_neg.item()) > 0.0
-
-    # 1D quadratic step length stays strictly inside [alpha_min, alpha_max]
-    alpha = quad_cubic_step_length(
-        torch.tensor(10.0), torch.tensor(-2.0), torch.tensor(9.5), alpha_min=0.05, alpha_max=3.0
-    )
-    assert 0.05 <= float(alpha.item()) <= 3.0
-
-
-# ---------------------------------------------------------------------------
-# 17. cuSOLVER-free cyclic Jacobi 3x3 eigh & krylov_cotrain preconditioning (c83abab, PR #15)
+# cuSOLVER-free cyclic Jacobi 3x3 eigh & anisotropic 3x3 metric preconditioning (c83abab, PR #15)
 # ---------------------------------------------------------------------------
 
 
@@ -884,7 +471,7 @@ def test_prop_cyclic_jacobi_eigh3x3_and_krylov_cotrain_precond_finiteness(
     scale = float(m_sym.abs().max().item())
     assert float((recon - m_sym).abs().max().item()) <= 1e-5 * max(scale, 1.0)
 
-    # krylov_cotrain anisotropic 3x3 preconditioning & solve_sym3x3_blocks
+    # numerics.metric anisotropic 3x3 preconditioning & solve_sym3x3_blocks
     h6 = _pack_sym3x3(m_sym).float()
     g = torch.randn((n, 3), generator=gen, dtype=torch.float32)
     pinned = torch.zeros(n, dtype=torch.bool)
@@ -1011,157 +598,3 @@ def test_prop_surface_ipc_barrier_and_friction_potential_c2_convexity_and_fd(
     ev_f = torch.linalg.eigvalsh(0.5 * (h_f[0] + h_f[0].T))
     assert float(ev_f.min().item()) >= -1e-8 * max(float(torch.trace(h_f[0]).item()), 1.0)
     assert float((h_f[0] @ n_vec[0]).norm().item()) <= 1e-8 * max(float(torch.trace(h_f[0]).item()), 1.0)
-
-
-# ---------------------------------------------------------------------------
-# 20. Tiered Pareto anti-seesaw gate (be930e3, ce5f8e1, PR #13/#14 PROB-005)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    inc_nonlin=st.floats(min_value=2.0, max_value=20.0, allow_nan=False, allow_infinity=False),
-    inc_fric=st.floats(min_value=2.0, max_value=40.0, allow_nan=False, allow_infinity=False),
-    inc_manip=st.floats(min_value=2.0, max_value=30.0, allow_nan=False, allow_infinity=False),
-    inc_contact=st.floats(min_value=1.0, max_value=1.2, allow_nan=False, allow_infinity=False),
-    manip_regress_mult=st.floats(min_value=1.15, max_value=3.0, allow_nan=False, allow_infinity=False),
-    fric_improve_mult=st.floats(min_value=0.1, max_value=0.5, allow_nan=False, allow_infinity=False),
-)
-def test_prop_tiered_pareto_gate_blocks_seesaw_and_allows_valid_wins(
-    inc_nonlin: float,
-    inc_fric: float,
-    inc_manip: float,
-    inc_contact: float,
-    manip_regress_mult: float,
-    fric_improve_mult: float,
-) -> None:
-    """Commits be930e3 & ce5f8e1 (PR #13/#14, PROB-005): any >10% regression on a non-green group blocks KEEP (no t007 seesaw)."""
-    inc_ratios = {
-        "nonlin_lowfreq": inc_nonlin,
-        "contact_filter": inc_contact,
-        "friction_time": inc_fric,
-        "manip": inc_manip,
-    }
-    inc_gm = math.prod(inc_ratios.values()) ** 0.25
-    incumbent = _ar.ScoreBreakdown(
-        core13_pass_k15=True,
-        core13_pass_k30=True,
-        core13_violations=0,
-        ext10_pass_k15=True,
-        ext10_pass_k30=True,
-        ext10_violations_k15=0,
-        ext10_violations_k30=0,
-        ext10_newton_ratios_k30=inc_ratios,
-        ext10_newton_parity_gm_k30=inc_gm,
-        n_groups_le_2x_newton_k30=1,
-        composite_score=inc_gm,
-    )
-
-    # Seesaw candidate: hugely improves friction_time so scalar composite_score drops, but regresses manip >10%
-    seesaw_ratios = dict(inc_ratios)
-    seesaw_ratios["friction_time"] = max(1.0, inc_fric * fric_improve_mult)
-    seesaw_ratios["manip"] = inc_manip * manip_regress_mult
-    seesaw_gm = math.prod(seesaw_ratios.values()) ** 0.25
-    seesaw_cand = _ar.ScoreBreakdown(
-        core13_pass_k15=True,
-        core13_pass_k30=True,
-        core13_violations=0,
-        ext10_pass_k15=True,
-        ext10_pass_k30=True,
-        ext10_violations_k15=0,
-        ext10_violations_k30=0,
-        ext10_newton_ratios_k30=seesaw_ratios,
-        ext10_newton_parity_gm_k30=seesaw_gm,
-        n_groups_le_2x_newton_k30=2 if seesaw_ratios["friction_time"] <= 2.0 else 1,
-        composite_score=min(seesaw_gm, inc_gm * 0.6),
-    )
-    viols = _ar.check_tiered_pareto_guard(seesaw_cand, incumbent)
-    assert len(viols) >= 1, "Seesaw >10% regression on non-green group must be flagged"
-    decision, _, _ = _ar.decide_ratchet(seesaw_cand, incumbent)
-    assert decision != "KEEP", f"Seesaw candidate must NEVER be promoted to KEEP (got {decision})"
-
-    # Clean win: strictly improves friction_time >15%, keeps green contact_filter <= 1.5, zero other regression
-    win_ratios = dict(inc_ratios)
-    win_ratios["contact_filter"] = min(1.45, inc_contact + 0.1)
-    win_ratios["friction_time"] = max(1.0, inc_fric * 0.5)
-    win_gm = math.prod(win_ratios.values()) ** 0.25
-    win_cand = _ar.ScoreBreakdown(
-        core13_pass_k15=True,
-        core13_pass_k30=True,
-        core13_violations=0,
-        ext10_pass_k15=True,
-        ext10_pass_k30=True,
-        ext10_violations_k15=0,
-        ext10_violations_k30=0,
-        ext10_newton_ratios_k30=win_ratios,
-        ext10_newton_parity_gm_k30=win_gm,
-        n_groups_le_2x_newton_k30=sum(1 for v in win_ratios.values() if v <= 2.0),
-        composite_score=inc_gm * 0.8,
-    )
-    assert _ar.check_tiered_pareto_guard(win_cand, incumbent) == []
-    win_decision, _, _ = _ar.decide_ratchet(win_cand, incumbent)
-    assert win_decision == "KEEP"
-
-
-# ---------------------------------------------------------------------------
-# 21. Extreme-contrast (kappa_tr > 1e7) SA-AMG 0.02m step cap (5ab9705, PR #33)
-# ---------------------------------------------------------------------------
-
-
-@_PROP_SETTINGS
-@given(
-    seed=st.integers(min_value=0, max_value=10_000),
-    log10_contrast=st.floats(min_value=7.5, max_value=9.5, allow_nan=False, allow_infinity=False),
-    grad_scale=st.floats(min_value=1e2, max_value=1e5, allow_nan=False, allow_infinity=False),
-)
-def test_prop_extreme_contrast_sa_amg_step_cap_0p02m(
-    seed: int, log10_contrast: float, grad_scale: float
-) -> None:
-    """Commit 5ab9705 (PR #33): free-vertex kappa_tr > 1e7 caps SA-AMG vertex step norm at <=0.02m even without contact."""
-    torch.manual_seed(seed)
-    graph, x_rest = _make_3d_lattice_graph(2, 2, 2)
-    n = int(x_rest.shape[0])
-    m = 4
-    net = MultigridOptimizer(
-        width=16, depth=1, coarse_depth=1, coarse_levels=1, latent_dim=0, hessian_features="diag3x3", krylov_dim=m
-    ).eval()
-    pinned = torch.zeros(n, dtype=torch.bool)
-    pinned[0] = True
-    m_diag = torch.ones(n, dtype=torch.float32)
-
-    stiff = torch.full((n,), 1e2, dtype=torch.float64)
-    stiff[1] = 1e2 * (10.0**log10_contrast)
-    h6 = torch.zeros((n, 6), dtype=torch.float32)
-    h6[:, :3] = (stiff + 1.0).float()[:, None]
-
-    # Large gradient on soft free vertices so unclipped Newton/AMG step far exceeds 0.02m
-    g = torch.randn((1, n, 3), dtype=torch.float32) * grad_scale
-    g[:, 1] *= 1e-3  # keep stiff vertex moderate
-    g[:, pinned] = 0.0
-    u_nn = torch.zeros_like(g)
-    hist = History(
-        last_gradient=g.clone(),
-        last_update=torch.zeros_like(g),
-        log_scale=torch.zeros((1, 1, 3)),
-        latent=None,
-        positions=x_rest[None].clone(),
-    )
-    p_out, _ = net._sa_amg_combine_single(
-        u_nn=u_nn,
-        raw_gradient=g,
-        hessian6=h6,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,
-        history=hist,
-        S_m=torch.zeros((m, n, 3), dtype=torch.float64),
-        Y_m=torch.zeros((m, n, 3), dtype=torch.float64),
-        valid=torch.zeros((m,), dtype=torch.bool),
-        ptr=torch.zeros((1,), dtype=torch.long),
-        is_frame_boundary=torch.tensor(False),
-        positions=x_rest[None],
-    )
-    assert bool(torch.isfinite(p_out).all())
-    assert bool((p_out[:, pinned] == 0.0).all())
-    max_step = float(p_out[0].norm(dim=-1).amax().item())
-    assert max_step <= 0.02 + 1e-5, f"Extreme contrast step norm {max_step:.5f} exceeded 0.02m cap"

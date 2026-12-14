@@ -6,27 +6,29 @@ import torch
 
 from nedo.bench_hoi.scenes_hoi import build_hoi_scene
 from nedo.bench_v2.scenes_batch1 import build_scene
-from nedo.nn import build_graph as build_foundation_graph
-from nedo.nn.fused.vnext_kernels import solve_tier1_pcg_zero_cusolver
-from nedo.nn.sa_amg import SAAMGStateCache
-from nedo.vnext import (
+from nedo.benchmark import NPCOv2BenchSolver
+from nedo.kernels import (
     EscalationPredicateState,
     LocalMetricWorkspace,
-    NPCOv2BenchSolver,
-    NPCOv2Config,
-    NPCOv2Net,
     Secant4DFusedWorkspace,
-    SurrogateAnchoredSecantOp,
     TieredGraphDispatcher,
-    build_honest_amg_bundle,
-    build_local_metric_f64,
     build_local_metric_f64_fused,
     extract_winning_body_normals_fused,
+    has_fused_npco_kernels,
     has_fused_vnext_kernels,
-    solve_subspace_4d_anchored,
     solve_subspace_4d_fused,
     supports_cuda_conditional_graph,
     update_escalation_predicate_gpu,
+)
+from nedo.kernels.npco_kernels import solve_tier1_pcg_zero_cusolver
+from nedo.network import NPCOv2Net
+from nedo.numerics import build_honest_amg_bundle, build_local_metric_f64
+from nedo.numerics.coarsening import build_graph as build_foundation_graph
+from nedo.numerics.sa_amg import SAAMGStateCache
+from nedo.solver import (
+    NPCOv2Config,
+    SurrogateAnchoredSecantOp,
+    solve_subspace_4d_anchored,
 )
 
 # ---------------------------------------------------------------------------
@@ -36,6 +38,7 @@ from nedo.vnext import (
 
 def test_cpu_capability_probes_and_dispatcher_eager_fallback() -> None:
     cpu = torch.device("cpu")
+    assert not has_fused_npco_kernels(cpu)
     assert not has_fused_vnext_kernels(cpu)
     assert not supports_cuda_conditional_graph(cpu)
 

@@ -90,21 +90,14 @@ exclude = [
     "src/nedo/kernels/dynamic_contact.py",
     "src/nedo/kernels/npco_kernels.py",
     "src/nedo/kernels/surface_ipc.py",
-    "src/nedo/nn/fused/**",
     "src/nedo/collision/**",
     "src/nedo/energy/**",
-    "src/nedo/solver/graph.py",
-    "src/nedo/solver/solver.py",
-    "src/nedo/train/energy_batch.py",
 ]
 
 # Gradual typing: tighten these modules over time while keeping strict ty checks on core APIs & CLI.
 [[tool.ty.overrides]]
 include = [
     "src/nedo/physics/**",
-    "src/nedo/train/multiphysics/abd/**",
-    "src/nedo/train/multiphysics/adapters.py",
-    "src/nedo/train/multiphysics/tet.py",
     "tests/**",
 ]
 

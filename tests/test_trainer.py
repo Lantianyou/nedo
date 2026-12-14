@@ -6,27 +6,31 @@ from pathlib import Path
 
 import pytest
 import torch
-from tests.test_vnext_npco import _PureSpringOracle
+from tests.test_npco import _PureSpringOracle
 
 from nedo.bench_hoi.scenes_hoi import build_hoi_scene
 from nedo.bench_v2.scenes_batch1 import build_scene
+from nedo.benchmark import BenchProblemOracle, NPCOv2BenchSolver
 from nedo.data.coupled import CoupledCurriculumSampler
-from nedo.vnext import (
-    BenchProblemOracle,
-    CoupledSystemOracle,
-    EpisodePool,
+from nedo.network import (
     ModelEMA,
-    NPCOv2BenchSolver,
-    NPCOv2Config,
     NPCOv2Net,
-    NPCOv2TrainConfig,
-    NPCOv2Trainer,
-    PhysicsState,
-    SolverBudget,
-    TrainingEpisode,
-    UnifiedSolver,
     load_npco_v2_checkpoint,
     save_npco_v2_checkpoint,
+)
+from nedo.solver import (
+    CoupledSystemOracle,
+    NPCOv2Config,
+    OptimizerState,
+    PhysicsState,
+    SolverBudget,
+    UnifiedSolver,
+)
+from nedo.train import (
+    EpisodePool,
+    NPCOv2TrainConfig,
+    NPCOv2Trainer,
+    TrainingEpisode,
 )
 
 # ---------------------------------------------------------------------------
@@ -138,8 +142,9 @@ def test_episode_pool_stratified_balance_and_trainer_cpu(tmp_path: Path) -> None
     solver = UnifiedSolver(loaded, loaded_cfg)
     st = _make_state(oracle_contact, 0.08)
     opt = solver.solve_frame(
-        oracle_contact, st,
-        __import__("nedo.vnext", fromlist=["OptimizerState"]).OptimizerState.zeros(oracle_contact.num_nodes, 8, dev),
+        oracle_contact,
+        st,
+        OptimizerState.zeros(oracle_contact.num_nodes, 8, dev),
         SolverBudget(K=4),
         record_trace=False,
     )

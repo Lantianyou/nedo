@@ -1,35 +1,41 @@
-"""CPU unit tests for Pydantic v2 config dataclasses, checkpoint normalization, and experiment logging."""
+"""CPU unit tests for Pydantic v2 config dataclasses, NPCO v2 checkpoint schemas, and experiment logging."""
 from __future__ import annotations
 
 import dataclasses
 import importlib.util
 import json
 import math
+import warnings
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
-import yaml
 from pydantic import ValidationError
 
-from nedo.checkpoint import (
-    _MULTIGRID_CONFIG_KEYS,
-    CHECKPOINT_SCHEMA_VERSION,
-    inference_weights,
-    load_optimizer,
-    save_checkpoint,
-)
 from nedo.config import (
     Config,
     Material,
-    NetworkConfig,
     PhysicsConfig,
     SolverConfig,
     TetMaterial,
     load_config,
 )
-from nedo.train.config import DataConfig, TrainConfig, TrainingConfig, load_train_config
+from nedo.data.prepare import (
+    DataConfig,
+    PrepareConfig,
+    PreparePhysicsConfig,
+    load_prepare_config,
+)
+from nedo.network import (
+    NPCO_V2_SCHEMA_VERSION,
+    ModelEMA,
+    NPCOv2Net,
+    load_npco_v2_checkpoint,
+    save_npco_v2_checkpoint,
+)
+from nedo.solver import NPCOv2Config
+from nedo.train import NPCOv2TrainConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,48 +49,49 @@ def _load_log_exp_module():
     return module
 
 
-def test_network_config_validation_and_invariants() -> None:
-    cfg = NetworkConfig(
-        width=128,
-        depth=2,
-        multigrid=True,
-        hessian_features="diag3x3",
-        coarsen_mode="stiffness_twin_amg",
-        offset_min=-9.0,
-        offset_max=2.0,
-        krylov_dim=4,
+def test_npco_v2_config_and_train_config_invariants() -> None:
+    cfg = NPCOv2Config(
+        width=64,
+        latent_dim=16,
+        use_learned_vcycle=True,
+        subspace_mode="anchored_4d",
+        w_d=0.35,
+        w_c=0.15,
+        amg_contact_mult=50.0,
     )
-    assert cfg.width == 128
-    assert cfg.coarsen_mode == "stiffness_twin_amg"
-    assert cfg.krylov_dim == 4
+    assert cfg.width == 64
+    assert cfg.latent_dim == 16
+    assert cfg.use_learned_vcycle is True
+    assert cfg.subspace_mode == "anchored_4d"
+    assert cfg.w_d == pytest.approx(0.35)
+    assert cfg.w_c == pytest.approx(0.15)
+    assert cfg.amg_contact_mult == pytest.approx(50.0)
+    assert cfg.use_fused_kernels is True
 
-    with pytest.raises(ValidationError):
-        NetworkConfig(hessian_features="full3x3")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        NetworkConfig(coarsen_mode="unknown_amg")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        NetworkConfig(offset_min=1.0, offset_max=1.0)
-    with pytest.raises(ValidationError):
-        NetworkConfig(offset_min=2.0, offset_max=-1.0)
-    with pytest.raises(ValidationError):
-        NetworkConfig(krylov_dim=1)
-    with pytest.raises(ValidationError):
-        NetworkConfig(krylov_dim=-1)
-    with pytest.raises(ValidationError):
-        NetworkConfig(width=True)  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        NetworkConfig(width=0)
-    with pytest.raises(ValidationError):
-        NetworkConfig(initial_scale=float("nan"))
-    with pytest.raises(ValidationError):
-        NetworkConfig(unknown_knob=True)  # type: ignore[call-arg]
+    cfg2 = dataclasses.replace(cfg, width=128, w_d=0.25, tier1_n_cg=4)
+    assert cfg2.width == 128
+    assert cfg2.w_d == pytest.approx(0.25)
+    assert cfg2.tier1_n_cg == 4
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cfg.width = 32  # type: ignore[misc]
+
+    tcfg = NPCOv2TrainConfig()
+    assert tcfg.total_steps == 600
+    assert tcfg.k_choices == (8, 15)
+    assert tcfg.max_escalations_train == 0
+    assert tcfg.episodes_per_step == 4
+    tcfg2 = dataclasses.replace(tcfg, total_steps=100, k_choices=(6, 12))
+    assert tcfg2.total_steps == 100
+    assert tcfg2.k_choices == (6, 12)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        tcfg.lr = 1e-3  # type: ignore[misc]
 
 
 def test_physics_solver_and_material_validation() -> None:
     for model in ("cubic", "ipc", "ipc_cloth"):
         assert PhysicsConfig(contact_model=model).contact_model == model
     with pytest.raises(ValidationError):
-        PhysicsConfig(contact_model="bad")  # type: ignore[arg-type]
+        PhysicsConfig(contact_model="bad")
     for bad_eps in (0.0, -1e-3, 1.0, 1.5, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValidationError):
             PhysicsConfig(barrier_eps=bad_eps)
@@ -129,38 +136,61 @@ def test_physics_solver_and_material_validation() -> None:
         Config(bogus=1)  # type: ignore[call-arg]
 
 
-def test_train_config_validation() -> None:
-    tc = TrainConfig()
-    assert tc.unroll_steps == 1
+def test_load_config_ignores_legacy_network_key_and_prepare_config_validation(tmp_path: Path) -> None:
     assert DataConfig().body_shape_range == [-3.0, 3.0]
-    full = TrainingConfig()
-    assert isinstance(full.to_dict(), dict)
+    prep = PrepareConfig()
+    assert isinstance(prep.to_dict(), dict)
 
-    with pytest.raises(ValidationError):
-        TrainConfig(unroll_steps=0)
-    with pytest.raises(ValidationError):
-        TrainConfig(unroll_steps=True)  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        TrainConfig(unroll_weight_mode="exp")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        TrainConfig(grad_norm_mode="l1")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        TrainConfig(grad_asinh_scale=float("inf"))
-    with pytest.raises(ValidationError):
-        TrainConfig(dat_ste_mode="identity")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        TrainConfig(dat_unproj_weight=1.5)
-    with pytest.raises(ValidationError):
-        TrainConfig(not_a_field=1)  # type: ignore[call-arg]
     with pytest.raises(ValidationError):
         DataConfig(not_a_field="x")  # type: ignore[call-arg]
     with pytest.raises(ValidationError):
-        TrainingConfig(not_a_field=1)  # type: ignore[call-arg]
+        PreparePhysicsConfig(body_contact_radius=-0.01)
+    with pytest.raises(ValidationError):
+        PrepareConfig(not_a_field=1)  # type: ignore[call-arg]
+
+    # Legacy YAML with removed `network:` and `train:` sections still loads cleanly via load_config & load_prepare_config
+    legacy_yaml = tmp_path / "legacy_scene.yaml"
+    legacy_yaml.write_text(
+        "network:\n  width: 96\n  multigrid: true\n"
+        "train:\n  unroll_steps: 4\n"
+        "material:\n  density: 0.3\n"
+        "physics:\n  contact_model: ipc_cloth\n  body_contact_radius: 0.003\n"
+        "solver:\n  iterations: 15\n  dat: true\n"
+        "data:\n  smpl_root: ./smpl\n",
+        encoding="utf-8",
+    )
+    loaded_cfg = load_config(legacy_yaml)
+    assert loaded_cfg.material.density == pytest.approx(0.3)
+    assert loaded_cfg.physics.contact_model == "ipc_cloth"
+    assert loaded_cfg.solver.iterations == 15
+
+    loaded_prep = load_prepare_config(legacy_yaml)
+    assert loaded_prep.physics.body_contact_radius == pytest.approx(0.003)
+    assert Path(loaded_prep.data.smpl_root) == (tmp_path / "smpl").resolve()
+
+    # Cyclic base_config inheritance must be rejected
+    cyc_a = tmp_path / "cyc_a.yaml"
+    cyc_b = tmp_path / "cyc_b.yaml"
+    cyc_a.write_text("base_config: cyc_b.yaml\n", encoding="utf-8")
+    cyc_b.write_text("base_config: cyc_a.yaml\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Cyclic"):
+        load_prepare_config(cyc_a)
 
 
 def test_dataclass_protocol_compatibility_for_locked_eval() -> None:
-    """Locked src/nedo/eval/cloth_suite.py relies on __dataclass_fields__, replace(), and asdict()."""
-    for cls in (NetworkConfig, Material, TetMaterial, PhysicsConfig, SolverConfig, Config, DataConfig, TrainConfig, TrainingConfig):
+    """Locked src/nedo/bench_v2/ and src/nedo/eval/ rely on __dataclass_fields__, replace(), and asdict()."""
+    for cls in (
+        Material,
+        TetMaterial,
+        PhysicsConfig,
+        SolverConfig,
+        Config,
+        DataConfig,
+        PreparePhysicsConfig,
+        PrepareConfig,
+        NPCOv2Config,
+        NPCOv2TrainConfig,
+    ):
         assert dataclasses.is_dataclass(cls)
         assert hasattr(cls, "__dataclass_fields__")
         assert len(cls.__dataclass_fields__) > 0
@@ -179,76 +209,72 @@ def test_dataclass_protocol_compatibility_for_locked_eval() -> None:
     with pytest.raises(ValidationError):
         dataclasses.replace(sol, hessian_interval=0)
 
-    cfg = Config(network=NetworkConfig(multigrid=True), physics=phys2, solver=sol2)
+    cfg = Config(physics=phys2, solver=sol2)
     as_dict = dataclasses.asdict(cfg)
-    assert as_dict["network"]["multigrid"] is True
     assert as_dict["physics"]["contact_model"] == "ipc_cloth"
     assert as_dict["solver"]["hessian_interval"] == 3
 
 
 def test_all_repo_yaml_configs_load_cleanly() -> None:
     yaml_paths = sorted((REPO_ROOT / "configs").rglob("*.yaml"))
-    assert len(yaml_paths) >= 4
+    assert len(yaml_paths) >= 1
     for path in yaml_paths:
-        raw = yaml.safe_load(path.read_text()) or {}
-        if any(k in raw for k in ("base_config", "data", "train")):
-            loaded = load_train_config(path)
-            assert isinstance(loaded, TrainingConfig)
-        else:
-            loaded = load_config(path)
-            assert isinstance(loaded, Config)
+        loaded = load_config(path)
+        assert isinstance(loaded, Config)
+        prep = load_prepare_config(path)
+        assert isinstance(prep, PrepareConfig)
 
 
-def test_checkpoint_canonical_config_and_validation(tmp_path: Path) -> None:
-    # Dynamic derivation must track every NetworkConfig field beyond flat core keys.
-    expected_mg_keys = set(NetworkConfig.__dataclass_fields__) - {"width", "depth", "initial_scale", "multigrid"}
-    assert set(_MULTIGRID_CONFIG_KEYS) == expected_mg_keys
-    assert {"krylov_dim", "rodrigues_coarse", "geom_features", "zero_dir_bias"} <= set(_MULTIGRID_CONFIG_KEYS)
+def test_npco_v2_checkpoint_schema_and_validation(tmp_path: Path) -> None:
+    dev = torch.device("cpu")
+    torch.manual_seed(11)
+    cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True, w_d=0.35, w_c=0.15)
+    net = NPCOv2Net(use_learned_vcycle=cfg.use_learned_vcycle, width=cfg.width, latent_dim=cfg.latent_dim).to(dev)
+    ema = ModelEMA(net, decay=0.9)
 
-    dummy_state = {"w": torch.zeros(2, 2)}
+    ckpt_path = tmp_path / "valid.pt"
+    save_npco_v2_checkpoint(ckpt_path, net, cfg, ema=ema, step=10, metadata={"note": "schema_check"})
+    raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert raw["schema_version"] == NPCO_V2_SCHEMA_VERSION
+    assert raw["arch"] == "npco_v2"
+    assert set(raw["config"]) == {f.name for f in dataclasses.fields(NPCOv2Config)}
 
-    # Schema 4: inference_weights stores the complete canonical config, so changing a default can never change the
-    # meaning of a released checkpoint.
-    mg_cfg = NetworkConfig(width=128, multigrid=True, coarsen_mode="stiffness_twin_amg", krylov_dim=4,
-                           rodrigues_coarse=True)
-    mg_ckpt = {"network": dummy_state, "config": {"network": dataclasses.asdict(mg_cfg)}}
-    mg_inf = inference_weights(mg_ckpt)
-    assert mg_inf["schema_version"] == CHECKPOINT_SCHEMA_VERSION
-    assert mg_inf["config"]["network"] == mg_cfg.canonical()
-    assert mg_inf["config"]["network"]["sa_amg_precond"] is True  # auto value resolved explicitly
-    assert set(mg_inf["config"]["network"]) == set(NetworkConfig.__dataclass_fields__)
+    # Legacy split w_d_train/w_d_eval keys migrate cleanly (with warning on mismatch)
+    legacy_cfg = {k: v for k, v in raw["config"].items() if k not in ("w_d", "w_c")}
+    legacy_cfg.update({"w_d_train": 0.25, "w_d_eval": 0.45, "w_c_train": 0.05, "w_c_eval": 0.05})
+    legacy_ckpt = tmp_path / "legacy_split.pt"
+    torch.save({**raw, "config": legacy_cfg}, legacy_ckpt)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, migrated_cfg, _ = load_npco_v2_checkpoint(legacy_ckpt, device=dev)
+    assert migrated_cfg.w_d == pytest.approx(0.45)
+    assert migrated_cfg.w_c == pytest.approx(0.05)
+    assert caught
 
-    # Legacy (schema <= 3) partial dicts are read with the frozen legacy defaults.
-    flat_legacy = {"network": dummy_state, "config": {"network": {"width": 64, "depth": 1, "initial_scale": 1e-4}}}
-    assert inference_weights(flat_legacy)["config"]["network"] == NetworkConfig(width=64).canonical()
-
-    # Corrupt enum value in checkpoint network config must be rejected by load_optimizer(), even for flat networks
-    # that never read the field.
-    bad_ckpt = tmp_path / "bad_enum.pt"
-    save_checkpoint(
-        bad_ckpt,
-        {"network": dummy_state, "config": {"network": {"width": 64, "coarsen_mode": "corrupt_mode"}}},
-    )
-    with pytest.raises(ValidationError):
-        load_optimizer(bad_ckpt, device="cpu")
-
-    # Unknown keys are rejected instead of silently dropped (a dropped behaviour flag would change the solver
-    # without failing the strict state_dict load).
-    bundled = REPO_ROOT / "checkpoints" / "2026-12-05.pt"
-    raw_bundled = torch.load(bundled, map_location="cpu", weights_only=True)
-    raw_bundled["config"]["network"]["future_experimental_flag_v9"] = 123
+    # Unknown config keys are rejected instead of silently dropped
+    bad_cfg = {**raw["config"], "future_experimental_flag_v9": 123}
     unknown_ckpt = tmp_path / "unknown_key.pt"
-    save_checkpoint(unknown_ckpt, raw_bundled)
+    torch.save({**raw, "config": bad_cfg}, unknown_ckpt)
     with pytest.raises(ValueError, match="future_experimental_flag_v9"):
-        load_optimizer(unknown_ckpt, device="cpu", eval_mode=True)
+        load_npco_v2_checkpoint(unknown_ckpt, device=dev)
 
-    # Checkpoints from a newer schema fail loudly.
-    raw_bundled = torch.load(bundled, map_location="cpu", weights_only=True)
-    raw_bundled["schema_version"] = CHECKPOINT_SCHEMA_VERSION + 1
+    # Newer / wrong schema version fails loudly
     future_ckpt = tmp_path / "future_schema.pt"
-    save_checkpoint(future_ckpt, raw_bundled)
-    with pytest.raises(ValueError, match="newer"):
-        load_optimizer(future_ckpt, device="cpu")
+    torch.save({**raw, "schema_version": NPCO_V2_SCHEMA_VERSION + 1}, future_ckpt)
+    with pytest.raises(ValueError, match="schema_version"):
+        load_npco_v2_checkpoint(future_ckpt, device=dev)
+
+    # Wrong arch fails loudly
+    wrong_arch = tmp_path / "wrong_arch.pt"
+    torch.save({**raw, "arch": "legacy_v6"}, wrong_arch)
+    with pytest.raises(ValueError, match="npco_v2"):
+        load_npco_v2_checkpoint(wrong_arch, device=dev)
+
+    # Missing config mapping fails loudly
+    no_cfg = tmp_path / "no_cfg.pt"
+    torch.save({k: v for k, v in raw.items() if k != "config"}, no_cfg)
+    with pytest.raises(KeyError, match="config"):
+        load_npco_v2_checkpoint(no_cfg, device=dev)
 
 
 def test_log_exp_models_and_ledger_compatibility(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

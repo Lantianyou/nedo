@@ -1,4 +1,4 @@
-"""Unit and integration tests for NeDO vNext (NPCO v2) unified solver package."""
+"""Unit and integration tests for the canonical NeDO NPCO v2 unified solver package."""
 from __future__ import annotations
 
 import math
@@ -8,27 +8,28 @@ import torch
 
 from nedo.bench_hoi.scenes_hoi import build_hoi_scene
 from nedo.bench_v2.scenes_batch1 import build_scene
-from nedo.config import NetworkConfig
-from nedo.nn import build_graph as build_foundation_graph
-from nedo.nn.multigrid import MultigridOptimizer
-from nedo.nn.sa_amg import SAAMGStateCache
-from nedo.vnext import (
-    BenchProblemOracle,
-    LegacyV6NetworkAdapter,
-    NPCOv2BenchSolver,
+from nedo.benchmark import BenchProblemOracle, NPCOv2BenchSolver
+from nedo.network import NPCOv2Net, clip_proposals_to_vcycle
+from nedo.numerics import (
+    apply_learned_spd_vcycle,
+    build_honest_amg_bundle,
+    build_local_metric_f64,
+)
+from nedo.numerics.coarsening import build_graph as build_foundation_graph
+from nedo.numerics.sa_amg import SAAMGStateCache
+from nedo.solver import (
     NPCOv2Config,
-    NPCOv2Net,
     OptimizerState,
     OracleEval,
     PhysicsState,
     ProjectionResult,
+    SceneOracle,
     SolverBudget,
+    StepPolicy,
     SurrogateAnchoredSecantOp,
     UnifiedSolver,
+    adaptive_max_coarse,
     apply_dat_boundary,
-    apply_learned_spd_vcycle,
-    build_honest_amg_bundle,
-    build_local_metric_f64,
     pre_dat_waste_loss,
     run_line_search_1d,
     solve_subspace_2d_num,
@@ -183,6 +184,10 @@ class _PureSpringOracle:
         return 0.08
 
     @property
+    def step_policy(self) -> StepPolicy:
+        return StepPolicy()
+
+    @property
     def mesh_graph(self):
         return self._graph
 
@@ -198,6 +203,9 @@ class _PureSpringOracle:
         for st in self._cache._by_graph.values():
             st.step_in_frame.zero_()
             st.contact_cooldown.zero_()
+
+    def invalidate_caches(self) -> None:
+        pass
 
     def advance_moving_bodies(self, phys: PhysicsState) -> bool:
         del phys
@@ -439,8 +447,6 @@ def test_secant_subspace_theorem1_zero_init_and_eval_ritz_optimality() -> None:
 
 
 def test_clip_proposals_to_vcycle_homogeneous_and_outlier_safe() -> None:
-    from nedo.vnext import clip_proposals_to_vcycle
-
     torch.manual_seed(31)
     n = 32
     pinned = torch.zeros(n, dtype=torch.bool)
@@ -565,7 +571,7 @@ def test_optimizer_state_non_pollution_and_frame_reset() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. UnifiedSolver Parity, W=1 Autograd, Residual-Floor Guard, Legacy v6 (CPU)
+# 6. UnifiedSolver Parity, W=1 Autograd, Residual-Floor Guard (CPU)
 # ---------------------------------------------------------------------------
 
 
@@ -579,10 +585,8 @@ def test_unified_solver_train_eval_parity_w1_autograd_and_residual_floor_cpu() -
         width=32,
         latent_dim=8,
         use_learned_vcycle=True,
-        w_d_train=0.25,
-        w_c_train=0.02,
-        w_d_eval=0.25,
-        w_c_eval=0.02,
+        w_d=0.25,
+        w_c=0.02,
         max_escalations=2,
         bptt_window=1,
     )
@@ -634,39 +638,8 @@ def test_unified_solver_train_eval_parity_w1_autograd_and_residual_floor_cpu() -
     assert float((res_eq.phys.x - x0).abs().max().item()) == 0.0
 
 
-def test_legacy_v6_adapter_in_unified_solver_cpu() -> None:
-    dev = torch.device("cpu")
-    oracle = _PureSpringOracle(nx=5, ny=5, device=dev)
-    legacy_cfg = NetworkConfig(
-        width=32,
-        depth=2,
-        coarse_depth=2,
-        latent_dim=8,
-        multigrid=True,
-        hessian_features="diag3x3",
-        hessian_frame=True,
-        interface_features=True,
-        secant_momentum=True,
-    )
-    legacy_net = MultigridOptimizer(legacy_cfg).to(dev).eval()
-    adapter = LegacyV6NetworkAdapter(legacy_net).to(dev).eval()
-    solver = UnifiedSolver(adapter, NPCOv2Config(max_escalations=0, use_learned_vcycle=False))
-
-    x0 = oracle.rest_positions.double()
-    inertial = x0.clone()
-    inertial[~oracle.pinned, 2] -= 0.05
-    phys = PhysicsState(x=x0.clone(), x_prev=x0.clone(), v_prev=torch.zeros_like(x0), inertial=inertial, x_lag=x0.clone())
-    opt = OptimizerState.zeros(oracle.num_nodes, 8, dev)
-    e0 = oracle.evaluate_lagged_energy(phys, x0)
-    res = solver.solve_frame(oracle, phys, opt, SolverBudget(K=5), record_trace=False)
-    e1 = oracle.evaluate_lagged_energy(res.phys, res.phys.x)
-    assert not res.telemetry.exploded
-    assert res.telemetry.pcg_iters == 0
-    assert e1 < e0
-
-
 # ---------------------------------------------------------------------------
-# 7. CUDA Integration Tests (Real Deformable, Contact, HOI, Legacy Adapter)
+# 7. CUDA Integration Tests (Real Deformable, Contact, HOI, SceneOracle)
 # ---------------------------------------------------------------------------
 
 
@@ -718,10 +691,10 @@ def test_unified_solver_cuda_real_scenes_and_hoi() -> None:
 
 
 @pytest.mark.cuda
-def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
+def test_scene_oracle_cloth_tet_and_joint_body_unified_step() -> None:
+    from nedo.collision.joint import JointBodyConfig
     from nedo.config import Material, PhysicsConfig, SolverConfig, TetMaterial
     from nedo.model import ModelBuilder, TetModelBuilder
-    from nedo.vnext import FoundationSolverOracle, adaptive_max_coarse
 
     assert adaptive_max_coarse(128) == 16
     assert adaptive_max_coarse(2048) == 16
@@ -729,7 +702,7 @@ def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
 
     dev = torch.device("cuda")
     torch.manual_seed(23)
-    # 1. Cloth FoundationSolverOracle (with MM friction majorizer)
+    # 1. Cloth SceneOracle (with MM friction majorizer)
     xs = torch.linspace(0.0, 0.4, 5, device=dev)
     gx, gz = torch.meshgrid(xs, xs, indexing="ij")
     pos = torch.stack((gx.reshape(-1), torch.zeros(25, device=dev), gz.reshape(-1)), dim=-1)
@@ -746,7 +719,7 @@ def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
         Material(friction=0.8, cloth_friction=0.8),
         PhysicsConfig(dt=1.0 / 300.0, gravity=9.81, body_contact_stiffness=0.0, cloth_contact_stiffness=0.0),
     )
-    c_oracle = FoundationSolverOracle(c_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
+    c_oracle = SceneOracle(c_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
     net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev)
     cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True)
     solver = UnifiedSolver(net, cfg)
@@ -760,7 +733,55 @@ def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
     loss_c.total.backward()
     assert sum(p.grad.abs().sum().item() for p in net.parameters() if p.grad is not None) > 0.0
 
-    # 2. Scrambled/inverted Tet FoundationSolverOracle
+    # 2. Cloth SceneOracle in JointBody mode (coupled cloth + moving collider DAT)
+    jb_model = ModelBuilder(pos, faces, pinned=pin).build(
+        Material(friction=0.6, cloth_friction=0.6),
+        PhysicsConfig(dt=1.0 / 300.0, gravity=9.81, body_contact_stiffness=1000.0, cloth_contact_stiffness=0.0),
+    )
+    body_init = torch.tensor(
+        [
+            [-0.1, -0.02, -0.1],
+            [0.5, -0.02, -0.1],
+            [0.5, -0.02, 0.5],
+            [-0.1, -0.02, 0.5],
+        ],
+        dtype=torch.float32,
+        device=dev,
+    )
+    body_faces = torch.tensor([[0, 2, 1], [0, 3, 2]], dtype=torch.long, device=dev)
+    jb_cfg = JointBodyConfig(refresh_interval=1, self_contact=False, pair_contact_stiffness=100.0)
+    jb_oracle = SceneOracle(
+        jb_model,
+        body_faces,
+        solver_config=SolverConfig(dat=True, iterations=3),
+        joint_body_config=jb_cfg,
+        initial_body=body_init,
+        friction_majorizer=True,
+    )
+    assert jb_oracle.joint is not None
+    assert jb_oracle.dat_enabled is True
+    assert jb_oracle.step_policy.use_line_search is False
+    body_next = body_init.clone()
+    body_next[:, 1] += 0.004
+    opt_jb = OptimizerState.zeros(jb_oracle.num_nodes, 8, dev)
+    x_jb, v_jb, terms_jb, res_jb = jb_oracle.step_frame(
+        solver,
+        opt_jb,
+        pos.clone(),
+        torch.zeros_like(pos),
+        body_curr=body_init,
+        body_next=body_next,
+        budget=SolverBudget(K=3),
+        compute_energy=True,
+    )
+    assert not res_jb.telemetry.exploded
+    assert bool(torch.isfinite(x_jb).all()) and bool(torch.isfinite(v_jb).all())
+    assert "body_motion_max_mm" in jb_oracle.joint_metrics
+    assert isinstance(terms_jb, dict)
+    jb_oracle.invalidate_caches()
+    assert jb_oracle.amg_dirty is True
+
+    # 3. Scrambled/inverted Tet SceneOracle
     rest_t = torch.tensor(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         dtype=torch.float32,
@@ -771,7 +792,7 @@ def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
         TetMaterial(young_modulus=1e4, poisson_ratio=0.35, density=1000.0),
         PhysicsConfig(dt=1.0 / 300.0, gravity=0.0, body_contact_stiffness=0.0, cloth_contact_stiffness=0.0),
     )
-    t_oracle = FoundationSolverOracle(t_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
+    t_oracle = SceneOracle(t_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
     x_inv = rest_t.clone()
     x_inv[3, 2] = -1.0  # inverted tet (det(F) < 0)
     phys_t = t_oracle.make_physics_state(x_inv, torch.zeros_like(x_inv))
@@ -782,24 +803,15 @@ def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
     assert t_oracle.evaluate_lagged_energy(res_t.phys, res_t.phys.x) <= e_init_t + 1e-6
 
 
-def test_amg_contact_mult_default_and_adapter_contact_pack_contract() -> None:
-    """Verify default amg_contact_mult=50.0 and adapter contact-pack lifecycle on CPU."""
-    from nedo.nn.dynamic_contact_amg import DynamicContactPack
-    from nedo.vnext.inference_adapter import NPCOv2OptimizerAdapter
-
+def test_amg_contact_mult_and_unified_npco_config_defaults() -> None:
+    """Verify canonical NPCOv2Config defaults (amg_contact_mult, unified w_d/w_c) on CPU."""
     cfg = NPCOv2Config()
     assert cfg.amg_contact_mult == 50.0
-
-    dev = torch.device("cpu")
-    net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev)
-    adapter = NPCOv2OptimizerAdapter(net, NPCOv2Config(width=32, latent_dim=8))
-    assert adapter.needs_contact_pack_refresh() is True
-    assert adapter.use_joint_body_armijo is False
-    dummy = DynamicContactPack()
-    adapter.set_contact_pack(dummy)
-    assert adapter._contact_pack is dummy
-    adapter.invalidate_amg()
-    assert adapter._contact_pack is None
+    assert cfg.w_d == 0.35
+    assert cfg.w_c == 0.15
+    assert cfg.use_fused_kernels is True
+    assert not hasattr(cfg, "w_d_train")
+    assert not hasattr(cfg, "w_d_eval")
 
 
 @pytest.mark.cuda
@@ -808,7 +820,7 @@ def test_joint_body_cloth_contact_pack_zero_sum_and_external_isolation() -> None
     from nedo.config import Material, PhysicsConfig
     from nedo.energy.cloth_hessian import cloth_block_hessian6
     from nedo.model import ModelBuilder
-    from nedo.nn.dynamic_contact_amg import extract_joint_body_cloth_contact_pack
+    from nedo.numerics.dynamic_contact_amg import extract_joint_body_cloth_contact_pack
     from nedo.state import ContactPairs
 
     dev = torch.device("cuda")

@@ -6,25 +6,25 @@ import math
 import pytest
 import torch
 
-from nedo.bench_hoi.eval_hoi import (
-    CheatingViscousGraspSolver,
-    DynamicContactLearnedNeDOSolver,
-)
+from nedo.bench_hoi.eval_hoi import CheatingViscousGraspSolver
 from nedo.bench_hoi.scenes_hoi import L2_MVP_SCENE_IDS, build_hoi_scene
-from nedo.nn import build_graph as build_foundation_graph
-from nedo.nn import build_optimizer
-from nedo.nn.dynamic_contact_amg import (
-    DynamicContactPack,
-    DynamicContactSAAMGSolver,
-    build_dynamic_contact_surrogate,
-)
-from nedo.nn.fused.dynamic_contact_kernels import (
+from nedo.benchmark import NPCOv2BenchSolver
+from nedo.kernels.cuda_graph import CapturedCoreGraph
+from nedo.kernels.dynamic_contact import (
     HOIFusedPhysicsEngine,
     dc_build_sheared_abd_h12_warp,
     dc_eigh3x3_warp,
     dc_spd_project_12x12_warp,
 )
-from nedo.nn.sa_amg import SAAMGStateCache
+from nedo.network import NPCOv2Net
+from nedo.numerics.coarsening import build_graph as build_foundation_graph
+from nedo.numerics.dynamic_contact_amg import (
+    DynamicContactPack,
+    DynamicContactSAAMGSolver,
+    build_dynamic_contact_surrogate,
+)
+from nedo.numerics.sa_amg import SAAMGStateCache
+from nedo.solver import NPCOv2Config
 
 
 def _random_o3(seed: int, *, reflect: bool = False, dtype: torch.dtype = torch.float64, device: torch.device) -> torch.Tensor:
@@ -39,46 +39,6 @@ def _random_o3(seed: int, *, reflect: bool = False, dtype: torch.dtype = torch.f
     if reflect:
         q[:, 0] = -q[:, 0]
     return q.to(device=device)
-
-
-def _tiny_v2_sa_amg_net(device: torch.device):
-    torch.manual_seed(0)
-    return (
-        build_optimizer(
-            width=64,
-            depth=1,
-            initial_scale=1e-4,
-            multigrid=True,
-            coarse_depth=1,
-            coarse_levels=2,
-            post_smooth=True,
-            per_vertex_scale=True,
-            local_features=True,
-            latent_dim=16,
-            max_log_scale=0.0,
-            hessian_features="diag3x3",
-            coarsen_mode="stiffness_twin_amg",
-            offset_min=-5.0,
-            offset_max=1.0,
-            coarse_skip=True,
-            interface_features=True,
-            spectral_film=True,
-            secant_momentum=True,
-            hessian_frame=True,
-            stiff_msg=True,
-            rodrigues_coarse=True,
-            conserve_momentum=True,
-            geom_features=True,
-            zero_dir_bias=True,
-            krylov_dim=8,
-            krylov_pre_residual=True,
-            krylov_res_encoder=True,
-            sa_amg_precond=True,
-            sa_amg_nn_residual=0.55,
-        )
-        .to(device)
-        .eval()
-    )
 
 
 @pytest.mark.parametrize("scene_id", L2_MVP_SCENE_IDS)
@@ -240,42 +200,67 @@ def test_dynamic_contact_surrogate_and_solver_o3_equivariance(
 @pytest.mark.cuda
 @pytest.mark.parametrize("scene_id", ["hoi_rigid_block_grasp_lift", "hoi_soft_pad_rigid_twist"])
 def test_hoi_cuda_graph_executor_zero_host_sync(scene_id: str) -> None:
-    """_HOICudaGraphExecutor.run_frame executes with strictly ZERO CUDA host-device syncs and finite parity."""
+    """NPCOv2BenchSolver + CapturedCoreGraph executes with zero host-device syncs during replay & tight eager parity."""
     dev = torch.device("cuda")
     prob = build_hoi_scene(scene_id, device=dev)
-    net = _tiny_v2_sa_amg_net(dev)
-    solver_g = DynamicContactLearnedNeDOSolver(net, dev, use_cuda_graph=True)
-    solver_e = DynamicContactLearnedNeDOSolver(net, dev, use_cuda_graph=False)
+    torch.manual_seed(0)
+    net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev).eval()
+    cfg_g = NPCOv2Config(
+        width=32,
+        latent_dim=8,
+        use_learned_vcycle=True,
+        use_fused_kernels=True,
+        use_core_cuda_graph=True,
+        amg_refresh_interval=16,
+    )
+    cfg_e = NPCOv2Config(
+        width=32,
+        latent_dim=8,
+        use_learned_vcycle=True,
+        use_fused_kernels=False,
+        use_core_cuda_graph=False,
+        amg_refresh_interval=16,
+    )
+    solver_g = NPCOv2BenchSolver(net, cfg_g, name="npco_graph")
+    solver_e = NPCOv2BenchSolver(net, cfg_e, name="npco_eager")
     solver_g.reset_scene(prob)
     solver_e.reset_scene(prob)
-    assert solver_g._graph_exec is not None
 
     x0 = prob.initial_positions.float().clone()
     v0 = prob.initial_velocity.float().clone()
     ctrl = prob.control_at(0)
-    ctx = prob.prepare_step(x0, None, ctrl)
-    inertial = prob.predict(x0, v0, ctrl)
-    targets = (
-        ctx.body_curr.to(device=dev, dtype=torch.float64)
-        if ctx.body_curr is not None
-        else prob._servo_target_fn(prob.dt).to(device=dev, dtype=torch.float64)
-    )
+    ctx_g = prob.prepare_step(x0, None, ctrl)
+    ctx_e = prob.prepare_step(x0, None, ctrl)
 
-    # Strict zero-sync check during run_frame!
+    out_g = solver_g.solve_step(prob, x0, v0, None, ctrl, ctx_g, K=4)
+    out_e = solver_e.solve_step(prob, x0, v0, None, ctrl, ctx_e, K=4)
+    assert not out_g.exploded and not out_e.exploded
+    assert bool(torch.isfinite(out_g.positions).all())
+    assert prob.audit_penetrations(x0, out_g.positions, None, None).total_violations == 0
+
+    max_diff_mm = float((out_g.positions - out_e.positions).abs().max().item()) * 1000.0
+    assert max_diff_mm < 1.0, f"{scene_id}: CUDA graph vs eager diff = {max_diff_mm:.3f}mm"
+
+    # Strict zero-sync check during CapturedCoreGraph replay
+    cg = solver_g.solver._core_graph
+    assert isinstance(cg, CapturedCoreGraph)
+    g_in = cg.g_buf.clone()
+    h6_in = cg.h6_buf.clone()
+    inert_in = cg.inert_buf.clone()
+    last_g_in = cg.last_grad_buf.clone()
+    last_s_in = cg.last_step_buf.clone()
+    lat_in = cg.latent_buf.clone()
+
     torch.cuda.synchronize(dev)
     torch.cuda.set_sync_debug_mode("error")
     try:
-        x_g = solver_g._graph_exec.run_frame(x0, inertial, targets, K=4)
+        p_b0, p_vc, _, _, next_lat = cg.run(g_in, h6_in, inert_in, last_g_in, last_s_in, lat_in)
     finally:
         torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize(dev)
-
-    assert torch.isfinite(x_g).all()
-    out_e = solver_e.solve_step(prob, x0, v0, None, ctrl, ctx, K=4)
-    assert not out_e.exploded
-    # Fused FP16 GNN + exact FP64 physics vs eager FP32 GNN should agree to sub-mm on step 0
-    max_diff_mm = float((x_g - out_e.positions).abs().max().item()) * 1000.0
-    assert max_diff_mm < 1.0, f"{scene_id}: CUDA graph vs eager diff = {max_diff_mm:.3f}mm"
+    assert bool(torch.isfinite(p_b0).all())
+    assert bool(torch.isfinite(p_vc).all())
+    assert bool(torch.isfinite(next_lat).all())
 
 
 def test_cheating_viscous_grasp_canary_still_fails(device: torch.device) -> None:
@@ -309,14 +294,14 @@ def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother(device: torc
        smoother is strictly SPD, O(3)-equivariant (incl. det(Q) = -1), and solves coupled revolute +
        limit + PD-servo chains accurately in 1 V-cycle.
     """
-    from nedo.nn import build_graph
-    from nedo.nn.dynamic_contact_amg import (
+    from nedo.numerics.coarsening import build_graph
+    from nedo.numerics.dynamic_contact_amg import (
         DynamicContactSAAMGSolver,
         build_dynamic_contact_surrogate,
         extract_abd_joint_contact_pack,
         merge_contact_packs,
     )
-    from nedo.nn.sa_amg import ExactCliqueTopology
+    from nedo.numerics.sa_amg import ExactCliqueTopology
     from nedo.physics.abd import (
         ABDSystem,
         JointLimit,
@@ -475,8 +460,8 @@ def test_articulated_abd_chain_topology_spd_o3_and_coupled_smoother(device: torc
 @pytest.mark.cuda
 def test_dc_spd_project_dense_and_revolute_subspace_parity(cuda_device: torch.device) -> None:
     """Verify zero-cuSOLVER Warp D x D PSD projection and 9-DOF revolute subspace parity to 1e-12."""
-    from nedo.nn.dynamic_contact_amg import extract_abd_joint_contact_pack
-    from nedo.nn.fused.dynamic_contact_kernels import dc_spd_project_dense_warp
+    from nedo.kernels.dynamic_contact import dc_spd_project_dense_warp
+    from nedo.numerics.dynamic_contact_amg import extract_abd_joint_contact_pack
     from nedo.physics.abd.joints import RevoluteJoint, spd_project_dense
     from nedo.physics.abd.servo import JointLimit, JointPDServo
     from nedo.physics.abd.system import ABDSystem

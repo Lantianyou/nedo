@@ -7,6 +7,7 @@ import pytest
 import torch
 import warp as wp
 
+from nedo.collision import Detector
 from nedo.config import Material, PhysicsConfig, SolverConfig
 from nedo.energy.cloth_hessian import (
     PackedClothTopology,
@@ -21,8 +22,6 @@ from nedo.energy.contact import cloth_contact_potential_mode, contact_potential_
 from nedo.energy.physical import Energy
 from nedo.energy.tet_hessian import solve_sym3x3
 from nedo.model import ModelBuilder
-from nedo.nn.network import LearnedOptimizer
-from nedo.solver.solver import Solver
 from nedo.state import BodyContact, ContactPairs, ContactSnapshot, State
 
 # ---------------------------------------------------------------------------------------------
@@ -384,12 +383,10 @@ class TestClothHessian(unittest.TestCase):
         torch.manual_seed(3)
         rest, faces = two_sheet_mesh(5, gap=0.0012, device=self.device)
         model = make_model(rest, faces, self.material, self.physics)
-        net = LearnedOptimizer().to(self.device).eval()
-        solver = Solver(model, net, torch.empty((0, 3), dtype=torch.int32, device=self.device), config=self.solver_config)
+        detector = Detector(model, self.solver_config)
         x = rest.clone()
         x[len(rest) // 2:, 2] -= 0.0003
-        snapshot = solver.detect(x)
-        pairs = snapshot.contacts
+        pairs = detector.detect(x, self.solver_config.query_radius, capture=self.solver_config.cuda_graph)
         self.assertGreater(len(pairs.vertex_ids) + len(pairs.edge_a), 0)
         with6, _ = cloth_block_hessian6(model, x, cloth_pairs=pairs)
         without6, _ = cloth_block_hessian6(model, x)
@@ -446,13 +443,12 @@ class TestClothHessian(unittest.TestCase):
     def test_packed_matches_per_episode(self):
         torch.manual_seed(5)
         episodes, states = [], []
+        empty_pairs = ContactPairs(*(torch.empty(0, dtype=torch.int32, device=self.device) for _ in range(4)))
         specs = ((5, 0.02, True, True), (6, 0.025, False, True), (7, 0.02, True, False))
         for index, (n, h, with_body, with_cloth) in enumerate(specs):
             rest, faces = grid_mesh(n, h, self.device)
             model = make_model(rest, faces, self.material, self.physics)
-            net = LearnedOptimizer().to(self.device).eval()
-            solver = Solver(model, net, torch.empty((0, 3), dtype=torch.int32, device=self.device),
-                            config=self.solver_config)
+            solver = types.SimpleNamespace(model=model)
             if index == 1:
                 state = self.stretched(rest) + 0.001 * torch.randn_like(rest)
             else:
@@ -464,7 +460,7 @@ class TestClothHessian(unittest.TestCase):
                 normals[::4] = torch.tensor([0.2, 0.1, 0.975], device=self.device)
                 gaps = torch.where(torch.arange(len(state), device=self.device) % 3 == 0, -0.0007, 0.004)
                 body = planes_from_gaps(state, normals, gaps)
-            pairs = solver._empty_pairs
+            pairs = empty_pairs
             if with_cloth:
                 # Vertex (h, h) hovers 0.9 mm above corner (h, h) of face 0 (vertex-triangle pair, active).
                 pairs = ContactPairs(

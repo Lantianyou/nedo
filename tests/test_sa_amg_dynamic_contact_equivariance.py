@@ -4,7 +4,7 @@ Verifies:
   1. Strict O(3) equivariance (both SO(3) rotations and improper reflections det=-1) and
      translation invariance (< 1e-5, targeting < 1e-9) of ``build_dynamic_contact_surrogate``,
      ``DynamicContactSAAMGSolver`` (spmv, vcycle, solve_batched), StiffGIPC dynamic contact
-     re-aggregation, and ``dynamic_contact_sa_amg_step``.
+     re-aggregation, ``solve_tier1_pcg``, and ``apply_learned_spd_vcycle``.
   2. Exact Newton's-3rd-law / rigid co-motion nullspace preservation (zero fake world-anchoring)
      and exact zero double-counting of dynamic contact diagonals & 12x12 ABD torque blocks.
   3. Provable symmetry & positive-definiteness (SPD) of the 2-level V-cycle under 4-block
@@ -20,15 +20,19 @@ import math
 import pytest
 import torch
 
-from nedo.nn import build_graph
-from nedo.nn.dynamic_contact_amg import (
+from nedo.numerics.coarsening import build_graph
+from nedo.numerics.dynamic_contact_amg import (
     DynamicContactPack,
     DynamicContactSAAMGSolver,
     _permute_abd_h12_to_cliques,
     build_dynamic_contact_surrogate,
-    dynamic_contact_sa_amg_step,
 )
-from nedo.nn.sa_amg import SAAMGStateCache
+from nedo.numerics.sa_amg import SAAMGStateCache
+from nedo.numerics.vcycle import (
+    apply_learned_spd_vcycle,
+    build_honest_amg_bundle,
+    solve_tier1_pcg,
+)
 from nedo.physics.abd.math import pack_sym3x3, unpack_sym3x3
 
 
@@ -281,61 +285,26 @@ def test_dynamic_contact_sa_amg_strict_o3_equivariance_and_translation_invarianc
         rel_err = float((y2 - y1_rot).norm() / y1_rot.norm().clamp_min(1e-12))
         assert rel_err < 1e-8, f"{name} O(3) equivariance failed (reflection={reflection}): rel_err={rel_err:.3e}"
 
-    # 2. Test full dynamic_contact_sa_amg_step with populated L-BFGS ring buffer
-    m_ring = 6
+    # 2. Test canonical HonestAMGBundle + solve_tier1_pcg with populated SPD secant history
     gen = torch.Generator().manual_seed(55)
-    S1 = torch.randn((m_ring, 12, 3), generator=gen, dtype=torch.float64) * 1e-3
-    S1[:, pinned] = 0.0
-    # Make Y1 = H_surr @ S1 so secants are strictly SPD and O(3)-consistent
-    Y1 = sol1.spmv_batched(S1.permute(1, 2, 0)).permute(2, 0, 1)
-    sy = (S1 * Y1).sum(dim=(1, 2)).clamp_min(1e-24).sqrt()
-    S1 = S1 / sy[:, None, None]
-    Y1 = Y1 / sy[:, None, None]
-    S2 = torch.einsum("mni,ji->mnj", S1, q_mat)
-    Y2 = torch.einsum("mni,ji->mnj", Y1, q_mat)
-    valid = torch.tensor([True, True, True, False, False, False])
-    ptr = torch.tensor([3], dtype=torch.long)
-    is_fb = torch.tensor(False)
+    s1_raw = torch.randn((3, 12, 3), generator=gen, dtype=torch.float64) * 1e-3
+    s1_raw[:, pinned] = 0.0
+    # Make y1 = H_surr @ s1 so secants are strictly SPD and O(3)-consistent
+    y1_raw = sol1.spmv_batched(s1_raw.permute(1, 2, 0)).permute(2, 0, 1)
+    sy = (s1_raw * y1_raw).sum(dim=(1, 2)).clamp_min(1e-24).sqrt()
+    s1_raw = s1_raw / sy[:, None, None]
+    y1_raw = y1_raw / sy[:, None, None]
+    s2_raw = torch.einsum("mni,ji->mnj", s1_raw, q_mat)
+    y2_raw = torch.einsum("mni,ji->mnj", y1_raw, q_mat)
 
-    p1, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad,
-        hessian6=h6,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest,
-        S_m=S1,
-        Y_m=Y1,
-        valid=valid,
-        ptr=ptr,
-        is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(),
-        contact_pack=pack,
-        live_positions=x_live,
-        is_cold_start=True,
-        n_cg=12,
-    )
-    p2, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad_q,
-        hessian6=h6_q,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest_q,
-        S_m=S2,
-        Y_m=Y2,
-        valid=valid,
-        ptr=ptr,
-        is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(),
-        contact_pack=pack_q,
-        live_positions=x_live_q,
-        is_cold_start=True,
-        n_cg=12,
-    )
+    bundle1 = build_honest_amg_bundle(h6, m_diag, pinned, st1, x_live, pack)
+    bundle2 = build_honest_amg_bundle(h6_q, m_diag, pinned, st2, x_live_q, pack_q)
+
+    p1, _, _ = solve_tier1_pcg(bundle1, grad, [s1_raw[i] for i in range(3)], [y1_raw[i] for i in range(3)], n_cg=12)
+    p2, _, _ = solve_tier1_pcg(bundle2, grad_q, [s2_raw[i] for i in range(3)], [y2_raw[i] for i in range(3)], n_cg=12)
     p1_rot = p1 @ q_mat.T
     rel_step = float((p2 - p1_rot).norm() / p1_rot.norm().clamp_min(1e-12))
-    assert rel_step < 1e-5, f"dynamic_contact_sa_amg_step O(3) equivariance failed: rel_err={rel_step:.3e}"
+    assert rel_step < 1e-5, f"solve_tier1_pcg O(3) equivariance failed: rel_err={rel_step:.3e}"
     # Verify descent direction
     assert float((p1 * grad).sum().item()) < 0.0
 
@@ -468,53 +437,25 @@ def test_fixed_slot_padding_invariance_and_abd_permutation() -> None:
         abd_node_indices=nidx_perm,
     )
 
-    S_m = torch.zeros((4, 12, 3), dtype=torch.float64)
-    Y_m = torch.zeros((4, 12, 3), dtype=torch.float64)
-    valid = torch.zeros((4,), dtype=torch.bool)
-    ptr = torch.zeros((1,), dtype=torch.long)
-    is_fb = torch.tensor(True)
+    st_clean = SAAMGStateCache().get_or_build(graph, x_rest, h6, m_diag, is_cold_start=True)  # type: ignore[arg-type]
+    st_pad = SAAMGStateCache().get_or_build(graph, x_rest, h6, m_diag, is_cold_start=True)  # type: ignore[arg-type]
+    bundle_clean = build_honest_amg_bundle(h6, m_diag, pinned, st_clean, x_live, pack)
+    bundle_pad = build_honest_amg_bundle(h6, m_diag, pinned, st_pad, x_live, pack_padded)
 
-    p_clean, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad,
-        hessian6=h6,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest,
-        S_m=S_m,
-        Y_m=Y_m,
-        valid=valid,
-        ptr=ptr,
-        is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(),
-        contact_pack=pack,
-        live_positions=x_live,
-        is_cold_start=True,
-    )
-    p_pad, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad,
-        hessian6=h6,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest,
-        S_m=S_m,
-        Y_m=Y_m,
-        valid=valid,
-        ptr=ptr,
-        is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(),
-        contact_pack=pack_padded,
-        live_positions=x_live,
-        is_cold_start=True,
-    )
+    p_clean = -bundle_clean.solver.solve_batched(grad[:, :, None], n_cg=12)[:, :, 0]
+    p_pad = -bundle_pad.solver.solve_batched(grad[:, :, None], n_cg=12)[:, :, 0]
     diff = float((p_clean - p_pad).abs().max().item())
     assert diff < 1e-12, f"Fixed-slot padding changed result by {diff:.3e}"
+
+    v_clean = apply_learned_spd_vcycle(bundle_clean, grad)
+    v_pad = apply_learned_spd_vcycle(bundle_pad, grad)
+    diff_v = float((v_clean - v_pad).abs().max().item())
+    assert diff_v < 1e-12, f"Fixed-slot padding changed V-cycle by {diff_v:.3e}"
 
 
 @pytest.mark.cuda
 def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
-    """Capture and replay dynamic_contact_sa_amg_step inside torch.cuda.CUDAGraph (proves 0 host syncs!)."""
+    """Capture and replay DynamicContactSAAMGSolver inside torch.cuda.CUDAGraph (proves 0 host syncs!)."""
     dev = torch.device("cuda")
     prob = _build_synthetic_hoi_problem(dev, seed=42)
     graph = prob["graph"]
@@ -531,31 +472,26 @@ def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
     assert isinstance(pack, DynamicContactPack)
 
     cache = SAAMGStateCache()
-    S_m = torch.zeros((8, 12, 3), dtype=torch.float64, device=dev)
-    Y_m = torch.zeros((8, 12, 3), dtype=torch.float64, device=dev)
-    valid = torch.zeros((8,), dtype=torch.bool, device=dev)
-    ptr = torch.zeros((1,), dtype=torch.long, device=dev)
-    is_fb = torch.tensor(False, dtype=torch.bool, device=dev)
-
-    # Warmup (populates scene cache & Triton/CUDA allocations)
-    p_eager, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad,
-        hessian6=h6,
-        inertia_diag=m_diag,
-        pinned=pinned,
-        graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest,
-        S_m=S_m,
-        Y_m=Y_m,
-        valid=valid,
-        ptr=ptr,
-        is_frame_boundary=is_fb,
-        cache=cache,
-        contact_pack=pack,
-        live_positions=x_live,
-        is_cold_start=True,
-        n_cg=8,
+    st = cache.get_or_build(graph, x_rest, h6, m_diag, is_cold_start=True)  # type: ignore[arg-type]
+    q0 = x_live[st.topo.clique_nodes[:, 0]]
+    ref_axes = torch.stack(
+        [
+            (x_live[st.topo.clique_nodes[:, k + 1]] - q0)
+            / (x_live[st.topo.clique_nodes[:, k + 1]] - q0).norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            for k in range(3)
+        ],
+        dim=1,
     )
+
+    def _run_step() -> torch.Tensor:
+        surr = build_dynamic_contact_surrogate(
+            h6, st.k_rest_tr, m_diag, st.topo, ref_axes, contact_pack=pack, live_positions=x_live,
+        )
+        sol = DynamicContactSAAMGSolver(m_diag, pinned, st.topo, surr, live_positions=x_live)
+        return -sol.solve_batched(grad[:, :, None], n_cg=8)[:, :, 0]
+
+    # Warmup (populates Warp/CUDA allocations)
+    p_eager = _run_step()
     torch.cuda.synchronize()
 
     # Capture inside a real CUDA Graph — ANY host sync or cuSOLVER call raises immediately!
@@ -563,47 +499,12 @@ def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
     stream = torch.cuda.Stream(device=dev)
     stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):
-        # One warmup on capture stream
-        _ = dynamic_contact_sa_amg_step(
-            raw_gradient=grad,
-            hessian6=h6,
-            inertia_diag=m_diag,
-            pinned=pinned,
-            graph=graph,  # type: ignore[arg-type]
-            x_rest=x_rest,
-            S_m=S_m,
-            Y_m=Y_m,
-            valid=valid,
-            ptr=ptr,
-            is_frame_boundary=is_fb,
-            cache=cache,
-            contact_pack=pack,
-            live_positions=x_live,
-            is_cold_start=False,
-            n_cg=8,
-        )
+        _ = _run_step()
     torch.cuda.current_stream(dev).wait_stream(stream)
     torch.cuda.synchronize()
 
     with torch.cuda.graph(g_cap):
-        p_cap, _ = dynamic_contact_sa_amg_step(
-            raw_gradient=grad,
-            hessian6=h6,
-            inertia_diag=m_diag,
-            pinned=pinned,
-            graph=graph,  # type: ignore[arg-type]
-            x_rest=x_rest,
-            S_m=S_m,
-            Y_m=Y_m,
-            valid=valid,
-            ptr=ptr,
-            is_frame_boundary=is_fb,
-            cache=cache,
-            contact_pack=pack,
-            live_positions=x_live,
-            is_cold_start=False,
-            n_cg=8,
-        )
+        p_cap = _run_step()
     g_cap.replay()
     torch.cuda.synchronize()
 
@@ -612,8 +513,8 @@ def test_dynamic_contact_sa_amg_cuda_graph_zero_host_sync() -> None:
 
 
 @pytest.mark.parametrize("reflection", [False, True])
-def test_nonplanar_neural_residual_o3_equivariance_and_distinct_participation(reflection: bool) -> None:
-    """Non-planar ABD+Tet neural residual must be O(3)-equivariant and genuinely differentiate u_nn."""
+def test_learned_spd_vcycle_se3_equivariance_spd_and_differentiability(reflection: bool) -> None:
+    """``apply_learned_spd_vcycle`` is strictly O(3)-equivariant, translation-invariant, SPD, and differentiable."""
     dev = torch.device("cpu")
     prob = _build_synthetic_hoi_problem(dev, seed=77)
     graph = prob["graph"]
@@ -630,19 +531,11 @@ def test_nonplanar_neural_residual_o3_equivariance_and_distinct_participation(re
     assert isinstance(pack, DynamicContactPack)
     assert pack.stencil_k33 is not None and pack.edge_k33 is not None and pack.abd_contact_h12 is not None
 
-    # Construct two distinct downhill neural proposals u_nn_a != u_nn_b (guaranteed gu_f < 0)
-    gen = torch.Generator(device="cpu").manual_seed(123)
-    noise = 0.0004 * torch.randn_like(grad, generator=gen)
-    u_base = -0.01 * grad / grad.norm().clamp_min(1e-6)
-    u_a = (u_base + noise).masked_fill(pinned[:, None], 0.0)
-    u_b = (u_base - noise).masked_fill(pinned[:, None], 0.0)
-
     q_mat = _random_o3(seed=203 if not reflection else 303, reflection=reflection, device=dev)
     trans = torch.tensor([-5.2, 11.4, 2.7], dtype=torch.float64, device=dev)
     x_rest_q = x_rest @ q_mat.T + trans[None]
     x_live_q = x_live @ q_mat.T + trans[None]
     grad_q = grad @ q_mat.T
-    u_a_q = u_a @ q_mat.T
     h6_q = _rotate_h6(h6, q_mat)
     pack_q = DynamicContactPack(
         stencil_nodes=pack.stencil_nodes,
@@ -657,42 +550,53 @@ def test_nonplanar_neural_residual_o3_equivariance_and_distinct_participation(re
         abd_node_indices=pack.abd_node_indices,
     )
 
-    S_m = torch.zeros((4, 12, 3), dtype=torch.float64)
-    Y_m = torch.zeros((4, 12, 3), dtype=torch.float64)
-    valid = torch.zeros((4,), dtype=torch.bool)
-    ptr = torch.zeros((1,), dtype=torch.long)
-    is_fb = torch.tensor(True)
+    st1 = SAAMGStateCache().get_or_build(graph, x_rest, h6, m_diag, is_cold_start=True)  # type: ignore[arg-type]
+    st2 = SAAMGStateCache().get_or_build(graph, x_rest_q, h6_q, m_diag, is_cold_start=True)  # type: ignore[arg-type]
+    bundle1 = build_honest_amg_bundle(h6, m_diag, pinned, st1, x_live, pack)
+    bundle2 = build_honest_amg_bundle(h6_q, m_diag, pinned, st2, x_live_q, pack_q)
 
-    p0, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(), contact_pack=pack, live_positions=x_live,
-        u_nn=None, nn_residual_scale=0.0, is_cold_start=True, n_cg=12,
-    )
-    pa, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(), contact_pack=pack, live_positions=x_live,
-        u_nn=u_a, nn_residual_scale=0.55, is_cold_start=True, n_cg=12,
-    )
-    pb, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad, hessian6=h6, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(), contact_pack=pack, live_positions=x_live,
-        u_nn=u_b, nn_residual_scale=0.55, is_cold_start=True, n_cg=12,
-    )
-    pa_q, _ = dynamic_contact_sa_amg_step(
-        raw_gradient=grad_q, hessian6=h6_q, inertia_diag=m_diag, pinned=pinned, graph=graph,  # type: ignore[arg-type]
-        x_rest=x_rest_q, S_m=S_m, Y_m=Y_m, valid=valid, ptr=ptr, is_frame_boundary=is_fb,
-        cache=SAAMGStateCache(), contact_pack=pack_q, live_positions=x_live_q,
-        u_nn=u_a_q, nn_residual_scale=0.55, is_cold_start=True, n_cg=12,
-    )
+    # 1. Reduces identically to classical V-cycle when omega_v == smooth_omega and s_c == 1
+    n = int(x_rest.shape[0])
+    c_cnt = bundle1.solver.c_cnt
+    omega_cls = torch.full((n,), float(bundle1.solver.smooth_omega), dtype=torch.float64, device=dev)
+    s_c_cls = torch.ones((c_cnt, 6), dtype=torch.float64, device=dev)
+    v_cls_none = apply_learned_spd_vcycle(bundle1, grad)
+    v_cls_explicit = apply_learned_spd_vcycle(bundle1, grad, omega_v=omega_cls, s_c=s_c_cls)
+    assert float((v_cls_none - v_cls_explicit).abs().max().item()) < 1e-12
 
-    # Neural residual genuinely participates and distinguishes u_a vs u_b
-    assert float((pa - p0).norm() / p0.norm().clamp_min(1e-12)) > 1e-4
-    assert float((pa - pb).norm() / pa.norm().clamp_min(1e-12)) > 1e-5
-    # Strict O(3) equivariance holds with neural residual active
-    pa_rot = pa @ q_mat.T
-    rel_o3 = float((pa_q - pa_rot).norm() / pa_rot.norm().clamp_min(1e-12))
-    assert rel_o3 < 1e-5, f"Neural residual O(3) equivariance failed (reflection={reflection}): {rel_o3:.3e}"
-    assert float((pa * grad).sum().item()) < 0.0
+    # 2. Learned per-vertex omega_v & isotropic per-aggregate (s_{c,t} I_3, s_{c,r} I_3) preserve O(3) + translation
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    omega_a = (0.25 + 0.6 * torch.rand((n,), generator=gen, dtype=torch.float64)) * bundle1.omega_max
+    s_t = 0.5 + 1.5 * torch.rand((c_cnt,), generator=gen, dtype=torch.float64)
+    s_r = 0.5 + 1.5 * torch.rand((c_cnt,), generator=gen, dtype=torch.float64)
+    s_c_a = torch.cat((s_t[:, None].expand(c_cnt, 3), s_r[:, None].expand(c_cnt, 3)), dim=-1)
+
+    omega_a_grad = omega_a.clone().requires_grad_(True)
+    s_c_a_grad = s_c_a.clone().requires_grad_(True)
+    va = apply_learned_spd_vcycle(bundle1, grad, omega_v=omega_a_grad, s_c=s_c_a_grad)
+    va_q = apply_learned_spd_vcycle(bundle2, grad_q, omega_v=omega_a, s_c=s_c_a)
+
+    # Distinct parameters genuinely change the V-cycle output
+    assert float((va.detach() - v_cls_none).norm() / v_cls_none.norm().clamp_min(1e-12)) > 1e-3
+
+    # Strict O(3) equivariance (det=+1 and det=-1) and translation invariance
+    va_rot = va.detach() @ q_mat.T
+    rel_o3 = float((va_q - va_rot).norm() / va_rot.norm().clamp_min(1e-12))
+    assert rel_o3 < 1e-5, f"apply_learned_spd_vcycle O(3) equivariance failed (reflection={reflection}): {rel_o3:.3e}"
+
+    # Strict symmetry & positive-definiteness of M_theta
+    probe = torch.randn_like(grad, generator=gen).masked_fill(pinned[:, None], 0.0)
+    vp = apply_learned_spd_vcycle(bundle1, probe, omega_v=omega_a, s_c=s_c_a)
+    lhs = float((probe * va.detach()).sum().item())
+    rhs = float((grad * vp).sum().item())
+    assert abs(lhs - rhs) / max(abs(lhs), 1e-12) < 1e-12
+    assert float((grad * va.detach()).sum().item()) > 0.0
+    assert float((probe * vp).sum().item()) > 0.0
+
+    # Clean autograd differentiability w.r.t. (omega_v, s_c)
+    loss = (va * grad).sum()
+    loss.backward()
+    assert omega_a_grad.grad is not None and bool(torch.isfinite(omega_a_grad.grad).all())
+    assert s_c_a_grad.grad is not None and bool(torch.isfinite(s_c_a_grad.grad).all())
+    assert float(omega_a_grad.grad.norm().item()) > 0.0
+    assert float(s_c_a_grad.grad.norm().item()) > 0.0

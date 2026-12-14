@@ -1,52 +1,21 @@
-"""Rung 1 coupled curriculum, backward losses, isolation, and GPU training tests."""
+"""Coupled multi-physics curriculum sampler and UnifiedSolver/CoupledSystemOracle integration tests."""
 from __future__ import annotations
+
+import math
 
 import pytest
 import torch
 
-from nedo.checkpoint import build_optimizer_from_config
-from nedo.config import NetworkConfig
 from nedo.data.coupled import COUPLED_COMBINATIONS, COUPLED_DT_CHOICES, CoupledCurriculumSampler
+from nedo.network import NPCOv2Net
 from nedo.physics.abd import unpack_sym3x3
-from nedo.train.batch import _TotalEnergyNormalized
-from nedo.train.multiphysics import CoupledFamilyAdapter
-from nedo.train.multiphysics.coupled import (
-    _CoupledEnergyNormalized,
-    _normalized_coupled_backward,
+from nedo.solver import (
+    CoupledSystemOracle,
+    NPCOv2Config,
+    OptimizerState,
+    SolverBudget,
+    UnifiedSolver,
 )
-
-
-def _small_net(device: torch.device):
-    config = NetworkConfig(
-        width=32,
-        depth=1,
-        multigrid=True,
-        coarse_depth=1,
-        coarse_levels=1,
-        post_smooth=True,
-        per_vertex_scale=True,
-        local_features=True,
-        latent_dim=4,
-        hessian_features="diag3x3",
-        coarsen_mode="stiffness_amg",
-        coarse_skip=True,
-    )
-    return build_optimizer_from_config(config, device, train=True)
-
-
-def _adapter(network, device: torch.device, mode: str, *, seed: int = 5) -> CoupledFamilyAdapter:
-    return CoupledFamilyAdapter(
-        network,
-        device,
-        pool_size=2,
-        batch_size=2,
-        unroll_steps=2,
-        grad_norm_mode="l2",
-        grad_asinh_scale=1.0,
-        seed=seed,
-        loss_mode=mode,
-        max_verts=1000,
-    )
 
 
 @pytest.mark.cuda
@@ -75,139 +44,57 @@ def test_sampler_all_regimes_finite_spd_and_strict_ood_isolation() -> None:
         assert system.name.startswith("train_coupled_")
 
 
-@pytest.mark.parametrize("mode", ["global", "subdomain", "precond_h050"])
-def test_coupled_custom_backward_matches_explicit_surrogate(mode: str) -> None:
-    torch.manual_seed(4)
-    dtype = torch.float64
-    candidate = torch.randn((5, 3), dtype=dtype, requires_grad=True)
-    gradient = torch.randn((5, 3), dtype=dtype)
-    total = torch.tensor([1.2, -0.4], dtype=dtype)
-    node_ids = torch.tensor([0, 0, 0, 1, 1])
-    lengths = torch.tensor([3, 2])
-    subdomain_ids = torch.tensor([0, 0, 1, 2, 2])
-    subdomain_lengths = torch.tensor([2, 1, 2])
-    sizes = (3, 2)
-    subdomain_sizes = (2, 1, 2)
-    pinned = torch.tensor([True, False, False, False, True])
-    preconditioner = torch.linspace(0.2, 1.4, 5, dtype=dtype)[:, None] if mode == "precond_h050" else None
+def test_coupled_system_oracle_and_unified_solver_rod_abd_cpu() -> None:
+    """Exercise CoupledSystemOracle + UnifiedSolver forward & W=1 autograd backward on CPU."""
+    dev = torch.device("cpu")
+    torch.manual_seed(17)
+    sampler = CoupledCurriculumSampler(seed=17, device=dev)
+    system = sampler.sample(0, combination="rod+abd")
+    oracle = CoupledSystemOracle(system)
 
-    loss = _CoupledEnergyNormalized.apply(
-        candidate, total, gradient, node_ids, lengths, subdomain_ids, subdomain_lengths,
-        sizes, subdomain_sizes, "l2", 1.0, preconditioner, pinned, mode,
-    )
-    loss.sum().backward()
-    expected = _normalized_coupled_backward(
-        gradient, node_ids, lengths, subdomain_ids, subdomain_lengths,
-        sizes, subdomain_sizes, "l2", 1.0, preconditioner, pinned, mode,
-    )
-    assert candidate.grad is not None
-    torch.testing.assert_close(candidate.grad, expected)
+    cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True, use_fused_kernels=False, max_escalations=0)
+    net = NPCOv2Net(use_learned_vcycle=cfg.use_learned_vcycle, width=cfg.width, latent_dim=cfg.latent_dim).to(dev)
+    solver = UnifiedSolver(net, cfg)
 
-    # Finite-difference the explicit position-space linear scalar whose exact
-    # derivative is the custom backward vector.  All normalization constants
-    # and frozen-Hessian weights are detached, hence no HVP is involved.
-    direction = torch.randn_like(candidate).detach()
-    direction /= direction.norm()
+    phys = oracle.make_physics_state()
+    opt = OptimizerState.zeros(oracle.num_nodes, cfg.latent_dim, dev)
+    e0 = oracle.evaluate_lagged_energy(phys, phys.x)
 
-    def surrogate(x: torch.Tensor) -> torch.Tensor:
-        return sum((x[node_ids == row] * expected[node_ids == row]).sum() for row in range(2))
+    res = solver.solve_frame(oracle, phys, opt, SolverBudget(K=3), record_trace=True)
+    assert not res.telemetry.exploded
+    assert bool(torch.isfinite(res.phys.x).all())
+    assert oracle.evaluate_lagged_energy(res.phys, res.phys.x) <= e0 + 1e-6
 
-    epsilon = 1e-6
-    fd = (surrogate(candidate.detach() + epsilon * direction) - surrogate(candidate.detach() - epsilon * direction)) / (2 * epsilon)
-    analytical = (expected * direction).sum()
-    torch.testing.assert_close(fd, analytical, rtol=1e-9, atol=1e-9)
-
-
-def test_coupled_global_backward_matches_standard_normalized_energy() -> None:
-    torch.manual_seed(8)
-    candidate = torch.randn((4, 3), dtype=torch.float64, requires_grad=True)
-    candidate_ref = candidate.detach().clone().requires_grad_(True)
-    gradient = torch.randn((4, 3), dtype=torch.float64)
-    total = torch.tensor([2.0, 1.0], dtype=torch.float64)
-    node_ids = torch.tensor([0, 0, 1, 1])
-    lengths = torch.tensor([2, 2])
-    subdomain_ids = node_ids.clone()
-    pinned = torch.zeros(4, dtype=torch.bool)
-    args = (node_ids, lengths, (2, 2), "l2", 1.0, None, None, pinned)
-    coupled = _CoupledEnergyNormalized.apply(
-        candidate, total, gradient, node_ids, lengths, subdomain_ids, lengths,
-        (2, 2), (2, 2), "l2", 1.0, None, pinned, "global",
-    )
-    standard = _TotalEnergyNormalized.apply(candidate_ref, total, gradient, *args)
-    coupled.sum().backward()
-    standard.sum().backward()
-    torch.testing.assert_close(candidate.grad, candidate_ref.grad)
+    net.zero_grad()
+    loss_bd = solver.compute_frame_loss(res, oracle.pinned)
+    assert loss_bd.total is not None and bool(torch.isfinite(loss_bd.total))
+    loss_bd.total.backward()
+    grad_tot = sum(float(p.grad.abs().sum().item()) for p in net.parameters() if p.grad is not None)
+    assert math.isfinite(grad_tot) and grad_tot > 0.0
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("mode", ["global", "subdomain", "precond_h025", "precond_h050"])
-def test_coupled_forward_backward_gpu_finite(mode: str) -> None:
-    device = torch.device("cuda")
-    network = _small_net(device)
-    adapter = _adapter(network, device, mode, seed=20 + len(mode))
-    loss, stats = adapter.forward_loss(step=1)
-    assert loss is not None and bool(torch.isfinite(loss))
-    assert stats["valid_frac"] == 1.0
-    assert stats["loss_mode"] == mode
-    loss.backward()
-    gradients = [parameter.grad for parameter in network.parameters() if parameter.grad is not None]
-    assert gradients
-    assert all(bool(torch.isfinite(grad).all()) for grad in gradients)
-    assert any(bool((grad != 0.0).any()) for grad in gradients)
-    for episode in adapter.episodes:
-        assert episode.graph is not None
-        assert episode.system.inertia_diag.device.type == "cuda"
-        if mode.startswith("precond"):
-            assert episode.frozen_preconditioner is not None
-            assert not episode.frozen_preconditioner.requires_grad
-            assert bool(torch.isfinite(episode.frozen_preconditioner).all())
+def test_coupled_system_oracle_and_unified_solver_4way_cuda() -> None:
+    """Exercise CoupledSystemOracle + UnifiedSolver on a full 4-way coupled system on CUDA."""
+    dev = torch.device("cuda")
+    torch.manual_seed(19)
+    sampler = CoupledCurriculumSampler(seed=19, device=dev)
+    system = sampler.sample(0, combination="4way")
+    oracle = CoupledSystemOracle(system)
 
+    cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True, use_fused_kernels=True, max_escalations=1)
+    net = NPCOv2Net(use_learned_vcycle=cfg.use_learned_vcycle, width=cfg.width, latent_dim=cfg.latent_dim).to(dev)
+    solver = UnifiedSolver(net, cfg)
 
-@pytest.mark.cuda
-def test_coupled_nan_explosion_reset_and_zero_family_id_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    device = torch.device("cuda")
-    network = _small_net(device)
-    adapter = _adapter(network, device, "subdomain", seed=91)
-    calls = []
+    phys = oracle.make_physics_state()
+    opt = OptimizerState.zeros(oracle.num_nodes, cfg.latent_dim, dev)
+    res = solver.solve_frame(oracle, phys, opt, SolverBudget(K=3), record_trace=True)
+    assert not res.telemetry.exploded
+    assert bool(torch.isfinite(res.phys.x).all())
 
-    from nedo.train.multiphysics import coupled as coupled_module
-
-    real_step = coupled_module._net_step_packed
-
-    def recording_step(*args, **kwargs):
-        calls.append((args, kwargs))
-        return real_step(*args, **kwargs)
-
-    monkeypatch.setattr(coupled_module, "_net_step_packed", recording_step)
-    first_episode = adapter.episodes[0]
-    first_episode.candidate[0, 0] = float("nan")
-    resets = adapter.resets
-    loss, stats = adapter.forward_loss(step=1)
-    assert loss is not None and bool(torch.isfinite(loss))
-    assert adapter.resets == resets + 1
-    assert adapter.episodes[0] is not first_episode
-    assert bool(torch.isfinite(adapter.episodes[0].candidate).all())
-    assert calls
-    for args, kwargs in calls:
-        assert len(args) == 12  # standard packed optimizer schema only
-        assert set(kwargs) == {"grad_scale", "positions", "krylov_g_rem"}
-        assert not any("family" in key.lower() for key in kwargs)
-
-    exploded = adapter.episodes[0]
-    exploded.candidate.fill_(100.0)
-    resets = adapter.resets
-    loss, stats = adapter.forward_loss(step=2)
-    assert loss is not None and bool(torch.isfinite(loss))
-    assert adapter.resets == resets + 1
-    assert adapter.episodes[0] is not exploded
-    assert stats["resets"] == adapter.resets
-
-
-def test_coupled_adapter_validates_options() -> None:
-    device = torch.device("cpu")
-    network = _small_net(device)
-    with pytest.raises(ValueError, match="unknown coupled loss mode"):
-        CoupledFamilyAdapter(
-            network, device, pool_size=1, batch_size=1, unroll_steps=1,
-            grad_norm_mode="l2", grad_asinh_scale=1.0, seed=0, loss_mode="invalid",
-        )
+    net.zero_grad()
+    loss_bd = solver.compute_frame_loss(res, oracle.pinned)
+    assert loss_bd.total is not None and bool(torch.isfinite(loss_bd.total))
+    loss_bd.total.backward()
+    grad_tot = sum(float(p.grad.abs().sum().item()) for p in net.parameters() if p.grad is not None)
+    assert math.isfinite(grad_tot) and grad_tot > 0.0

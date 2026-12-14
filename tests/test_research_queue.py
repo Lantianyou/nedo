@@ -240,20 +240,52 @@ def test_vercel_board_live_serve_roundtrip(tmp_path, monkeypatch):
 
 
 def test_cpu_preflight_and_inactive_families(tmp_path):
-    assert preflight.check(["--", "--steps", "100"])["engine"].startswith("Fused")
+    ok = preflight.check(["--", "--steps", "100"])
+    assert ok["engine"] == "NPCOv2Fused"
+    assert ok["arch"] == "npco_v2"
+    assert ok["params"] > 0
+
+    eager_json = tmp_path / "eager.json"
+    eager_json.write_text(
+        json.dumps({"config": {"width": 64, "latent_dim": 16, "use_fused_kernels": False}}),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="Fused"):
+        preflight.check(["--network-config", str(eager_json)])
+    assert preflight.check(["--network-config", str(eager_json)], allow_eager=True)["engine"] == "NPCOv2Eager"
+
+    with pytest.raises(ValueError, match="Invalid training CLI"):
         preflight.check(["--depth", "2"])
-    assert preflight.check(["--depth", "2"], allow_eager=True)["engine"] == "eager"
-    with pytest.raises(ValueError, match="Inactive"):
+    with pytest.raises(ValueError, match="Invalid training CLI"):
         preflight.check(["--sa-amg-cotrain"])
-    with pytest.raises(ValueError):
-        preflight.check(["--families", "proc_cloth,bad"])
+    with pytest.raises(ValueError, match="active training family"):
+        preflight.check([
+            "--cloth-count", "0",
+            "--tet-count", "0",
+            "--coupled-per-combo", "0",
+            "--hoi-count", "0",
+            "--no-contact-manip",
+        ])
+    with pytest.raises(ValueError, match="--dataset-root"):
+        preflight.check(["--garment-count", "2"])
+    with pytest.raises(ValueError, match="Negative"):
+        preflight.check(["--w-d", "-0.1"])
+
     preset = tmp_path / "preset.yaml"
-    preset.write_text("steps: 50\nfamilies: cloth\n", encoding="utf-8")
-    assert preflight.check(["--config", str(preset)])["engine"].startswith("Fused")
+    preset.write_text("width: 64\nlatent_dim: 16\nw_d: 0.35\namg_contact_mult: 50.0\n", encoding="utf-8")
+    assert preflight.check(["--config", str(preset)])["engine"] == "NPCOv2Fused"
+
     net_json = tmp_path / "net.json"
-    net_json.write_text(json.dumps({"network_config": {"width": 64, "depth": 1, "multigrid": True}}), encoding="utf-8")
-    assert preflight.check(["--network-config", str(net_json)])["engine"].startswith("Fused")
+    net_json.write_text(
+        json.dumps({"config": {"width": 32, "latent_dim": 8, "use_learned_vcycle": True}}),
+        encoding="utf-8",
+    )
+    assert preflight.check(["--network-config", str(net_json)])["engine"] == "NPCOv2Fused"
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text(json.dumps({"config": {"width": 64, "legacy_bogus_knob": True}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown NPCOv2Config keys"):
+        preflight.check(["--network-config", str(bad_json)])
 
 
 def test_training_identity(tmp_path):
@@ -277,10 +309,10 @@ def test_training_identity(tmp_path):
 
 def configuration(**overrides):
     obj = dict(
-        param="alpha_n=1,.1,.07",
+        param="w_d=0.5,0.35,0.2",
         scenes="membrane",
         K="8",
-        backend="eager",
+        backend="fused",
         name="test",
         ckpt="checkpoint",
         seed=42,
@@ -302,18 +334,29 @@ def configuration(**overrides):
 
 def test_reject_unmeasurable_plans():
     for kw in (
-        dict(backend="fused"),
+        dict(param="alpha_n=1,0.1"),
         dict(direct=True, review=True),
         dict(K="0"),
-        dict(param="alpha_n=1,1.0"),
-        dict(param="alpha_n=nan"),
-        dict(param="n_cg=0"),
+        dict(param="w_d=0.35,0.35"),
+        dict(param="w_d=nan"),
+        dict(param="w_d=-0.1"),
+        dict(param="tier1_n_cg=-1"),
+        dict(param="amg_refresh_interval=0"),
+        dict(param="proposal_vcycle_clip=0"),
+        dict(param="subspace_mode=invalid"),
         dict(scenes="../../dev"),
     ):
         with pytest.raises(ValueError):
             configuration(**kw)
+    for valid_param in (
+        "amg_contact_mult=25,50,100",
+        "tier1_n_cg=0,3,6",
+        "subspace_mode=anchored_4d,num_2d",
+        "baseline",
+    ):
+        assert configuration(param=valid_param)["job"]
     assert configuration()["job"] == configuration(name="different", max_gpus=4)["job"]
-    for kw in (dict(seed=45), dict(replicate="again"), dict(K="15")):
+    for kw in (dict(seed=45), dict(replicate="again"), dict(K="15"), dict(backend="eager")):
         assert configuration()["job"] != configuration(**kw)["job"]
 
 
@@ -331,7 +374,7 @@ def success(task):
         task=task,
         cached=False,
         wall_s=1.0,
-        rows=[dict(scene="spec_membrane_lock", k=8, backend="eager", passed=True, exploded=False)],
+        rows=[dict(scene="spec_membrane_lock", k=8, backend=task["backend"], passed=True, exploded=False)],
     )
 
 
@@ -361,7 +404,7 @@ def test_resume_only_missing_and_ack_once(isolate, monkeypatch):
     sweep.stage(job, "finish")
     sweep.stage(job, "execute")
     sweep.stage(job, "finish")
-    assert requests == [1, 0.1, 0.1, 0.07]
+    assert requests == [0.5, 0.35, 0.35, 0.2]
     assert len(isolate.tasks) == 2
     assert isolate.tasks[tid]["task"]["state"] == "completed"
     reviews = [m for m in isolate.tasks.values() if m["labels"].get("kind") == "review"]
@@ -421,8 +464,10 @@ def test_dispatch_pending_job_only_once(monkeypatch):
 def test_incompatible_training_never_syncs_or_claims(command, monkeypatch):
     monkeypatch.delenv("NEDO_ALLOW_EAGER", raising=False)
     monkeypatch.setattr(submit.subprocess, "check_output", lambda *a, **kw: pytest.fail("synced before check"))
-    with pytest.raises(ValueError, match="Fused"):
+    with pytest.raises(ValueError, match="Invalid training CLI"):
         submit.main([*command, "--name", "bad", "--", "--", "--depth", "2"])
+    with pytest.raises(ValueError, match="Negative"):
+        submit.main([*command, "--name", "bad", "--", "--", "--w-d", "-0.1"])
 
 
 def test_launch_requires_reservation(monkeypatch):
@@ -494,7 +539,7 @@ def test_fresh_lock_without_metadata_is_not_stale(monkeypatch):
 
 def test_compare_fresh_matched_evidence_only():
     def record(label, *, duration=4, seed=42, cached=False):
-        spec = configuration(param="alpha_n=1", seed=seed, replicate=label)
+        spec = configuration(param="w_d=0.35", seed=seed, replicate=label)
         job = spec["job"]
         out = sweep.location(job)
         out.mkdir(parents=True)
