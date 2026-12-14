@@ -684,3 +684,10 @@ def test_cli_distinguishes_exit_evidence_from_collection(monkeypatch, status, ex
 
     monkeypatch.setattr(batch_run, "dispatch", fake_dispatch)
     assert batch_run.main(["batch.json", "--reconcile", "--wait-exit", "20"]) == rc
+
+
+def test_duplicate_seed_override_cannot_change_manifest_identity(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text('[{"name":"trial","module":"train","args":["--seed","1"],"args":["--seed","2"]}]')
+    with pytest.raises(ValueError, match="duplicate"):
+        batch_run.load_manifest(path)

@@ -101,7 +101,7 @@ def read_records(job_dir: Path, names: list[str], *, prepare=False, wait=0) -> d
     )
     if proc.returncode:
         raise RuntimeError(f"cannot read batch {job_dir} (ssh {proc.returncode}): {proc.stderr.strip()}")
-    records = json.loads(proc.stdout, object_pairs_hook=_unique)
+    records = parse_record(proc.stdout)
     if not isinstance(records, dict) or set(records) != set(names):
         raise ValueError("incomplete record snapshot")
     return records
@@ -114,6 +114,11 @@ def _unique(pairs):
     return obj
 
 
+def parse_record(raw):
+    """Manifest, launch and exit records must have one unambiguous interpretation."""
+    return json.loads(raw, object_pairs_hook=_unique)
+
+
 def _time(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
@@ -124,7 +129,7 @@ def validate(plan, point, out, raw_exit, raw_meta, orphaned=False):
         if raw_exit is not None or orphaned:
             raise ValueError("evidence without metadata")
         return None
-    meta = json.loads(raw_meta, object_pairs_hook=_unique)
+    meta = parse_record(raw_meta)
     slot = meta["slot"]
     command = build_point_command(point, out, slot, python_exe=submit.REMOTE_PYTHON)
     if (
@@ -140,7 +145,7 @@ def validate(plan, point, out, raw_exit, raw_meta, orphaned=False):
         raise ValueError("wrong job, point, checkout, command, slot or start time")
     if raw_exit is None:
         return None
-    event = json.loads(raw_exit, object_pairs_hook=_unique)
+    event = parse_record(raw_exit)
     # Older jobs have neither field. Once either is present, require both.
     if "point_sha256" in meta or "metadata_sha256" in event:
         if "point_sha256" not in meta or event.get("metadata_sha256") != digest(meta):

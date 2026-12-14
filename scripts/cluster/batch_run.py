@@ -54,7 +54,7 @@ import board  # noqa: E402
 import submit  # noqa: E402
 import sweep  # noqa: E402
 from autobench import available, publish  # noqa: E402
-from batch_evidence import build_point_command, observe, validate  # noqa: E402
+from batch_evidence import build_point_command, observe, parse_record, validate  # noqa: E402
 from preflight import digest, valid_name  # noqa: E402
 
 STORE = Path("/data/shared/runs/unified/batch")
@@ -148,7 +148,7 @@ def load_manifest(
     name_override: str | None = None,
 ) -> dict[str, Any]:
     """Load, validate, and normalize a batch manifest into canonical form."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = parse_record(path.read_text(encoding="utf-8"))
     if isinstance(raw, list):
         top: dict[str, Any] = {"points": raw}
     elif isinstance(raw, dict) and isinstance(raw.get("points"), list):
@@ -845,8 +845,15 @@ def dispatch(
                         except Exception as exc:
                             # The worker may still own this slot and be writing.
                             # Never fabricate an rc or schedule more work on it.
-                            transport_errors[pt_name] = str(exc)
-                            print(json.dumps(dict(name=pt_name, transport_error=str(exc))), flush=True)
+                            # TimeoutExpired includes the entire SSH argv, including
+                            # unrelated points and their environment overrides.
+                            reason = (
+                                f"SSH timed out after {exc.timeout}s without an event"
+                                if isinstance(exc, subprocess.TimeoutExpired)
+                                else str(exc)
+                            )
+                            transport_errors[pt_name] = reason
+                            print(json.dumps(dict(name=pt_name, transport_error=reason)), flush=True)
                             if fail_fast:
                                 aborted = True
                             continue
@@ -911,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(raw) != 2:
             raise SystemExit("--worker expects a single JSON payload argument")
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        event = worker(json.loads(raw[1]))
+        event = worker(parse_record(raw[1]))
         print(EVENT_PREFIX + json.dumps(event, allow_nan=False), flush=True)
         return 0
     if raw[:1] == ["--reattach"]:

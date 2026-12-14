@@ -599,3 +599,37 @@ def test_official_reference_replays_a_prepared_tet_step():
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout.splitlines()[-1])
     assert report["first_difference"]["ordered"] == [None]
+
+
+def test_official_cli_control_requires_full_diagnostic_trace_and_keeps_peak(tmp_path, monkeypatch):
+    import numpy as np
+    from scripts.research import official_cli_control as cli
+
+    plan = tmp_path / "basketball.yaml"
+    plan.write_text("steps: 120\n")
+    rows = [
+        {"step": 60, "edge_max": 51, "bad_edge_fraction": 0.06},
+        {"step": 120, "edge_max": 2, "bad_edge_fraction": 0},
+    ]
+
+    def run(cmd, check):
+        from pathlib import Path
+
+        assert check and cmd[2] == str(cli.ROOT / "infer.py")
+        assert cmd[3:7] == ["--config", str(plan), "--weights", str(cli.WEIGHTS)]
+        work = Path(cmd[-1])
+        work.mkdir()
+        (work / "plan.yaml").write_bytes(plan.read_bytes())
+        _write(work / "result.json", dict(case="basketball", status="complete", failure=None,
+                weights=str(cli.WEIGHTS.resolve()), steps=120, total_steps=120))
+        (work / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        frames = np.zeros((13, 4, 3))
+        np.savez(work / "rollout.npz", saved_steps=np.arange(0, 121, 10), positions=frames, body_positions=frames)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    result = cli.trial(tmp_path / "ok", plan, 120)
+    assert result["first_limit"] == 60 and result["maxima"]["bad_edge_fraction"] == 0.06
+    rows.pop(0)
+    with pytest.raises(ValueError, match="incomplete rollout"):
+        cli.trial(tmp_path / "incomplete", plan, 120)
+    assert (tmp_path / "incomplete" / "metrics.jsonl").is_file()
