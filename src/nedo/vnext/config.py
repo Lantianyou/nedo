@@ -35,9 +35,9 @@ class NPCOv2Config:
     # vertices under extreme stiffness contrast (inverted tets, stitched multi-layer garments).
     proposal_vcycle_clip: float = 3.0
     # Contact/stitch/attachment residual separation ratio in SA-AMG surrogate (`k_cap = mult * k_rest_tr`).
-    # Paired with pure contact-free elastic rest `h6` seeding so stretched cloth/tets stay in the
+    # Matches `build_dynamic_contact_surrogate`'s default (`50.0`) so stretched cloth/tets stay in the
     # coarse elastic operator while stiff contacts enter `k_contact_rem` (train == eval).
-    amg_contact_mult: float = 5.0
+    amg_contact_mult: float = 50.0
 
     # Safety Gate: DAT + Continuous 1D Line Search + Fixed-Lag Friction
     ls_mode: LSMode = "continuous_quad_cubic"
