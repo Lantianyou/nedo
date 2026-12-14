@@ -666,6 +666,38 @@ def _init_distributed(requested_device: str) -> tuple[int, int, int, torch.devic
     return 0, 1, 0, req_dev, False
 
 
+def resolve_train_solver_config(
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+    loaded_cfg: NPCOv2Config | None = None,
+) -> NPCOv2Config:
+    """Resolve ``NPCOv2Config`` for training from CLI args and optional warm-start checkpoint config."""
+    base = loaded_cfg if loaded_cfg is not None else NPCOv2Config(
+        width=int(args.width),
+        latent_dim=int(args.latent_dim),
+        use_learned_vcycle=True,
+    )
+    return replace(
+        base,
+        w_d=(base.w_d if args.w_d is None else float(args.w_d)),
+        w_c=(base.w_c if args.w_c is None else float(args.w_c)),
+        bptt_window=1,
+        amg_refresh_interval=(
+            base.amg_refresh_interval
+            if args.amg_refresh_interval is None
+            else int(args.amg_refresh_interval)
+        ),
+        amg_frame_refresh=(
+            base.amg_frame_refresh
+            if args.amg_frame_refresh is None
+            else int(args.amg_frame_refresh)
+        ),
+        use_core_cuda_graph=False,
+        use_fused_kernels=(device.type == "cuda" and base.use_fused_kernels),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -745,24 +777,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_ema=True,
                 eval_mode=False,
             )
-            solver_cfg = replace(
-                loaded_cfg,
-                w_d=(loaded_cfg.w_d if args.w_d is None else float(args.w_d)),
-                w_c=(loaded_cfg.w_c if args.w_c is None else float(args.w_c)),
-                bptt_window=1,
-                amg_refresh_interval=(
-                    loaded_cfg.amg_refresh_interval
-                    if args.amg_refresh_interval is None
-                    else int(args.amg_refresh_interval)
-                ),
-                amg_frame_refresh=(
-                    loaded_cfg.amg_frame_refresh
-                    if args.amg_frame_refresh is None
-                    else int(args.amg_frame_refresh)
-                ),
-                use_core_cuda_graph=False,
-                use_fused_kernels=(dev.type == "cuda"),
-            )
+            solver_cfg = resolve_train_solver_config(args, device=dev, loaded_cfg=loaded_cfg)
             if rank == 0:
                 print(
                     f"[npco-v2] warm-started from {args.init_checkpoint} "
@@ -772,26 +787,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
         else:
-            default_cfg = NPCOv2Config()
-            solver_cfg = NPCOv2Config(
-                width=args.width,
-                latent_dim=args.latent_dim,
-                use_learned_vcycle=True,
-                w_d=(default_cfg.w_d if args.w_d is None else float(args.w_d)),
-                w_c=(default_cfg.w_c if args.w_c is None else float(args.w_c)),
-                amg_refresh_interval=(
-                    default_cfg.amg_refresh_interval
-                    if args.amg_refresh_interval is None
-                    else int(args.amg_refresh_interval)
-                ),
-                amg_frame_refresh=(
-                    default_cfg.amg_frame_refresh
-                    if args.amg_frame_refresh is None
-                    else int(args.amg_frame_refresh)
-                ),
-                bptt_window=1,
-                use_fused_kernels=(dev.type == "cuda"),
-            )
+            solver_cfg = resolve_train_solver_config(args, device=dev, loaded_cfg=None)
             torch.manual_seed(args.seed)
             model = NPCOv2Net(
                 use_learned_vcycle=solver_cfg.use_learned_vcycle,
@@ -835,7 +831,7 @@ def main(argv: list[str] | None = None) -> int:
             dist.destroy_process_group()
 
 
-__all__ = ["build_parser", "main"]
+__all__ = ["build_parser", "main", "resolve_train_solver_config"]
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from ..solver.config import NPCOv2Config
 from .adapter import NPCOv2BenchSolver
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Certify an NPCO v2 checkpoint across Core 13 / Extended 10 / HOI L2-MVP"
     )
@@ -34,12 +34,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Benchmark suite to certify",
     )
     parser.add_argument("--k", type=int, default=15, help="Iteration budget K")
-    parser.add_argument("--max-escalations", type=int, default=8, help="Max Tier-1 escalations for full NPCO v2")
+    parser.add_argument(
+        "--max-escalations",
+        type=int,
+        default=None,
+        help="Optional override for max Tier-1 escalations (defaults to checkpoint config)",
+    )
     parser.add_argument(
         "--tier1-n-cg",
         type=int,
-        default=8,
-        help="Tier-1 PCG iterations per escalation (0 extra AMG builds)",
+        default=None,
+        help="Optional override for Tier-1 PCG iterations per escalation (defaults to checkpoint config)",
     )
     parser.add_argument("--w-d", type=float, default=None, help="Optional override for unified subspace trust weight w_d")
     parser.add_argument("--w-c", type=float, default=None, help="Optional override for unified subspace trust weight w_c")
@@ -59,56 +64,67 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ext-ref-cache", type=Path, default=Path("/data/shared/ref_caches/bench_v2_extended"))
     parser.add_argument("--hoi-ref-cache", type=Path, default=Path("/data/shared/bench_hoi_v1/ref_cache"))
     parser.add_argument("--device", type=str, default="cuda")
+    return parser
+
+
+def resolve_eval_npco_solver_config(
+    base_cfg: NPCOv2Config,
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+) -> NPCOv2Config:
+    """Resolve ``NPCOv2Config`` for certification without silently overriding checkpoint fields."""
+    overrides: dict[str, Any] = {
+        "use_fused_kernels": (device.type == "cuda" and base_cfg.use_fused_kernels),
+    }
+    if args.w_d is not None:
+        overrides["w_d"] = float(args.w_d)
+    if args.w_c is not None:
+        overrides["w_c"] = float(args.w_c)
+    if args.max_escalations is not None:
+        overrides["max_escalations"] = int(args.max_escalations)
+    if args.tier1_n_cg is not None:
+        overrides["tier1_n_cg"] = int(args.tier1_n_cg)
+    if args.amg_refresh_interval is not None:
+        if args.amg_refresh_interval < 1:
+            raise ValueError(f"--amg-refresh-interval must be >= 1, got {args.amg_refresh_interval}")
+        overrides["amg_refresh_interval"] = int(args.amg_refresh_interval)
+    return dataclasses.replace(base_cfg, **overrides)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     dev = torch.device(args.device)
     model, base_cfg, meta = load_npco_v2_checkpoint(args.checkpoint, device=dev, use_ema=True, eval_mode=True)
     assert isinstance(base_cfg, NPCOv2Config)
-    trust_overrides: dict[str, Any] = {}
-    if args.w_d is not None:
-        trust_overrides["w_d"] = float(args.w_d)
-    if args.w_c is not None:
-        trust_overrides["w_c"] = float(args.w_c)
-    if args.amg_refresh_interval is not None:
-        if args.amg_refresh_interval < 1:
-            raise ValueError(f"--amg-refresh-interval must be >= 1, got {args.amg_refresh_interval}")
-        trust_overrides["amg_refresh_interval"] = int(args.amg_refresh_interval)
-    if trust_overrides:
-        base_cfg = dataclasses.replace(base_cfg, **trust_overrides)
+    cfg_full = resolve_eval_npco_solver_config(base_cfg, args, device=dev)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     solvers: list[BenchSolver] = []
     if args.include_no_gnn:
-        cfg_no_gnn = dataclasses.replace(
-            base_cfg,
-            max_escalations=int(args.max_escalations),
-            tier1_n_cg=int(args.tier1_n_cg),
-            use_fused_kernels=(dev.type == "cuda"),
-        )
         solvers.append(
             NPCOv2BenchSolver.build_no_gnn_control(
-                cfg_no_gnn,
-                name=f"npco_v2_no_gnn_esc{args.max_escalations}_cg{args.tier1_n_cg}",
+                cfg_full,
+                name=f"npco_v2_no_gnn_esc{cfg_full.max_escalations}_cg{cfg_full.tier1_n_cg}",
             )
         )
     if args.include_pure_tier0:
-        cfg_t0 = dataclasses.replace(base_cfg, max_escalations=0, use_fused_kernels=(dev.type == "cuda"))
+        cfg_t0 = dataclasses.replace(cfg_full, max_escalations=0)
         solvers.append(NPCOv2BenchSolver(model, cfg_t0, name="npco_v2_tier0"))
-    cfg_full = dataclasses.replace(
-        base_cfg,
-        max_escalations=int(args.max_escalations),
-        tier1_n_cg=int(args.tier1_n_cg),
-        use_fused_kernels=(dev.type == "cuda"),
+    solvers.append(
+        NPCOv2BenchSolver(model, cfg_full, name=f"npco_v2_esc{cfg_full.max_escalations}_cg{cfg_full.tier1_n_cg}")
     )
-    solvers.append(NPCOv2BenchSolver(model, cfg_full, name=f"npco_v2_esc{args.max_escalations}_cg{args.tier1_n_cg}"))
 
     report: dict[str, Any] = {
         "checkpoint": str(args.checkpoint),
         "metadata": meta,
         "K": args.k,
-        "w_d": float(base_cfg.w_d),
-        "w_c": float(base_cfg.w_c),
+        "w_d": float(cfg_full.w_d),
+        "w_c": float(cfg_full.w_c),
+        "amg_refresh_interval": int(cfg_full.amg_refresh_interval),
         "suites": {},
     }
 
