@@ -79,11 +79,11 @@ def _make_synthetic_original_backbone(width: int = 96, depth: int = 1, seed: int
 
 
 def _randomize_coarse_branches(model: MultiScaleOptimizer, seed: int = 777) -> None:
-    """Fill zero-initialized coarse output projections with nonzero weights for ablation checks."""
+    """Seed both projections so the effect size is independent of test order and worker assignment."""
     gen = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for block in model.blocks:
-            for layer in (block.c1_proj2, block.c2_proj2):
+            for layer in (block.c1_proj2, block.c2_proj2, block.c1_proj1, block.c2_proj1):
                 if layer is not None:
                     layer.weight.copy_(torch.randn(layer.weight.shape, generator=gen) * 0.1)
                     layer.bias.copy_(torch.randn(layer.bias.shape, generator=gen) * 0.05)
