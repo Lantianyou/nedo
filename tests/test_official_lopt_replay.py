@@ -8,7 +8,12 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from research.official_lopt.models import EquivOptV5Feedback, EquivOptV5Gated
+from research.official_lopt.models import (
+    EquivOptV5Feedback,
+    EquivOptV5FeedbackResponse,
+    EquivOptV5FeedbackResponseZero,
+    EquivOptV5Gated,
+)
 from research.official_lopt.protocol import ROOT as OFFICIAL_ROOT
 from research.official_lopt.train import _build_optimizers, _build_training_batch
 
@@ -79,12 +84,17 @@ def _join(graphs: list[_GridGraph]) -> _GridGraph:
 def _randomize_zero_params(model: torch.nn.Module, seed: int = 19) -> None:
     gen = torch.Generator(device=next(model.parameters()).device).manual_seed(seed)
     with torch.no_grad():
-        for p in model.parameters():
+        for name, p in model.named_parameters():
             if float(p.abs().max()) == 0.0:
                 p.normal_(0.0, 0.2, generator=gen)
+            elif name == "scale_head.0.weight" and p.ndim == 2 and float(p[:, -1].abs().max()) == 0.0:
+                p[:, -1].normal_(0.0, 0.2, generator=gen)
 
 
-@pytest.mark.parametrize("cls", [EquivOptV5Gated, EquivOptV5Feedback])
+@pytest.mark.parametrize(
+    "cls",
+    [EquivOptV5Gated, EquivOptV5Feedback, EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse],
+)
 def test_packed_forward_backward_equivalence_and_cross_graph_isolation(cls, device) -> None:
     """Packed forward/backward matches single-mesh sum and isolates dummy/neighbor graphs."""
     torch.manual_seed(17)
@@ -274,7 +284,10 @@ def _import_official():
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("cls", [EquivOptV5Gated, EquivOptV5Feedback])
+@pytest.mark.parametrize(
+    "cls",
+    [EquivOptV5Gated, EquivOptV5Feedback, EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse],
+)
 def test_cuda_graph_static_replay_uneven_padding_and_grad_equivalence(cuda_device, cls) -> None:
     """_StaticGraphBucket forward+backward replay matches eager grads on uneven/empty-row padding."""
     MeshGraph, _StaticGraphBucket, _ = _import_official()
@@ -368,7 +381,8 @@ def test_cuda_graph_static_replay_uneven_padding_and_grad_equivalence(cuda_devic
 
 
 @pytest.mark.cuda
-def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound(cuda_device) -> None:
+@pytest.mark.parametrize("cls", [EquivOptV5Feedback, EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse])
+def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound(cuda_device, cls) -> None:
     """Regression test: alternating bucketed CUDAGraph and dynamic fallback >32x stays stable.
 
     Previously, bucket-miss dynamic fallback called zero_grad(set_to_none=True), replacing p.grad
@@ -379,7 +393,7 @@ def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound
     MeshGraph, _, GraphedOptimizers = _import_official()
     torch.manual_seed(43)
     net = (
-        EquivOptV5Feedback(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped", post_rms=True)
+        cls(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped", post_rms=True)
         .to(cuda_device)
         .train()
     )
@@ -458,3 +472,45 @@ def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound
     assert first_graph is not None and first_stream is not None
     assert first_stream.cuda_stream != batch._capture_stream.cuda_stream
     assert all(torch.isfinite(p).all() for p in net.parameters())
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("cls", [EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse])
+def test_cuda_infer_step_and_compiled_inference_parity(cuda_device, cls) -> None:
+    """Verify eager _single_step, _infer_step, forward_packed_raw, and compiled inference match on CUDA."""
+    MeshGraph, _, _ = _import_official()
+    from nedo.state import History
+
+    torch.manual_seed(53)
+    net = (
+        cls(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped", post_rms=True)
+        .to(cuda_device)
+        .eval()
+    )
+    _randomize_zero_params(net, seed=59)
+    g_grid = _GridGraph.grid(6, 7, cuda_device)
+    graph = MeshGraph(g_grid.neighbors, g_grid.row_ptr)
+    n = 42
+    grad = torch.randn(1, n, 3, device=cuda_device) * 4.0
+    lg = torch.randn(1, n, 3, device=cuda_device) * 2.0
+    lu = torch.randn(1, n, 3, device=cuda_device) * 1e-3
+    ls = torch.full((1, 1, 3), math.log(2e-3), device=cuda_device)
+    pinned = torch.zeros(n, dtype=torch.bool, device=cuda_device)
+    pinned[[0, 11]] = True
+    grad[:, pinned] = 1e25
+
+    with torch.no_grad():
+        u_s, h_s = net(gradient=grad, history=History(lg, lu, ls), pinned=pinned, graph=graph)
+        u_i, ls_i, _ = net._infer_step(grad, lg, lu, ls, pinned, g_grid.neighbors, g_grid.row_ptr)
+        u_p, ls_p, _ = net.forward_packed_raw(
+            grad[0], lg[0], lu[0], ls, pinned, torch.tensor([n], device=cuda_device), torch.zeros(n, dtype=torch.long, device=cuda_device), graph
+        )
+        torch.testing.assert_close(u_i, u_s, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(ls_i, h_s.log_scale, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(u_p[None], u_s, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(ls_p, h_s.log_scale, atol=1e-5, rtol=1e-4)
+
+        net.compile_for_inference()
+        u_c, h_c = net(gradient=grad, history=History(lg, lu, ls), pinned=pinned, graph=graph)
+        torch.testing.assert_close(u_c, u_s, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(h_c.log_scale, h_s.log_scale, atol=1e-5, rtol=1e-4)

@@ -13,7 +13,15 @@ from scripts.cluster.preflight import digest
 
 HERE = Path(__file__).resolve().parent
 RECIPE = parse((HERE / "recipe.json").read_bytes())
-POST_RMS_ARCHES = ("equiv_v4", "equiv_v5", "equiv_v5_plain", "equiv_v5_gated", "equiv_v5_feedback")
+POST_RMS_ARCHES = (
+    "equiv_v4",
+    "equiv_v5",
+    "equiv_v5_plain",
+    "equiv_v5_gated",
+    "equiv_v5_feedback",
+    "equiv_v5_feedback_response_zero",
+    "equiv_v5_feedback_response",
+)
 ARCHES = ("official", *POST_RMS_ARCHES)
 
 
@@ -131,7 +139,12 @@ def controlled_provenance(arm, stream):
 
 def optimizer_parameters(arch):
     groups = deepcopy(RECIPE["optimizer_parameters"][family(arch)])
-    if arch in ("equiv_v5_gated", "equiv_v5_feedback"):
+    if arch in (
+        "equiv_v5_gated",
+        "equiv_v5_feedback",
+        "equiv_v5_feedback_response_zero",
+        "equiv_v5_feedback_response",
+    ):
         groups["adamw"].insert(groups["adamw"].index("grad_skip") + 1, "log_gain")
     return groups
 

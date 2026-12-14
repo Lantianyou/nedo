@@ -301,7 +301,17 @@ def test_registration_requires_first_incident_evidence(tmp_path):
         ex.incident_evidence(tmp_path, None, dict(review_reasons=[]), collect=False)
 
 
-@pytest.mark.parametrize("arch", ["equiv_v5", "equiv_v5_plain", "equiv_v5_gated", "equiv_v5_feedback"])
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "equiv_v5",
+        "equiv_v5_plain",
+        "equiv_v5_gated",
+        "equiv_v5_feedback",
+        "equiv_v5_feedback_response_zero",
+        "equiv_v5_feedback_response",
+    ],
+)
 def test_registered_optimizer_groups_match_training(arch):
     from types import SimpleNamespace
 
@@ -322,4 +332,6 @@ def test_registered_optimizer_groups_match_training(arch):
         for kind, opt in opts.items()
     }
     assert actual == recipe.optimizer_parameters(arch)
-    assert ("log_gain" in actual["adamw"]) == (arch in ("equiv_v5_gated", "equiv_v5_feedback"))
+    assert ("log_gain" in actual["adamw"]) == (
+        arch in ("equiv_v5_gated", "equiv_v5_feedback", "equiv_v5_feedback_response_zero", "equiv_v5_feedback_response")
+    )

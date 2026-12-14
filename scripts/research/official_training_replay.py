@@ -258,7 +258,16 @@ def main():
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
         "--research-arch",
-        choices=("official", "equiv_v4", "equiv_v5", "equiv_v5_plain", "equiv_v5_gated", "equiv_v5_feedback"),
+        choices=(
+            "official",
+            "equiv_v4",
+            "equiv_v5",
+            "equiv_v5_plain",
+            "equiv_v5_gated",
+            "equiv_v5_feedback",
+            "equiv_v5_feedback_response_zero",
+            "equiv_v5_feedback_response",
+        ),
     )
     p.add_argument("--resume-after", type=int, default=0)
     p.add_argument(
