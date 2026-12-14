@@ -466,6 +466,11 @@ def test_controlled_stream_manifest_and_payload_tampering(tmp_path: Path) -> Non
     validate_stream_manifest(manifest, manifest_dir=stream_dir, verify_stream_bytes=True)
     verify_stream_payload(payload, manifest)
 
+    cfg = {"horizon_caps": {4: 32}, "lr_schedule": (0.01, 0.02)}
+    verify_stream_payload(dict(payload, config=cfg), dict(manifest, config=json.loads(json.dumps(cfg))))
+    with pytest.raises(ValueError, match="config"):
+        verify_stream_payload(dict(payload, config=cfg), manifest)
+
     # Flipping non-closed-loop flags must fail
     bad_manifest = copy.deepcopy(manifest)
     bad_manifest["closed_loop"] = True

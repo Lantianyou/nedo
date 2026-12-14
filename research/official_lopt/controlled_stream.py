@@ -420,10 +420,13 @@ def verify_stream_payload(payload: dict[str, Any], manifest: dict[str, Any]) -> 
         "pool_size",
         "batch_size",
         "provenance",
-        "config",
     ):
         if payload.get(key) != manifest.get(key):
             raise ValueError(f"stream payload disagrees with manifest on {key}")
+    # torch.save retains tuples and integer horizon keys. Both sides must
+    # undergo the same strict JSON round trip that writes the manifest.
+    if parse(json.dumps(payload["config"], allow_nan=False)) != parse(json.dumps(manifest["config"], allow_nan=False)):
+        raise ValueError("stream payload disagrees with manifest on config")
     garments = payload["garments"]
     episodes = payload["episodes"]
     frames = payload["frames"]
