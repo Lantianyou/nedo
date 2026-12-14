@@ -299,3 +299,22 @@ def test_registration_requires_first_incident_evidence(tmp_path):
     (tmp_path / "first_incident").mkdir()
     with pytest.raises(ValueError, match="unexplained"):
         ex.incident_evidence(tmp_path, None, dict(review_reasons=[]), collect=False)
+
+
+@pytest.mark.parametrize("arch", ["equiv_v5", "equiv_v5_plain", "equiv_v5_gated"])
+def test_registered_optimizer_groups_match_training(arch):
+    from types import SimpleNamespace
+
+    from research.official_lopt.models import build_model
+    from research.official_lopt.train import _build_optimizers
+
+    arm = dict(arch=arch, post_rms=True)
+    net = build_model(arch, **recipe.model(arm))
+    opts = _build_optimizers(net, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-4)
+    names = {id(p): name for name, p in net.named_parameters()}
+    actual = {
+        kind: [names[id(p)] for group in opt.param_groups for p in group["params"]]
+        for kind, opt in opts.items()
+    }
+    assert actual == recipe.optimizer_parameters(arch)
+    assert ("log_gain" in actual["adamw"]) == (arch == "equiv_v5_gated")

@@ -1328,6 +1328,9 @@ class EquivOptV4(EquivOptV3):
             return True
         return False
 
+    def _modulate(self, direction: torch.Tensor, rms: torch.Tensor, previous_scale: torch.Tensor) -> torch.Tensor:
+        return direction
+
     def _encode_v4(
         self,
         scalars: torch.Tensor,
@@ -1397,7 +1400,7 @@ class EquivOptV4(EquivOptV3):
         pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
         fb = self._feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
         controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
-        scaled_dir = scaled_dir.unsqueeze(0)
+        scaled_dir = self._modulate(scaled_dir.unsqueeze(0), g_rms, u_scale)
         if normalize_backward:
             scaled_dir = _NormalizeBackward.apply(scaled_dir)
             controller = _NormalizeBackward.apply(controller)
@@ -1461,6 +1464,7 @@ class EquivOptV4(EquivOptV3):
         u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
         scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_scale)
         ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
+        scaled_dir = self._modulate(scaled_dir, g_rms, u_scale)
         scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
         pooled = _pool_mean(ns, lengths, node_ids)[:, None]
         fb = self._feedback_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
@@ -1617,6 +1621,39 @@ class EquivOptV5(EquivOptV4):
         return torch.stack((v0, v1, v2, v3, v4, v5, v6), dim=1)
 
 
+class EquivOptV5Plain(EquivOptV5):
+    """Five vector inputs, retaining V5's scalar features and global feedback."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        # Preserve every shared initial weight and the RNG state of the paired V5.
+        self.vec_in.weight = nn.Parameter(self.vec_in.weight.detach()[:, [0, 1, 2, 3, 6]])
+        self.vec_in.in_features = 5
+
+    @staticmethod
+    def _input_vectors(v0, v1, v2, v3, u0, u2, u3, n0):
+        return torch.stack((v0, v1, v2, v3, u0 * torch.log1p(n0).clamp_max(6.0)), dim=1)
+
+
+class EquivOptV5Gated(EquivOptV5Plain):
+    """Condition the update amplitude on the absolute free-vertex gradient RMS.
+
+    The learned scalar sets the response at a given RMS relative to the nominal
+    scale. The history retains the nominal scale and the actual applied update.
+    This intentionally breaks invariance to rescaling the entire objective.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.log_gain = nn.Parameter(torch.zeros(()))
+
+    def _modulate(self, direction: torch.Tensor, rms: torch.Tensor, previous_scale: torch.Tensor) -> torch.Tensor:
+        # Share the direction head's per-mesh backward normalization, including for log_gain.
+        log_ratio = rms.log() - previous_scale.log().mean(dim=-1, keepdim=True)
+        gate = torch.sigmoid(log_ratio + self.log_gain)
+        return direction * torch.where(rms > torch.finfo(rms.dtype).tiny, gate, 0.0)
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -1639,6 +1676,10 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV3(**kwargs)
     if arch == "equiv_v4":
         return EquivOptV4(**kwargs)
+    if arch == "equiv_v5_plain":
+        return EquivOptV5Plain(**kwargs)
+    if arch == "equiv_v5_gated":
+        return EquivOptV5Gated(**kwargs)
     if arch == "equiv_v5":
         return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")

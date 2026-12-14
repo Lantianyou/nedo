@@ -13,7 +13,8 @@ from scripts.cluster.preflight import digest
 
 HERE = Path(__file__).resolve().parent
 RECIPE = parse((HERE / "recipe.json").read_bytes())
-ARCHES = ("official", "equiv_v4", "equiv_v5")
+POST_RMS_ARCHES = ("equiv_v4", "equiv_v5", "equiv_v5_plain", "equiv_v5_gated")
+ARCHES = ("official", *POST_RMS_ARCHES)
 
 
 def family(arch):
@@ -128,6 +129,13 @@ def controlled_provenance(arm, stream):
     )
 
 
+def optimizer_parameters(arch):
+    groups = deepcopy(RECIPE["optimizer_parameters"][family(arch)])
+    if arch == "equiv_v5_gated":
+        groups["adamw"].insert(groups["adamw"].index("grad_skip") + 1, "log_gain")
+    return groups
+
+
 def check_meta(meta, arm, seed, steps, stream=None):
     cfg = config(seed, steps)
     if stream is None:
@@ -149,7 +157,7 @@ def check_meta(meta, arm, seed, steps, stream=None):
         curriculum="official",
         arch=arm["arch"],
         model_config=model(arm),
-        optimizer_parameters=RECIPE["optimizer_parameters"][family(arm["arch"])],
+        optimizer_parameters=optimizer_parameters(arm["arch"]),
         batch_size=cfg["train"]["batch_size"],
         pool_size=cfg["train"]["pool_size"],
         ema_decay=RECIPE["ema_decay"],

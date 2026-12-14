@@ -12,6 +12,8 @@ from research.official_lopt.models import (
     EquivOptV3,
     EquivOptV4,
     EquivOptV5,
+    EquivOptV5Gated,
+    EquivOptV5Plain,
     EquivVectorScalarOpt,
     LocalScaleGlobalGNN,
     count_params,
@@ -267,10 +269,11 @@ def test_equiv_v4_post_rms_equivariance_and_packed_parity() -> None:
     assert float((ls_r - ls_p).abs().max()) < 1e-5
 
 
-def test_equiv_v5_equivariance_overflow_and_step0_grads() -> None:
+@pytest.mark.parametrize("cls", [EquivOptV5, EquivOptV5Plain, EquivOptV5Gated])
+def test_equiv_v5_equivariance_overflow_and_step0_grads(cls) -> None:
     """Verify EquivOptV5 exact O(3) equivariance, 1e30 overflow immunity, and step-0 gradients."""
     torch.manual_seed(11)
-    net = EquivOptV5(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped").train()
+    net = cls(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped").train()
     g = _DummyGraph.grid(4, 4)
     n = 16
     grad = torch.randn(n, 3) * 3.0
@@ -389,7 +392,7 @@ def test_extreme_radial_clip_and_backward_normalization(device) -> None:
         assert x.grad[sl].norm().item() == pytest.approx(0 if i == 1 else 1, abs=2e-6)
 
 
-@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5])
+@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5, EquivOptV5Plain, EquivOptV5Gated])
 @pytest.mark.parametrize("post_rms", [False, True])
 def test_history_extremes_single_packed_and_inference(cls, post_rms, device) -> None:
     from nedo.state import History
@@ -425,7 +428,7 @@ def test_history_extremes_single_packed_and_inference(cls, post_rms, device) -> 
         net.zero_grad(set_to_none=True)
 
 
-@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5])
+@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5, EquivOptV5Plain, EquivOptV5Gated])
 def test_feedback_history_threshold_invariant_under_rotation(cls):
     # Same norm on both sides of the rotation, but no rotated component exceeds 1e-12.
     aligned = torch.tensor([[1.2e-12, 0.0, 0.0]])
@@ -463,3 +466,55 @@ def test_fused_v4_history_boundaries(cuda_device, post_rms):
         assert torch.isfinite(actual).all() and not actual[:, pinned].any()
         torch.testing.assert_close(actual_history.log_scale, ref_history.log_scale, atol=0.01, rtol=0)
         assert (actual - reference).norm() <= 0.05 * reference.norm() + 1e-8
+
+
+def test_v5_plain_keeps_shared_initialization_and_rng() -> None:
+    from research.official_lopt import recipe
+    from research.official_lopt.models import build_model
+
+    states = {}
+    for arch in ("equiv_v5", "equiv_v5_plain", "equiv_v5_gated"):
+        torch.manual_seed(13)
+        net = build_model(arch, **recipe.model(dict(arch=arch, post_rms=True)))
+        states[arch] = net.state_dict(), torch.get_rng_state()
+    ref, rng = states["equiv_v5"]
+    for arch in ("equiv_v5_plain", "equiv_v5_gated"):
+        current, actual_rng = states[arch]
+        assert torch.equal(rng, actual_rng)
+        for key, tensor in ref.items():
+            expected = tensor[:, [0, 1, 2, 3, 6]] if key == "vec_in.weight" else tensor
+            assert torch.equal(current[key], expected), key
+
+
+def test_v5_gated_vanishing_gradient_and_mesh_isolation() -> None:
+    torch.manual_seed(37)
+    net = EquivOptV5Gated(width=32, n_vecs=6, depth=1, two_hop=False, post_rms=True)
+    graph = _DummyGraph.grid(3, 4)
+    joined = _join_graphs([graph] * 3)
+    g = torch.randn(12, 3)
+    gradients = torch.cat([g * x for x in (0., 1e-9, 1.)])
+    mask = torch.zeros(len(gradients), dtype=torch.bool)
+    mask[::12] = True
+    gradients[mask] = 1e30
+    last_g = torch.zeros_like(gradients)
+    last_u = torch.zeros_like(gradients)
+    # A stationary mesh may still carry genuine nonzero history.
+    last_g[:12] = g
+    last_u[:12] = g * 1e-4
+    ls = torch.full((3, 1, 3), math.log(1e-4))
+    lengths = torch.tensor([12, 12, 12])
+    ids = torch.arange(3).repeat_interleave(lengths)
+    packed, scale, _ = net.forward_packed_raw(gradients, last_g, last_u, ls, mask, lengths, ids, joined)
+    assert torch.isfinite(packed).all() and torch.isfinite(scale).all()
+    assert not packed[:12].any() and not packed[mask].any()
+    assert 0 < packed[12:24].norm() < packed[24:].norm() * 0.01
+    for i in range(3):
+        m = ids == i
+        single = net._single_step(
+            gradients[m][None], last_g[m][None], last_u[m][None], ls[i:i+1], mask[m], graph, normalize_backward=False
+        )
+        torch.testing.assert_close(packed[m], single[0][0], atol=1e-12, rtol=1e-4)
+        torch.testing.assert_close(scale[i], single[1][0])
+    (packed * gradients.masked_fill(mask[:, None], 0)).sum().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net.parameters())
+    assert net.log_gain.grad is not None and net.log_gain.grad.abs() > 0

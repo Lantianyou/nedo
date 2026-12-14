@@ -256,7 +256,7 @@ def main():
     p.add_argument("--mode", choices=("native", "both"), default="both")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--research-arch", choices=("official", "equiv_v4", "equiv_v5"))
+    p.add_argument("--research-arch", choices=("official", "equiv_v4", "equiv_v5", "equiv_v5_plain", "equiv_v5_gated"))
     p.add_argument("--resume-after", type=int, default=0)
     p.add_argument(
         "--compare-body-requery", action="store_true", help="also resume with only the recomputed body contacts"

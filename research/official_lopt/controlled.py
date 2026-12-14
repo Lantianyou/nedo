@@ -52,6 +52,7 @@ from research.official_lopt.controlled_stream import (  # noqa: E402
 )
 from research.official_lopt.models import build_model, count_params  # noqa: E402
 from research.official_lopt.protocol import PINS, ROOT, parse, sha, validate_source  # noqa: E402
+from research.official_lopt.recipe import POST_RMS_ARCHES
 from research.official_lopt.sampling import scheduled_slots, training_inputs  # noqa: E402
 from research.official_lopt.train import (  # noqa: E402
     _build_optimizers,
@@ -70,8 +71,7 @@ SUPPORTED_ARCHES = (
     "equiv_multihop",
     "equiv_v2",
     "equiv_v3",
-    "equiv_v4",
-    "equiv_v5",
+    *POST_RMS_ARCHES,
 )
 
 
@@ -120,8 +120,8 @@ def build_model_config(
     """Construct model_config matching research.official_lopt.train conventions."""
     if arch not in SUPPORTED_ARCHES:
         raise ValueError(f"unsupported architecture: {arch!r}")
-    if post_rms and (arch not in ("equiv_v4", "equiv_v5") or local_scale_mode == "none"):
-        raise ValueError("--post-rms requires equiv_v4 or equiv_v5 with local scaling")
+    if post_rms and (arch not in POST_RMS_ARCHES or local_scale_mode == "none"):
+        raise ValueError("--post-rms requires a supported equivariant model with local scaling")
     if arch == "official":
         return {"width": width, "depth": depth, "initial_scale": 1e-4}
     if arch == "local_scale_gnn":
@@ -133,7 +133,7 @@ def build_model_config(
             "dir_cap": dir_cap,
             "initial_scale": 1e-4,
         }
-    if arch in ("equiv_v2", "equiv_v3", "equiv_v4", "equiv_v5"):
+    if arch in ("equiv_v2", "equiv_v3", *POST_RMS_ARCHES):
         cfg: dict[str, Any] = {
             "width": width,
             "n_vecs": n_vecs,
@@ -144,7 +144,7 @@ def build_model_config(
             "dir_cap": dir_cap,
             "initial_scale": 1e-4,
         }
-        if arch in ("equiv_v4", "equiv_v5") and post_rms:
+        if arch in POST_RMS_ARCHES and post_rms:
             cfg["post_rms"] = True
         return cfg
     return {

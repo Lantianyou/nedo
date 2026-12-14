@@ -26,6 +26,8 @@ ENGINES = {
     "official": "FusedOptimizer",
     "equiv_v4": "EquivOptV4",
     "equiv_v5": "EquivOptV5",
+    "equiv_v5_plain": "EquivOptV5Plain",
+    "equiv_v5_gated": "EquivOptV5Gated",
     "equiv_v3": "EquivOptV3",
     "equiv_v2": "EquivOptV2",
     "equiv_opt": "EquivVectorScalarOpt",

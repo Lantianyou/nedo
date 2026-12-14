@@ -31,6 +31,7 @@ from research.official_lopt.incident import (
 )
 from research.official_lopt.models import build_model, count_params
 from research.official_lopt.protocol import PINS, validate_source
+from research.official_lopt.recipe import POST_RMS_ARCHES
 from research.official_lopt.sampling import OFFICIAL, SPLIT, Exposure, scheduled_slots, training_inputs
 from research.official_lopt.training_log import SCHEMA, Accounting, capture_slots, digest, step_record
 
@@ -313,7 +314,7 @@ def main() -> None:
         "--arch",
         type=str,
         required=True,
-        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3", "equiv_v4", "equiv_v5"),
+        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3", *POST_RMS_ARCHES),
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
@@ -342,8 +343,8 @@ def main() -> None:
         help="Capture pre-step state on the first abnormal reset (invalid_proposal/nonfinite_gradient/bad_edges) for offline replay.",
     )
     args = p.parse_args()
-    if args.post_rms and (args.arch not in ("equiv_v4", "equiv_v5") or args.local_scale_mode == "none"):
-        p.error("--post-rms requires equiv_v4 or equiv_v5 with local scaling")
+    if args.post_rms and (args.arch not in POST_RMS_ARCHES or args.local_scale_mode == "none"):
+        p.error("--post-rms requires a supported equivariant model with local scaling")
     if min(args.log_every, args.save_every, args.steps) <= 0 or not 0 <= args.ema_decay < 1:
         p.error("expected positive steps and intervals, and 0 <= ema-decay < 1")
     out = args.out
@@ -382,7 +383,7 @@ def main() -> None:
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
         }
-    elif args.arch in ("equiv_v2", "equiv_v3", "equiv_v4", "equiv_v5"):
+    elif args.arch in ("equiv_v2", "equiv_v3", *POST_RMS_ARCHES):
         model_cfg = {
             "width": args.width,
             "n_vecs": args.n_vecs,
@@ -393,7 +394,7 @@ def main() -> None:
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
         }
-        if args.arch in ("equiv_v4", "equiv_v5") and args.post_rms:
+        if args.arch in POST_RMS_ARCHES and args.post_rms:
             model_cfg["post_rms"] = True
     else:
         model_cfg = {
