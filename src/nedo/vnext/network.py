@@ -479,5 +479,34 @@ class ModelEMA:
             sb.copy_(b)
 
 
+def clip_proposals_to_vcycle(
+    z_fine: torch.Tensor,
+    z_coarse: torch.Tensor,
+    p_vcycle: torch.Tensor,
+    pinned: torch.Tensor,
+    clip_mult: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly degree-1 homogeneous, smooth, per-vertex soft norm bound anchored to `p_vcycle`.
+
+    Prevents global-RMS gradient normalization (`s_g`) from emitting huge outlier spikes on
+    low-stiffness vertices under extreme stiffness contrast (inverted tets, stitched multi-layer
+    garments), while leaving well-scaled proposals virtually untouched.
+    Identical in training and inference, zero host sync, and CUDA-graph capturable.
+    """
+    if clip_mult <= 0.0:
+        return z_fine, z_coarse
+    pin_m = pinned[:, None]
+    p_free = p_vcycle.masked_fill(pin_m, 0.0)
+    p_sq = (p_free * p_free).sum(dim=-1, keepdim=True)
+    n_free = (~pinned).to(dtype=p_vcycle.dtype).sum().clamp_min(1.0)
+    p_rms_sq = (p_sq.sum() / n_free).clamp_min(1e-24)
+    r_sq = (clip_mult * clip_mult) * (p_sq + 0.0625 * p_rms_sq).clamp_min(1e-24)
+    zf_sq = (z_fine * z_fine).sum(dim=-1, keepdim=True)
+    zc_sq = (z_coarse * z_coarse).sum(dim=-1, keepdim=True)
+    sf = torch.rsqrt(1.0 + zf_sq / r_sq)
+    sc = torch.rsqrt(1.0 + zc_sq / r_sq)
+    return (z_fine * sf).masked_fill(pin_m, 0.0), (z_coarse * sc).masked_fill(pin_m, 0.0)
+
+
 def count_parameters(module: nn.Module) -> int:
     return sum(p.numel() for p in module.parameters())

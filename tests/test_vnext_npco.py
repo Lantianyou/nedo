@@ -438,6 +438,45 @@ def test_secant_subspace_theorem1_zero_init_and_eval_ritz_optimality() -> None:
     assert _quad(out_4d.p_f64) <= _quad(out_2d.p_f64) + 1e-10
 
 
+def test_clip_proposals_to_vcycle_homogeneous_and_outlier_safe() -> None:
+    from nedo.vnext import clip_proposals_to_vcycle
+
+    torch.manual_seed(31)
+    n = 32
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[0] = True
+    p_vc = torch.randn((n, 3), dtype=torch.float64) * 0.1
+    p_vc[0] = 0.0
+    z_f = p_vc.clone()
+    z_c = p_vc.clone() * 0.5
+    # Inject a 100x outlier spike on vertex 1 (like low-stiffness boundary vertex under high contrast)
+    z_f[1] = torch.tensor([18.0, 0.0, 0.0], dtype=torch.float64)
+    z_c[1] = torch.tensor([9.0, 0.0, 0.0], dtype=torch.float64)
+
+    zf_c, zc_c = clip_proposals_to_vcycle(z_f, z_c, p_vc, pinned, clip_mult=3.0)
+    # Outlier spike is smoothly bounded below 3 * sqrt(||p_vc_1||^2 + (0.25*rms)^2)
+    assert float(zf_c[1].norm().item()) < 1.0
+    assert float(zc_c[1].norm().item()) < 1.0
+    # Well-scaled vertices remain nearly untouched (>94%)
+    assert float(zf_c[5].norm().item() / z_f[5].norm().clamp_min(1e-12).item()) > 0.94
+    assert float(zf_c[0].norm().item()) == 0.0
+
+    # Exact degree-1 homogeneity under arbitrary positive scaling alpha > 0
+    alpha = 7.3
+    zf_s, zc_s = clip_proposals_to_vcycle(alpha * z_f, alpha * z_c, alpha * p_vc, pinned, clip_mult=3.0)
+    assert torch.allclose(zf_s, alpha * zf_c, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(zc_s, alpha * zc_c, atol=1e-12, rtol=1e-12)
+
+    # Smooth gradients flow back through clipped proposals
+    z_f_req = z_f.detach().clone().requires_grad_(True)
+    z_c_req = z_c.detach().clone().requires_grad_(True)
+    zf_g, zc_g = clip_proposals_to_vcycle(z_f_req, z_c_req, p_vc, pinned, clip_mult=3.0)
+    (zf_g.pow(2).sum() + zc_g.pow(2).sum()).backward()
+    assert z_f_req.grad is not None and torch.isfinite(z_f_req.grad).all()
+    assert z_c_req.grad is not None and torch.isfinite(z_c_req.grad).all()
+    assert float(z_f_req.grad[2:].norm().item()) > 1e-6
+
+
 # ---------------------------------------------------------------------------
 # 4. Safety Gate: Continuous 1D Quad/Cubic LS & Winning-Plane Tangent DAT
 # ---------------------------------------------------------------------------
@@ -676,3 +715,136 @@ def test_unified_solver_cuda_real_scenes_and_hoi() -> None:
     loss_bd.total.backward()
     grad_tot = sum(p.grad.abs().sum().item() for p in net.parameters() if p.grad is not None)
     assert math.isfinite(grad_tot) and grad_tot > 0.0
+
+
+@pytest.mark.cuda
+def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
+    from nedo.config import Material, PhysicsConfig, SolverConfig, TetMaterial
+    from nedo.model import ModelBuilder, TetModelBuilder
+    from nedo.vnext import FoundationSolverOracle, adaptive_max_coarse
+
+    assert adaptive_max_coarse(128) == 16
+    assert adaptive_max_coarse(2048) == 16
+    assert adaptive_max_coarse(12146) == 64
+
+    dev = torch.device("cuda")
+    torch.manual_seed(23)
+    # 1. Cloth FoundationSolverOracle (with MM friction majorizer)
+    xs = torch.linspace(0.0, 0.4, 5, device=dev)
+    gx, gz = torch.meshgrid(xs, xs, indexing="ij")
+    pos = torch.stack((gx.reshape(-1), torch.zeros(25, device=dev), gz.reshape(-1)), dim=-1)
+    tri_list = []
+    for r in range(4):
+        for c in range(4):
+            i0 = r * 5 + c
+            tri_list.append([i0, i0 + 1, i0 + 6])
+            tri_list.append([i0, i0 + 6, i0 + 5])
+    faces = torch.tensor(tri_list, dtype=torch.long, device=dev)
+    pin = torch.zeros(len(pos), dtype=torch.bool, device=dev)
+    pin[:5] = True
+    c_model = ModelBuilder(pos, faces, pinned=pin).build(
+        Material(friction=0.8, cloth_friction=0.8),
+        PhysicsConfig(dt=1.0 / 300.0, gravity=9.81, body_contact_stiffness=0.0, cloth_contact_stiffness=0.0),
+    )
+    c_oracle = FoundationSolverOracle(c_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
+    net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev)
+    cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True)
+    solver = UnifiedSolver(net, cfg)
+    phys_c = c_oracle.make_physics_state(pos.clone(), torch.zeros_like(pos))
+    opt_c = OptimizerState.zeros(c_oracle.num_nodes, 8, dev)
+    res_c = solver.solve_frame(c_oracle, phys_c, opt_c, SolverBudget(K=3), record_trace=True)
+    assert not res_c.telemetry.exploded
+    net.zero_grad()
+    loss_c = solver.compute_frame_loss(res_c, c_oracle.pinned)
+    assert loss_c.total is not None and bool(torch.isfinite(loss_c.total))
+    loss_c.total.backward()
+    assert sum(p.grad.abs().sum().item() for p in net.parameters() if p.grad is not None) > 0.0
+
+    # 2. Scrambled/inverted Tet FoundationSolverOracle
+    rest_t = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+        device=dev,
+    )
+    tets = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device=dev)
+    t_model = TetModelBuilder(rest_t, tets).build(
+        TetMaterial(young_modulus=1e4, poisson_ratio=0.35, density=1000.0),
+        PhysicsConfig(dt=1.0 / 300.0, gravity=0.0, body_contact_stiffness=0.0, cloth_contact_stiffness=0.0),
+    )
+    t_oracle = FoundationSolverOracle(t_model, None, solver_config=SolverConfig(dat=False), friction_majorizer=True)
+    x_inv = rest_t.clone()
+    x_inv[3, 2] = -1.0  # inverted tet (det(F) < 0)
+    phys_t = t_oracle.make_physics_state(x_inv, torch.zeros_like(x_inv))
+    e_init_t = t_oracle.evaluate_lagged_energy(phys_t, phys_t.x)
+    opt_t = OptimizerState.zeros(t_oracle.num_nodes, 8, dev)
+    res_t = solver.solve_frame(t_oracle, phys_t, opt_t, SolverBudget(K=3), record_trace=True)
+    assert not res_t.telemetry.exploded
+    assert t_oracle.evaluate_lagged_energy(res_t.phys, res_t.phys.x) <= e_init_t + 1e-6
+
+
+def test_amg_contact_mult_default_and_adapter_contact_pack_contract() -> None:
+    """Verify default amg_contact_mult=50.0 and adapter contact-pack lifecycle on CPU."""
+    from nedo.nn.dynamic_contact_amg import DynamicContactPack
+    from nedo.vnext.inference_adapter import NPCOv2OptimizerAdapter
+
+    cfg = NPCOv2Config()
+    assert cfg.amg_contact_mult == 50.0
+
+    dev = torch.device("cpu")
+    net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev)
+    adapter = NPCOv2OptimizerAdapter(net, NPCOv2Config(width=32, latent_dim=8))
+    assert adapter.needs_contact_pack_refresh() is True
+    assert adapter.use_joint_body_armijo is False
+    dummy = DynamicContactPack()
+    adapter.set_contact_pack(dummy)
+    assert adapter._contact_pack is dummy
+    adapter.invalidate_amg()
+    assert adapter._contact_pack is None
+
+
+@pytest.mark.cuda
+def test_joint_body_cloth_contact_pack_zero_sum_and_external_isolation() -> None:
+    """Verify zero-sum cloth+stitch+external JointBody contact pack on CUDA."""
+    from nedo.config import Material, PhysicsConfig
+    from nedo.energy.cloth_hessian import cloth_block_hessian6
+    from nedo.model import ModelBuilder
+    from nedo.nn.dynamic_contact_amg import extract_joint_body_cloth_contact_pack
+    from nedo.state import ContactPairs
+
+    dev = torch.device("cuda")
+    rest = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.02, 0.02, 0.0005],
+        ],
+        dtype=torch.float32,
+        device=dev,
+    )
+    faces = torch.tensor([[0, 1, 2]], dtype=torch.long, device=dev)
+    model = ModelBuilder(rest, faces).build(
+        Material(),
+        PhysicsConfig(dt=1.0 / 300.0, cloth_contact_radius=0.002, cloth_contact_stiffness=1e4),
+    )
+    pairs = ContactPairs(
+        vertex_ids=torch.tensor([3], dtype=torch.int32, device=dev),
+        face_ids=torch.tensor([0], dtype=torch.int32, device=dev),
+        edge_a=torch.empty(0, dtype=torch.int32, device=dev),
+        edge_b=torch.empty(0, dtype=torch.int32, device=dev),
+    )
+    h6_int, _ = cloth_block_hessian6(
+        model, rest, cloth_pairs=pairs, current=rest, friction_majorizer=True,
+    )
+    h6_tot = h6_int.clone()
+    h6_tot[0, :3] += 500.0  # external contact on vertex 0 only
+    pack = extract_joint_body_cloth_contact_pack(
+        model, rest, h6_tot, pairs, rest, friction_majorizer=True,
+    )
+    assert pack is not None
+    assert pack.stencil_nodes is not None and pack.stencil_weights is not None
+    # Expect 1 external 1-node stencil (vertex 0) + 1 active VT 4-node zero-sum stencil
+    assert pack.stencil_nodes.shape[0] == 2
+    assert int(pack.stencil_nodes[0, 0].item()) == 0
+    assert abs(float(pack.stencil_weights[0].sum().item()) - 1.0) < 1e-12
+    assert abs(float(pack.stencil_weights[1].sum().item())) < 1e-12

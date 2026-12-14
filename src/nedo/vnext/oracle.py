@@ -36,6 +36,13 @@ from ..state import ContactSnapshot
 from .state import OracleEval, PhysicsState, ProjectionResult
 
 
+def adaptive_max_coarse(n_nodes: int) -> int:
+    """Scale 2-level SA-AMG coarse count with mesh size while preserving exact `16` for `N <= 2048`."""
+    if n_nodes <= 2048:
+        return 16
+    return min(64, max(16, int(n_nodes) // 128))
+
+
 @runtime_checkable
 class PhysicsOracle(Protocol):
     """Unified physics oracle interface consumed by `UnifiedSolver` in both training and inference."""
@@ -944,6 +951,408 @@ class CoupledSystemOracle:
 
     def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None:
         del phys, snap
+
+    def sync_feasible_state(
+        self,
+        phys: PhysicsState,
+        x_final_f64: torch.Tensor,
+        body_final: torch.Tensor | None,
+    ) -> None:
+        del phys, x_final_f64, body_final
+
+
+class FoundationSolverOracle:
+    """Unified `PhysicsOracle` wrapping Original NeDO's `Model` / `Energy` / `BodyContactQuery` / `DAT`.
+
+    Guarantees 100% train-inference forward parity between `NPCOv2Trainer` (`UnifiedSolver`) and
+    Original NeDO's `run_rollout` (`Solver` + `NPCOv2OptimizerAdapter`), including the MM isotropic
+    tangential friction majorizer (`friction_majorizer=True`), `BodyContactQuery`, and cloth `DAT`.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        body_faces: torch.Tensor | None = None,
+        *,
+        solver_config: Any | None = None,
+        energy: Any | None = None,
+        friction_majorizer: bool = True,
+        edge_eps: float = 1e-5,
+    ) -> None:
+        from dataclasses import replace as dc_replace
+
+        from ..collision.body import BodyContactQuery
+        from ..collision.dat import DAT
+        from ..collision.hash import Detector, SurfaceDetector
+        from ..config import SolverConfig
+        from ..energy import Energy, TetEnergy
+        from ..energy.cloth_hessian import add_contact_hessian6, cloth_block_hessian6
+        from ..energy.tet_hessian import eval_batched_tet_packed
+        from ..state import ContactPairs
+
+        self.model = model
+        self.cfg = solver_config if solver_config is not None else SolverConfig()
+        volumetric = model.tets is not None
+        if energy is not None:
+            self.energy = energy
+        else:
+            base_energy = Energy(model, self.cfg)
+            self.energy = TetEnergy(base_energy) if volumetric else base_energy
+        self.friction_majorizer = bool(friction_majorizer)
+        self.edge_eps = float(edge_eps)
+        self._dev = model.rest.device
+        self._n = int(len(model.rest))
+        self._rest = model.rest.detach().float().contiguous()
+        self._pinned = model.pinned.to(device=self._dev, dtype=torch.bool)
+        self._pin_indices = self._pinned.nonzero().flatten()
+        self._has_pins = int(self._pin_indices.numel()) > 0
+        self._dt = float(model.config.dt)
+        self._inertia = (model.vertex_mass.to(device=self._dev, dtype=torch.float32) / max(self._dt * self._dt, 1e-12)).contiguous()
+        self._empty_pairs = ContactPairs(
+            *(torch.empty(0, dtype=torch.int32, device=self._dev) for _ in range(4))
+        )
+
+        self._cloth_block_hessian6 = cloth_block_hessian6
+        self._add_contact_hessian6 = add_contact_hessian6
+        self._eval_batched_tet_packed = eval_batched_tet_packed
+        self._tet_cache: tuple[Any, ...] | None = None
+
+        if body_faces is not None and len(body_faces) > 0:
+            self.body_query: Any | None = BodyContactQuery(body_faces.to(self._dev))
+        else:
+            self.body_query = None
+
+        det_cfg = (
+            dc_replace(self.cfg, vt_buffer_size=None, ee_buffer_size=None)
+            if bool(self.cfg.dat)
+            else self.cfg
+        )
+        self.detector = SurfaceDetector(model, det_cfg) if volumetric else Detector(model, det_cfg)
+        if bool(self.cfg.dat):
+            self.dat: Any | None = DAT(model, query_radius=float(self.cfg.query_radius), gamma=float(self.cfg.dat_gamma))
+            self._detect_radius = float(self.cfg.query_radius)
+            self._step_cap_contact = max(0.01, 2.0 * float(self.dat.gamma) * float(self.dat.query_radius))
+        else:
+            self.dat = None
+            self._detect_radius = float(model.config.cloth_contact_radius)
+            bbox_diag = float((self._rest.amax(dim=0) - self._rest.amin(dim=0)).norm().item())
+            self._step_cap_contact = min(0.25, max(0.12, 0.25 * bbox_diag))
+
+        # Build identical `stiffness_twin_amg` MultigridMeshGraph as `NPCOv2OptimizerAdapter.build_graph`
+        with torch.no_grad():
+            h0, inert0 = self._compute_block_hessian(self._rest, body_contact=None, cloth_pairs=None, current=None)
+            vstiff = (h0[:, 0] + h0[:, 1] + h0[:, 2]).clamp_min(1e-6)
+        loops = torch.arange(self._n, device=self._dev).expand(2, -1)
+        g_edges = model.edges if model.graph_edges is None else model.graph_edges
+        edges_cat = torch.cat((g_edges.T, g_edges.T.flip(0), loops), dim=1)
+        raw = build_foundation_graph(
+            edges_cat,
+            self._n,
+            multigrid=True,
+            coarse_levels=2,
+            coarsen_mode="stiffness_twin_amg",
+            target_coarsen_ratio=10.0,
+            vertex_stiffness=vstiff,
+            amg_ratio_threshold=10.0,
+        )
+        assert isinstance(raw, MultigridMeshGraph)
+        self._graph = raw
+        self._deg = (raw.row_ptr[1:] - raw.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
+        self._sa_cache = SAAMGStateCache(max_entries=8)
+        # Pre-seed SA-AMG rest stiffness from pure contact-free elastic rest Hessian (matches Solver.__init__)
+        self._sa_cache.get_or_build(
+            self._graph,
+            self._rest,
+            h0,
+            inert0,
+            max_coarse=adaptive_max_coarse(self._n),
+            is_cold_start=False,
+        )
+
+    @property
+    def num_nodes(self) -> int:
+        return self._n
+
+    @property
+    def device(self) -> torch.device:
+        return self._dev
+
+    @property
+    def pinned(self) -> torch.Tensor:
+        return self._pinned
+
+    @property
+    def inertia_diag(self) -> torch.Tensor:
+        return self._inertia
+
+    @property
+    def rest_positions(self) -> torch.Tensor:
+        return self._rest
+
+    @property
+    def dat_enabled(self) -> bool:
+        return self.dat is not None
+
+    @property
+    def moving_body(self) -> bool:
+        return False
+
+    @property
+    def step_cap_contact(self) -> float:
+        return self._step_cap_contact
+
+    @property
+    def mesh_graph(self) -> MultigridMeshGraph:
+        return self._graph
+
+    @property
+    def vertex_degree(self) -> torch.Tensor:
+        return self._deg
+
+    @property
+    def sa_cache(self) -> SAAMGStateCache:
+        return self._sa_cache
+
+    def reset_frame_caches(self) -> None:
+        for st in self._sa_cache._by_graph.values():
+            st.step_in_frame.zero_()
+            st.contact_cooldown.zero_()
+
+    def advance_moving_bodies(self, phys: PhysicsState) -> bool:
+        del phys
+        return False
+
+    @torch.no_grad()
+    def _compute_block_hessian(
+        self,
+        candidate: torch.Tensor,
+        *,
+        body_contact: Any | None,
+        cloth_pairs: Any | None,
+        current: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.model
+        if m.tets is not None:
+            if self._tet_cache is None:
+                tm = m.tet_material
+                scale = m.tet_stiffness_scale
+                if scale is None:
+                    scale = torch.ones(len(m.tets), dtype=candidate.dtype, device=self._dev)
+                mu_base, lam_base = tm.lame
+                mu = (scale * float(mu_base)).contiguous()
+                lam = (scale * float(lam_base)).contiguous()
+                nv = self._n
+                nt = len(m.tets)
+                dt_v = candidate.new_full((nv,), self._dt)
+                grav_v = candidate.new_full((nv,), float(m.config.gravity))
+                has_g_v = torch.zeros(nv, dtype=torch.int32, device=self._dev)
+                gy_v = candidate.new_zeros((nv,))
+                v_lens = torch.tensor([nv], dtype=torch.int64, device=self._dev)
+                t_lens = torch.tensor([nt], dtype=torch.int64, device=self._dev)
+                tets_i32 = m.tets.to(torch.int32).contiguous()
+                self._tet_cache = (dt_v, grav_v, has_g_v, gy_v, tets_i32, mu, lam, v_lens, t_lens)
+            dt_v, grav_v, has_g_v, gy_v, tets_i32, mu, lam, v_lens, t_lens = self._tet_cache
+            _, _, hess6 = self._eval_batched_tet_packed(
+                candidate, candidate, candidate, m.vertex_mass, dt_v, grav_v, has_g_v, gy_v,
+                tets_i32, m.tet_dm_inverse, m.tet_volume, mu, lam, v_lens, t_lens,
+                need_energy=False, need_grad=False, need_hess=True,
+            )
+            assert hess6 is not None
+            self._add_contact_hessian6(
+                m, candidate, hess6,
+                body_contact=body_contact,
+                cloth_pairs=cloth_pairs,
+                edge_epsilon=self.edge_eps,
+                current=current,
+                friction_majorizer=self.friction_majorizer,
+            )
+            return hess6, self._inertia
+        hess6, inert = self._cloth_block_hessian6(
+            m, candidate,
+            body_contact=body_contact,
+            cloth_pairs=cloth_pairs,
+            edge_epsilon=self.edge_eps,
+            current=current,
+            friction_majorizer=self.friction_majorizer,
+        )
+        return hess6, inert
+
+    @torch.no_grad()
+    def make_physics_state(
+        self,
+        x_prev: torch.Tensor,
+        v_prev: torch.Tensor,
+        *,
+        body_curr: torch.Tensor | None = None,
+        body_next: torch.Tensor | None = None,
+        pin_targets: torch.Tensor | None = None,
+    ) -> PhysicsState:
+        import math
+
+        x0 = x_prev.detach().to(device=self._dev, dtype=torch.float32).contiguous()
+        v0 = v_prev.detach().to(device=self._dev, dtype=torch.float32).contiguous()
+        dt = self._dt
+        damp = math.exp(-float(self.model.config.damping_rate) * dt) if float(self.model.config.damping_rate) else 1.0
+        x_inertial = x0 + (dt * damp) * v0
+        x_inertial[:, 1] -= float(self.model.config.gravity) * (dt * dt)
+        if self._has_pins and pin_targets is not None:
+            pt = pin_targets.detach().to(device=self._dev, dtype=torch.float32)
+            x_inertial[self._pin_indices] = pt
+        elif self._has_pins:
+            x_inertial[self._pin_indices] = x0[self._pin_indices]
+
+        body_contact = None
+        if self.body_query is not None and body_next is not None:
+            bn = body_next.detach().to(device=self._dev, dtype=torch.float32)
+            bc = body_curr.detach().to(device=self._dev, dtype=torch.float32) if body_curr is not None else bn
+            body_contact = self.body_query.query(x0, bn, bc)
+
+        if self.dat is not None:
+            snap = ContactSnapshot(x0.detach().clone(), self.detector.detect(x0, self._detect_radius))
+            cand = x0.detach().clone()
+            proj = self.dat.project(snap, x_inertial, cand)
+            cand = proj.positions.detach()
+            if bool(proj.needs_refresh[0]):
+                snap = ContactSnapshot(cand.detach().clone(), self.detector.detect(cand, self._detect_radius))
+        else:
+            if float(self.model.config.cloth_contact_stiffness) == 0.0:
+                snap = ContactSnapshot(x_inertial.detach().clone(), self._empty_pairs)
+            else:
+                snap = ContactSnapshot(x_inertial.detach().clone(), self.detector.detect(x_inertial, self._detect_radius))
+            cand = x_inertial.detach().clone()
+
+        if self._has_pins and pin_targets is not None:
+            cand[self._pin_indices] = pin_targets.detach().to(device=self._dev, dtype=torch.float32)
+
+        ctx = {
+            "body_contact": body_contact,
+            "collision_snapshot": snap,
+            "pin_targets": pin_targets.detach().to(device=self._dev, dtype=torch.float32) if pin_targets is not None else None,
+        }
+        return PhysicsState(
+            x=cand.double(),
+            x_prev=x0.double(),
+            v_prev=v0.double(),
+            inertial=x_inertial.double(),
+            x_lag=cand.double().clone(),
+            body_pos=body_next.detach().to(device=self._dev, dtype=torch.float32) if body_next is not None else None,
+            ctx=ctx,
+        )
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> OracleEval:
+        del x_lag
+        ctx = phys.ctx
+        assert isinstance(ctx, dict)
+        x32 = x_f64.detach().to(device=self._dev, dtype=torch.float32)
+        i32 = phys.inertial.detach().to(device=self._dev, dtype=torch.float32)
+        c32 = phys.x_prev.detach().to(device=self._dev, dtype=torch.float32)
+        bc = ctx["body_contact"]
+        pairs = ctx["collision_snapshot"].contacts
+        e_t, _ = self.energy.evaluate(x32, i32, c32, bc, cloth_pairs=pairs)
+        g32 = self.energy.gradient(x32, i32, c32, bc, cloth_pairs=pairs)
+        h6, _ = self._compute_block_hessian(x32, body_contact=bc, cloth_pairs=pairs, current=c32)
+        return OracleEval(
+            energy=float(e_t.item()),
+            grad_f64=g32.detach().double().masked_fill(self._pinned[:, None], 0.0),
+            hess6_f32=h6.detach().float(),
+            contact_pack=None,
+        )
+
+    @torch.no_grad()
+    def evaluate_lagged_energy(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+    ) -> float:
+        del x_lag
+        ctx = phys.ctx
+        assert isinstance(ctx, dict)
+        x32 = x_f64.detach().to(device=self._dev, dtype=torch.float32)
+        i32 = phys.inertial.detach().to(device=self._dev, dtype=torch.float32)
+        c32 = phys.x_prev.detach().to(device=self._dev, dtype=torch.float32)
+        e_t, _ = self.energy.evaluate(x32, i32, c32, ctx["body_contact"], cloth_pairs=ctx["collision_snapshot"].contacts)
+        return float(e_t.item())
+
+    @torch.no_grad()
+    def project_feasible(
+        self,
+        phys: PhysicsState,
+        x_base_f64: torch.Tensor,
+        x_prop_f64: torch.Tensor,
+        *,
+        advance_body: bool = False,
+    ) -> ProjectionResult:
+        del advance_body
+        ctx = phys.ctx
+        assert isinstance(ctx, dict)
+        x0 = x_base_f64.detach().double()
+        xp = x_prop_f64.detach().double()
+        if self._has_pins:
+            pt = ctx.get("pin_targets")
+            if pt is not None:
+                xp = xp.clone()
+                xp[self._pin_indices] = pt.double()
+            else:
+                xp = torch.where(self._pinned[:, None], x0, xp)
+
+        if self.dat is not None:
+            proj = self.dat.project(ctx["collision_snapshot"], xp.float(), x0.float())
+            xd = proj.positions.detach().double()
+            if self._has_pins:
+                pt = ctx.get("pin_targets")
+                if pt is not None:
+                    xd[self._pin_indices] = pt.double()
+                else:
+                    xd = torch.where(self._pinned[:, None], x0, xd)
+            needs_ref = bool(proj.needs_refresh[0])
+            if needs_ref:
+                ctx["collision_snapshot"] = ContactSnapshot(
+                    xd.float().detach().clone(), self.detector.detect(xd.float(), self._detect_radius),
+                )
+            waste = xp - xd
+            w_len = waste.norm(dim=-1, keepdim=True)
+            clipped = w_len.squeeze(-1) > 1e-7
+            n_clip = torch.where(w_len > 1e-12, waste / w_len.clamp_min(1e-12), torch.zeros_like(waste))
+            return ProjectionResult(
+                x_dat_f64=xd,
+                body_positions=phys.body_pos,
+                needs_refresh=needs_ref,
+                clipped_mask=clipped,
+                avg_normals_f64=n_clip,
+                win_normals_f64=n_clip,
+                clip_normals_f64=n_clip,
+            )
+
+        zeros = torch.zeros_like(xp)
+        return ProjectionResult(
+            x_dat_f64=xp,
+            body_positions=phys.body_pos,
+            needs_refresh=False,
+            clipped_mask=torch.zeros(self._n, dtype=torch.bool, device=self._dev),
+            avg_normals_f64=zeros,
+            win_normals_f64=zeros,
+            clip_normals_f64=zeros,
+        )
+
+    def snapshot_context(self, phys: PhysicsState) -> dict[str, Any]:
+        ctx = phys.ctx
+        if isinstance(ctx, dict):
+            return {"collision_snapshot": ctx["collision_snapshot"]}
+        return {}
+
+    def restore_context(self, phys: PhysicsState, snap: dict[str, Any]) -> None:
+        ctx = phys.ctx
+        if isinstance(ctx, dict) and "collision_snapshot" in snap:
+            ctx["collision_snapshot"] = snap["collision_snapshot"]
 
     def sync_feasible_state(
         self,

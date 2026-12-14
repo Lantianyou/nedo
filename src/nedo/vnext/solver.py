@@ -19,8 +19,8 @@ from ..bench_v2.problem import BenchProblem, FrameControl, StepContext
 from ..bench_v2.solvers import StepOutcome, _DATTracker, _sync
 from .config import NPCOv2Config, SolverBudget
 from .metric import build_local_metric_f64
-from .network import ProposalNetwork
-from .oracle import BenchProblemOracle, PhysicsOracle
+from .network import ProposalNetwork, clip_proposals_to_vcycle
+from .oracle import BenchProblemOracle, PhysicsOracle, adaptive_max_coarse
 from .safety import (
     apply_dat_boundary,
     compute_npco_w1_loss,
@@ -173,11 +173,19 @@ class UnifiedSolver:
             oracle.rest_positions,
             h6_f32,
             oracle.inertia_diag,
-            max_coarse=16,
+            max_coarse=adaptive_max_coarse(oracle.num_nodes),
             is_cold_start=False,
         )
         sa_state.step_in_frame.fill_(iter_idx)
-        amg_bundle = build_honest_amg_bundle(h6_f32, oracle.inertia_diag, pinned, sa_state, phys.x, cpack)
+        amg_bundle = build_honest_amg_bundle(
+            h6_f32,
+            oracle.inertia_diag,
+            pinned,
+            sa_state,
+            phys.x,
+            cpack,
+            contact_mult=cfg.amg_contact_mult,
+        )
         if telemetry is not None:
             telemetry.amg_builds += 1
             telemetry.vcycle_tier1_ms += (time.perf_counter() - t_v0) * 1000.0
@@ -235,6 +243,9 @@ class UnifiedSolver:
                 )
             else:
                 assert z_fine is not None and z_coarse is not None
+                z_fine, z_coarse = clip_proposals_to_vcycle(
+                    z_fine, z_coarse, p_vcycle, pinned, clip_mult=cfg.proposal_vcycle_clip,
+                )
                 w_d_eff = cfg.w_d_train if record_trace else cfg.w_d_eval
                 w_c_eff = cfg.w_c_train if record_trace else cfg.w_c_eval
                 sub_out = solve_subspace_4d_anchored(

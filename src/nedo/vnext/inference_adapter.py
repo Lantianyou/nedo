@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from ..nn import build_graph as build_foundation_graph
 from ..nn.coarsening import MultigridMeshGraph
+from ..nn.dynamic_contact_amg import DynamicContactPack, extract_joint_body_cloth_contact_pack
 from ..nn.sa_amg import SAAMGStateCache
 from ..state import History
 from .config import NPCOv2Config
@@ -22,7 +23,8 @@ from .kernels import (
     solve_subspace_4d_fused,
 )
 from .metric import build_local_metric_f64
-from .network import NPCOv2Net
+from .network import NPCOv2Net, clip_proposals_to_vcycle
+from .oracle import adaptive_max_coarse
 from .state import OptimizerState
 from .subspace import SurrogateAnchoredSecantOp, solve_subspace_2d_num, solve_subspace_4d_anchored
 from .vcycle import HonestAMGBundle, apply_learned_spd_vcycle, build_honest_amg_bundle
@@ -66,6 +68,9 @@ class _CapturedCoreGraph:
             has_prev_grad=False,
         )
 
+        w_d_eff = float(cfg.w_d_eval) if float(cfg.w_d_eval) > 0.0 else 0.35
+        w_c_eff = float(cfg.w_c_eval) if float(cfg.w_c_eval) > 0.0 else 0.15
+
         def _body() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             metric = build_local_metric_f64_fused(
                 self.h6_buf,
@@ -90,10 +95,13 @@ class _CapturedCoreGraph:
             omega_v = prop.omega_v if model.use_learned_vcycle else None
             s_c = prop.s_c if model.use_learned_vcycle else None
             p_vc = apply_learned_spd_vcycle(amg_bundle, -self.g_buf, omega_v=omega_v, s_c=s_c)
+            z_f, z_c = clip_proposals_to_vcycle(
+                prop.z_fine, prop.z_coarse, p_vc, pin_b, clip_mult=cfg.proposal_vcycle_clip,
+            )
             v_det = torch.stack(
                 (
-                    prop.z_fine.masked_fill(pin_m, 0.0),
-                    prop.z_coarse.masked_fill(pin_m, 0.0),
+                    z_f,
+                    z_c,
                     p_vc.masked_fill(pin_m, 0.0),
                     self.last_step_buf.masked_fill(pin_m, 0.0),
                 ),
@@ -105,8 +113,8 @@ class _CapturedCoreGraph:
                 b0v,
                 self.g_buf,
                 pin_u8,
-                w_d=cfg.w_d_eval,
-                w_c=cfg.w_c_eval,
+                w_d=w_d_eff,
+                w_c=w_c_eff,
                 reg_eps=cfg.subspace_reg_eps,
                 workspace=self.sec4_ws,
             )
@@ -158,6 +166,9 @@ class NPCOv2OptimizerAdapter(nn.Module):
     multigrid: bool = True
     supports_solver_cuda_graph: bool = False
     use_armijo_safeguard: bool = True
+    use_joint_body_armijo: bool = False
+    joint_body_step_scale: float = 0.5
+    joint_body_vertex_cap: float = 0.020
     use_friction_majorizer: bool = True
 
     def __init__(
@@ -179,11 +190,14 @@ class NPCOv2OptimizerAdapter(nn.Module):
 
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._rest_positions: torch.Tensor | None = None
+        self._rest_h6: torch.Tensor | None = None
+        self._rest_inertia: torch.Tensor | None = None
         self._deg_cache: tuple[int, torch.Tensor] | None = None
         self._pin_cache: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, bool] | None = None
         self._opt_state: OptimizerState | None = None
         self._secant_b0s: list[torch.Tensor] = []
         self._cached_bundle: HonestAMGBundle | None = None
+        self._contact_pack: DynamicContactPack | None = None
         self._cached_extreme_cond: bool = False
         self._core_graph: _CapturedCoreGraph | None = None
         self._core_graph_failed: bool = False
@@ -191,11 +205,32 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._frame_count: int = 0
         self._iter_in_frame: int = 0
         self._max_step_cap: float = float(self.cfg.step_cap_smooth)
+        self._explicit_step_cap: bool = False
+        self._joint_body_mode: bool = False
+
+    def configure_joint_body_mode(self, enabled: bool = True) -> None:
+        """Enable coupled ``JointBody`` stepping mode (uses per-vertex clamping instead of global shrink)."""
+        self._joint_body_mode = bool(enabled)
 
     def configure_step_cap(self, max_step: float) -> None:
-        """Set per-iteration max displacement cap (e.g. `0.5 * dat_gamma * query_radius` on DAT scenes)."""
+        """Set per-iteration max displacement cap (e.g. `max(0.01, 2 * dat_gamma * query_radius)`)."""
         if max_step > 0.0:
             self._max_step_cap = float(max_step)
+            self._explicit_step_cap = True
+
+    def configure_rest_hessian(
+        self,
+        rest_positions: torch.Tensor,
+        h6_rest: torch.Tensor,
+        inertia_rest: torch.Tensor,
+    ) -> None:
+        """Register pure contact-free elastic rest Hessian for SA-AMG `k_rest_tr` separation."""
+        self._rest_positions = rest_positions.detach().clone()
+        self._rest_h6 = h6_rest.detach().float().clone()
+        self._rest_inertia = inertia_rest.detach().float().clone()
+        self._sa_cache = SAAMGStateCache(max_entries=16)
+        self._cached_bundle = None
+        self._core_graph = None
 
     def build_graph(
         self,
@@ -221,11 +256,16 @@ class NPCOv2OptimizerAdapter(nn.Module):
         pos0 = positions[0].detach().clone()
         n_nodes = int(pos0.shape[0])
         dev = pos0.device
-        self._rest_positions = pos0
+        if self._rest_positions is None or int(self._rest_positions.shape[0]) != n_nodes:
+            self._rest_positions = pos0
+        if not self._explicit_step_cap:
+            bbox_diag = float((pos0.amax(dim=0) - pos0.amin(dim=0)).norm().item())
+            self._max_step_cap = min(0.25, max(float(self.cfg.step_cap_smooth), 0.25 * bbox_diag))
         self._sa_cache = SAAMGStateCache(max_entries=16)
         self._opt_state = OptimizerState.zeros(n_nodes, self.latent_dim, dev)
         self._secant_b0s = []
         self._cached_bundle = None
+        self._contact_pack = None
         self._cached_extreme_cond = False
         self._core_graph = None
         self._core_graph_failed = False
@@ -241,6 +281,54 @@ class NPCOv2OptimizerAdapter(nn.Module):
             log_scale=log_scale,
             latent=self._opt_state.latent[None].clone(),
             positions=positions.detach().clone(),
+        )
+
+    def invalidate_amg(self) -> None:
+        """Force fresh AMG bundle & clear stale secant pairs after moving-body/contact topology shift."""
+        self._cached_bundle = None
+        self._contact_pack = None
+        self._core_graph = None
+        self._secant_b0s = []
+        if self._opt_state is not None:
+            self._opt_state.secant_s.clear()
+            self._opt_state.secant_y.clear()
+            self._opt_state.has_prev_grad = False
+
+    def needs_contact_pack_refresh(self) -> bool:
+        """Whether the upcoming ``forward`` call will rebuild the SA-AMG bundle."""
+        return (
+            self._cached_bundle is None
+            or (self._iter_in_frame > 0 and (self._iter_in_frame % self.amg_refresh_interval == 0))
+        )
+
+    def set_contact_pack(self, contact_pack: DynamicContactPack | None) -> None:
+        """Register an exact multi-node dynamic contact pack for the next AMG bundle build."""
+        self._contact_pack = contact_pack
+
+    def refresh_joint_body_contact_pack(
+        self,
+        model: object,
+        candidate: torch.Tensor,
+        h6_total: torch.Tensor,
+        cloth_pairs: object,
+        previous_positions: torch.Tensor,
+        *,
+        stitch_energy: object | None = None,
+        edge_epsilon: float = 1e-12,
+        friction_majorizer: bool = False,
+    ) -> None:
+        """Rebuild exact cloth+stitch+external contact pack when the SA-AMG bundle is due for refresh."""
+        if not self.needs_contact_pack_refresh():
+            return
+        self._contact_pack = extract_joint_body_cloth_contact_pack(
+            model,
+            candidate,
+            h6_total,
+            cloth_pairs,
+            previous_positions,
+            stitch_energy=stitch_energy,
+            edge_epsilon=edge_epsilon,
+            friction_majorizer=friction_majorizer,
         )
 
     def on_new_frame(self, positions: torch.Tensor | None = None) -> None:
@@ -330,12 +418,22 @@ class NPCOv2OptimizerAdapter(nn.Module):
 
         g_f64 = torch.nan_to_num(g32.double(), nan=0.0, posinf=0.0, neginf=0.0).masked_fill(pin_m, 0.0)
 
+        rest_h6 = (
+            self._rest_h6
+            if (self._rest_h6 is not None and int(self._rest_h6.shape[0]) == n_nodes and self._rest_h6.device == dev)
+            else h6_f32
+        )
+        rest_inert = (
+            self._rest_inertia
+            if (self._rest_inertia is not None and int(self._rest_inertia.shape[0]) == n_nodes and self._rest_inertia.device == dev)
+            else inert
+        )
         sa_state = self._sa_cache.get_or_build(
             graph,
             self._rest_positions,
-            h6_f32,
-            inert,
-            max_coarse=16,
+            rest_h6,
+            rest_inert,
+            max_coarse=adaptive_max_coarse(n_nodes),
             is_cold_start=False,
         )
         sa_state.step_in_frame.fill_(self._iter_in_frame)
@@ -348,7 +446,15 @@ class NPCOv2OptimizerAdapter(nn.Module):
             or (self._iter_in_frame > 0 and (self._iter_in_frame % self.amg_refresh_interval == 0))
         )
         if need_amg:
-            amg_bundle = build_honest_amg_bundle(h6_f32, inert, pin_b, sa_state, cand, contact_pack=None)
+            amg_bundle = build_honest_amg_bundle(
+                h6_f32,
+                inert,
+                pin_b,
+                sa_state,
+                cand,
+                contact_pack=self._contact_pack,
+                contact_mult=cfg.amg_contact_mult,
+            )
             self._cached_bundle = amg_bundle
             self._core_graph = None
             self._secant_b0s = []
@@ -431,11 +537,14 @@ class NPCOv2OptimizerAdapter(nn.Module):
             omega_v = proposal.omega_v if self.model.use_learned_vcycle else None
             s_c = proposal.s_c if self.model.use_learned_vcycle else None
             p_vcycle = apply_learned_spd_vcycle(amg_bundle, -g_f64, omega_v=omega_v, s_c=s_c)
+            z_f, z_c = clip_proposals_to_vcycle(
+                proposal.z_fine, proposal.z_coarse, p_vcycle, pin_b, clip_mult=cfg.proposal_vcycle_clip,
+            )
             next_latent = proposal.next_latent
             v_det = torch.stack(
                 (
-                    proposal.z_fine.masked_fill(pin_m, 0.0),
-                    proposal.z_coarse.masked_fill(pin_m, 0.0),
+                    z_f,
+                    z_c,
                     p_vcycle.masked_fill(pin_m, 0.0),
                     opt.last_step.masked_fill(pin_m, 0.0),
                 ),
@@ -444,6 +553,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
             b0v = amg_bundle.solver.spmv_batched(v_det)
             p_b0 = None
 
+        w_d_eff = float(cfg.w_d_eval) if float(cfg.w_d_eval) > 0.0 else 0.35
+        w_c_eff = float(cfg.w_c_eval) if float(cfg.w_c_eval) > 0.0 else 0.15
         if self._cached_extreme_cond:
             secant_op = SurrogateAnchoredSecantOp(max_mem=cfg.secant_mem)
             secant_op.prepare_iter([], [], solver=amg_bundle.solver)
@@ -467,8 +578,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
                 bv_det,
                 g_f64,
                 pin_u8,
-                w_d=cfg.w_d_eval,
-                w_c=cfg.w_c_eval,
+                w_d=w_d_eff,
+                w_c=w_c_eff,
                 reg_eps=cfg.subspace_reg_eps,
                 workspace=self._sec4_ws,
             )
@@ -488,8 +599,8 @@ class NPCOv2OptimizerAdapter(nn.Module):
                 g_f64,
                 pin_b,
                 secant_op,
-                w_d=cfg.w_d_eval,
-                w_c=cfg.w_c_eval,
+                w_d=w_d_eff,
+                w_c=w_c_eff,
                 reg_eps=cfg.subspace_reg_eps,
                 compute_critics=False,
                 use_fused=use_fused,
@@ -502,7 +613,10 @@ class NPCOv2OptimizerAdapter(nn.Module):
         # Zero-sync on-device strict descent & finite safeguard + step cap
         ok_step = torch.isfinite(dx_f64).all() & ((dx_f64 * g_f64).sum() < 0.0)
         dx_f64 = torch.where(ok_step, dx_f64, p_vcycle.masked_fill(pin_m, 0.0))
-        dx_f64 = self._cap_step_tensor(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
+        if not self._joint_body_mode:
+            dx_f64 = self._cap_step_tensor(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
+        else:
+            dx_f64 = dx_f64.masked_fill(pin_m, 0.0)
 
         opt.last_grad = g_f64.detach().clone()
         opt.last_step = dx_f64.detach().clone()

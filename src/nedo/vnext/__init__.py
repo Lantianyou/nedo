@@ -16,8 +16,23 @@ from .kernels import (
     update_escalation_predicate_gpu,
 )
 from .metric import LocalMetric64, apply_3x3_f64, build_local_metric_f64, free_rms_f64, unpack_sym3x3_f64
-from .network import LegacyV6NetworkAdapter, ModelEMA, NPCOv2Net, NPCOv2Proposal, ProposalNetwork, count_parameters
-from .oracle import BenchProblemOracle, CoupledSystemOracle, PhysicsOracle, extract_winning_dat_normals
+from .network import (
+    LegacyV6NetworkAdapter,
+    ModelEMA,
+    NPCOv2Net,
+    NPCOv2Proposal,
+    ProposalNetwork,
+    clip_proposals_to_vcycle,
+    count_parameters,
+)
+from .oracle import (
+    BenchProblemOracle,
+    CoupledSystemOracle,
+    FoundationSolverOracle,
+    PhysicsOracle,
+    adaptive_max_coarse,
+    extract_winning_dat_normals,
+)
 from .safety import (
     LineSearchOutcome,
     LineSearchTrial,
@@ -56,6 +71,7 @@ __all__ = [
     "DATNormalMode",
     "EpisodePool",
     "EscalationPredicateState",
+    "FoundationSolverOracle",
     "FrameSolveResult",
     "FrameTelemetry",
     "GraphDispatchMode",
@@ -92,6 +108,7 @@ __all__ = [
     "TrainStepMetrics",
     "TrainingEpisode",
     "UnifiedSolver",
+    "adaptive_max_coarse",
     "apply_3x3_f64",
     "apply_dat_boundary",
     "apply_learned_spd_vcycle",
@@ -99,6 +116,7 @@ __all__ = [
     "build_honest_amg_bundle",
     "build_local_metric_f64",
     "build_local_metric_f64_fused",
+    "clip_proposals_to_vcycle",
     "compute_npco_w1_loss",
     "count_parameters",
     "extract_winning_body_normals_fused",
