@@ -260,7 +260,7 @@ def run_rollout(
     net, ckpt_cfg, _ = load_npco_v2_checkpoint(
         checkpoint_path,
         device=dev,
-        use_ema=True,
+        use_ema="auto",
         eval_mode=True,
     )
     solver_cfg = build_rollout_solver_config(

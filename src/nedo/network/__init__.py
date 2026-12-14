@@ -8,6 +8,7 @@ from .checkpoint import (
     load_npco_v2_checkpoint,
     save_checkpoint,
     save_npco_v2_checkpoint,
+    tensor_state_sha256,
 )
 from .npco import (
     ModelEMA,
@@ -33,4 +34,5 @@ __all__ = [
     "save_checkpoint",
     "save_npco_v2_checkpoint",
     "soft_clip",
+    "tensor_state_sha256",
 ]

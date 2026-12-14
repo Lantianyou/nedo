@@ -1053,7 +1053,7 @@ class UnifiedSolver:
         oid = id(oracle)
 
         oracle.reset_frame_caches()
-        opt.on_new_frame(keep_latent=False)
+        opt.on_new_frame(keep_latent=self.cfg.keep_latent_across_frames)
         self._secant_b0s.clear()
         phys.cached_energy = None
 

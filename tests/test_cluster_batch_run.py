@@ -131,6 +131,7 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
     )
 
     fake_sha = "a" * 40
+    monkeypatch.setattr(batch_run, "_is_worktree_dirty", lambda repo_root=None: False)
     monkeypatch.setattr(
         batch_run.subprocess,
         "check_output",
@@ -211,6 +212,7 @@ def test_dispatch_resumes_cached_points_and_reports_partial_failure(
     )
 
     fake_sha = "b" * 40
+    monkeypatch.setattr(batch_run, "_is_worktree_dirty", lambda repo_root=None: False)
     monkeypatch.setattr(
         batch_run.subprocess,
         "check_output",
@@ -254,9 +256,183 @@ def test_dispatch_resumes_cached_points_and_reports_partial_failure(
     report = batch_run.dispatch(manifest, no_board=True)
     assert ran == ["will_fail", "will_pass"]
     assert report["status"] == "failed"
+    assert report["execution_status"] == "failed"
+    assert report["scientific_status"] == "unverified_execution_only"
     assert report["succeeded"] == 2
     assert report["failed"] == ["will_fail"]
     assert report["pending"] == []
+
+
+def test_dispatch_rejects_dirty_worktree_unless_snapshot_or_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "dirty.json"
+    manifest.write_text(json.dumps([{"name": "p0", "script": "research/demo.py"}]), encoding="utf-8")
+    monkeypatch.setattr(batch_run, "_is_worktree_dirty", lambda repo_root=None: True)
+
+    with pytest.raises(RuntimeError, match="uncommitted changes"):
+        batch_run.dispatch(manifest, dry_run=True, no_board=True)
+
+    # --snapshot resolves via sync_sha.sh --resolve-only --snapshot
+    snap_sha = "c" * 40
+    seen_cmds: list[list[str]] = []
+
+    def fake_check_output(cmd: list[str], **kw: Any) -> str:
+        seen_cmds.append(list(cmd))
+        return f"{snap_sha}\n"
+
+    monkeypatch.setattr(batch_run.subprocess, "check_output", fake_check_output)
+    plan = batch_run.dispatch(manifest, snapshot=True, dry_run=True, no_board=True)
+    assert plan["dry_run"] is True
+    assert plan["snapshot"] is True
+    assert plan["sha"] == snap_sha
+    assert any("--snapshot" in c and "--resolve-only" in c for c in seen_cmds)
+
+    # --allow-dirty-head explicitly permits committed HEAD
+    head_sha = "d" * 40
+    monkeypatch.setattr(batch_run.subprocess, "check_output", lambda cmd, **kw: f"{head_sha}\n")
+    plan2 = batch_run.dispatch(manifest, allow_dirty_head=True, dry_run=True, no_board=True)
+    assert plan2["sha"] == head_sha
+    assert plan2["snapshot"] is False
+
+
+def test_collect_artifacts_quarantines_failed_points(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Path, list[str]]] = []
+
+    def fake_stream(job_dir: Path, dest_dir: Path, members: list[str]) -> None:
+        calls.append((dest_dir, list(members)))
+
+    monkeypatch.setattr(batch_run, "_stream_tar_subset", fake_stream)
+    dest = tmp_path / "collected"
+    batch_run.collect_artifacts(
+        Path("/data/shared/runs/unified/batch/job123"),
+        dest,
+        succeeded_names=["ok_a", "ok_b"],
+        failed_names=["hung_c"],
+    )
+    assert calls == [
+        (dest, ["summary.json", "results.jsonl", "ok_a", "ok_b"]),
+        (dest / "_failed", ["hung_c"]),
+    ]
+
+
+def test_ssh_drop_reattaches_via_flock_and_recovers_exit_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    job = "job_reattach_1"
+    job_dir = tmp_path / job
+    pt_dir = job_dir / "pt0"
+    pt_dir.mkdir(parents=True)
+    lease_path = pt_dir / "lease"
+    exit_path = pt_dir / "exit.json"
+    expected_event = {
+        "job": job,
+        "name": "pt0",
+        "slot": "gpu-130:1",
+        "path": str(pt_dir),
+        "rc": 0,
+        "timed_out": False,
+        "stalled": False,
+        "elapsed_s": 1.2,
+        "cached": False,
+    }
+
+    # Hold lease on a background thread simulating a detached remote worker that finishes shortly.
+    started = threading.Event()
+
+    def remote_worker_sim() -> None:
+        with lease_path.open("a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            started.set()
+            time.sleep(0.05)
+            exit_path.write_text(json.dumps(expected_event), encoding="utf-8")
+
+    t = threading.Thread(target=remote_worker_sim)
+    t.start()
+    started.wait(timeout=2.0)
+
+    recovered = batch_run.reattach_worker(job_dir, "pt0", job)
+    t.join(timeout=2.0)
+    assert recovered["rc"] == 0
+    assert recovered["reattached"] is True
+
+    # Also verify _run_remote_worker invokes _reattach_remote_worker on SSH rc=255
+    monkeypatch.setattr(
+        batch_run.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 255, stdout="", stderr="Connection reset by peer"),
+    )
+    reattach_calls: list[tuple[str, str]] = []
+
+    def fake_reattach(host: str, checkout: str, jdir: Path, pt_name: str, ejob: str, timeout_s: int) -> dict[str, Any]:
+        reattach_calls.append((host, pt_name))
+        return {**expected_event, "reattached": True}
+
+    monkeypatch.setattr(batch_run, "_reattach_remote_worker", fake_reattach)
+    req = {
+        "lane": "scout0",
+        "dev": "1",
+        "index": 0,
+        "store": str(tmp_path),
+        "plan": {"job": job, "sha": "a" * 40, "points": [{"name": "pt0"}]},
+    }
+    res = batch_run._run_remote_worker("gpu-130", "/data/shared/checkouts/aaaaaaaaaa", req, 60, reattach_backoff_s=0.0)
+    assert res["rc"] == 0 and res["reattached"] is True
+    assert reattach_calls == [("gpu-130", "pt0")]
+
+
+def test_worker_stall_timeout_kills_silent_hung_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_root = tmp_path / "repo"
+    fake_root.mkdir()
+    sha = "e" * 40
+    (fake_root / ".nedo_sha").write_text(sha, encoding="utf-8")
+    hung_script = fake_root / "hung.py"
+    hung_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    monkeypatch.setattr(batch_run, "ROOT", fake_root)
+    monkeypatch.setattr(batch_run, "available", lambda dev, lock_dir: True)
+    monkeypatch.setattr(batch_run.submit, "_queue_search_buckets_for_lane", lambda lane: [])
+    monkeypatch.setattr(batch_run.submit, "_lane_lock_dir", lambda lane: str(tmp_path / "locks"))
+
+    store = tmp_path / "store"
+    req = {
+        "lane": "scout0",
+        "dev": "1",
+        "index": 0,
+        "store": str(store),
+        "force": True,
+        "plan": {
+            "job": "job_stall",
+            "sha": sha,
+            "points": [
+                {
+                    "name": "hung_pt",
+                    "script": "hung.py",
+                    "module": None,
+                    "args": [],
+                    "env": {},
+                    "out_flag": None,
+                    "timeout": 20,
+                    "stall_timeout": 1,
+                }
+            ],
+        },
+    }
+    t0 = time.monotonic()
+    ev = batch_run.worker(req)
+    elapsed = time.monotonic() - t0
+    assert ev["rc"] == 124
+    assert ev["timed_out"] is True
+    assert ev["stalled"] is True
+    assert elapsed < 6.0
+    log_text = (store / "job_stall" / "hung_pt" / "run.log").read_text(encoding="utf-8")
+    assert "STALLED" in log_text
 
 
 def test_sync_sha_script_passes_shell_syntax_check() -> None:

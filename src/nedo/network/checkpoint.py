@@ -1,12 +1,13 @@
 """Atomic checkpoint serialization and safe loading for NPCO v2."""
 from __future__ import annotations
 
+import hashlib
 import os
 import warnings
 from collections.abc import Mapping
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
@@ -18,6 +19,21 @@ if TYPE_CHECKING:
 NPCO_V2_SCHEMA_VERSION = 1
 
 _LEGACY_UNIFIED_KEYS = frozenset({"w_d_train", "w_d_eval", "w_c_train", "w_c_eval"})
+
+
+def tensor_state_sha256(state_dict: Mapping[str, torch.Tensor]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over a tensor ``state_dict``."""
+    h = hashlib.sha256()
+    for key in sorted(state_dict.keys()):
+        tensor = state_dict[key].detach().cpu().contiguous()
+        h.update(key.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(tensor.dtype).encode("utf-8"))
+        h.update(b"\0")
+        h.update(repr(tuple(tensor.shape)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(tensor.numpy().tobytes())
+    return h.hexdigest()
 
 
 def save_npco_v2_checkpoint(
@@ -92,10 +108,18 @@ def load_npco_v2_checkpoint(
     path: str | Path,
     device: torch.device | str = "cuda",
     *,
-    use_ema: bool = True,
+    use_ema: bool | Literal["auto"] = "auto",
     eval_mode: bool = True,
 ) -> tuple[NPCOv2Net, NPCOv2Config, dict[str, Any]]:
-    """Load an NPCO v2 checkpoint safely (``weights_only=True``) and return ``(model, cfg, metadata)``."""
+    """Load an NPCO v2 checkpoint safely (``weights_only=True``) and return ``(model, cfg, metadata)``.
+
+    Weight branch selection never falls back silently when EMA is explicitly requested:
+      - ``use_ema=True`` requires ``'ema_network'`` to be present and raises ``KeyError`` if missing.
+      - ``use_ema=False`` loads online ``'network'`` weights.
+      - ``use_ema='auto'`` loads ``'ema_network'`` when present, otherwise ``'network'``.
+    """
+    if use_ema not in (True, False, "auto"):
+        raise ValueError(f"use_ema must be True, False, or 'auto', got {use_ema!r}")
     ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
     if not isinstance(ckpt, Mapping):
         raise ValueError(f"Invalid NPCO v2 checkpoint payload at {path}")
@@ -112,22 +136,40 @@ def load_npco_v2_checkpoint(
         raise KeyError("NPCO v2 checkpoint is missing 'config' mapping")
     cfg = _config_from_dict(raw_cfg)
 
+    has_ema = "ema_network" in ckpt and isinstance(ckpt.get("ema_network"), Mapping)
+    if use_ema is True:
+        if not has_ema:
+            raise KeyError(
+                f"NPCO v2 checkpoint at {path} has no 'ema_network' weights; "
+                "pass use_ema=False to load online 'network' weights or use_ema='auto'."
+            )
+        weight_branch = "ema_network"
+    elif use_ema is False:
+        weight_branch = "network"
+    else:
+        weight_branch = "ema_network" if has_ema else "network"
+
+    weights = ckpt.get(weight_branch)
+    if not isinstance(weights, Mapping):
+        raise KeyError(f"NPCO v2 checkpoint at {path} is missing {weight_branch!r} weights")
+
     dev = torch.device(device)
     model = NPCOv2Net(
         use_learned_vcycle=cfg.use_learned_vcycle,
         width=cfg.width,
         latent_dim=cfg.latent_dim,
+        decouple_direction_scale=cfg.decouple_direction_scale,
     ).to(dev)
 
-    weights = ckpt.get("ema_network") if (use_ema and "ema_network" in ckpt) else ckpt.get("network")
-    if not isinstance(weights, Mapping):
-        raise KeyError(f"NPCO v2 checkpoint at {path} is missing network weights")
     model.load_state_dict(weights, strict=True)
     model.eval() if eval_mode else model.train()
 
     meta: dict[str, Any] = {
         "step": int(ckpt.get("step", 0)),
-        "used_ema": bool(use_ema and "ema_network" in ckpt),
+        "used_ema": bool(weight_branch == "ema_network"),
+        "has_ema": bool(has_ema),
+        "weight_branch": weight_branch,
+        "weights_sha256": tensor_state_sha256(weights),
     }
     raw_meta = ckpt.get("metadata")
     if isinstance(raw_meta, Mapping):
@@ -144,4 +186,5 @@ __all__ = [
     "load_npco_v2_checkpoint",
     "save_checkpoint",
     "save_npco_v2_checkpoint",
+    "tensor_state_sha256",
 ]

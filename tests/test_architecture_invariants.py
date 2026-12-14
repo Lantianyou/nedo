@@ -448,7 +448,7 @@ def test_entrypoint_train_infer_eval_solver_config_and_trajectory_parity(tmp_pat
     ckpt_path = REPO_ROOT / "checkpoints" / "npco_v2.pt"
     assert ckpt_path.is_file(), f"Bundled checkpoint missing: {ckpt_path}"
 
-    net, ckpt_cfg, _ = load_npco_v2_checkpoint(ckpt_path, device=dev, use_ema=True, eval_mode=True)
+    net, ckpt_cfg, _ = load_npco_v2_checkpoint(ckpt_path, device=dev, use_ema="auto", eval_mode=True)
     assert ckpt_cfg.amg_refresh_interval == 1
     assert ckpt_cfg.amg_frame_refresh == 1
 
@@ -460,7 +460,7 @@ def test_entrypoint_train_infer_eval_solver_config_and_trajectory_parity(tmp_pat
     bench_solver = NPCOv2BenchSolver.from_checkpoint(
         ckpt_path,
         device=dev,
-        use_ema=True,
+        use_ema="auto",
         cfg_overrides={"use_fused_kernels": False},
     )
     cfg_bench = bench_solver.cfg

@@ -774,7 +774,7 @@ def main(argv: list[str] | None = None) -> int:
             model, loaded_cfg, meta = load_npco_v2_checkpoint(
                 args.init_checkpoint,
                 device=dev,
-                use_ema=True,
+                use_ema="auto",
                 eval_mode=False,
             )
             solver_cfg = resolve_train_solver_config(args, device=dev, loaded_cfg=loaded_cfg)
@@ -793,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_learned_vcycle=solver_cfg.use_learned_vcycle,
                 width=solver_cfg.width,
                 latent_dim=solver_cfg.latent_dim,
+                decouple_direction_scale=solver_cfg.decouple_direction_scale,
             ).to(dev)
 
         # Ensure all DDP ranks start with bit-identical initial parameters

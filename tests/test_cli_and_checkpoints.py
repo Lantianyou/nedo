@@ -157,13 +157,20 @@ def test_locked_exam_load_optimizer_stub_raises_not_implemented(tmp_path: Path) 
 def test_bundled_npco_v2_checkpoint_loads_and_inspects() -> None:
     ckpt = REPO_ROOT / "checkpoints" / "npco_v2.pt"
     assert ckpt.is_file(), f"Missing bundled NPCO v2 checkpoint at {ckpt}"
-    model, cfg, meta = load_npco_v2_checkpoint(ckpt, device="cpu", use_ema=True, eval_mode=True)
+    model, cfg, meta = load_npco_v2_checkpoint(ckpt, device="cpu", use_ema="auto", eval_mode=True)
     assert isinstance(model, NPCOv2Net)
     assert cfg.width == 64
     assert cfg.latent_dim == 16
     assert cfg.w_d == pytest.approx(0.35)
     assert cfg.w_c == pytest.approx(0.15)
     assert int(meta["step"]) > 0
+    assert isinstance(meta["weights_sha256"], str) and len(meta["weights_sha256"]) == 64
+    assert meta["weight_branch"] in ("ema_network", "network")
+
+    # Requesting EMA strictly when checkpoint has no ema_network must fail loudly (no silent fallback)
+    if not meta["has_ema"]:
+        with pytest.raises(KeyError, match="ema_network"):
+            load_npco_v2_checkpoint(ckpt, device="cpu", use_ema=True, eval_mode=True)
 
     res = runner.invoke(app, ["inspect", str(ckpt)])
     assert res.exit_code == 0, res.output
@@ -171,3 +178,5 @@ def test_bundled_npco_v2_checkpoint_loads_and_inspects() -> None:
     assert info["arch"] == "npco_v2"
     assert info["schema_version"] == NPCO_V2_SCHEMA_VERSION
     assert info["parameters"] == count_parameters(model)
+    assert info["weights_sha256"] == meta["weights_sha256"]
+    assert info["weight_branch"] == meta["weight_branch"]

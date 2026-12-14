@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -656,7 +656,7 @@ class NPCOv2BenchSolver:
         device: torch.device | str = "cuda",
         *,
         name: str | None = None,
-        use_ema: bool = True,
+        use_ema: bool | Literal["auto"] = "auto",
         cfg_overrides: Mapping[str, Any] | None = None,
     ) -> NPCOv2BenchSolver:
         """Load an NPCO v2 checkpoint and return a configured ``NPCOv2BenchSolver``."""

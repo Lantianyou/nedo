@@ -1011,8 +1011,12 @@ def add_contact_hessian6(
     cache = _model_cache(model)
     resolved_current = _resolve_current(cache, x, current)
     if resolved_current is None:
-        # Without a matching previous-step position reference (e.g. rest-pose graph init or
-        # Hessian-only preconditioner queries), never fabricate stick stiffness on unknown slip.
+        if (has_body and body_mu > 0.0) or (has_pairs and cloth_mu > 0.0):
+            raise ValueError(
+                "add_contact_hessian6 requires `current` (or a matching prior Energy evaluation) "
+                "when contact friction is active; pass `current=...` or explicitly set "
+                "`body_friction=0.0` / `cloth_friction=0.0`."
+            )
         body_mu = 0.0
         cloth_mu = 0.0
     x = x.detach().to(torch.float32).contiguous()

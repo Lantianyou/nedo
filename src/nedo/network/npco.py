@@ -66,8 +66,16 @@ class ProposalNetwork(Protocol):
 class _MetricProposalHead(nn.Module):
     """Metric-lifted displacement head: ``z = s_g * exp(ls) * M_loc^{-1/2} @ (d - a_diag * g_hat_u)``."""
 
-    def __init__(self, width: int, *, init_std: float = 0.02, init_diag_alpha: float = 0.1) -> None:
+    def __init__(
+        self,
+        width: int,
+        *,
+        init_std: float = 0.02,
+        init_diag_alpha: float = 0.1,
+        decouple_direction_scale: bool = False,
+    ) -> None:
         super().__init__()
+        self.decouple_direction_scale = bool(decouple_direction_scale)
         self.mlp = nn.Sequential(
             nn.Linear(width, width),
             nn.SiLU(),
@@ -92,7 +100,11 @@ class _MetricProposalHead(nn.Module):
         d_raw = out[:, :3]
         ls_loc = 2.5 * torch.tanh(out[:, 3:4] / 2.5)
         ls_tot = (ls_loc + self.global_log_scale.clamp(-3.0, 2.5)).clamp(-4.0, 3.0)
-        u_hat = torch.exp(ls_tot) * (d_raw - self.diag_alpha.clamp(-2.0, 2.0) * g_hat_u)
+        d_comb = d_raw - self.diag_alpha.clamp(-2.0, 2.0) * g_hat_u
+        if self.decouple_direction_scale:
+            # Smooth per-vertex unit bound keeps ||d_unit|| < 1 so direction cannot bypass exp(ls_tot) bounds.
+            d_comb = d_comb / torch.sqrt((d_comb * d_comb).sum(dim=-1, keepdim=True) + 1e-6)
+        u_hat = torch.exp(ls_tot) * d_comb
         z64 = apply_3x3_f64(metric.m_inv_sqrt, u_hat.to(dtype=torch.float64) * s_g)
         return z64.masked_fill(pinned[:, None], 0.0)
 
@@ -106,11 +118,13 @@ class NPCOv2Net(nn.Module):
         use_learned_vcycle: bool = True,
         width: int = 64,
         latent_dim: int = 16,
+        decouple_direction_scale: bool = False,
     ) -> None:
         super().__init__()
         self.use_learned_vcycle = bool(use_learned_vcycle)
         self.width = int(width)
         self.latent_dim = int(latent_dim)
+        self.decouple_direction_scale = bool(decouple_direction_scale)
 
         in_dim = 12 + 10 + self.latent_dim
         self.input_enc = nn.Sequential(
@@ -126,8 +140,18 @@ class NPCOv2Net(nn.Module):
         self.fine_norm = nn.LayerNorm(width)
         self.coarse_norm = nn.LayerNorm(width)
 
-        self.head_fine = _MetricProposalHead(width, init_std=0.02, init_diag_alpha=0.12)
-        self.head_coarse = _MetricProposalHead(width, init_std=0.02, init_diag_alpha=0.04)
+        self.head_fine = _MetricProposalHead(
+            width,
+            init_std=0.02,
+            init_diag_alpha=0.12,
+            decouple_direction_scale=self.decouple_direction_scale,
+        )
+        self.head_coarse = _MetricProposalHead(
+            width,
+            init_std=0.02,
+            init_diag_alpha=0.04,
+            decouple_direction_scale=self.decouple_direction_scale,
+        )
 
         self.latent_head = nn.Linear(width, 2 * latent_dim)
         nn.init.zeros_(self.latent_head.weight)
