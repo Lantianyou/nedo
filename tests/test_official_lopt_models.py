@@ -1,0 +1,178 @@
+"""CPU invariant tests for pure-neural official_lopt architectures."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import pytest
+import torch
+from research.official_lopt.models import (
+    EquivMultiHopOpt,
+    EquivVectorScalarOpt,
+    LocalScaleGlobalGNN,
+    count_params,
+)
+
+
+@dataclass(frozen=True)
+class _DummyGraph:
+    neighbors: torch.Tensor
+    row_ptr: torch.Tensor
+
+    @classmethod
+    def grid(cls, rows: int, cols: int) -> _DummyGraph:
+        n = rows * cols
+        src, dst = [], []
+        for r in range(rows):
+            for c in range(cols):
+                i = r * cols + c
+                src.append(i)
+                dst.append(i)
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols:
+                        src.append(nr * cols + nc)
+                        dst.append(i)
+        s = torch.tensor(src, dtype=torch.long)
+        d = torch.tensor(dst, dtype=torch.long)
+        order = d.argsort(stable=True)
+        counts = torch.bincount(d, minlength=n)
+        row_ptr = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
+        return cls(s[order], row_ptr)
+
+    def neighbor_mean(self, values: torch.Tensor) -> torch.Tensor:
+        mean = torch.nn.functional.embedding_bag(
+            self.neighbors, values.flatten(1).float(), self.row_ptr, mode="mean", include_last_offset=True
+        )
+        return mean.to(values.dtype).reshape_as(values)
+
+
+def _join_graphs(graphs: list[_DummyGraph]) -> _DummyGraph:
+    nbrs, rows = [], []
+    v_off, e_off = 0, 0
+    for g in graphs:
+        nbrs.append(g.neighbors + v_off)
+        rows.append(g.row_ptr[:-1] + e_off)
+        v_off += len(g.row_ptr) - 1
+        e_off += len(g.neighbors)
+    rows.append(graphs[-1].row_ptr.new_full((1,), e_off))
+    return _DummyGraph(torch.cat(nbrs), torch.cat(rows))
+
+
+def _randomize_last_layers(model: torch.nn.Module, seed: int = 7) -> None:
+    """Break zero-init on output heads so equivariance/parity tests check non-trivial outputs."""
+    gen = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.abs().max() == 0:
+                p.normal_(0.0, 0.2, generator=gen)
+
+
+def _random_o3_matrix(seed: int) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    m = torch.randn((3, 3), generator=gen)
+    q, _ = torch.linalg.qr(m)
+    if seed % 2 == 1:
+        q[:, 0] *= -1.0  # test improper reflection too!
+    return q
+
+
+@pytest.mark.parametrize("cls", [EquivVectorScalarOpt, EquivMultiHopOpt])
+def test_exact_o3_equivariance(cls: type[torch.nn.Module]) -> None:
+    torch.manual_seed(11)
+    net = cls(width=32, n_vecs=6, depth=2)
+    _randomize_last_layers(net, seed=13)
+    net.eval()
+
+    g = _DummyGraph.grid(4, 4)
+    n = 16
+    grad = torch.randn(n, 3)
+    last_g = torch.randn(n, 3)
+    last_u = torch.randn(n, 3) * 1e-3
+    log_scale = torch.full((1, 1, 3), math.log(1e-3))
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[0] = True
+    lengths = torch.tensor([n], dtype=torch.long)
+    node_ids = torch.zeros(n, dtype=torch.long)
+
+    u_ref, ls_ref, _ = net.forward_packed_raw(grad, last_g, last_u, log_scale, pinned, lengths, node_ids, g)
+    assert float(u_ref.detach().abs().max()) > 1e-7
+
+    for seed in (1, 2, 3):
+        rot = _random_o3_matrix(seed)
+        u_rot, ls_rot, _ = net.forward_packed_raw(
+            grad @ rot.T, last_g @ rot.T, last_u @ rot.T, log_scale, pinned, lengths, node_ids, g
+        )
+        expected = u_ref @ rot.T
+        rel_err = float((u_rot - expected).norm() / expected.norm().clamp_min(1e-12))
+        assert rel_err < 1e-5, f"{cls.__name__} O(3) rel_err={rel_err}"
+        assert float((ls_rot - ls_ref).abs().max()) < 1e-5
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: LocalScaleGlobalGNN(width=32, depth=2),
+        lambda: EquivVectorScalarOpt(width=32, n_vecs=6, depth=2),
+        lambda: EquivMultiHopOpt(width=32, n_vecs=6, depth=2),
+    ],
+)
+def test_gradient_scale_invariance_and_packed_parity_and_grads(factory) -> None:
+    torch.manual_seed(21)
+    net = factory()
+    _randomize_last_layers(net, seed=23)
+
+    g1 = _DummyGraph.grid(3, 4)
+    g2 = _DummyGraph.grid(4, 3)
+    g_pack = _join_graphs([g1, g2])
+    n1, n2 = 12, 12
+
+    grad1, grad2 = torch.randn(n1, 3), torch.randn(n2, 3)
+    lg1, lg2 = torch.randn(n1, 3), torch.randn(n2, 3)
+    lu1, lu2 = torch.randn(n1, 3) * 1e-3, torch.randn(n2, 3) * 1e-3
+    ls1 = torch.full((1, 1, 3), math.log(1e-3))
+    ls2 = torch.full((1, 1, 3), math.log(2e-3))
+    pin1 = torch.zeros(n1, dtype=torch.bool)
+    pin1[0] = True
+    pin2 = torch.zeros(n2, dtype=torch.bool)
+    pin2[2] = True
+
+    lengths = torch.tensor([n1, n2], dtype=torch.long)
+    node_ids = torch.cat([torch.zeros(n1, dtype=torch.long), torch.ones(n2, dtype=torch.long)])
+
+    # 1. Scale invariance: multiplying g and last_g by 1000 leaves update unchanged
+    u_a, ls_a, _ = net.forward_packed_raw(
+        grad1, lg1, lu1, ls1, pin1, torch.tensor([n1]), torch.zeros(n1, dtype=torch.long), g1
+    )
+    u_b, ls_b, _ = net.forward_packed_raw(
+        grad1 * 1000.0, lg1 * 1000.0, lu1, ls1, pin1, torch.tensor([n1]), torch.zeros(n1, dtype=torch.long), g1
+    )
+    assert float((u_a - u_b).abs().max()) < 1e-6
+    assert float((ls_a - ls_b).abs().max()) < 1e-6
+
+    # 2. Packed batch parity vs single-mesh evaluation
+    u_p, ls_p, _ = net.forward_packed_raw(
+        torch.cat([grad1, grad2]),
+        torch.cat([lg1, lg2]),
+        torch.cat([lu1, lu2]),
+        torch.cat([ls1, ls2]),
+        torch.cat([pin1, pin2]),
+        lengths,
+        node_ids,
+        g_pack,
+    )
+    u_2, ls_2, _ = net.forward_packed_raw(
+        grad2, lg2, lu2, ls2, pin2, torch.tensor([n2]), torch.zeros(n2, dtype=torch.long), g2
+    )
+    assert float((u_p[:n1] - u_a).abs().max()) < 1e-5
+    assert float((u_p[n1:] - u_2).abs().max()) < 1e-5
+    assert float((ls_p[0:1] - ls_a).abs().max()) < 1e-5
+    assert float((ls_p[1:2] - ls_2).abs().max()) < 1e-5
+
+    # 3. Finite non-zero gradients on backward
+    loss = (u_p.square().sum()) + 0.1 * (ls_p.square().sum())
+    loss.backward()
+    grads = [p.grad for p in net.parameters() if p.requires_grad]
+    assert all(gr is not None and bool(torch.isfinite(gr).all()) for gr in grads)
+    assert sum(1 for gr in grads if float(gr.abs().max()) > 0.0) >= len(grads) - 1
+    assert count_params(net) > 0

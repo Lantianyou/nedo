@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Official 15-scene NeDO benchmark harness (immutable 5f9e94f physics + scenes).
+
+Evaluates either Official NeDO (5f9e94f) or any pure-neural candidate checkpoint
+under the EXACT official physics, official DAT/contact settings, and official
+CUDA-Graph rollout, while also probing clean per-frame optimization convergence
+at K in {5, 10, 15, 30} on cloned states (zero perturbation to rollout timing or
+trajectory).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
+OFFICIAL_CKPT = OFFICIAL_ROOT / "checkpoints" / "2026-12-08.pt"
+
+ALL_OFFICIAL_SCENES: tuple[str, ...] = (
+    "ballet",
+    "basketball",
+    "beam-mass-ratio",
+    "beam-stiffness-ratio",
+    "breakdancing",
+    "franka",
+    "jump",
+    "kick",
+    "rumba",
+    "sphere",
+    "squishy-ball",
+    "teapot-flat",
+    "teapot-random",
+    "twist",
+    "two-layers",
+)
+
+
+def _ensure_official_import() -> None:
+    for p in (str(REPO_ROOT), str(OFFICIAL_ROOT)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def _load_model(weights_path: Path, device: torch.device) -> tuple[torch.nn.Module, dict[str, Any]]:
+    """Load either an official NeDO checkpoint or a research/official_lopt checkpoint."""
+    _ensure_official_import()
+    from nedo.config import inference_weights, load_checkpoint
+    from nedo.nn.network import LearnedOptimizer
+
+    raw = torch.load(weights_path, map_location="cpu", weights_only=False)
+    if isinstance(raw, dict) and "arch" in raw and raw["arch"] != "official":
+        from research.official_lopt.models import build_model
+
+        arch = str(raw["arch"])
+        model_cfg = dict(raw.get("model_config") or {})
+        net = build_model(arch, **model_cfg).to(device).eval()
+        sd = raw.get("ema_state_dict") or raw.get("state_dict") or raw["network"]
+        net.load_state_dict(sd, strict=True)
+        meta = {
+            "arch": arch,
+            "model_config": model_cfg,
+            "n_params": sum(p.numel() for p in net.parameters()),
+            "step": int(raw.get("step", -1)),
+        }
+        return net, meta
+
+    weights = inference_weights(load_checkpoint(weights_path))
+    net_cfg = dict(weights["config"]["network"])
+    net = LearnedOptimizer(**net_cfg).to(device).eval()
+    net.load_state_dict(weights["network"], strict=True)
+    meta = {
+        "arch": "official",
+        "model_config": net_cfg,
+        "n_params": sum(p.numel() for p in net.parameters()),
+        "step": int(raw.get("step", -1)) if isinstance(raw, dict) else -1,
+    }
+    return net, meta
+
+
+def _clone_history(hist: Any) -> Any:
+    if hist is None:
+        return None
+    if hasattr(hist, "clone"):
+        return hist.clone()
+    return hist
+
+
+@torch.no_grad()
+def _probe_frame_convergence(
+    solver: Any,
+    state: Any,
+    control: Any,
+    ks: tuple[int, ...],
+) -> dict[str, Any]:
+    """Measure clean single-frame optimization convergence at each K without mutating state."""
+    from nedo.state import State
+
+    probe_state = State(
+        state.positions.clone(),
+        state.velocity.clone(),
+        previous_velocity=None if state.previous_velocity is None else state.previous_velocity.clone(),
+        history=_clone_history(state.history),
+        frame=state.frame,
+        collision_snapshot=state.collision_snapshot,
+    )
+    # Run prepare on cloned state using exact same physics
+    solver.prepare(probe_state, control)
+    pinned = solver.model.pinned
+
+    def _eval_e_g(pos: torch.Tensor) -> tuple[float, float]:
+        e, _ = solver.energy.evaluate(
+            pos,
+            probe_state.inertial,
+            probe_state.positions,
+            probe_state.body_contact,
+            cloth_pairs=probe_state.collision_snapshot.contacts,
+        )
+        g = solver.energy.gradient(
+            pos,
+            probe_state.inertial,
+            probe_state.positions,
+            probe_state.body_contact,
+            cloth_pairs=probe_state.collision_snapshot.contacts,
+        )
+        if pinned is not None and bool(pinned.any()):
+            g = g.masked_fill(pinned[:, None], 0.0)
+        e_val = float(e.item())
+        g_norm = float(g.double().norm().item())
+        return e_val, g_norm
+
+    e0, g0 = _eval_e_g(probe_state.candidate)
+    max_k = max(ks)
+    ks_set = set(ks)
+    by_k: dict[str, dict[str, Any]] = {}
+    failed = not (math.isfinite(e0) and math.isfinite(g0))
+    for k in range(1, max_k + 1):
+        if failed:
+            break
+        res = solver.iterate(probe_state, control, compute_energy=False)
+        solver.accept(probe_state, res)
+        if k in ks_set:
+            ek, gk = _eval_e_g(probe_state.candidate)
+            finite = math.isfinite(ek) and math.isfinite(gk)
+            if not finite:
+                failed = True
+                by_k[str(k)] = {
+                    "energy": float("nan"),
+                    "grad_norm": float("nan"),
+                    "rel_grad": 1e6,
+                    "monotone": False,
+                    "hit_1pct": False,
+                    "hit_5pct": False,
+                    "finite": False,
+                }
+            else:
+                rel_g = gk / max(g0, 1e-12) if g0 > 1e-12 else 0.0
+                tol = 1e-12 * max(1.0, abs(e0))
+                mono = ek <= e0 + tol
+                by_k[str(k)] = {
+                    "energy": ek,
+                    "grad_norm": gk,
+                    "rel_grad": rel_g,
+                    "energy_drop": e0 - ek,
+                    "monotone": mono,
+                    "hit_1pct": bool(mono and rel_g <= 0.01),
+                    "hit_5pct": bool(mono and rel_g <= 0.05),
+                    "finite": True,
+                }
+    for k in ks:
+        if str(k) not in by_k:
+            by_k[str(k)] = {
+                "energy": float("nan"),
+                "grad_norm": float("nan"),
+                "rel_grad": 1e6,
+                "monotone": False,
+                "hit_1pct": False,
+                "hit_5pct": False,
+                "finite": False,
+            }
+    return {"frame": int(state.frame), "e0": e0, "g0": g0, "by_k": by_k}
+
+
+def _geomean(vals: list[float], floor: float = 1e-6) -> float:
+    clean = [v for v in vals if math.isfinite(v)]
+    if not clean:
+        return float("nan")
+    return float(math.exp(sum(math.log(max(v, floor)) for v in clean) / len(clean)))
+
+
+@torch.no_grad()
+def evaluate_scene(
+    scene_name: str,
+    weights_path: Path,
+    *,
+    device: torch.device,
+    iters_override: int | None = None,
+    max_steps: int | None = None,
+    probe_ks: tuple[int, ...] = (5, 10, 15, 30),
+    max_probes: int = 8,
+    use_cuda_graph: bool = True,
+) -> dict[str, Any]:
+    """Run one official NeDO scene and return structured rollout + convergence metrics."""
+    _ensure_official_import()
+    from infer import compute_metrics, load_plan_and_scene, reorder_scene, with_scene_constraints
+
+    from nedo.collision.joint import JointBodyConfig
+    from nedo.config import TetMaterial
+    from nedo.energy import StitchEnergy
+    from nedo.model import ModelBuilder, TetModelBuilder
+    from nedo.solver.joint_body import JointBody
+    from nedo.solver.solver import Solver
+    from nedo.state import Control, State
+
+    cfg_path = OFFICIAL_ROOT / "examples" / "configs" / f"{scene_name}.yaml"
+    plan, config, scene = load_plan_and_scene(cfg_path, device)
+    if iters_override is not None:
+        config = replace(config, solver=replace(config.solver, iterations=int(iters_override)))
+    if not use_cuda_graph:
+        config = replace(config, solver=replace(config.solver, cuda_graph=False))
+
+    network, model_meta = _load_model(weights_path, device)
+    is_tet = scene.tets is not None
+    reorder_scene(scene)
+    collision_faces = (
+        scene.body_faces_without_hands
+        if plan.get("exclude_hand_contact")
+        else scene.body_faces
+    )
+
+    if is_tet:
+        tet_material = TetMaterial(**(plan.get("material") or {}))
+        model = TetModelBuilder(
+            scene.rest,
+            scene.tets,
+            pinned=scene.pin_mask,
+            tet_density=scene.tet_density,
+            tet_stiffness_scale=scene.tet_stiffness_scale,
+        ).build(tet_material, config.physics, filter_rings=config.solver.filter_rings)
+    else:
+        model = ModelBuilder(
+            scene.rest,
+            scene.faces,
+            pinned=scene.pin_mask,
+            stitches=(scene.stitch_indices, scene.stitch_ratios),
+        ).build(config.material, config.physics, filter_rings=config.solver.filter_rings)
+
+    solver = Solver(
+        model,
+        network,
+        collision_faces,
+        config=config.solver,
+        prescribe_pins=scene.prescribe_before_step,
+    )
+    solver.energy = with_scene_constraints(solver.energy, scene, plan)
+
+    has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
+    previous_body = scene.body_at(0)
+    joint_body = None
+    if "body_motion" in plan:
+        joint_body = JointBody(
+            solver,
+            previous_body,
+            collision_faces,
+            JointBodyConfig(**plan["body_motion"]),
+            scene.targets if has_attachments else None,
+        )
+
+    state = State(scene.positions.clone(), scene.velocity.clone())
+    dt = config.physics.dt
+    check_stride = int(plan["check_stride"])
+    total_steps = int(plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7))))
+    if max_steps is not None:
+        total_steps = min(total_steps, int(max_steps))
+
+    # Choose evenly spaced frames to snapshot for post-rollout probing
+    # (saves lightweight CPU copies during rollout so main CUDA Graph runs identically to official infer.py).
+    probe_frames: set[int] = set()
+    if joint_body is None and max_probes > 0 and total_steps >= 2:
+        pts = np.linspace(0, max(0, total_steps - 1), min(max_probes, total_steps), dtype=int)
+        probe_frames = {int(x) for x in pts}
+
+    all_ks = tuple(sorted(set(probe_ks) | {int(config.solver.iterations)}))
+    metrics_rows: list[dict[str, Any]] = []
+    probe_snapshots: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor | None, Any]] = []
+    probes: list[dict[str, Any]] = []
+    failure: str | None = None
+    rollout_sec = 0.0
+
+    # Main rollout: 100% faithful to official infer.py (zero interference from probing)
+    can_batch = joint_body is None and solver.config.cuda_graph
+    try:
+        while state.frame < total_steps:
+            if state.frame in probe_frames:
+                hist_cpu = None
+                if state.history is not None:
+                    hist_cpu = (
+                        state.history.last_gradient.detach().cpu(),
+                        state.history.last_update.detach().cpu(),
+                        state.history.log_scale.detach().cpu(),
+                    )
+                probe_snapshots.append(
+                    (
+                        int(state.frame),
+                        state.positions.detach().cpu(),
+                        state.velocity.detach().cpu(),
+                        None if state.previous_velocity is None else state.previous_velocity.detach().cpu(),
+                        hist_cpu,
+                    )
+                )
+
+            start = state.frame
+            if can_batch:
+                next_check = min((start // check_stride + 1) * check_stride, total_steps)
+                later_probes = [f for f in probe_frames if f > start]
+                next_probe = min(later_probes) if later_probes else total_steps
+                step_to = min(next_check, next_probe, total_steps)
+            else:
+                step_to = start + 1
+
+            controls = []
+            body = previous_body
+            for frame in range(start + 1, step_to + 1):
+                t = frame * dt
+                body = scene.body_at(t)
+                pins = scene.pins_at(t).to(device) if solver.has_pins else None
+                att = scene.targets(body) if has_attachments and joint_body is None else None
+                controls.append(Control(previous_body, body, pins, att))
+                previous_body = body
+
+            measure_step = step_to % check_stride == 0 or step_to == total_steps
+            torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            if joint_body is None:
+                terms = solver.step_many(state, controls, compute_last_energy=measure_step)
+            else:
+                terms = joint_body.step(state, controls[0], compute_energy=measure_step)
+                body = joint_body.positions
+            torch.cuda.synchronize(device)
+            rollout_sec += time.perf_counter() - t0
+
+            if not bool(torch.isfinite(state.positions).all()):
+                raise FloatingPointError(f"Non-finite positions at frame {state.frame}")
+
+            if measure_step:
+                row = compute_metrics(state, model, solver, joint_body, body, terms, dt, rollout_sec)
+                metrics_rows.append(row)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+
+    # Release resident CUDA Graph memory before running clean single-frame convergence probes
+    solver.iteration_graph = None
+    torch.cuda.empty_cache()
+
+    if probe_snapshots:
+        from nedo.state import History
+
+        probe_cfg = replace(config.solver, cuda_graph=False)
+        probe_solver = Solver(
+            model,
+            network,
+            collision_faces,
+            config=probe_cfg,
+            prescribe_pins=scene.prescribe_before_step,
+            body_query=solver.body_query,
+            graph=solver.graph,
+            pin_indices=solver.pin_indices,
+        )
+        probe_solver.energy = solver.energy
+        for f_idx, pos_c, vel_c, pvel_c, hist_c in probe_snapshots:
+            hist_gpu = None
+            if hist_c is not None:
+                hist_gpu = History(hist_c[0].to(device), hist_c[1].to(device), hist_c[2].to(device))
+            snap_state = State(
+                pos_c.to(device),
+                vel_c.to(device),
+                previous_velocity=None if pvel_c is None else pvel_c.to(device),
+                history=hist_gpu,
+                frame=f_idx,
+            )
+            b_cur = scene.body_at(f_idx * dt)
+            b_nxt = scene.body_at((f_idx + 1) * dt)
+            pins_nxt = scene.pins_at((f_idx + 1) * dt).to(device) if solver.has_pins else None
+            att_nxt = scene.targets(b_nxt) if has_attachments else None
+            ctrl = Control(b_cur, b_nxt, pins_nxt, att_nxt)
+            probes.append(_probe_frame_convergence(probe_solver, snap_state, ctrl, all_ks))
+
+    # Aggregate rollout metrics
+    edge_p99_max = max((r["edge_p99"] for r in metrics_rows), default=float("nan"))
+    edge_max = max((r["edge_max"] for r in metrics_rows), default=float("nan"))
+    bad_edge_max = max((r["bad_edge_fraction"] for r in metrics_rows), default=float("nan"))
+    body_depth_vals = [r["body_max_depth_mm"] for r in metrics_rows if "body_max_depth_mm" in r]
+    body_depth_max = max(body_depth_vals) if body_depth_vals else 0.0
+    total_energies = [
+        float(r["energy"].get("total", float("nan")))
+        for r in metrics_rows
+        if isinstance(r.get("energy"), dict)
+    ]
+
+    # Aggregate per-K convergence probes
+    probe_summary: dict[str, Any] = {}
+    for k in all_ks:
+        ks_str = str(k)
+        entries = [p["by_k"][ks_str] for p in probes if ks_str in p["by_k"]]
+        if not entries:
+            continue
+        rels = [float(e["rel_grad"]) for e in entries]
+        probe_summary[ks_str] = {
+            "n": len(entries),
+            "gm_rel_grad": _geomean(rels),
+            "median_rel_grad": float(np.median(rels)),
+            "monotone_rate": sum(1 for e in entries if e["monotone"]) / len(entries),
+            "hit_1pct_rate": sum(1 for e in entries if e["hit_1pct"]) / len(entries),
+            "hit_5pct_rate": sum(1 for e in entries if e["hit_5pct"]) / len(entries),
+            "finite_rate": sum(1 for e in entries if e["finite"]) / len(entries),
+        }
+
+    done_steps = int(state.frame)
+    return {
+        "scene": scene_name,
+        "family": "tet" if is_tet else "cloth",
+        "verts": int(len(scene.rest)),
+        "iterations": int(config.solver.iterations),
+        "dat": bool(config.solver.dat),
+        "cuda_graph": bool(config.solver.cuda_graph),
+        "weights": str(weights_path),
+        "model": model_meta,
+        "status": "failed" if failure else "complete",
+        "failure": failure,
+        "steps": done_steps,
+        "total_steps": total_steps,
+        "rollout_seconds": round(rollout_sec, 4),
+        "ms_per_step": round(1000.0 * rollout_sec / max(done_steps, 1), 3),
+        "edge_p99_max": edge_p99_max,
+        "edge_max": edge_max,
+        "bad_edge_max": bad_edge_max,
+        "body_max_depth_mm": body_depth_max,
+        "energy_mean": float(np.mean(total_energies)) if total_energies else float("nan"),
+        "energy_final": float(total_energies[-1]) if total_energies else float("nan"),
+        "probe_summary": probe_summary,
+        "probes": probes,
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--scene", type=str, required=True, choices=[*ALL_OFFICIAL_SCENES, "all"])
+    p.add_argument("--weights", type=Path, default=OFFICIAL_CKPT)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--iters", type=int, default=None)
+    p.add_argument("--max-steps", type=int, default=None)
+    p.add_argument("--probe-ks", type=str, default="5,10,15,30")
+    p.add_argument("--max-probes", type=int, default=8)
+    p.add_argument("--no-cuda-graph", action="store_true")
+    args = p.parse_args()
+
+    device = torch.device("cuda")
+    probe_ks = tuple(int(x) for x in args.probe_ks.split(",") if x.strip())
+    scenes = list(ALL_OFFICIAL_SCENES) if args.scene == "all" else [args.scene]
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    results = []
+    for name in scenes:
+        res = evaluate_scene(
+            name,
+            args.weights,
+            device=device,
+            iters_override=args.iters,
+            max_steps=args.max_steps,
+            probe_ks=probe_ks,
+            max_probes=args.max_probes,
+            use_cuda_graph=not args.no_cuda_graph,
+        )
+        results.append(res)
+        (args.out / f"{name}.json").write_text(json.dumps(res, indent=2) + "\n")
+        k_def = str(res["iterations"])
+        ps = res["probe_summary"].get(k_def, {})
+        print(
+            f"[{res['scene']:21s}] {res['status']:8s} {res['steps']:4d}/{res['total_steps']:<4d} "
+            f"K={res['iterations']:2d} {res['ms_per_step']:6.2f} ms/f "
+            f"gm_g={ps.get('gm_rel_grad', float('nan')):.4f} "
+            f"mono={ps.get('monotone_rate', float('nan')):.2f} "
+            f"bad_e={res['bad_edge_max']:.4f} depth={res['body_max_depth_mm']:.2f}mm",
+            flush=True,
+        )
+
+    summary = {"weights": str(args.weights), "scenes": results}
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
