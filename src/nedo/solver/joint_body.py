@@ -27,6 +27,8 @@ class JointBody:
         self.prev_faces = torch.full(prev_face_shape, -1, dtype=torch.int32, device=body.device)
         self.body_max_dist = max(0.01, 4.0 * solver.model.config.body_contact_radius)
         self.metrics = {}
+        if hasattr(solver.network, "configure_joint_body_mode"):
+            solver.network.configure_joint_body_mode(True)
 
     def _contact(self, state, frame_body, *, refit=True):
         self.solver.body_query.query_into(

@@ -206,6 +206,11 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._iter_in_frame: int = 0
         self._max_step_cap: float = float(self.cfg.step_cap_smooth)
         self._explicit_step_cap: bool = False
+        self._joint_body_mode: bool = False
+
+    def configure_joint_body_mode(self, enabled: bool = True) -> None:
+        """Enable coupled ``JointBody`` stepping mode (uses per-vertex clamping instead of global shrink)."""
+        self._joint_body_mode = bool(enabled)
 
     def configure_step_cap(self, max_step: float) -> None:
         """Set per-iteration max displacement cap (e.g. `max(0.01, 2 * dat_gamma * query_radius)`)."""
@@ -608,7 +613,10 @@ class NPCOv2OptimizerAdapter(nn.Module):
         # Zero-sync on-device strict descent & finite safeguard + step cap
         ok_step = torch.isfinite(dx_f64).all() & ((dx_f64 * g_f64).sum() < 0.0)
         dx_f64 = torch.where(ok_step, dx_f64, p_vcycle.masked_fill(pin_m, 0.0))
-        dx_f64 = self._cap_step_tensor(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
+        if not self._joint_body_mode:
+            dx_f64 = self._cap_step_tensor(dx_f64, self._max_step_cap).masked_fill(pin_m, 0.0)
+        else:
+            dx_f64 = dx_f64.masked_fill(pin_m, 0.0)
 
         opt.last_grad = g_f64.detach().clone()
         opt.last_step = dx_f64.detach().clone()
