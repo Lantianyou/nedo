@@ -156,6 +156,54 @@ FRAMES = (
 )
 
 
+ORIENTATION = ("kept", "no_prev", "no_step", "permuted", "rotate", "global", "graph", "covariant", "units")
+
+
+def half_turn(v, axis):
+    """Preserve each vertex's norm and projection on its current gradient."""
+    unit = axis / axis.norm(dim=-1, keepdim=True).clamp_min(1e-30)
+    return (2 * unit * (v.double() * unit).sum(-1, keepdim=True) - v.double()).to(v.dtype)
+
+
+def orthogonal(a, pin):
+    """Reflect across span{free mask, current gradient columns} on vertices.
+
+    All means and cross-channel second moments of (g_now,g_old,u_old)
+    are fixed. This intervention runs once and never changes the mesh.
+    """
+    x = torch.cat([(~pin).double()[:, None], a.g], 1)
+    hist = torch.cat([a.prev, a.last], 1).double()
+    projected = x @ (torch.linalg.pinv(x) @ hist)
+    return (2 * projected - hist).float().masked_fill(pin[:, None], 0.0).chunk(2, dim=1)
+
+
+def spatial_proposal(o, net, a, i, mode):
+    if mode == "units":
+        # Same history tensors expressed in different force units.
+        return propose(o, net, a._replace(g=a.g * 8, prev=a.prev * 8), i)
+    if mode == "covariant":
+        # Permute axes in every input and then invert on the result.
+        def cycle(t):
+            return t.roll(1, -1)
+
+        new = a._replace(g=cycle(a.g), prev=cycle(a.prev), last=cycle(a.last), log=cycle(a.log))
+        d, s = propose(o, net, new, i)
+        return d.roll(-1, -1), s.roll(-1, -1)
+    if mode == "graph":
+        # Reassign the complete input triplets on the original graph and undo
+        # the permutation on d. The local vector triplets are unchanged.
+        idx = (~o.pinned).nonzero().flatten()
+        src = idx.roll(len(idx) // 2)
+
+        def shift(t):
+            return t.index_copy(0, idx, t[src])
+
+        new = a._replace(g=shift(a.g), prev=shift(a.prev), last=shift(a.last))
+        d, s = propose(o, net, new, i)
+        return d.index_copy(0, src, d[idx]), s
+    return propose(o, net, a, i)
+
+
 def intervene(a, mode, pin):
     """One intervention before the third proposal. Keep the physical state fixed."""
     g, u, log = a.prev, a.last, a.log
@@ -163,6 +211,10 @@ def intervene(a, mode, pin):
         g = torch.zeros_like(g)
     if mode in ("no_step", "no_pair", "reset_all"):
         u = torch.zeros_like(u)
+    if mode == "rotate":
+        g, u = half_turn(g, a.g), half_turn(u, a.g)
+    if mode == "global":
+        g, u = orthogonal(a, pin)
     if mode == "unit_prev":
         g = g * (a.g.norm() / g.double().norm().clamp_min(1e-30)).float()
     if mode == "permuted":
@@ -214,7 +266,7 @@ def clean(arr):
     return {k: [v if math.isfinite(v) else None for v in row] for k, row in arr.items()}
 
 
-def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30):
+def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30, pure=False):
     """K including all trials. Last gradient is for measurement only."""
     a = initial
     n = 3 * (~o.pinned).sum().clamp_min(1)
@@ -223,7 +275,7 @@ def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30):
     probes = 0
     if frame is None:
         a = intervene(a, mode, o.pinned)
-        i = probes = 2
+        i, probes = 2, 0 if pure else 2
     else:
         end, stored, other, weights = frame
         if mode == "carry_all":
@@ -231,7 +283,7 @@ def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30):
         if mode == "carry_log":
             a = a._replace(log=end.log)
     while i + probes < limit:
-        d, log = propose(o, net, a, i)
+        d, log = spatial_proposal(o, net, a, i, mode) if i == 2 else propose(o, net, a, i)
         s = None
         if i == 0 and frame is not None:
             if mode == "probe":
@@ -252,6 +304,47 @@ def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30):
     return clean(dict(zip(data, torch.stack(list(data.values())).tolist(), strict=True)))
 
 
+def multi_frame(c, st, end, stored, net, w, weights, mode, frames):
+    """Close the loop without a teacher. Each frame uses its own state."""
+    o = c.oracle
+    n = 3 * (~o.pinned).sum().clamp_min(1)
+    carry = (end.prev, end.last, end.log)
+    read, write, bias = weights["response_43"]
+    latent = write @ stored
+    physics = advance(o, st, end, c.dt)
+    trace = []
+    for _ in range(frames):
+        a = start(o, physics)
+        before = measure(o, physics, a)
+        if mode == "carry_all":
+            a = a._replace(prev=carry[0], last=carry[1], log=carry[2])
+        count = {"fresh2": 2, "probe": 1, "response": 0, "carry_all": 0}[mode]
+        measures = [before]
+        for i in range(30 - count):
+            d, log = propose(o, net, a, i)
+            gain = None
+            if i < count:
+                gain = observed(o, physics, a, d, w)
+            elif i == 0 and mode == "response":
+                gain = read @ read_features(a.g, d.double(), n) + latent + bias
+            elif i == 1:
+                gain = handoff(a, d, w)
+            old = a
+            a = commit(o, physics, a, d, log, gain)
+            if i == 0 and mode == "response":
+                latent = write @ write_features(old.g, a.last.double(), a.g, gain, n)
+            if i == 0 or i + 1 + count in (8, 30):
+                measures.append(measure(o, physics, a))
+        values = clean(dict(zip(("base", "first", "g8", "g30"), torch.stack(measures).tolist(), strict=True)))
+        trace.append(values)
+        if any(any(v is None for v in row) or row[2] > 1e3 or row[3] > 1e-10 for row in values.values()):
+            break
+        if mode == "carry_all":
+            carry = (a.prev, a.last, a.log)
+        physics = advance(o, physics, a, c.dt)
+    return trace
+
+
 @torch.no_grad()
 def evaluate(args, net, w):
     if args.seed in TRAIN_SEEDS + RADIUS["train_seeds"]:
@@ -266,7 +359,24 @@ def evaluate(args, net, w):
     with (args.out / "branches.jsonl").open("w") as out:
         for j, (c, (st, prefix, end, stored)) in enumerate(zip(cases, anchors, strict=True)):
             o = c.oracle
-            if args.mode == "within":
+            if args.mode == "roll":
+                rows = {
+                    m: multi_frame(c, st, end, stored, net, w, weights, m, args.frames)
+                    for m in ("probe", "fresh2", "response", "carry_all")
+                }
+                swap = None
+                e, g = measure(o, st, prefix[0])[:2].tolist()
+            elif args.mode in ("orientation", "pure"):
+                pure = args.mode == "pure"
+                b = prefix[2]
+                if pure:
+                    b = prefix[0]._replace(log=torch.full_like(prefix[0].log, math.log(net.initial_scale)))
+                    for i in range(2):
+                        b = commit(o, st, b, *propose(o, net, b, i))
+                rows = {m: run_branch(o, st, b, net, w, m, pure=pure) for m in ORIENTATION}
+                swap = None
+                e, g = measure(o, st, prefix[0])[:2].tolist()
+            elif args.mode == "within":
                 rows = {m: run_branch(o, st, prefix[2], net, w, m) for m in ITERATIONS}
                 e, g = measure(o, st, prefix[0])[:2].tolist()
                 swap = None
@@ -281,7 +391,7 @@ def evaluate(args, net, w):
                 e, g = measure(o, nxt, a)[:2].tolist()
             rec = dict(family=c.family, index=c.sample_idx, meta=c.metadata, swap=swap, rows=rows, e0=e, g0=g)
             out.write(json.dumps(rec, allow_nan=False) + "\n")
-    return dict(mode=args.mode, n=len(cases), keys=list(rows))
+    return dict(mode=args.mode, n=len(cases), keys=list(rows), frames=args.frames)
 
 
 def main():
@@ -289,8 +399,9 @@ def main():
     p.add_argument("--inputs", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--mode", choices=(*CHANNELS, "within", "across"), required=True)
+    p.add_argument("--mode", choices=(*CHANNELS, "within", "across", "pure", "orientation", "roll"), required=True)
     p.add_argument("--count", type=int, default=16)
+    p.add_argument("--frames", type=int, default=8)
     a = p.parse_args()
     device = torch.device("cuda")
     spec = ue.build_solver(variant="1208", device=device, inputs_dir=a.inputs)
