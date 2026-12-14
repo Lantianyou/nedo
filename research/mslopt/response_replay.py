@@ -26,6 +26,18 @@ from startup import Prefix, PrefixSolver
 from unified_eval import configure_oracle_step_policy
 
 
+class Phase(torch.nn.Module):
+    """Capture with the correct recurrent phase fixed at graph creation."""
+
+    def __init__(self, head, index):
+        super().__init__()
+        self.head = head
+        self.index = index
+
+    def forward(self, *args):
+        return self.head(*args[:-1], self.index)
+
+
 @torch.no_grad()
 def measure(spec, case, weights, k, steps, repeats):
     oracle = case.oracle
@@ -58,7 +70,7 @@ def measure(spec, case, weights, k, steps, repeats):
     elif net.levels != 1:
         raise ValueError("Only original and A9 supported")
     for index in schedule:
-        session.model = lambda *args, index=index: early(*args[:-1], index)
+        session.model = Phase(early, index)
         state = session.capture_step_graph(phys)
         if not state.succeeded:
             raise RuntimeError(state.error)
