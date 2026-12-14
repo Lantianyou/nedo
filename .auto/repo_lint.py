@@ -35,12 +35,20 @@ AGENTS_MAX_BYTES = 2048
 RETIRED_BRANCH_NAMES: tuple[str, ...] = ("nedo/unified",)
 
 CUDA_GRAPH_GUARDED_METHODS: tuple[tuple[str, str], ...] = (
-    ("src/nedo/nn/multigrid.py", "_apply_krylov_trust_and_backtrack_single"),
-    ("src/nedo/nn/multigrid.py", "_apply_momentum_conservation_single"),
-    ("src/nedo/nn/multigrid.py", "_apply_momentum_conservation_packed"),
+    ("src/nedo/kernels/dispatch.py", "build_local_metric_f64_fused"),
+    ("src/nedo/kernels/dispatch.py", "solve_subspace_4d_fused"),
+    ("src/nedo/kernels/cuda_graph.py", "run"),
 )
 FORBIDDEN_GRAPH_CALL_ATTRS = frozenset({"item", "tolist", "new_tensor"})
 FORBIDDEN_GRAPH_CALL_NAMES = frozenset({"bool"})
+
+CORE_LAYER_PACKAGES = frozenset(
+    {"physics", "energy", "collision", "numerics", "kernels", "network", "solver", "inference", "data"}
+)
+CORE_FORBIDDEN_TARGETS = frozenset(
+    {"train", "benchmark", "bench_v2", "bench_hoi", "frontier_scenes", "eval", "vnext", "nn", "checkpoint"}
+)
+RETIRED_PACKAGES = frozenset({"vnext"})
 
 ALLOWED_DECISIONS = frozenset({"KEEP", "DISCARD", "BASELINE", "SCOUT"})
 REQUIRED_LEDGER_KEYS = ("ts", "exp_id", "decision", "sha", "hypothesis", "metrics_json")
@@ -219,6 +227,63 @@ def check_cuda_graph_safety(repo_root: Path = REPO_ROOT) -> list[str]:
                         )
         for missing in sorted(target_names - found):
             errors.append(f"{rel}: expected CUDA-graph guarded method '{missing}' not found")
+    return errors
+
+
+def check_architecture_dependencies(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Static AST check enforcing layered architecture dependency direction and zero retired imports.
+
+    Rules:
+    1. Core packages (`physics`, `energy`, `collision`, `numerics`, `kernels`, `network`, `solver`,
+       `inference`, `data`) may NEVER import training, benchmark, locked exam, or compatibility shims
+       (`train`, `benchmark`, `bench_v2`, `bench_hoi`, `frontier_scenes`, `eval`, `vnext`, `nn`, `checkpoint`).
+    2. No module under `src/nedo/` may import retired namespaces (`nedo.vnext`).
+    3. Outside locked `src/nedo/bench_v2/`, no `src/nedo/` module may import the locked-exam shims
+       `nedo.nn` or `nedo.checkpoint`.
+    """
+    src_root = repo_root / "src" / "nedo"
+    if not src_root.exists():
+        return []
+    errors: list[str] = []
+    for py_path in sorted(src_root.rglob("*.py")):
+        rel = py_path.relative_to(src_root)
+        top = rel.parts[0]
+        rel_repo = py_path.relative_to(repo_root).as_posix()
+        pkg = ".".join(("nedo", *rel.parts[:-1]))
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel_repo)
+
+        targets: list[tuple[int, str]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    targets.append((node.lineno, alias.name))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = pkg.split(".")
+                    if node.level > 1:
+                        base = base[: -(node.level - 1)]
+                    target = ".".join(base + ([node.module] if node.module else []))
+                else:
+                    target = node.module or ""
+                if target:
+                    targets.append((node.lineno, target))
+
+        for lineno, target in targets:
+            parts = target.split(".")
+            if parts[0] != "nedo" or len(parts) < 2:
+                continue
+            dst = parts[1]
+            if dst in RETIRED_PACKAGES:
+                errors.append(f"{rel_repo}:{lineno}: forbidden import of retired package '{target}'")
+            elif top in CORE_LAYER_PACKAGES and dst in CORE_FORBIDDEN_TARGETS:
+                errors.append(
+                    f"{rel_repo}:{lineno}: core layer 'nedo.{top}' must not import '{target}'"
+                )
+            elif top not in {"bench_v2", "nn", "checkpoint"} and dst in {"nn", "checkpoint"}:
+                errors.append(
+                    f"{rel_repo}:{lineno}: production module outside locked bench_v2 must not import "
+                    f"locked-exam shim '{target}'"
+                )
     return errors
 
 
@@ -404,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_cluster_scripts())
     errors.extend(check_test_device_markers())
     errors.extend(check_cuda_graph_safety())
+    errors.extend(check_architecture_dependencies())
     errors.extend(check_agents_budget())
     errors.extend(check_retired_refs())
     if args.check_docs:
@@ -415,8 +481,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    scope = "bench_v2 lock + EXPERIMENTS.jsonl + cluster + test markers + cuda-graph AST + AGENTS budget + retired refs" + (
-        " + docs" if args.check_docs else ""
+    scope = (
+        "bench_v2 lock + EXPERIMENTS.jsonl + cluster + test markers + cuda-graph AST"
+        " + architecture deps + AGENTS budget + retired refs"
+        + (" + docs" if args.check_docs else "")
     )
     print(f"[repo_lint] PASS ({scope})")
     return 0
