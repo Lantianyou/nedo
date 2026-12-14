@@ -21,6 +21,8 @@ POST_RMS_ARCHES = (
     "equiv_v5_feedback",
     "equiv_v5_feedback_response_zero",
     "equiv_v5_feedback_response",
+    "equiv_v5_feedback_response_level_zero",
+    "equiv_v5_feedback_response_level",
 )
 ARCHES = ("official", *POST_RMS_ARCHES)
 
@@ -144,6 +146,8 @@ def optimizer_parameters(arch):
         "equiv_v5_feedback",
         "equiv_v5_feedback_response_zero",
         "equiv_v5_feedback_response",
+        "equiv_v5_feedback_response_level_zero",
+        "equiv_v5_feedback_response_level",
     ):
         groups["adamw"].insert(groups["adamw"].index("grad_skip") + 1, "log_gain")
     return groups

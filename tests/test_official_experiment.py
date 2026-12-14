@@ -310,6 +310,8 @@ def test_registration_requires_first_incident_evidence(tmp_path):
         "equiv_v5_feedback",
         "equiv_v5_feedback_response_zero",
         "equiv_v5_feedback_response",
+        "equiv_v5_feedback_response_level_zero",
+        "equiv_v5_feedback_response_level",
     ],
 )
 def test_registered_optimizer_groups_match_training(arch):
@@ -333,5 +335,13 @@ def test_registered_optimizer_groups_match_training(arch):
     }
     assert actual == recipe.optimizer_parameters(arch)
     assert ("log_gain" in actual["adamw"]) == (
-        arch in ("equiv_v5_gated", "equiv_v5_feedback", "equiv_v5_feedback_response_zero", "equiv_v5_feedback_response")
+        arch
+        in (
+            "equiv_v5_gated",
+            "equiv_v5_feedback",
+            "equiv_v5_feedback_response_zero",
+            "equiv_v5_feedback_response",
+            "equiv_v5_feedback_response_level_zero",
+            "equiv_v5_feedback_response_level",
+        )
     )

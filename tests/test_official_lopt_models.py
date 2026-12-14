@@ -14,6 +14,8 @@ from research.official_lopt.models import (
     EquivOptV5,
     EquivOptV5Feedback,
     EquivOptV5FeedbackResponse,
+    EquivOptV5FeedbackResponseLevel,
+    EquivOptV5FeedbackResponseLevelZero,
     EquivOptV5FeedbackResponseZero,
     EquivOptV5Gated,
     EquivOptV5Plain,
@@ -281,6 +283,8 @@ def test_equiv_v4_post_rms_equivariance_and_packed_parity() -> None:
         EquivOptV5Feedback,
         EquivOptV5FeedbackResponseZero,
         EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
     ],
 )
 def test_equiv_v5_equivariance_overflow_and_step0_grads(cls) -> None:
@@ -415,6 +419,8 @@ def test_extreme_radial_clip_and_backward_normalization(device) -> None:
         EquivOptV5Feedback,
         EquivOptV5FeedbackResponseZero,
         EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
     ],
 )
 @pytest.mark.parametrize("post_rms", [False, True])
@@ -462,6 +468,8 @@ def test_history_extremes_single_packed_and_inference(cls, post_rms, device) -> 
         EquivOptV5Feedback,
         EquivOptV5FeedbackResponseZero,
         EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
     ],
 )
 def test_feedback_history_threshold_invariant_under_rotation(cls):
@@ -515,6 +523,8 @@ def test_v5_plain_keeps_shared_initialization_and_rng() -> None:
         "equiv_v5_feedback",
         "equiv_v5_feedback_response_zero",
         "equiv_v5_feedback_response",
+        "equiv_v5_feedback_response_level_zero",
+        "equiv_v5_feedback_response_level",
     ):
         torch.manual_seed(13)
         net = build_model(arch, **recipe.model(dict(arch=arch, post_rms=True)))
@@ -546,6 +556,23 @@ def test_v5_plain_keeps_shared_initialization_and_rng() -> None:
     resp_state = states["equiv_v5_feedback_response"][0]
     for key, tensor in zero_state.items():
         assert torch.equal(resp_state[key], tensor), key
+
+    for arch in ("equiv_v5_feedback_response_level_zero", "equiv_v5_feedback_response_level"):
+        current, actual_rng = states[arch]
+        assert torch.equal(rng, actual_rng)
+        assert set(current) == set(resp_state)
+        for key, tensor in resp_state.items():
+            if key == "scale_head.0.weight":
+                assert current[key].shape == (tensor.shape[0], tensor.shape[1] + 1)
+                assert torch.equal(current[key][:, :-1], tensor)
+                assert not current[key][:, -2].any()
+                assert not current[key][:, -1].any()
+            else:
+                assert torch.equal(current[key], tensor), key
+    lvl_zero_state = states["equiv_v5_feedback_response_level_zero"][0]
+    lvl_state = states["equiv_v5_feedback_response_level"][0]
+    for key, tensor in lvl_zero_state.items():
+        assert torch.equal(lvl_state[key], tensor), key
 
 
 def test_v5_gated_vanishing_gradient_and_mesh_isolation() -> None:
@@ -907,3 +934,283 @@ def test_v5_feedback_response_pair_parity_signal_extremes_and_learnability(devic
             assert float(w_col.norm()) > 1e-6
         else:
             assert float(w_col.abs().max()) == 0.0
+
+
+def test_v5_feedback_response_level_pair_parity_signal_extremes_and_learnability(device) -> None:
+    """Verify paired level control/treatment init, exact tanh(log(g_rms)/12) formula, O(3), padding, all-fixed, extremes, and learning."""
+    from types import SimpleNamespace
+
+    from research.official_lopt import recipe
+    from research.official_lopt.models import _free_rms_packed, _free_rms_single, build_model
+    from research.official_lopt.train import _build_optimizers
+
+    from nedo.state import History
+
+    cfg = recipe.model(dict(arch="equiv_v5_feedback_response_level", post_rms=True))
+    torch.manual_seed(101)
+    base_resp = build_model("equiv_v5_feedback_response", **cfg).to(device)
+    rng_resp = torch.get_rng_state()
+
+    torch.manual_seed(101)
+    ctrl = build_model("equiv_v5_feedback_response_level_zero", **cfg).to(device)
+    rng_ctrl = torch.get_rng_state()
+
+    torch.manual_seed(101)
+    cand = build_model("equiv_v5_feedback_response_level", **cfg).to(device)
+    rng_cand = torch.get_rng_state()
+
+    assert torch.equal(rng_resp, rng_ctrl) and torch.equal(rng_resp, rng_cand)
+    assert count_params(ctrl) == count_params(cand) == count_params(base_resp) + cfg["width"]
+    assert ctrl.scale_head[0].in_features == cand.scale_head[0].in_features == cfg["width"] + 8
+    assert not ctrl.scale_head[0].weight[:, -2].any() and not ctrl.scale_head[0].weight[:, -1].any()
+    assert not cand.scale_head[0].weight[:, -2].any() and not cand.scale_head[0].weight[:, -1].any()
+
+    # Identical optimizer parameter groups across both arms
+    for opt_ctrl, opt_cand in zip(
+        _build_optimizers(ctrl, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-4).values(),
+        _build_optimizers(cand, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-4).values(),
+        strict=True,
+    ):
+        assert [tuple(p.shape) for g in opt_ctrl.param_groups for p in g["params"]] == [
+            tuple(p.shape) for g in opt_cand.param_groups for p in g["params"]
+        ]
+
+    # Exact initial output parity across EquivOptV5FeedbackResponse, control, and treatment (single + packed)
+    cpu_g1 = _DummyGraph.grid(3, 4)
+    cpu_g2 = _DummyGraph.grid(4, 5)
+    cpu_g3 = _DummyGraph.grid(2, 3)
+    g1 = _DummyGraph(cpu_g1.neighbors.to(device), cpu_g1.row_ptr.to(device))
+    g2 = _DummyGraph(cpu_g2.neighbors.to(device), cpu_g2.row_ptr.to(device))
+    g3 = _DummyGraph(cpu_g3.neighbors.to(device), cpu_g3.row_ptr.to(device))
+    g_join = _join_graphs([g1, g2, g3])
+    n1, n2, n3 = 12, 20, 6
+
+    torch.manual_seed(103)
+    # Mesh 1: nonzero history, large gradient, pinned vertices with huge garbage
+    grad1 = torch.randn(n1, 3, device=device) * 250.0
+    lg1 = torch.randn(n1, 3, device=device) * 170.0
+    lu1 = torch.randn(n1, 3, device=device) * 3e-4
+    pin1 = torch.zeros(n1, dtype=torch.bool, device=device)
+    pin1[[0, 5]] = True
+    grad1[pin1] = 1e20
+    lg1[pin1] = -1e20
+    lu1[pin1] = 1e10
+    ls1 = torch.full((1, 1, 3), math.log(1e-3), device=device)
+
+    # Mesh 2: step 0 (zero history), small gradient
+    grad2 = torch.randn(n2, 3, device=device) * 1e-4
+    lg2 = torch.zeros(n2, 3, device=device)
+    lu2 = torch.zeros(n2, 3, device=device)
+    pin2 = torch.zeros(n2, dtype=torch.bool, device=device)
+    pin2[1] = True
+    grad2[pin2] = -1e25
+    ls2 = torch.full((1, 1, 3), math.log(1e-4), device=device)
+
+    # Mesh 3: all-fixed (all-pinned) graph with huge garbage values
+    grad3 = torch.randn(n3, 3, device=device) * 1e20
+    lg3 = torch.randn(n3, 3, device=device) * 1e20
+    lu3 = torch.randn(n3, 3, device=device) * 1e5
+    pin3 = torch.ones(n3, dtype=torch.bool, device=device)
+    ls3 = torch.full((1, 1, 3), math.log(1e-4), device=device)
+
+    with torch.no_grad():
+        for gi, lgi, lui, lsi, pini, gr in (
+            (grad1, lg1, lu1, ls1, pin1, g1),
+            (grad2, lg2, lu2, ls2, pin2, g2),
+            (grad3, lg3, lu3, ls3, pin3, g3),
+        ):
+            u_r, h_r = base_resp(gradient=gi[None], history=History(lgi[None], lui[None], lsi), pinned=pini, graph=gr)
+            u_c, h_c = ctrl(gradient=gi[None], history=History(lgi[None], lui[None], lsi), pinned=pini, graph=gr)
+            u_t, h_t = cand(gradient=gi[None], history=History(lgi[None], lui[None], lsi), pinned=pini, graph=gr)
+            assert torch.isfinite(u_c).all() and torch.isfinite(h_c.log_scale).all()
+            assert torch.isfinite(u_t).all() and torch.isfinite(h_t.log_scale).all()
+            torch.testing.assert_close(u_c, u_t, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(h_c.log_scale, h_t.log_scale, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(u_c, u_r, atol=1e-7, rtol=1e-6)
+            torch.testing.assert_close(h_c.log_scale, h_r.log_scale, atol=1e-7, rtol=1e-6)
+            if pini.all():
+                assert not u_c.any() and not u_t.any()
+
+        lengths = torch.tensor([n1, n2, n3], device=device)
+        ids = torch.repeat_interleave(torch.arange(3, device=device), lengths)
+        u_cp, ls_cp, _ = ctrl.forward_packed_raw(
+            torch.cat([grad1, grad2, grad3]),
+            torch.cat([lg1, lg2, lg3]),
+            torch.cat([lu1, lu2, lu3]),
+            torch.cat([ls1, ls2, ls3]),
+            torch.cat([pin1, pin2, pin3]),
+            lengths,
+            ids,
+            g_join,
+        )
+        u_tp, ls_tp, _ = cand.forward_packed_raw(
+            torch.cat([grad1, grad2, grad3]),
+            torch.cat([lg1, lg2, lg3]),
+            torch.cat([lu1, lu2, lu3]),
+            torch.cat([ls1, ls2, ls3]),
+            torch.cat([pin1, pin2, pin3]),
+            lengths,
+            ids,
+            g_join,
+        )
+        assert torch.isfinite(u_cp).all() and torch.isfinite(ls_cp).all()
+        assert torch.isfinite(u_tp).all() and torch.isfinite(ls_tp).all()
+        torch.testing.assert_close(u_cp, u_tp, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(ls_cp, ls_tp, atol=0.0, rtol=0.0)
+
+    # Exact formula verification: real response column active in BOTH arms; level column is 0 in ctrl and tanh(log(g_rms)/12) in cand (including step 0)
+    raw_g1 = grad1.masked_fill(pin1[:, None], 0.0)
+    raw_lg1 = lg1.masked_fill(pin1[:, None], 0.0)
+    raw_lu1 = lu1.masked_fill(pin1[:, None], 0.0)
+    rms1 = _free_rms_single(raw_g1[None], pin1)
+    expected_resp1 = math.tanh(
+        (math.log(float((raw_g1 - raw_lg1).double().norm())) - math.log(float(raw_lu1.double().norm()))) / 12.0
+    )
+    expected_rms1 = math.sqrt(float(raw_g1[~pin1].double().square().mean()))
+    expected_lvl1 = math.tanh(math.log(expected_rms1) / 12.0)
+
+    fb_ctrl_1 = ctrl._scale_feedback_single(raw_g1, raw_lg1, raw_lu1, rms1)
+    fb_cand_1 = cand._scale_feedback_single(raw_g1, raw_lg1, raw_lu1, rms1)
+    torch.testing.assert_close(fb_ctrl_1[..., :7], fb_cand_1[..., :7])
+    assert float(fb_ctrl_1[0, 0, 6]) == pytest.approx(expected_resp1, abs=1e-6, rel=1e-6)
+    assert float(fb_cand_1[0, 0, 6]) == pytest.approx(expected_resp1, abs=1e-6, rel=1e-6)
+    assert float(fb_ctrl_1[0, 0, 7]) == 0.0
+    assert float(fb_cand_1[0, 0, 7]) == pytest.approx(expected_lvl1, abs=1e-6, rel=1e-6)
+
+    # Step 0 (zero history): has_hist == 0, response == 0, but level IS still provided in cand!
+    raw_g2 = grad2.masked_fill(pin2[:, None], 0.0)
+    rms2 = _free_rms_single(raw_g2[None], pin2)
+    expected_rms2 = math.sqrt(float(raw_g2[~pin2].double().square().mean()))
+    expected_lvl2 = math.tanh(math.log(expected_rms2) / 12.0)
+    fb_ctrl_2 = ctrl._scale_feedback_single(raw_g2, lg2, lu2, rms2)
+    fb_cand_2 = cand._scale_feedback_single(raw_g2, lg2, lu2, rms2)
+    assert float(fb_cand_2[0, 0, 0]) == 0.0 and float(fb_cand_2[0, 0, 6]) == 0.0
+    assert float(fb_ctrl_2[0, 0, 7]) == 0.0
+    assert float(fb_cand_2[0, 0, 7]) == pytest.approx(expected_lvl2, abs=1e-6, rel=1e-6)
+
+    # All-fixed mesh: finite, level == -1.0 in cand, 0.0 in ctrl
+    raw_g3 = grad3.masked_fill(pin3[:, None], 0.0)
+    rms3 = _free_rms_single(raw_g3[None], pin3)
+    fb_ctrl_3 = ctrl._scale_feedback_single(raw_g3, torch.zeros_like(raw_g3), torch.zeros_like(raw_g3), rms3)
+    fb_cand_3 = cand._scale_feedback_single(raw_g3, torch.zeros_like(raw_g3), torch.zeros_like(raw_g3), rms3)
+    assert torch.isfinite(fb_ctrl_3).all() and torch.isfinite(fb_cand_3).all()
+    assert float(fb_ctrl_3[0, 0, 7]) == 0.0 and float(fb_cand_3[0, 0, 7]) == -1.0
+
+    # Heterogeneous packed (with-history + step-0 + all-pinned + zero-length trailing padding segment)
+    lens4 = torch.tensor([n1, n2, n3, 0], device=device)
+    ids4 = torch.repeat_interleave(torch.arange(4, device=device), lens4)
+    raw_g_cat = torch.cat([raw_g1, raw_g2, raw_g3])
+    raw_lg_cat = torch.cat([raw_lg1, lg2, torch.zeros_like(raw_g3)])
+    raw_lu_cat = torch.cat([raw_lu1, lu2, torch.zeros_like(raw_g3)])
+    pin_cat = torch.cat([pin1, pin2, pin3])
+    rms_cat = _free_rms_packed(raw_g_cat, pin_cat, lens4, ids4)
+    fb_pack_ctrl = ctrl._scale_feedback_packed(raw_g_cat, raw_lg_cat, raw_lu_cat, rms_cat, lens4, ids4)
+    fb_pack_cand = cand._scale_feedback_packed(raw_g_cat, raw_lg_cat, raw_lu_cat, rms_cat, lens4, ids4)
+    assert torch.isfinite(fb_pack_ctrl).all() and torch.isfinite(fb_pack_cand).all()
+    torch.testing.assert_close(fb_pack_cand[0:1], fb_cand_1, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(fb_pack_cand[1:2], fb_cand_2, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(fb_pack_cand[2:3], fb_cand_3, atol=1e-6, rtol=1e-6)
+    assert float(fb_pack_cand[3, 0, 7]) == -1.0 and float(fb_pack_ctrl[3, 0, 7]) == 0.0
+
+    # Extremes: strict zero -> -1.0, near-zero, 1.0 -> 0.0, huge 2e38 -> finite
+    pin4 = torch.zeros(4, dtype=torch.bool, device=device)
+    for g_val, expect_lvl in (
+        (0.0, -1.0),
+        (1e-35, math.tanh(math.log(1e-35) / 12.0)),
+        (1e-18, math.tanh(math.log(1e-18) / 12.0)),
+        (1.0, 0.0),
+        (2e38, math.tanh(math.log(2e38) / 12.0)),
+    ):
+        gv = torch.full((4, 3), g_val, device=device)
+        z = torch.zeros_like(gv)
+        rms_s = _free_rms_single(gv[None], pin4)
+        rms_p = _free_rms_packed(gv, pin4, torch.tensor([4], device=device), torch.zeros(4, dtype=torch.long, device=device))
+        fs = cand._scale_feedback_single(gv, z, z, rms_s)
+        fp = cand._scale_feedback_packed(gv, z, z, rms_p, torch.tensor([4], device=device), torch.zeros(4, dtype=torch.long, device=device))
+        assert torch.isfinite(fs).all() and torch.isfinite(fp).all()
+        torch.testing.assert_close(fs, fp, atol=1e-6, rtol=1e-6)
+        assert float(fs[0, 0, 7]) == pytest.approx(expect_lvl, abs=1e-5, rel=1e-5)
+
+    # O(3) equivariance with non-zero weights on BOTH response (-2) and level (-1) columns (rotation + reflection)
+    cand_eq = build_model("equiv_v5_feedback_response_level", **cfg)
+    _randomize_last_layers(cand_eq, seed=111)
+    with torch.no_grad():
+        gen_col = torch.Generator().manual_seed(112)
+        cand_eq.scale_head[0].weight[:, -2:].normal_(0.0, 0.5, generator=gen_col)
+    cand_eq = cand_eq.to(device).eval()
+    with torch.no_grad():
+        q_rot = _random_o3_matrix(seed=113).to(device)
+        q_ref = q_rot.clone()
+        q_ref[0].neg_()
+        u0, ls0, _ = cand_eq._single_step(grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False)
+        u_fwd, h_fwd = cand_eq(gradient=grad1[None], history=History(lg1[None], lu1[None], ls1), pinned=pin1, graph=g1)
+        u_pk, ls_pk, _ = cand_eq.forward_packed_raw(
+            grad1, lg1, lu1, ls1, pin1, torch.tensor([n1], device=device), torch.zeros(n1, dtype=torch.long, device=device), g1
+        )
+        torch.testing.assert_close(u_fwd, u0, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(h_fwd.log_scale, ls0, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(u_pk[None], u0, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(ls_pk, ls0, atol=1e-6, rtol=1e-5)
+        for q in (q_rot, q_ref):
+            uq, lsq, _ = cand_eq._single_step(
+                (grad1 @ q.T)[None], (lg1 @ q.T)[None], (lu1 @ q.T)[None], ls1, pin1, g1, normalize_backward=False
+            )
+            torch.testing.assert_close(uq, u0 @ q.T, atol=1e-5, rtol=1e-4)
+            torch.testing.assert_close(lsq, ls0, atol=1e-5, rtol=1e-4)
+
+    # Learnability:
+    # (a) Without history (step 0): response col (-2) grad == 0 in BOTH arms; level col (-1) grad == 0 in ctrl, NONZERO in cand!
+    # (b) With history: response col (-2) gets NONZERO grad & updates in BOTH arms; level col (-1) stays 0 in ctrl, updates in cand!
+    torch.manual_seed(121)
+    ctrl_learn = build_model("equiv_v5_feedback_response_level_zero", **cfg)
+    torch.manual_seed(121)
+    cand_learn = build_model("equiv_v5_feedback_response_level", **cfg)
+    _randomize_last_layers(ctrl_learn, seed=122)
+    cand_learn.load_state_dict(ctrl_learn.state_dict())
+    with torch.no_grad():
+        ctrl_learn.scale_head[0].weight[:, -2:].zero_()
+        cand_learn.scale_head[0].weight[:, -2:].zero_()
+    ctrl_learn = ctrl_learn.to(device).train()
+    cand_learn = cand_learn.to(device).train()
+
+    for model, expect_level_step0 in ((ctrl_learn, False), (cand_learn, True)):
+        model.zero_grad(set_to_none=True)
+        u, _, _ = model.forward_packed_raw(
+            grad2, lg2, lu2, ls2, pin2, torch.tensor([n2], device=device), torch.zeros(n2, dtype=torch.long, device=device), g2
+        )
+        (u * grad2.masked_fill(pin2[:, None], 0.0)).sum().backward()
+        g_resp = model.scale_head[0].weight.grad[:, -2]
+        g_lvl = model.scale_head[0].weight.grad[:, -1]
+        assert torch.isfinite(g_resp).all() and float(g_resp.abs().max()) == 0.0
+        assert torch.isfinite(g_lvl).all()
+        if expect_level_step0:
+            assert float(g_lvl.norm()) > 1e-6
+        else:
+            assert float(g_lvl.abs().max()) == 0.0
+
+    opts_ctrl = _build_optimizers(ctrl_learn, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-3)
+    opts_cand = _build_optimizers(cand_learn, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-3)
+    for model, opts, expect_level in ((ctrl_learn, opts_ctrl, False), (cand_learn, opts_cand, True)):
+        model.zero_grad(set_to_none=True)
+        u, _, _ = model.forward_packed_raw(
+            grad1, lg1, lu1, ls1, pin1, torch.tensor([n1], device=device), torch.zeros(n1, dtype=torch.long, device=device), g1
+        )
+        (u * grad1.masked_fill(pin1[:, None], 0.0)).sum().backward()
+        g_resp = model.scale_head[0].weight.grad[:, -2]
+        g_lvl = model.scale_head[0].weight.grad[:, -1]
+        assert torch.isfinite(g_resp).all() and float(g_resp.norm()) > 1e-6
+        assert torch.isfinite(g_lvl).all()
+        if expect_level:
+            assert float(g_lvl.norm()) > 1e-6
+        else:
+            assert float(g_lvl.abs().max()) == 0.0
+        for opt in opts.values():
+            opt.step()
+        w_resp = model.scale_head[0].weight.detach()[:, -2]
+        w_lvl = model.scale_head[0].weight.detach()[:, -1]
+        assert torch.isfinite(w_resp).all() and float(w_resp.norm()) > 1e-6
+        assert torch.isfinite(w_lvl).all()
+        if expect_level:
+            assert float(w_lvl.norm()) > 1e-6
+        else:
+            assert float(w_lvl.abs().max()) == 0.0

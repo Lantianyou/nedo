@@ -1341,6 +1341,26 @@ class EquivOptV4(EquivOptV3):
     ) -> torch.Tensor:
         return log_scale
 
+    def _scale_feedback_single(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._feedback_single(raw_g, last_g, last_u)
+
+    def _scale_feedback_packed(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._feedback_packed(raw_g, last_g, last_u, lengths, node_ids)
+
     def _encode_v4(
         self,
         scalars: torch.Tensor,
@@ -1408,7 +1428,7 @@ class EquivOptV4(EquivOptV3):
         scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
         ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
         pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
-        fb = self._feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
+        fb = self._scale_feedback_single(raw_g[0], lg[0], lu[0], g_rms).to(pooled.dtype)
         controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
         scaled_dir, gate = self._modulate(scaled_dir.unsqueeze(0), g_rms, u_scale)
         if normalize_backward:
@@ -1477,7 +1497,7 @@ class EquivOptV4(EquivOptV3):
         scaled_dir, gate = self._modulate(scaled_dir, g_rms, u_scale)
         scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
         pooled = _pool_mean(ns, lengths, node_ids)[:, None]
-        fb = self._feedback_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
+        fb = self._scale_feedback_packed(raw_g, lg, lu, g_rms, lengths, node_ids).to(pooled.dtype)
         controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
@@ -1843,6 +1863,104 @@ class EquivOptV5FeedbackResponse(EquivOptV5FeedbackResponseZero):
     _feedback_packed = staticmethod(_global_feedback_v5_response_packed)
 
 
+def _gradient_level_single(g_rms: torch.Tensor) -> torch.Tensor:
+    """Absolute free-component gradient RMS level scalar ``tanh(log(g_rms) / 12)`` (1, 1, 1).
+
+    Provided on every step (including step 0). Uses the exact ``-1`` limit when the
+    free-vertex gradient RMS is strictly zero (including all-pinned graphs).
+    """
+    tiny = torch.finfo(g_rms.dtype).tiny
+    return torch.where(g_rms > tiny, torch.tanh(g_rms.clamp_min(tiny).log() / 12.0), -1.0)
+
+
+def _gradient_level_packed(g_rms: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """Per-mesh absolute gradient RMS level scalar ``tanh(log(g_rms) / 12)`` (B, 1, 1).
+
+    Safely handles zero-length padded segments and all-pinned padding meshes without
+    cross-mesh leakage.
+    """
+    tiny = torch.finfo(g_rms.dtype).tiny
+    if g_rms.shape[0] == 0:
+        return g_rms.new_full((lengths.shape[0], 1, 1), -1.0)
+    starts = (lengths.cumsum(0) - lengths).clamp_max(g_rms.shape[0] - 1)
+    mesh_rms = torch.where(lengths > 0, g_rms[starts, 0], 0.0)
+    level = torch.where(mesh_rms > tiny, torch.tanh(mesh_rms.clamp_min(tiny).log() / 12.0), -1.0)
+    return level.view(-1, 1, 1)
+
+
+class EquivOptV5FeedbackResponseLevelZero(EquivOptV5FeedbackResponse):
+    """Paired zero-input control for the absolute gradient-level scalar in scale_head.
+
+    Re-initialized from ``EquivOptV5FeedbackResponse`` (preserving the real response
+    column, every shared initial weight, and the exact RNG stream) with one additional
+    zero-initialized last column on ``scale_head[0]`` whose input is identically zero.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        first = self.scale_head[0]
+        assert isinstance(first, nn.Linear)
+        w = first.weight.detach()
+        extra = torch.zeros((w.shape[0], 1), dtype=w.dtype, device=w.device)
+        first.weight = nn.Parameter(torch.cat((w, extra), dim=1))
+        first.in_features = int(w.shape[1]) + 1
+
+    def _scale_feedback_single(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+    ) -> torch.Tensor:
+        fb = self._feedback_single(raw_g, last_g, last_u)
+        return torch.cat((fb, torch.zeros_like(fb[..., :1])), dim=-1)
+
+    def _scale_feedback_packed(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        fb = self._feedback_packed(raw_g, last_g, last_u, lengths, node_ids)
+        return torch.cat((fb, torch.zeros_like(fb[..., :1])), dim=-1)
+
+
+class EquivOptV5FeedbackResponseLevel(EquivOptV5FeedbackResponseLevelZero):
+    """EquivOptV5FeedbackResponse with one extra absolute gradient-level scalar in scale_head.
+
+    Feeds ``tanh(log(g_rms) / 12)`` (using the model's existing per-mesh free-component
+    RMS ``g_rms``, provided on step 0 as well, with exact ``-1`` limit when strictly zero)
+    into the zero-initialized last column of ``scale_head[0]``, leaving the real response
+    column, direction, gating, step bounds, History rules, parameter count, initial weights,
+    RNG stream, and optimizer groups identical to ``EquivOptV5FeedbackResponseLevelZero``.
+    """
+
+    def _scale_feedback_single(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+    ) -> torch.Tensor:
+        fb = self._feedback_single(raw_g, last_g, last_u)
+        return torch.cat((fb, _gradient_level_single(g_rms)), dim=-1)
+
+    def _scale_feedback_packed(
+        self,
+        raw_g: torch.Tensor,
+        last_g: torch.Tensor,
+        last_u: torch.Tensor,
+        g_rms: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        fb = self._feedback_packed(raw_g, last_g, last_u, lengths, node_ids)
+        return torch.cat((fb, _gradient_level_packed(g_rms, lengths)), dim=-1)
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -1875,6 +1993,10 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV5FeedbackResponseZero(**kwargs)
     if arch == "equiv_v5_feedback_response":
         return EquivOptV5FeedbackResponse(**kwargs)
+    if arch == "equiv_v5_feedback_response_level_zero":
+        return EquivOptV5FeedbackResponseLevelZero(**kwargs)
+    if arch == "equiv_v5_feedback_response_level":
+        return EquivOptV5FeedbackResponseLevel(**kwargs)
     if arch == "equiv_v5":
         return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")
