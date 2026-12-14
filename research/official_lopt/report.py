@@ -71,7 +71,7 @@ def _probe_mono(row: dict[str, Any], k: str | None = None) -> float:
     ps = (row.get("probe_summary") or {}).get(key)
     if not ps:
         return float("nan")
-    return float(ps.get("monotone_rate", float("nan")))
+    return float(ps.get("endpoint_nonincrease_rate", ps.get("monotone_rate", float("nan"))))
 
 
 def _probe_abs_gk_ek(row: dict[str, Any], k: str | None = None) -> tuple[float, float]:

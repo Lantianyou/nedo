@@ -324,7 +324,7 @@ def _probe_snapshots(
         by_k[ks_s] = {
             "n": len(entries),
             "gm_rel_grad": _geomean(rels),
-            "monotone_rate": sum(1 for e in entries if e["monotone"]) / max(len(entries), 1),
+            "endpoint_nonincrease_rate": sum(1 for e in entries if e["endpoint_nonincrease"]) / max(len(entries), 1),
             "hit_1pct_rate": sum(1 for e in entries if e["hit_1pct"]) / max(len(entries), 1),
             "hit_5pct_rate": sum(1 for e in entries if e["hit_5pct"]) / max(len(entries), 1),
             "finite_rate": sum(1 for e in entries if e["finite"]) / max(len(entries), 1),

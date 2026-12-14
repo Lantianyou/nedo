@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Official 15-scene NeDO benchmark harness (immutable 5f9e94f physics + scenes).
+"""Development probes on native histories. Use native.py for official full rollouts.
 
-Evaluates either Official NeDO (5f9e94f) or any pure-neural candidate checkpoint
-under the EXACT official physics, official DAT/contact settings, and official
-CUDA-Graph rollout, while also probing clean per-frame optimization convergence
-at K in {5, 10, 15, 30} on cloned states (zero perturbation to rollout timing or
-trajectory).
+Probing changes batch boundaries and reconstructs contacts. These diagnostics
+must not be mixed with unmodified official rollout or frozen-state scores.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import math
 import sys
@@ -55,39 +54,44 @@ def _ensure_official_import() -> None:
     sys.path.insert(0, off_s)
 
 
-def _load_model(weights_path: Path, device: torch.device) -> tuple[torch.nn.Module, dict[str, Any]]:
-    """Load either an official NeDO checkpoint or a research/official_lopt checkpoint."""
-    _ensure_official_import()
-    from nedo.config import inference_weights, load_checkpoint
-    from nedo.nn.network import LearnedOptimizer
-
-    raw = torch.load(weights_path, map_location="cpu", weights_only=False)
-    if isinstance(raw, dict) and "arch" in raw and raw["arch"] != "official":
-        from research.official_lopt.models import build_model
-
-        arch = str(raw["arch"])
-        model_cfg = dict(raw.get("model_config") or {})
-        net = build_model(arch, **model_cfg).to(device).eval()
-        sd = raw.get("ema_state_dict") or raw.get("state_dict") or raw["network"]
-        net.load_state_dict(sd, strict=True)
-        meta = {
-            "arch": arch,
-            "model_config": model_cfg,
-            "n_params": sum(p.numel() for p in net.parameters()),
-            "step": int(raw.get("step", -1)),
-        }
-        return net, meta
-
-    weights = inference_weights(load_checkpoint(weights_path))
-    net_cfg = dict(weights["config"]["network"])
-    net = LearnedOptimizer(**net_cfg).to(device).eval()
-    net.load_state_dict(weights["network"], strict=True)
-    meta = {
-        "arch": "official",
-        "model_config": net_cfg,
-        "n_params": sum(p.numel() for p in net.parameters()),
-        "step": int(raw.get("step", -1)) if isinstance(raw, dict) else -1,
+def checkpoint(weights_path: Path, weights_kind: str, expected_step: int | None = None):
+    """Bind the selected tensors and the reported digest to the very same bytes."""
+    data = weights_path.read_bytes()
+    raw = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+    key = {"online": "network", "ema": "ema_state_dict"}[weights_kind]
+    if not raw.get(key):
+        raise ValueError(f"{weights_path}: missing {key}")
+    step = int(raw.get("step", -1))
+    if expected_step is not None and step != expected_step:
+        raise ValueError(f"expected step {expected_step}, found {step}")
+    arch = raw.get("arch", "official")
+    cfg = raw["model_config"] if "model_config" in raw else raw["config"]["network"]
+    state = raw[key]
+    if not all(torch.isfinite(t).all() for t in state.values()):
+        raise ValueError(f"nonfinite {key}")
+    info = {
+        "arch": arch, "model_config": cfg, "step": step, "weights_kind": weights_kind,
+        "state_key": key, "checkpoint_sha256": hashlib.sha256(data).hexdigest(),
+        "weights": str(weights_path.resolve()), "n_params": sum(t.numel() for t in state.values()),
     }
+    source = weights_path.parent / "metadata.json"
+    if source.is_file():
+        training = json.loads(source.read_text())
+        args = training.get("command", [])
+        info["train_sha"] = training.get("sha")
+        if "--ema-decay" in args:
+            info["ema_decay"] = float(args[args.index("--ema-decay") + 1])
+    return state, info
+
+
+def _load_model(weights_path: Path, device: torch.device, weights_kind: str = "online",
+                expected_step: int | None = None) -> tuple[torch.nn.Module, dict[str, Any]]:
+    _ensure_official_import()
+    from research.official_lopt.models import build_model
+
+    state, meta = checkpoint(weights_path, weights_kind, expected_step)
+    net = build_model(meta["arch"], **meta["model_config"]).to(device).eval()
+    net.load_state_dict(state, strict=True)
     return net, meta
 
 
@@ -161,13 +165,13 @@ def _probe_frame_convergence(
                     "energy": float("nan"),
                     "grad_norm": float("nan"),
                     "rel_grad": 1e6,
-                    "monotone": False,
+                    "endpoint_nonincrease": False,
                     "hit_1pct": False,
                     "hit_5pct": False,
                     "finite": False,
                 }
             else:
-                rel_g = gk / max(g0, 1e-12) if g0 > 1e-12 else 0.0
+                rel_g = gk / max(g0, 1e-12)
                 tol = 1e-12 * max(1.0, abs(e0))
                 mono = ek <= e0 + tol
                 by_k[str(k)] = {
@@ -175,7 +179,8 @@ def _probe_frame_convergence(
                     "grad_norm": gk,
                     "rel_grad": rel_g,
                     "energy_drop": e0 - ek,
-                    "monotone": mono,
+                    "endpoint_nonincrease": mono,
+                    "stationary_start": g0 <= 1e-12,
                     "hit_1pct": bool(mono and rel_g <= 0.01),
                     "hit_5pct": bool(mono and rel_g <= 0.05),
                     "finite": True,
@@ -186,7 +191,7 @@ def _probe_frame_convergence(
                 "energy": float("nan"),
                 "grad_norm": float("nan"),
                 "rel_grad": 1e6,
-                "monotone": False,
+                "endpoint_nonincrease": False,
                 "hit_1pct": False,
                 "hit_5pct": False,
                 "finite": False,
@@ -207,6 +212,7 @@ def evaluate_scene(
     weights_path: Path,
     *,
     device: torch.device,
+    weights_kind: str = "online",
     iters_override: int | None = None,
     max_steps: int | None = None,
     probe_ks: tuple[int, ...] = (5, 10, 15, 30),
@@ -234,7 +240,7 @@ def evaluate_scene(
     if not use_cuda_graph:
         config = replace(config, solver=replace(config.solver, cuda_graph=False))
 
-    network, model_meta = _load_model(weights_path, device)
+    network, model_meta = _load_model(weights_path, device, weights_kind)
     if use_fused and model_meta["arch"] != "official" and hasattr(network, "enable_fused_inference"):
         if not network.enable_fused_inference():
             raise ValueError(f"--fused requested, but FusedEquivV4 does not support {model_meta['arch']} {model_meta['model_config']}")
@@ -290,11 +296,12 @@ def evaluate_scene(
     dt = config.physics.dt
     check_stride = int(plan["check_stride"])
     total_steps = int(plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7))))
+    full_steps = total_steps
     if max_steps is not None:
         total_steps = min(total_steps, int(max_steps))
 
     # Choose evenly spaced frames to snapshot for post-rollout probing
-    # (saves lightweight CPU copies during rollout so main CUDA Graph runs identically to official infer.py).
+
     probe_frames: set[int] = set()
     if joint_body is None and max_probes > 0 and total_steps >= 2:
         pts = np.linspace(0, max(0, total_steps - 1), min(max_probes, total_steps), dtype=int)
@@ -310,7 +317,7 @@ def evaluate_scene(
     steady_steps = 0
     first_chunk_done = False
 
-    # Main rollout: 100% faithful to official infer.py (zero interference from probing)
+    # Probe boundaries split the native batches.
     can_batch = joint_body is None and solver.config.cuda_graph
     try:
         while state.frame < total_steps:
@@ -440,7 +447,7 @@ def evaluate_scene(
             "n": len(entries),
             "gm_rel_grad": _geomean(rels),
             "median_rel_grad": float(np.median(rels)),
-            "monotone_rate": sum(1 for e in entries if e["monotone"]) / len(entries),
+            "endpoint_nonincrease_rate": sum(1 for e in entries if e["endpoint_nonincrease"]) / len(entries),
             "hit_1pct_rate": sum(1 for e in entries if e["hit_1pct"]) / len(entries),
             "hit_5pct_rate": sum(1 for e in entries if e["hit_5pct"]) / len(entries),
             "finite_rate": sum(1 for e in entries if e["finite"]) / len(entries),
@@ -459,7 +466,10 @@ def evaluate_scene(
         "status": "failed" if failure else "complete",
         "failure": failure,
         "steps": done_steps,
-        "total_steps": total_steps,
+        "total_steps": full_steps,
+        "protocol": "development-native-history",
+        "compile_requested": compile_model,
+        "fused_requested": use_fused,
         "rollout_seconds": round(rollout_sec, 4),
         "ms_per_step": round(1000.0 * rollout_sec / max(done_steps, 1), 3),
         "steady_ms_per_step": round(
@@ -481,6 +491,7 @@ def main() -> None:
     p.add_argument("--scene", type=str, required=True, choices=[*ALL_OFFICIAL_SCENES, "all"])
     p.add_argument("--weights", type=Path, default=OFFICIAL_CKPT)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--weights-kind", choices=("online", "ema"), default="online")
     p.add_argument("--iters", type=int, default=None)
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--probe-ks", type=str, default="5,10,15,30")
@@ -501,6 +512,7 @@ def main() -> None:
             name,
             args.weights,
             device=device,
+            weights_kind=args.weights_kind,
             iters_override=args.iters,
             max_steps=args.max_steps,
             probe_ks=probe_ks,
@@ -517,7 +529,7 @@ def main() -> None:
             f"[{res['scene']:21s}] {res['status']:8s} {res['steps']:4d}/{res['total_steps']:<4d} "
             f"K={res['iterations']:2d} {res['ms_per_step']:6.2f} ms/f "
             f"gm_g={ps.get('gm_rel_grad', float('nan')):.4f} "
-            f"mono={ps.get('monotone_rate', float('nan')):.2f} "
+            f"end_nonincrease={ps.get('endpoint_nonincrease_rate', float('nan')):.2f} "
             f"bad_e={res['bad_edge_max']:.4f} depth={res['body_max_depth_mm']:.2f}mm",
             flush=True,
         )
