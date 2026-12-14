@@ -272,7 +272,7 @@ def build_solver(
         model, loaded_cfg, meta = load_npco_v2_checkpoint(
             ckpt_path,
             device=device,
-            use_ema=True,
+            use_ema="auto",
             eval_mode=True,
         )
         cfg = dataclasses.replace(
