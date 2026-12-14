@@ -78,7 +78,7 @@ def test_watch_promotion_errors_patience_and_replay(tmp_path, monkeypatch):
 
     def fake_run(args, cmd, log):
         calls.append(log)
-        if "nedo.bench_v2.unified" in cmd:
+        if "nedo.benchmark.unified_bench" in cmd:
             assert "--scenes" not in cmd and cmd[cmd.index("--profile") + 1] == "extended"
             name = cmd[cmd.index("--name") + 1]
             autobench.publish(

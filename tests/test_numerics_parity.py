@@ -15,24 +15,17 @@ Symmetric 3x3 solve:
   * ``physics.abd.math.solve_sym3x3_blocks``         torch f32/f64, scale-normalized cofactors
   * ``energy.tet_hessian.solve_sym3x3``              torch f32/f64, scale-normalized cofactors
   * ``numerics.sym3.solve_sym3x3``                   canonical torch copy (bitwise)
-  * ``nn.fused.v2_kernels._solve_sym3x3_blocks_inline``  Triton CUDA, scale-normalized cofactors
-  * ``nn.multigrid._solve_sym3x3_f64``               torch f64, unnormalized cofactors + diag fallback
-  * ``numerics.sym3.solve_sym3x3_fallback``          canonical torch copy (bitwise)
-  * ``nn.fused.batched_hoi._solve_sym3x3_f64_wp``    Warp (repointed to ``numerics.warp_sym3``),
-                                                     f64 registers -> f32 ``wp.vec3`` + diag fallback
+  * ``numerics.sym3.solve_sym3x3_fallback``          canonical torch f64, unnormalized cofactors + diag fallback
+  * ``numerics.warp_sym3.solve_sym3x3_f64_wp``       canonical Warp f64 registers -> f32 ``wp.vec3`` + diag fallback
 
 Small symmetric eigensolvers:
-  * ``nn.sa_amg._eigh3x3_jacobi``                    torch 3x3 cyclic Jacobi (ascending)
+  * ``numerics.sa_amg._eigh3x3_jacobi``              torch 3x3 cyclic Jacobi (ascending)
   * ``numerics.sym3.eigh3x3_jacobi``                 canonical torch copy (bitwise)
-  * ``nn.sa_amg._eigh3x3_fast``                      torch 3x3 (cuSOLVER eager / Jacobi capture)
-  * ``nn.sa_amg._eigh_sym_jacobi``                   torch batched DxD cyclic Jacobi (unsorted)
+  * ``numerics.sa_amg._eigh3x3_fast``                torch 3x3 (cuSOLVER eager / Jacobi capture)
+  * ``numerics.sa_amg._eigh_sym_jacobi``             torch batched DxD cyclic Jacobi (unsorted)
   * ``numerics.sym3.eigh_sym_jacobi``                canonical torch copy (bitwise)
-  * ``nn.multigrid._jacobi_eigh_small``              torch CPU / fused CUDA round-robin Jacobi
-  * ``nn.fused.jacobi.jacobi_eigh_triton``           CUDA Warp f64 (m<=32), Warp f32 (fast_f32), Triton f64 (32<m<=64)
-  * ``nn.fused.jacobi._jacobi_eigh_triton_kernel``   CUDA raw Triton f64 kernel (all m<=64)
-  * ``nn.fused.sa_amg_kernels.sa_eigh3x3_sym_kernel`` CUDA Triton 3x3 (wraps ``v2_kernels._eigh3x3_f64``)
-  * ``nn.fused.v2_kernels._eigh3x3_f64``             CUDA Triton 3x3 inline device helper
-  * ``nn.fused.jacobi.spd_project_9x9_batched_wp``   CUDA Warp 9x9 PSD projection vs ``sa_amg._spd_project_small``
+  * ``kernels.dynamic_contact.dc_eigh3x3_warp``      Warp f64 3x3 symmetric eigensolver (CPU & CUDA)
+  * ``kernels.dynamic_contact.spd_project_9x9_batched_wp``  CUDA Warp 9x9 PSD projection vs ``sa_amg._spd_project_small``
 """
 
 from __future__ import annotations
@@ -47,9 +40,8 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from nedo.energy.tet_hessian import solve_sym3x3 as tet_solve_sym3x3
-from nedo.nn.fused.batched_hoi import _solve_sym3x3_f64_wp
-from nedo.nn.multigrid import _get_round_robin_tensors, _jacobi_eigh_small
-from nedo.nn.sa_amg import _eigh3x3_fast, _eigh3x3_jacobi, _eigh_sym_jacobi, _spd_project_small
+from nedo.kernels.dynamic_contact import dc_eigh3x3_warp
+from nedo.numerics.sa_amg import _eigh3x3_fast, _eigh3x3_jacobi, _eigh_sym_jacobi, _spd_project_small
 from nedo.numerics.sym3 import (
     eigh3x3_jacobi as canonical_eigh3x3_jacobi,
 )
@@ -78,14 +70,6 @@ from nedo.physics.abd.math import (
 from nedo.physics.abd.math import (
     unpack_sym3x3 as abd_unpack_sym3x3,
 )
-
-try:
-    import triton
-    import triton.language as tl
-
-    _HAS_TRITON = True
-except ImportError:
-    _HAS_TRITON = False
 
 _EPS32 = float(torch.finfo(torch.float32).eps)
 
@@ -237,27 +221,33 @@ def _check_eigh_invariants(
 
 
 def test_canonical_numerics_and_repointed_callers_outside_exam_closure() -> None:
-    """``nedo.numerics`` and repointed non-exam callers must stay strictly outside the locked exam closure."""
+    """Non-exam solver/network/training/HOI callers and Warp numerics must stay strictly outside the locked exam closure."""
     script = Path(__file__).resolve().parents[1] / "scripts" / "research" / "exam_closure.py"
     spec = importlib.util.spec_from_file_location("exam_closure", script)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    closed, _ = mod.closure()
+    closed, edges = mod.closure()
 
     assert "nedo.bench_v2" in closed and "nedo.eval" in closed
     for forbidden in (
-        "nedo.numerics",
-        "nedo.numerics.barrier",
-        "nedo.numerics.sym3",
         "nedo.numerics.warp_barrier",
         "nedo.numerics.warp_sym3",
+        "nedo.bench_hoi",
         "nedo.bench_hoi.physics_hoi",
-        "nedo.nn.fused.batched_hoi",
-        "nedo.nn.dynamic_contact_amg",
-        "nedo.nn.nonlinear_krylov_proto",
+        "nedo.solver",
+        "nedo.solver.unified",
+        "nedo.network",
+        "nedo.network.npco",
+        "nedo.train",
     ):
         assert forbidden not in closed, f"{forbidden} unexpectedly entered the exam import closure!"
+    # Locked exam physics/energy modules must never import nedo.numerics directly.
+    for src, dst, scope in edges:
+        if src.startswith(("nedo.bench_v2.", "nedo.eval.", "nedo.energy.", "nedo.physics.")):
+            assert not dst.startswith("nedo.numerics"), (
+                f"Locked/exam physics module {src} [{scope}] directly imports {dst}!"
+            )
 
 
 # =============================================================================================
@@ -343,7 +333,6 @@ def test_sym3_fallback_is_finite_on_degenerate_blocks() -> None:
 def _warp_sym3_probe(
     h6: wp.array2d(dtype=float),
     rhs: wp.array2d(dtype=float),
-    out_hoi: wp.array(dtype=wp.vec3),
     out_can: wp.array(dtype=wp.vec3),
 ):
     i = wp.tid()
@@ -356,13 +345,12 @@ def _warp_sym3_probe(
     r0 = rhs[i, 0]
     r1 = rhs[i, 1]
     r2 = rhs[i, 2]
-    out_hoi[i] = _solve_sym3x3_f64_wp(h00, h11, h22, h01, h02, h12, r0, r1, r2)
     out_can[i] = canonical_warp_solve_sym3x3(h00, h11, h22, h01, h02, h12, r0, r1, r2)
 
 
 @pytest.mark.parametrize("device", WARP_DEVICES)
-def test_warp_sym3_batched_hoi_matches_canonical_fallback(device: str) -> None:
-    """``batched_hoi._solve_sym3x3_f64_wp`` == ``numerics.warp_sym3`` == ``solve_sym3x3_fallback(eps=1e-9, reg_rel=1e-5)``."""
+def test_warp_sym3_matches_canonical_fallback(device: str) -> None:
+    """``numerics.warp_sym3.solve_sym3x3_f64_wp`` matches ``solve_sym3x3_fallback(eps=1e-9, reg_rel=1e-5)``."""
     wp.init()
     h6_spd, _ = _make_spd_sym3(48, seed=220, cond=1e4, scale=1.0, dtype=torch.float32)
     h6_stiff, _ = _make_spd_sym3(16, seed=221, cond=1e3, scale=1e15, dtype=torch.float32)
@@ -381,7 +369,6 @@ def test_warp_sym3_batched_hoi_matches_canonical_fallback(device: str) -> None:
     rhs = rhs.contiguous()
 
     dev = torch.device(device)
-    out_hoi = torch.empty((len(h6), 3), dtype=torch.float32, device=dev)
     out_can = torch.empty((len(h6), 3), dtype=torch.float32, device=dev)
     wp.launch(
         _warp_sym3_probe,
@@ -390,90 +377,14 @@ def test_warp_sym3_batched_hoi_matches_canonical_fallback(device: str) -> None:
         inputs=[
             wp.from_torch(h6.to(dev)),
             wp.from_torch(rhs.to(dev)),
-            wp.from_torch(out_hoi, dtype=wp.vec3),
             wp.from_torch(out_can, dtype=wp.vec3),
         ],
     )
     wp.synchronize_device(device)
-    hoi_cpu = out_hoi.cpu()
     can_cpu = out_can.cpu()
-    assert torch.equal(hoi_cpu, can_cpu), "batched_hoi._solve_sym3x3_f64_wp must be bitwise identical to numerics.warp_sym3"
 
     ref64 = canonical_solve_sym3x3_fallback(h6.double(), rhs.double(), eps=1e-9, reg_rel=1e-5)
-    _assert_close(hoi_cpu, ref64, rtol=4 * _EPS32, atol=4 * _EPS32 * float(ref64.abs().max()), what=f"warp sym3 ({device})")
-
-
-if _HAS_TRITON:
-    from nedo.nn.fused.v2_kernels import _eigh3x3_f64 as _v2_eigh3x3_f64
-    from nedo.nn.fused.v2_kernels import _solve_sym3x3_blocks_inline as _v2_solve_sym3x3_inline
-
-    @triton.jit
-    def _triton_sym3_probe_kernel(H6, RHS, OUT, N, ROWS: tl.constexpr, EPS: tl.constexpr, REG_REL: tl.constexpr):
-        pid = tl.program_id(0)
-        rows = pid * ROWS + tl.arange(0, ROWS)
-        valid = rows < N
-        a0 = tl.load(H6 + rows * 6 + 0, valid, 1.0)
-        b0 = tl.load(H6 + rows * 6 + 1, valid, 1.0)
-        c0 = tl.load(H6 + rows * 6 + 2, valid, 1.0)
-        d0 = tl.load(H6 + rows * 6 + 3, valid, 0.0)
-        e0 = tl.load(H6 + rows * 6 + 4, valid, 0.0)
-        f0 = tl.load(H6 + rows * 6 + 5, valid, 0.0)
-        rx = tl.load(RHS + rows * 3 + 0, valid, 0.0)
-        ry = tl.load(RHS + rows * 3 + 1, valid, 0.0)
-        rz = tl.load(RHS + rows * 3 + 2, valid, 0.0)
-        px, py, pz = _v2_solve_sym3x3_inline(a0, b0, c0, d0, e0, f0, rx, ry, rz, EPS, REG_REL)
-        tl.store(OUT + rows * 3 + 0, px, valid)
-        tl.store(OUT + rows * 3 + 1, py, valid)
-        tl.store(OUT + rows * 3 + 2, pz, valid)
-
-    @triton.jit
-    def _triton_v2_eigh3x3_probe_kernel(H6, EVALS, EVECS, M, ROWS: tl.constexpr):
-        pid = tl.program_id(0)
-        rows = pid * ROWS + tl.arange(0, ROWS)
-        valid = rows < M
-        a00 = tl.load(H6 + rows * 6 + 0, valid, 0.0)
-        a11 = tl.load(H6 + rows * 6 + 1, valid, 0.0)
-        a22 = tl.load(H6 + rows * 6 + 2, valid, 0.0)
-        a01 = tl.load(H6 + rows * 6 + 3, valid, 0.0)
-        a02 = tl.load(H6 + rows * 6 + 4, valid, 0.0)
-        a12 = tl.load(H6 + rows * 6 + 5, valid, 0.0)
-        e0, e1, e2, v00, v10, v20, v01, v11, v21, v02, v12, v22 = _v2_eigh3x3_f64(a00, a11, a22, a01, a02, a12)
-        tl.store(EVALS + rows * 3 + 0, e0, valid)
-        tl.store(EVALS + rows * 3 + 1, e1, valid)
-        tl.store(EVALS + rows * 3 + 2, e2, valid)
-        base = rows * 9
-        tl.store(EVECS + base + 0, v00, valid)
-        tl.store(EVECS + base + 1, v01, valid)
-        tl.store(EVECS + base + 2, v02, valid)
-        tl.store(EVECS + base + 3, v10, valid)
-        tl.store(EVECS + base + 4, v11, valid)
-        tl.store(EVECS + base + 5, v12, valid)
-        tl.store(EVECS + base + 6, v20, valid)
-        tl.store(EVECS + base + 7, v21, valid)
-        tl.store(EVECS + base + 8, v22, valid)
-
-
-@pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("scale", [1e-4, 1.0, 1e15, 1e25])
-def test_triton_v2_solve_sym3x3_inline_matches_abd(dtype: torch.dtype, scale: float) -> None:
-    """``v2_kernels._solve_sym3x3_blocks_inline`` (Triton CUDA) matches ``abd.math.solve_sym3x3_blocks``.
-
-    Triton fuses ``b*c - f*f`` into hardware FMAs whereas eager PyTorch rounds each product separately;
-    Cramer's-rule cofactors amplify 1-ULP differences by O(cond^2), so float32 is tested at cond=10
-    (det_norm ~ O(0.1)) and float64 at cond=1e4 (det_norm ~ O(1e-7)).
-    """
-    cond = 10.0 if dtype == torch.float32 else 1e4
-    h6, _ = _make_spd_sym3(64, seed=230, cond=cond, scale=scale, dtype=dtype)
-    rhs = torch.randn((64, 3), generator=torch.Generator().manual_seed(231), dtype=dtype) * scale
-    h6_d = h6.cuda().contiguous()
-    rhs_d = rhs.cuda().contiguous()
-    out_d = torch.empty_like(rhs_d)
-    _triton_sym3_probe_kernel[(1,)](h6_d, rhs_d, out_d, len(h6), ROWS=64, EPS=1e-12, REG_REL=1e-6)
-    ref = abd_solve_sym3x3_blocks(h6_d, rhs_d, eps=1e-12, reg_rel=1e-6)
-    tol = 1e-5 if dtype == torch.float32 else 1e-8
-    _assert_close(out_d.cpu(), ref.cpu(), rtol=tol, atol=tol * float(ref.abs().max()), what=f"v2 inline sym3 {dtype} scale={scale}")
+    _assert_close(can_cpu, ref64, rtol=4 * _EPS32, atol=4 * _EPS32 * float(ref64.abs().max()), what=f"warp sym3 ({device})")
 
 
 @_FAST
@@ -496,10 +407,10 @@ def test_sym3_all_torch_solvers_agree_on_spd_fuzz(log_scale: float, log_cond: fl
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "FINDING sym3-indefinite-no-fallback: physics.abd.math.solve_sym3x3_blocks, energy.tet_hessian.solve_sym3x3, "
-        "and nn.fused.v2_kernels._solve_sym3x3_blocks_inline clamp det >= 1e-18 with NO diagonal fallback, so on "
-        "indefinite 3x3 blocks (det <= 0) they blow up by ~1e18 while nn.multigrid._solve_sym3x3_f64 and "
-        "nn.fused.batched_hoi._solve_sym3x3_f64_wp safely fall back to rhs_i / |a_ii|."
+        "FINDING sym3-indefinite-no-fallback: physics.abd.math.solve_sym3x3_blocks and "
+        "energy.tet_hessian.solve_sym3x3 clamp det >= 1e-18 with NO diagonal fallback, so on "
+        "indefinite 3x3 blocks (det <= 0) they blow up by ~1e18 while numerics.sym3.solve_sym3x3_fallback "
+        "and numerics.warp_sym3.solve_sym3x3_f64_wp safely fall back to rhs_i / |a_ii|."
     ),
 )
 def test_sym3_indefinite_block_matches_fallback() -> None:
@@ -513,7 +424,7 @@ def test_sym3_indefinite_block_matches_fallback() -> None:
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "FINDING sym3-unnormalized-overflow: nn.multigrid._solve_sym3x3_f64 computes unnormalized cofactors/det, "
+        "FINDING sym3-unnormalized-overflow: numerics.sym3.solve_sym3x3_fallback computes unnormalized cofactors/det, "
         "which overflows float64 when ||H|| >= 1e103 (det ~ 1e309 -> inf, safe = inf > inf is False) and silently "
         "drops to the diagonal fallback (~20% error on coupled SPD blocks), whereas scale-normalized "
         "solve_sym3x3_blocks stays exact (~1e-16)."
@@ -525,7 +436,7 @@ def test_sym3_multigrid_fallback_handles_extreme_scale_f64() -> None:
     rhs = torch.tensor([[1.0, -1.0, 0.5]], dtype=torch.float64) * 1e110
     x_ref = torch.linalg.solve(a, rhs[0]).unsqueeze(0)
     x_fb = canonical_solve_sym3x3_fallback(h6, rhs, eps=1e-9, reg_rel=0.0)
-    _assert_close(x_fb, x_ref, rtol=1e-6, atol=1e-6, what="multigrid sym3 huge scale")
+    _assert_close(x_fb, x_ref, rtol=1e-6, atol=1e-6, what="fallback sym3 huge scale")
 
 
 # =============================================================================================
@@ -534,7 +445,7 @@ def test_sym3_multigrid_fallback_handles_extreme_scale_f64() -> None:
 
 
 def test_canonical_jacobi_eigh_bitwise_matches_sa_amg() -> None:
-    """``numerics.sym3.{eigh3x3_jacobi,eigh_sym_jacobi}`` are bitwise identical to ``nn.sa_amg``."""
+    """``numerics.sym3.{eigh3x3_jacobi,eigh_sym_jacobi}`` are bitwise identical to ``numerics.sa_amg``."""
     a3 = _make_sym_batch(24, 3, seed=301, mode="generic")
     ev_c3, vec_c3 = canonical_eigh3x3_jacobi(a3)
     ev_s3, vec_s3 = _eigh3x3_jacobi(a3)
@@ -550,7 +461,7 @@ def test_canonical_jacobi_eigh_bitwise_matches_sa_amg() -> None:
 
 @pytest.mark.parametrize("mode", ["generic", "repeated", "illcond", "indefinite", "zero", "identity"])
 def test_eigh3x3_cpu_implementations_match_torch_eigh(mode: str) -> None:
-    """3x3 symmetric eigensolvers on CPU (``sa_amg._eigh3x3_jacobi``, ``_eigh3x3_fast``, ``_eigh_sym_jacobi``, ``multigrid._jacobi_eigh_small``)."""
+    """3x3 symmetric eigensolvers on CPU (``sa_amg._eigh3x3_jacobi``, ``_eigh3x3_fast``, ``_eigh_sym_jacobi``)."""
     a = _make_sym_batch(16, 3, seed=310, mode=mode, cond=1e8)
 
     ev_j3, vec_j3 = _eigh3x3_jacobi(a, sweeps=6)
@@ -571,18 +482,11 @@ def test_eigh3x3_cpu_implementations_match_torch_eigh(mode: str) -> None:
         expect_sorted=False, what=f"sa_amg._eigh_sym_jacobi 3x3 ({mode})",
     )
 
-    for idx in range(4):
-        ev_mg, vec_mg = _jacobi_eigh_small(a[idx], sweeps=8)
-        _check_eigh_invariants(
-            a[idx], ev_mg, vec_mg, eval_rtol=1e-12, eval_atol=1e-13, recon_rtol=1e-12, ortho_atol=1e-12,
-            expect_sorted=False, what=f"multigrid._jacobi_eigh_small CPU 3x3 ({mode})[{idx}]",
-        )
-
 
 @pytest.mark.parametrize("dim", [6, 9, 15, 24])
 @pytest.mark.parametrize("mode", ["generic", "repeated", "illcond", "indefinite", "zero"])
 def test_eigh_small_cpu_implementations_match_torch_eigh(dim: int, mode: str) -> None:
-    """General small DxD eigensolvers on CPU (``sa_amg._eigh_sym_jacobi`` & ``multigrid._jacobi_eigh_small``)."""
+    """General small DxD eigensolver on CPU (``sa_amg._eigh_sym_jacobi``)."""
     a = _make_sym_batch(3, dim, seed=320 + dim, mode=mode, cond=1e6)
 
     ev_sa, vec_sa = _eigh_sym_jacobi(a, sweeps=10)
@@ -591,107 +495,24 @@ def test_eigh_small_cpu_implementations_match_torch_eigh(dim: int, mode: str) ->
         expect_sorted=False, what=f"sa_amg._eigh_sym_jacobi {dim}x{dim} ({mode})",
     )
 
-    ev_mg, vec_mg = _jacobi_eigh_small(a[0], sweeps=10)
-    _check_eigh_invariants(
-        a[0], ev_mg, vec_mg, eval_rtol=1e-11, eval_atol=1e-12, recon_rtol=1e-11, ortho_atol=1e-11,
-        expect_sorted=False, what=f"multigrid._jacobi_eigh_small CPU {dim}x{dim} ({mode})",
-    )
 
-
-@pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
+@pytest.mark.parametrize("device", WARP_DEVICES)
 @pytest.mark.parametrize("mode", ["generic", "repeated", "illcond", "indefinite", "zero", "identity"])
-def test_eigh3x3_triton_sa_amg_and_v2_kernels_match_torch_eigh(mode: str) -> None:
-    """CUDA Triton ``sa_amg_kernels.sa_eigh3x3_sym_kernel`` and ``v2_kernels._eigh3x3_f64`` match ``torch.linalg.eigh``."""
-    from nedo.nn.fused.sa_amg_kernels import sa_eigh3x3_sym_kernel
-
+def test_dc_eigh3x3_warp_matches_torch_eigh(device: str, mode: str) -> None:
+    """Warp ``kernels.dynamic_contact.dc_eigh3x3_warp`` matches ``torch.linalg.eigh`` on CPU and CUDA."""
     a = _make_sym_batch(32, 3, seed=330, mode=mode, cond=1e8)
-    a_d = a.cuda().contiguous()
-    ev_sa = torch.empty((len(a), 3), dtype=torch.float64, device="cuda")
-    vec_sa = torch.empty((len(a), 3, 3), dtype=torch.float64, device="cuda")
-    sa_eigh3x3_sym_kernel[(1,)](a_d, ev_sa, vec_sa, len(a), ROWS=32)
+    ev_wp, vec_wp = dc_eigh3x3_warp(a.to(device).contiguous())
     _check_eigh_invariants(
-        a, ev_sa.cpu(), vec_sa.cpu(), eval_rtol=1e-12, eval_atol=1e-13, recon_rtol=1e-12, ortho_atol=1e-12,
-        expect_sorted=True, what=f"sa_eigh3x3_sym_kernel ({mode})",
-    )
-
-    h6_d = canonical_pack_sym3x3(a).cuda().contiguous()
-    ev_v2 = torch.empty_like(ev_sa)
-    vec_v2 = torch.empty_like(vec_sa)
-    _triton_v2_eigh3x3_probe_kernel[(1,)](h6_d, ev_v2, vec_v2, len(a), ROWS=32)
-    # sa_eigh3x3_sym_kernel calls _eigh3x3_f64 directly; on symmetric inputs they should match to ~1e-15.
-    _assert_close(ev_v2.cpu(), ev_sa.cpu(), rtol=1e-14, atol=1e-15, what=f"v2 _eigh3x3_f64 vs sa_eigh3x3 ({mode})")
-    _check_eigh_invariants(
-        a, ev_v2.cpu(), vec_v2.cpu(), eval_rtol=1e-12, eval_atol=1e-13, recon_rtol=1e-12, ortho_atol=1e-12,
-        expect_sorted=True, what=f"v2_kernels._eigh3x3_f64 ({mode})",
-    )
-
-
-@pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
-@pytest.mark.parametrize("dim", [3, 8, 15, 24, 32, 48])
-@pytest.mark.parametrize("mode", ["generic", "repeated", "illcond", "indefinite", "zero"])
-def test_jacobi_eigh_triton_and_warp_f64_match_torch_eigh(dim: int, mode: str) -> None:
-    """CUDA ``jacobi.jacobi_eigh_triton`` (Warp f64 for m<=32, Triton f64 for m=48) and raw Triton kernel."""
-    from nedo.nn.fused.jacobi import _jacobi_eigh_triton_kernel, jacobi_eigh_triton
-
-    a = _make_sym_batch(1, dim, seed=340 + dim, mode=mode, cond=1e8)[0]
-    a_d = a.cuda().contiguous()
-    p_r, q_r = _get_round_robin_tensors(dim, a_d.device)
-
-    res = jacobi_eigh_triton(a_d, p_r, q_r, sweeps=12, fast_f32=False)
-    assert res is not None
-    ev_f64, vec_f64 = res
-    _check_eigh_invariants(
-        a, ev_f64.cpu(), vec_f64.cpu(), eval_rtol=1e-11, eval_atol=1e-12, recon_rtol=1e-11, ortho_atol=1e-11,
-        expect_sorted=False, what=f"jacobi_eigh_triton(f64) {dim}x{dim} ({mode})",
-    )
-
-    # Also invoke raw Triton kernel directly for every dim (including m <= 32 where wrapper picks Warp).
-    m_even = dim + (dim % 2)
-    half = m_even // 2
-    n_rounds = m_even - 1
-    m_pad = triton.next_power_of_2(m_even)
-    half_pad = triton.next_power_of_2(half)
-    b_buf = a_d.new_empty((m_even, m_even))
-    vt_buf = a_d.new_empty((m_even, m_even))
-    ev_tr = a_d.new_empty((dim,))
-    vec_tr = a_d.new_empty((dim, dim))
-    _jacobi_eigh_triton_kernel[(1,)](
-        a_d, b_buf, vt_buf, ev_tr, vec_tr, p_r.contiguous(), q_r.contiguous(),
-        M_REAL=dim, M_EVEN=m_even, HALF=half, M_PAD=m_pad, HALF_PAD=half_pad,
-        N_ROUNDS=n_rounds, MAX_SWEEPS=12, num_warps=4 if m_even <= 32 else 8,
-    )
-    _check_eigh_invariants(
-        a, ev_tr.cpu(), vec_tr.cpu(), eval_rtol=1e-11, eval_atol=1e-12, recon_rtol=1e-11, ortho_atol=1e-11,
-        expect_sorted=False, what=f"_jacobi_eigh_triton_kernel {dim}x{dim} ({mode})",
-    )
-
-
-@pytest.mark.cuda
-@pytest.mark.parametrize("dim", [3, 8, 15, 24, 32])
-@pytest.mark.parametrize("mode", ["generic", "repeated", "indefinite", "zero"])
-def test_jacobi_eigh_warp_fast_f32_matches_torch_eigh(dim: int, mode: str) -> None:
-    """CUDA Warp rescaled-f32 eigensolver (``fast_f32=True``) matches ``torch.linalg.eigh`` to f32 budget."""
-    from nedo.nn.fused.jacobi import jacobi_eigh_triton
-
-    a = _make_sym_batch(1, dim, seed=350 + dim, mode=mode, cond=1e3)[0]
-    a_d = a.cuda().contiguous()
-    p_r, q_r = _get_round_robin_tensors(dim, a_d.device)
-    res = jacobi_eigh_triton(a_d, p_r, q_r, sweeps=10, fast_f32=True)
-    assert res is not None
-    ev_f32, vec_f32 = res
-    _check_eigh_invariants(
-        a, ev_f32.cpu(), vec_f32.cpu(), eval_rtol=5e-5, eval_atol=1e-5, recon_rtol=5e-5, ortho_atol=5e-5,
-        expect_sorted=False, what=f"jacobi_eigh_triton(fast_f32) {dim}x{dim} ({mode})",
+        a, ev_wp.cpu(), vec_wp.cpu(), eval_rtol=1e-12, eval_atol=1e-13, recon_rtol=1e-12, ortho_atol=1e-12,
+        expect_sorted=True, what=f"dc_eigh3x3_warp ({device}, {mode})",
     )
 
 
 @pytest.mark.cuda
 @pytest.mark.parametrize("mode", ["generic", "repeated", "indefinite", "zero"])
 def test_spd_project_9x9_warp_matches_torch_eigh(mode: str) -> None:
-    """``jacobi.spd_project_9x9_batched_wp`` matches exact ``torch.linalg.eigh`` PSD projection."""
-    from nedo.nn.fused.jacobi import spd_project_9x9_batched_wp
+    """``kernels.dynamic_contact.spd_project_9x9_batched_wp`` matches exact ``torch.linalg.eigh`` PSD projection."""
+    from nedo.kernels.dynamic_contact import spd_project_9x9_batched_wp
 
     a = _make_sym_batch(16, 9, seed=360, mode=mode)
     a_d = a.cuda().contiguous()
@@ -704,78 +525,3 @@ def test_spd_project_9x9_warp_matches_torch_eigh(mode: str) -> None:
     ref = (vec * ev.clamp_min(0.0)[:, None, :]) @ vec.transpose(-1, -2)
     scale = float(ref.abs().max())
     _assert_close(got_wp.cpu(), ref, rtol=1e-11, atol=1e-12 + 1e-11 * scale, what=f"spd_project_9x9 ({mode})")
-
-
-@pytest.mark.cuda
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "FINDING jacobi-small-scale-tol: nn/fused/jacobi.py Warp f64 (_WP_JACOBI_F64_SRC) and Triton f64 "
-        "(_jacobi_eigh_triton_kernel) set convergence tol = 1e-12 * max(mx, 1.0) instead of 1e-12 * mx, so "
-        "for symmetric matrices with ||A|| ~ 1e-13, sweep_off <= 1e-12 triggers early exit after 1 sweep "
-        "(~6% relative eigenvalue error vs 1e-15 for torch.linalg.eigh)."
-    ),
-)
-def test_jacobi_warp_f64_small_scale_relative_accuracy() -> None:
-    from nedo.nn.fused.jacobi import jacobi_eigh_triton
-
-    a = _make_sym_batch(1, 8, seed=370, mode="generic", scale=1e-13)[0]
-    a_d = a.cuda().contiguous()
-    p_r, q_r = _get_round_robin_tensors(8, a_d.device)
-    res = jacobi_eigh_triton(a_d, p_r, q_r, sweeps=12, fast_f32=False)
-    assert res is not None
-    _check_eigh_invariants(
-        a, res[0].cpu(), res[1].cpu(), eval_rtol=1e-10, eval_atol=0.0, recon_rtol=1e-10, ortho_atol=1e-11,
-        expect_sorted=False, what="Warp f64 scale=1e-13",
-    )
-
-
-@pytest.mark.cuda
-@pytest.mark.skipif(not _HAS_TRITON, reason="Triton required")
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "FINDING v2-eigh3x3-abs-threshold: nn/fused/v2_kernels._jacobi_rot3 (used by sa_eigh3x3_sym_kernel) "
-        "gates Givens rotations on absolute |a_pq| > 1e-30 instead of relative 1e-30 * (|app| + |aqq| + 1e-30), "
-        "skipping every rotation when ||A|| ~ 1e-32 (~10% relative error vs 2e-16 for sa_amg._eigh3x3_jacobi)."
-    ),
-)
-def test_triton_eigh3x3_tiny_scale_matches_sa_amg() -> None:
-    from nedo.nn.fused.sa_amg_kernels import sa_eigh3x3_sym_kernel
-
-    a = _make_sym_batch(4, 3, seed=371, mode="generic", scale=1e-32)
-    ev_sa, vec_sa = _eigh3x3_jacobi(a, sweeps=6)
-    _check_eigh_invariants(
-        a, ev_sa, vec_sa, eval_rtol=1e-12, eval_atol=0.0, recon_rtol=1e-12, ortho_atol=1e-12,
-        expect_sorted=True, what="sa_amg 3x3 scale=1e-32",
-    )
-    ev_tr = torch.empty((len(a), 3), dtype=torch.float64, device="cuda")
-    vec_tr = torch.empty((len(a), 3, 3), dtype=torch.float64, device="cuda")
-    sa_eigh3x3_sym_kernel[(1,)](a.cuda().contiguous(), ev_tr, vec_tr, len(a), ROWS=16)
-    _check_eigh_invariants(
-        a, ev_tr.cpu(), vec_tr.cpu(), eval_rtol=1e-12, eval_atol=0.0, recon_rtol=1e-12, ortho_atol=1e-12,
-        expect_sorted=True, what="triton sa_eigh3x3 scale=1e-32",
-    )
-
-
-@pytest.mark.cuda
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "FINDING jacobi-fast-f32-illcond: jacobi_eigh_triton(..., fast_f32=True) computes in rescaled float32 "
-        "with sweeps capped at 6; on ill-conditioned matrices (cond=1e10), the smallest eigenvalues are swamped "
-        "by float32 rounding (~1e-7 * lambda_max, >100% relative error on lambda_min)."
-    ),
-)
-def test_jacobi_warp_fast_f32_ill_conditioned_small_eigenvalue() -> None:
-    from nedo.nn.fused.jacobi import jacobi_eigh_triton
-
-    a = _make_sym_batch(1, 12, seed=372, mode="illcond", cond=1e10)[0]
-    a_d = a.cuda().contiguous()
-    p_r, q_r = _get_round_robin_tensors(12, a_d.device)
-    res = jacobi_eigh_triton(a_d, p_r, q_r, sweeps=12, fast_f32=True)
-    assert res is not None
-    ev_got = torch.sort(res[0].cpu()).values
-    ev_ref = torch.linalg.eigh(a)[0]
-    # Check elementwise relative error on every eigenvalue (including lambda_min = 1.0 vs lambda_max = 1e10).
-    _assert_close(ev_got, ev_ref, rtol=1e-3, atol=0.0, what="Warp fast_f32 cond=1e10 elementwise evals")

@@ -4,6 +4,7 @@ for exact C^2 tangential Coulomb friction 3x3 SPD Hessian blocks (PROB-003).
 from __future__ import annotations
 
 import math
+import types
 
 import pytest
 import torch
@@ -19,8 +20,6 @@ from nedo.energy.cloth_hessian import (
 )
 from nedo.energy.physical import Energy
 from nedo.model import ModelBuilder
-from nedo.nn.network import LearnedOptimizer
-from nedo.solver.solver import Solver
 from nedo.state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
 
 
@@ -383,14 +382,13 @@ def test_gpu_packed_cloth_hessian_with_friction_matches_single() -> None:
         contact_model="ipc",
         barrier_eps=1e-3,
     )
-    sol_cfg = SolverConfig(dat=False, cuda_graph=False)
+    empty_pairs = ContactPairs(*(torch.empty(0, dtype=torch.int32, device=device) for _ in range(4)))
     episodes = []
     xs = []
     for n in (4, 5):
         rest, faces = _grid_mesh(n, 0.02, device)
         model = ModelBuilder(rest, faces).build(material, physics)
-        net = LearnedOptimizer().to(device).eval()
-        solver = Solver(model, net, torch.empty((0, 3), dtype=torch.int32, device=device), config=sol_cfg)
+        solver = types.SimpleNamespace(model=model)
         x = rest.clone()
         pos_prev = rest.clone()
         pos_prev[:, 0] -= 0.5 * physics.friction_eps * dt
@@ -408,11 +406,10 @@ def test_gpu_packed_cloth_hessian_with_friction_matches_single() -> None:
             velocity=torch.zeros_like(x),
             inertial=x,
             candidate=x,
-            history=net.initial_history(x[None]),
-            collision_snapshot=ContactSnapshot(x, solver._empty_pairs),
+            collision_snapshot=ContactSnapshot(x, empty_pairs),
             body_contact=bc,
         )
-        episodes.append(type("Ep", (), {"solver": solver, "state": state, "cloth_contact": False})())
+        episodes.append(types.SimpleNamespace(solver=solver, state=state, cloth_contact=False))
         xs.append(x)
 
     packed_h6, _ = cloth_block_hessian6_packed(episodes, torch.cat(xs, dim=0), spd_floor=0.0)

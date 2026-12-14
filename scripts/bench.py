@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 
-from nedo.bench_v2.unified import main
+from nedo.benchmark.unified_bench import main
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

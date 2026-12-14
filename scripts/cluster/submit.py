@@ -293,13 +293,13 @@ def _render_run_sh(
         launch_line = (
             f'"${{TRAIN_PYTHON[@]}}" -u -m torch.distributed.run --standalone '
             f"--nproc_per_node={n_gpus} --master_port={port} \\\n"
-            f"  -m nedo.train.multiphysics.generalist \\\n"
+            f"  -m nedo.train \\\n"
             f"  --out {shlex.quote(out_dir)} \\\n"
             f"  {extra_str}"
         )
     else:
         launch_line = (
-            f'"${{TRAIN_PYTHON[@]}}" -u -m nedo.train.multiphysics.generalist \\\n'
+            f'"${{TRAIN_PYTHON[@]}}" -u -m nedo.train \\\n'
             f"  --out {shlex.quote(out_dir)} \\\n"
             f"  {extra_str}"
         )
@@ -824,7 +824,7 @@ export TRITON_CACHE_DIR="$LOCAL_CACHE/triton_cache"
 export WARP_CACHE_PATH="$LOCAL_CACHE/warp_cache"
 export WARP_CACHE_DIR="$LOCAL_CACHE/warp_cache"
 {mps_setup}{cuda_dev_line}
-{taskset_prefix}"${{CMD_PREFIX[@]}}" {REMOTE_PYTHON} -u -m nedo.train.multiphysics.generalist --out {shlex.quote(out_dir)} {extra_str}
+{taskset_prefix}"${{CMD_PREFIX[@]}}" {REMOTE_PYTHON} -u -m nedo.train --out {shlex.quote(out_dir)} {extra_str}
 """
 
 

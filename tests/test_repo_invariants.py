@@ -127,18 +127,43 @@ def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> N
     assert repo_lint.check_cuda_graph_safety(REPO_ROOT) == []
 
     fake_repo = tmp_path / "repo"
-    target = fake_repo / "src" / "nedo" / "nn" / "multigrid.py"
-    target.parent.mkdir(parents=True)
-    target.write_text(
-        "class M:\n"
-        "    def _apply_krylov_trust_and_backtrack_single(self, x): return x.new_tensor(1.0)\n"
-        "    def _apply_momentum_conservation_single(self, x): return x.item()\n"
-        "    def _apply_momentum_conservation_packed(self, x): return x\n",
+    dispatch_target = fake_repo / "src" / "nedo" / "kernels" / "dispatch.py"
+    dispatch_target.parent.mkdir(parents=True)
+    dispatch_target.write_text(
+        "def build_local_metric_f64_fused(x): return x.new_tensor(1.0)\n"
+        "def solve_subspace_4d_fused(x): return x.item()\n",
+        encoding="utf-8",
+    )
+    graph_target = fake_repo / "src" / "nedo" / "kernels" / "cuda_graph.py"
+    graph_target.write_text(
+        "class G:\n"
+        "    def run(self, x): return x\n",
         encoding="utf-8",
     )
     errs = repo_lint.check_cuda_graph_safety(fake_repo)
     assert any("new_tensor" in e for e in errs)
     assert any("item" in e for e in errs)
+
+
+def test_architecture_dependency_lint_passes_and_catches_violations(tmp_path: Path) -> None:
+    assert repo_lint.check_architecture_dependencies(REPO_ROOT) == []
+
+    fake_repo = tmp_path / "repo"
+    solver_bad = fake_repo / "src" / "nedo" / "solver" / "bad.py"
+    solver_bad.parent.mkdir(parents=True)
+    solver_bad.write_text(
+        "from ..bench_v2.problem import BenchProblem\n"
+        "from nedo.vnext import UnifiedSolver\n",
+        encoding="utf-8",
+    )
+    train_bad = fake_repo / "src" / "nedo" / "train" / "bad.py"
+    train_bad.parent.mkdir(parents=True)
+    train_bad.write_text("from ..checkpoint import load_optimizer\n", encoding="utf-8")
+
+    errs = repo_lint.check_architecture_dependencies(fake_repo)
+    assert any("core layer 'nedo.solver' must not import 'nedo.bench_v2.problem'" in e for e in errs), errs
+    assert any("retired package 'nedo.vnext'" in e for e in errs), errs
+    assert any("locked-exam shim 'nedo.checkpoint'" in e for e in errs), errs
 
 
 def test_live_markdown_docs_and_agents_budget() -> None:

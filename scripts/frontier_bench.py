@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shadow Health-Check & Tier-4 60Hz Real-Time Latency CLI for NeDO Frontier Scenes.
 
-Evaluates any candidate NeDO checkpoint (including live autoresearch champions) on:
+Evaluates any candidate NPCO v2 checkpoint on:
   - Tier-4 Real-Time 60Hz Scale Suite (76k cloth, 30k 4-way multiphysics, 10k cable bundle)
   - Frontier Wave-3 New Physics / Robotics Manipulation Suite (6 OOD physics scenes)
 
@@ -11,13 +11,13 @@ Examples:
   # Dry-run validation (zero GPU compute):
   .venv/bin/python scripts/frontier_bench.py --suite all --compare-classical --dry-run --out-dir /tmp/frontier_dry
 
-  # Tier-4 76k 60Hz real-time latency vs PCG/Newton + Original NeDO on CUDA:
-  .venv/bin/python scripts/frontier_bench.py --suite tier4 --ckpt checkpoints/2026-12-10-foundation-v2-w128.pt \
-      --include-original-nedo --compare-classical --device cuda --out-dir /tmp/frontier_tier4
+  # Tier-4 76k 60Hz real-time latency vs PCG/Newton + No-GNN control on CUDA:
+  .venv/bin/python scripts/frontier_bench.py --suite tier4 --ckpt checkpoints/npco_v2.pt \
+      --include-no-gnn --compare-classical --device cuda --out-dir /tmp/frontier_tier4
 
-  # Full Wave-3 + Tier-4 shadow health check for an autoresearch champion:
-  .venv/bin/python scripts/frontier_bench.py --suite all --ckpt /path/to/champion.pt --name champion \
-      --include-original-nedo --compare-classical --device cuda --out-dir /tmp/frontier_shadow
+  # Full Wave-3 + Tier-4 shadow health check for an NPCO v2 candidate:
+  .venv/bin/python scripts/frontier_bench.py --suite all --ckpt checkpoints/npco_v2.pt --name npco_v2 \
+      --include-no-gnn --compare-classical --device cuda --out-dir /tmp/frontier_shadow
 """
 from __future__ import annotations
 
@@ -32,12 +32,13 @@ if _SRC_DIR not in sys.path:
 
 import torch
 
-from nedo.bench_v2.scorecard import ORIGINAL_NEDO_DEFAULT_CKPT
 from nedo.frontier_scenes.runner import (
     build_dry_run_plan,
     build_solvers,
     run_frontier_benchmark,
 )
+
+DEFAULT_NPCO_CKPT = "checkpoints/npco_v2.pt"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -55,7 +56,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ckpt",
         type=str,
         default=None,
-        help="Optional candidate NeDO checkpoint path (e.g., autoresearch champion)",
+        help=f"Optional candidate NPCO v2 checkpoint path (defaults to {DEFAULT_NPCO_CKPT} if no other solver is selected and file exists)",
     )
     p.add_argument(
         "--name",
@@ -64,15 +65,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional display label for --ckpt (default: checkpoint filename stem)",
     )
     p.add_argument(
-        "--include-original-nedo",
+        "--include-no-gnn",
         action="store_true",
-        help="Include Original NeDO anchor (checkpoints/2026-12-05.pt) in scorecard",
-    )
-    p.add_argument(
-        "--orig-ckpt",
-        type=str,
-        default=ORIGINAL_NEDO_DEFAULT_CKPT,
-        help="Override path for Original NeDO anchor checkpoint",
+        help="Include classical NPCO v2 2D control (no GNN) in scorecard",
     )
     p.add_argument(
         "--compare-classical",
@@ -119,7 +114,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional comma-separated subset of frontier scene_ids",
     )
-    p.add_argument("--no-fused", action="store_true", help="Disable FusedMultigridOptimizer Triton backend")
+    p.add_argument("--no-fused", action="store_true", help="Disable fused Warp/Triton kernels in NPCOv2Config")
     p.add_argument("--skip-protocol-b", action="store_true", help="Run Protocol A only on Wave-3 scenes")
     p.add_argument("--force-rebuild-ref", action="store_true", help="Rebuild Wave-3 float64 reference bundles")
     p.add_argument(
@@ -136,12 +131,16 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     scene_ids = [s.strip() for s in args.scenes.split(",") if s.strip()] if args.scenes else None
 
+    ckpt = args.ckpt
+    if ckpt is None and (not args.compare_classical) and (not args.include_no_gnn) and Path(DEFAULT_NPCO_CKPT).exists():
+        ckpt = DEFAULT_NPCO_CKPT
+
     if args.dry_run:
         plan = build_dry_run_plan(
             suite=args.suite,
-            ckpt=args.ckpt,
+            ckpt=ckpt,
             name=args.name,
-            include_original_nedo=args.include_original_nedo,
+            include_no_gnn=args.include_no_gnn,
             compare_classical=args.compare_classical,
             device=args.device,
             K=args.K,
@@ -159,16 +158,16 @@ def main(argv: list[str] | None = None) -> int:
 
     solvers = build_solvers(
         device=device,
-        ckpt=args.ckpt,
+        ckpt=ckpt,
         name=args.name,
-        include_original_nedo=args.include_original_nedo,
-        orig_ckpt=args.orig_ckpt,
+        include_no_gnn=args.include_no_gnn,
         compare_classical=args.compare_classical,
         use_fused=not args.no_fused,
     )
     if not solvers:
         raise SystemExit(
-            "No solvers selected: pass --ckpt <path>, --include-original-nedo, and/or --compare-classical."
+            f"No solvers selected: pass --ckpt <path> (or place {DEFAULT_NPCO_CKPT}), "
+            "--include-no-gnn, and/or --compare-classical."
         )
 
     ref_cache = Path(args.ref_cache) if args.ref_cache else (out_dir / "ref_cache")

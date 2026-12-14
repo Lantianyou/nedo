@@ -52,7 +52,7 @@
    - 刚体接触的**两大深水坑**：① 刚体级标量 DAT 截断（`t_body = min_{v∈body} t_v`）在窄缝旋转或贴面滑动时极易触发**旋转死锁（Rotational Locking）**，必须辅以切向/枢轴安全重投影；② 多点表面接触经重心雅可比 $J_b \in \mathbb{R}^{3\times 12}$ 回传产生稠密 **$12\times 12$ ABD 接触力矩块**，仅喂 $3\times 3$ 对角块给 `hess6` 会切碎偏心接触力矩耦合，必须进入 `SA-AMG` 刚体局部块。
 2. **低 $K$ 切向摩擦 Hessian 缺失、跨体连通性盲区与 `f32`/滞后失配（`solver_numerics`）**：
    - **实锤一阶缺陷**：[cloth_hessian.py](../src/nedo/energy/cloth_hessian.py)（第 38 行明注 `"Friction is ignored"`）及 `RodPegIPCProblem` 的 `hess6` **完全忽略了切向摩擦 SPD Hessian**；在 `fric_stick_slip` 的 stick 区间，$k_t = 2\mu\lambda_n / \epsilon_f$ 较布料面内弹性高 2~3 个数量级，缺失该块直接导致 $H_{3\times 3}^{-1}g$ 切向百倍过冲。
-   - **静态图盲区**：`LearnedNeDOSolver`（[solvers.py](../src/nedo/bench_v2/solvers.py)）仅在 `reset_scene()` 用静止刚度建图，且 [sa_amg.py](../src/nedo/nn/sa_amg.py) 将 IPC 接触锁死在对角块，粗网格无法单轮传递手↔物跨体接触力与扭矩（Stiff-GIPC MAS 的核心启示）。
+   - **静态图盲区**：`LearnedNeDOSolver`（[solvers.py](../src/nedo/bench_v2/solvers.py)）仅在 `reset_scene()` 用静止刚度建图，且 [sa_amg.py](../src/nedo/numerics/sa_amg.py) 将 IPC 接触锁死在对角块，粗网格无法单轮传递手↔物跨体接触力与扭矩（Stiff-GIPC MAS 的核心启示）。
    - **跨尺度与滞后失配**：紧压势垒 $k_n \sim 10^{10}$ 超出 IEEE-754 `f32` 24-bit 动态范围，且推理单步未对齐参考求解器的滞后法向载荷外循环不动点 $g(x;x)=0$。
 3. **非凸强摩擦参考真值分叉与抗作弊评测缺口（`physics_model` / 评测协议）**：
    - 强库仑摩擦多体抓取属非凸准变分不等式（Klarbring 非唯一性）；若参考轨迹处于分叉刀锋，闭环点对点 L2 误差会沦为伪信号；同时若缺少**负控金丝雀（低摩擦必滑脱）**与**静态蠕变率审计**，高阻尼/粘滞作弊难以被拦截。

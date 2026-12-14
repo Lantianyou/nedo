@@ -27,7 +27,6 @@ IPC log-barrier:
   * ``bench_v2.problem._ipc_potential_f64``             locked exam copy ``(phi, -phi')``
   * ``bench_hoi.physics_hoi.ipc_normal_stiffness_f64``  torch ``phi''``
   * ``physics.abd.servo._c2_log_barrier_one_sided``     torch pure barrier (no continuation)
-  * ``nn.fused.batched_hoi._ipc_barrier_val_grad_hess`` Warp f32, absolute gap clamp
 """
 
 from __future__ import annotations
@@ -55,7 +54,6 @@ from nedo.energy.tet_hessian import (
     _vertex_inertia_ground_kernel,
     compute_tet_dm_and_volume,
 )
-from nedo.nn.fused.batched_hoi import _ipc_barrier_val_grad_hess
 from nedo.numerics.barrier import ipc_barrier_derivatives as canonical_ipc_barrier
 from nedo.physics.abd.servo import _c2_log_barrier_one_sided
 from nedo.physics.abd.surface_ipc import ipc_barrier_derivatives as surface_ipc_barrier
@@ -642,21 +640,6 @@ def _ipc_warp_probe(
     stiff[i] = _ipc_contact_stiffness(d[i], radius, stiffness, barrier_eps)
 
 
-@wp.kernel
-def _hoi_barrier_probe(
-    d: wp.array(dtype=float),
-    d_hat: float,
-    kappa: float,
-    eps: float,
-    grad: wp.array(dtype=float),
-    hess: wp.array(dtype=float),
-):
-    i = wp.tid()
-    g, h = _ipc_barrier_val_grad_hess(d[i], d_hat, kappa, eps)
-    grad[i] = g
-    hess[i] = h
-
-
 def _run_ipc_probe(d32: torch.Tensor, device: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     wp.init()
     d = d32.to(device).contiguous()
@@ -686,45 +669,3 @@ def test_warp_contact_and_cloth_barrier_match_canonical(device: str) -> None:
     _assert_close(v, phi, rtol=1e-5, atol=_f32_barrier_tol(phi, sel), what="contact phi")
     _assert_close(ld, -dphi, rtol=1e-5, atol=_f32_barrier_tol(dphi, sel), what="contact load")
     _assert_close(s, d2phi, rtol=1e-5, atol=_f32_barrier_tol(d2phi, sel), what="cloth phi''")
-
-
-def _run_hoi_probe(d32: torch.Tensor, eps_abs: float, device: str) -> tuple[torch.Tensor, torch.Tensor]:
-    wp.init()
-    d = d32.to(device).contiguous()
-    grad, hess = torch.empty_like(d), torch.empty_like(d)
-    wp.launch(
-        _hoi_barrier_probe, len(d), device=device,
-        inputs=[wp.from_torch(d), D_HAT, STIFF / 3.0, eps_abs, wp.from_torch(grad), wp.from_torch(hess)],
-    )
-    wp.synchronize_device(device)
-    return grad.cpu(), hess.cpu()
-
-
-@pytest.mark.parametrize("device", WARP_DEVICES)
-def test_batched_hoi_barrier_matches_canonical_above_floor(device: str) -> None:
-    """``batched_hoi`` barrier with ``kappa = stiffness / 3`` == canonical (phi', phi'') on [eps, d_hat)."""
-    d32 = _barrier_samples(torch.float32)
-    grad, hess = _run_hoi_probe(d32, D_MIN, device)
-    _, dphi, d2phi = canonical_ipc_barrier(d32.double(), D_HAT, STIFF, BARRIER_EPS)
-    sel = d32.double() >= D_MIN
-    _assert_close(grad[sel], dphi[sel], rtol=1e-5, atol=_f32_barrier_tol(dphi, sel), what="hoi phi'")
-    _assert_close(hess[sel], d2phi[sel], rtol=1e-5, atol=_f32_barrier_tol(d2phi, sel), what="hoi phi''")
-
-
-@pytest.mark.parametrize("device", WARP_DEVICES)
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "FINDING hoi-barrier-floor: nn/fused/batched_hoi._ipc_barrier_val_grad_hess clamps the gap at an absolute "
-        "eps (default barrier_eps=1e-5 m) and returns the barrier derivatives at eps below it: constant phi' and "
-        "phi'' instead of the canonical C^2 continuation (phi' = -(l0 + k0 (d_min - d))). Contact force stops "
-        "growing below eps and phi'' is not d(phi')/dd there; it also takes kappa (= stiffness / 3) and an "
-        "absolute floor where every other implementation takes stiffness and a relative barrier_eps."
-    ),
-)
-def test_batched_hoi_barrier_matches_canonical_below_floor(device: str) -> None:
-    d32 = _barrier_samples(torch.float32)
-    grad, _ = _run_hoi_probe(d32, D_MIN, device)
-    _, dphi, _ = canonical_ipc_barrier(d32.double(), D_HAT, STIFF, BARRIER_EPS)
-    sel = d32.double() < D_MIN
-    _assert_close(grad[sel], dphi[sel], rtol=1e-5, atol=_f32_barrier_tol(dphi, sel), what="hoi phi' below floor")

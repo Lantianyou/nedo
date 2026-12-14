@@ -164,8 +164,8 @@ def test_procedural_hoi_dataset_smoke(tmp_path: Path, device: torch.device) -> N
 
 def test_hoi_structural_cliques_and_dynamic_contact_pack_invariants() -> None:
     """Every L2-MVP scene preserves all ABD 4-cliques cleanly and extracts valid zero-sum stencils & 12x12 Hessians."""
-    from nedo.nn import build_graph
-    from nedo.nn.sa_amg import ExactCliqueTopology
+    from nedo.numerics.coarsening import build_graph
+    from nedo.numerics.sa_amg import ExactCliqueTopology
 
     for sid in L2_MVP_SCENE_IDS:
         prob = build_hoi_scene(sid, device="cpu", num_frames=12)
@@ -197,37 +197,29 @@ def test_hoi_structural_cliques_and_dynamic_contact_pack_invariants() -> None:
 
 
 def test_dynamic_contact_learned_solver_checkpoint_participation() -> None:
-    """DynamicContactLearnedNeDOSolver executes cleanly and distinct network weights produce distinct steps."""
-    from nedo.bench_hoi.eval_hoi import DynamicContactLearnedNeDOSolver
-    from nedo.checkpoint import build_optimizer_from_config
-    from nedo.config import NetworkConfig
+    """NPCOv2BenchSolver executes cleanly on HOI and distinct network weights produce distinct steps."""
+    from nedo.benchmark import NPCOv2BenchSolver
+    from nedo.network import NPCOv2Net
+    from nedo.solver import NPCOv2Config
 
     dev = torch.device("cpu")
     prob = build_hoi_scene("hoi_rigid_block_grasp_lift", device=dev, num_frames=8)
+    cfg = NPCOv2Config(
+        width=32,
+        latent_dim=8,
+        use_learned_vcycle=True,
+        use_fused_kernels=False,
+        max_escalations=0,
+    )
 
-    def _make_net(seed: int):
+    def _make_net(seed: int) -> NPCOv2Net:
         torch.manual_seed(seed)
-        cfg = NetworkConfig(
-            width=32,
-            depth=1,
-            multigrid=True,
-            coarse_depth=2,
-            coarse_levels=2,
-            post_smooth=True,
-            per_vertex_scale=True,
-            local_features=True,
-            latent_dim=4,
-            hessian_features="diag3x3",
-            coarsen_mode="stiffness_twin_amg",
-            coarse_skip=True,
-            krylov_dim=6,
-            krylov_pre_residual=True,
-            krylov_res_encoder=True,
-            sa_amg_precond=True,
-            sa_amg_nn_residual=0.55,
-        )
-        net = build_optimizer_from_config(cfg, dev, train=False)
-        # Ensure non-zero output head weights (fresh MultigridOptimizer zero-inits direction heads)
+        net = NPCOv2Net(
+            use_learned_vcycle=cfg.use_learned_vcycle,
+            width=cfg.width,
+            latent_dim=cfg.latent_dim,
+        ).to(dev)
+        # Ensure non-zero output head weights (fresh NPCOv2Net zero-inits proposal/V-cycle heads)
         with torch.no_grad():
             for pname, p in net.named_parameters():
                 if "head" in pname:
@@ -235,21 +227,23 @@ def test_dynamic_contact_learned_solver_checkpoint_participation() -> None:
         net.eval()
         return net
 
-    s1 = DynamicContactLearnedNeDOSolver(_make_net(11), dev, name="dyn_seed11")
-    s2 = DynamicContactLearnedNeDOSolver(_make_net(29), dev, name="dyn_seed29")
+    s1 = NPCOv2BenchSolver(_make_net(11), cfg, name="npco_seed11")
+    s2 = NPCOv2BenchSolver(_make_net(29), cfg, name="npco_seed29")
     s1.reset_scene(prob)
     s2.reset_scene(prob)
 
     x = prob.initial_positions.clone()
     v = prob.initial_velocity.clone()
     ctrl = prob.control_at(2)
-    ctx = prob.prepare_step(x, None, ctrl)
+    ctx1 = prob.prepare_step(x, None, ctrl)
+    ctx2 = prob.prepare_step(x, None, ctrl)
 
-    out1 = s1.solve_step(prob, x, v, None, ctrl, ctx, K=4)
-    out2 = s2.solve_step(prob, x, v, None, ctrl, ctx, K=4)
+    out1 = s1.solve_step(prob, x, v, None, ctrl, ctx1, K=4)
+    out2 = s2.solve_step(prob, x, v, None, ctrl, ctx2, K=4)
     assert not out1.exploded and not out2.exploded
     assert bool(torch.isfinite(out1.positions).all()) and bool(torch.isfinite(out2.positions).all())
     assert prob.audit_penetrations(x, out1.positions, None, None).total_violations == 0
+    assert prob.audit_penetrations(x, out2.positions, None, None).total_violations == 0
     # Distinct network weights must genuinely participate in non-planar HOI updates
     diff = float((out1.positions - out2.positions).abs().max().item())
-    assert diff > 1e-8, f"Expected distinct network weights to differentiate DynamicContactLearnedNeDOSolver steps, got diff={diff:.3e}"
+    assert diff > 1e-8, f"Expected distinct network weights to differentiate NPCOv2BenchSolver steps, got diff={diff:.3e}"

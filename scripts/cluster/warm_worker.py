@@ -6,7 +6,7 @@ immutable checkout (`PYTHONPATH=<checkout>/src`) and serves newline-delimited
 JSON RPC requests over stdin/stdout:
   - Eliminates repeated Python/PyTorch/Warp/CUDA cold import (~10-20s/shard).
   - Keeps Float64 reference tensors hot in RAM (zero repeat NFS loads).
-  - Keeps up to 2 `LearnedNeDOSolver` checkpoints hot in memory (LRU by mtime).
+  - Keeps up to 2 `NPCOv2BenchSolver` checkpoints hot in memory (LRU by mtime).
   - Calls the EXACT locked `nedo.bench_v2` evaluators (`eval_protocol_a`,
     `eval_protocol_b`, `build_scene`, `load_or_build_reference`) bit-for-bit.
 """
@@ -45,8 +45,8 @@ def main() -> int:
             BenchSolver,
             BlockJacobiPCGSolver,
             DampedNewtonCCDSolver,
-            LearnedNeDOSolver,
         )
+        from nedo.benchmark.adapter import NPCOv2BenchSolver
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if device.type == "cuda":
@@ -60,17 +60,21 @@ def main() -> int:
 
     # In-RAM caches: read-only Float64 refs & LRU solver weights
     ref_cache_mem: dict[tuple[str, str, int | None], dict[str, Any]] = {}
-    solver_cache: OrderedDict[tuple[str, int, int, bool, str], LearnedNeDOSolver] = OrderedDict()
+    solver_cache: OrderedDict[tuple[str, int, int, bool, str], NPCOv2BenchSolver] = OrderedDict()
     max_cached_solvers = 2
 
-    def _get_learned_solver(ckpt_path: str, name: str, use_fused: bool) -> LearnedNeDOSolver:
+    def _get_learned_solver(ckpt_path: str, name: str, use_fused: bool) -> NPCOv2BenchSolver:
         st = Path(ckpt_path).stat()
         key = (str(Path(ckpt_path).resolve()), st.st_mtime_ns, st.st_size, bool(use_fused), name)
         if key in solver_cache:
             solver_cache.move_to_end(key)
             return solver_cache[key]
-        # Reuse existing weights if same file with different solver label? Keep simple & exact.
-        solver = LearnedNeDOSolver.from_checkpoint(ckpt_path, device=device, name=name, use_fused=use_fused)
+        solver = NPCOv2BenchSolver.from_checkpoint(
+            ckpt_path,
+            device=device,
+            name=name,
+            cfg_overrides={"use_fused_kernels": bool(use_fused and device.type == "cuda")},
+        )
         solver_cache[key] = solver
         while len(solver_cache) > max_cached_solvers:
             _, evicted = solver_cache.popitem(last=False)

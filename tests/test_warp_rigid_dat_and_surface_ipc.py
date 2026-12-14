@@ -11,7 +11,10 @@ from nedo.bench_hoi.scenes_stories import (
 )
 from nedo.collision.dat import RigidConsistentDAT, _project_halfspaces_pgs
 from nedo.collision.rigid_dat_kernels import project_halfspaces_pgs_np
-from nedo.nn.dynamic_contact_amg import extract_surface_ipc_contact_pack
+from nedo.numerics.dynamic_contact_amg import (
+    extract_problem_contact_pack,
+    extract_surface_ipc_contact_pack,
+)
 
 
 def test_nnls_6dof_halfspace_projection_matches_pgs_cpu() -> None:
@@ -44,7 +47,7 @@ def test_abd_batched_joints_and_energy_only_exact_parity_cpu() -> None:
 
     x0 = prob.initial_positions[sl].double()
     ctrl = prob.control_at(5)
-    prob.prepare_step(prob.initial_positions, None, ctrl)
+    ctx = prob.prepare_step(prob.initial_positions, None, ctrl)
     torch.manual_seed(7)
     q = x0 + 0.004 * torch.randn_like(x0)
     inertial = x0 + 0.002 * torch.randn_like(x0)
@@ -70,6 +73,12 @@ def test_abd_batched_joints_and_energy_only_exact_parity_cpu() -> None:
     assert eo_rel < 1e-12, f"ABD energy-only mismatch: {eo_rel:.3e}"
     assert g_rel < 1e-12, f"batched ABD grad mismatch: {g_rel:.3e}"
     assert h_rel < 1e-12, f"batched ABD hess6 mismatch: {h_rel:.3e}"
+
+    # Verify canonical extract_problem_contact_pack produces finite dynamic/joint stencils on CPU
+    cp = extract_problem_contact_pack(prob, prob.initial_positions, prob.initial_positions, ctx)
+    assert cp is not None
+    if cp.stencil_k33 is not None:
+        assert bool(torch.isfinite(cp.stencil_k33).all())
 
 
 @pytest.mark.cuda
@@ -205,72 +214,4 @@ def test_abd_warp_and_coupled_non_ipc_cuda_graph_parity_cuda(cuda_device: torch.
         assert abs(float(e_g_only - e_ref_only)) / max(abs(float(e_ref_only)), 1e-12) < 1e-6
         assert float((g_g - g_ref).norm() / g_ref.norm().clamp_min(1e-12)) < 1e-6
         assert float((h_g - h_ref).norm() / h_ref.norm().clamp_min(1e-12)) < 1e-6
-
-
-@pytest.mark.cuda
-def test_dynamic_contact_runner_graphed_vs_eager_parity_cuda(cuda_device: torch.device) -> None:
-    """Bucketed full-runner CUDA Graph matches eager DynamicContactNeuralRunner to <= 1e-4 m."""
-    from nedo.nn.dynamic_contact_amg import DynamicContactNeuralRunner
-    from nedo.nn.multigrid import MultigridOptimizer
-
-    dev = cuda_device
-    prob = build_story_soft_fingers_cloth_fold(device=dev)
-    net = MultigridOptimizer(
-        width=64,
-        depth=1,
-        coarse_depth=2,
-        sa_amg_precond=True,
-        krylov_dim=6,
-        hessian_features="diag3x3",
-        interface_features=True,
-        secant_momentum=True,
-        hessian_frame=True,
-        geom_features=True,
-        rodrigues_coarse=True,
-        krylov_res_encoder=True,
-        krylov_pre_residual=True,
-    ).to(dev).eval()
-
-    x0 = prob.initial_positions.float().clone()
-    ctrl = prob.control_at(6)
-    ctx = prob.prepare_step(x0, None, ctrl)
-    torch.manual_seed(23)
-    x_cur = x0 + 0.001 * torch.randn_like(x0)
-    _, grad, hess6 = prob.system.eval_all(x_cur, x0, x0, need_energy=False, need_grad=True, need_hess=True)
-    assert grad is not None and hess6 is not None
-
-    from nedo.bench_hoi.eval_hoi import _extract_problem_contact_pack
-    from nedo.nn import build_graph
-
-    cp = _extract_problem_contact_pack(prob, x_cur, x0, ctx)
-    v_stiff = ((hess6[:, 0] + hess6[:, 1] + hess6[:, 2]) / 3.0).clamp_min(1e-6)
-    graph = build_graph(prob.adjacency, prob.num_nodes, multigrid=True, vertex_stiffness=v_stiff)
-    pinned = prob.pinned
-    inert = prob.inertia_diag
-
-    r_eager = DynamicContactNeuralRunner(net, n_cg=12, use_cuda_graph=False)
-    r_graph = DynamicContactNeuralRunner(net, n_cg=12, use_cuda_graph=True)
-
-    u_e, h_e = r_eager(
-        gradient=grad[None], history=net.initial_history(x0[None]), pinned=pinned, graph=graph,
-        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=True,
-    )
-    u_g, h_g = r_graph(
-        gradient=grad[None], history=net.initial_history(x0[None]), pinned=pinned, graph=graph,
-        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=True,
-    )
-    # Run a second step to verify graph replay + Krylov state carryover!
-    u_e2, _ = r_eager(
-        gradient=grad[None] * 0.8, history=h_e, pinned=pinned, graph=graph,
-        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=False,
-    )
-    u_g2, _ = r_graph(
-        gradient=grad[None] * 0.8, history=h_g, pinned=pinned, graph=graph,
-        hessian6=hess6, inertia_diag=inert, positions=x_cur, contact_pack=cp, is_cold_start=False,
-    )
-    assert len(r_graph._runner_graphs) >= 1, "Expected bucketed CUDA graph to be captured"
-    diff1 = float((u_g - u_e).abs().max().item())
-    diff2 = float((u_g2 - u_e2).abs().max().item())
-    assert diff1 < 1e-4, f"Step 1 graphed vs eager mismatch: {diff1:.3e}"
-    assert diff2 < 1e-4, f"Step 2 graphed vs eager mismatch: {diff2:.3e}"
 

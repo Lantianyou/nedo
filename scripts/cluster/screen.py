@@ -16,8 +16,8 @@ from nedo.bench_v2.protocols import eval_protocol_a, eval_protocol_b
 from nedo.bench_v2.reference import load_or_build_reference, ref_cache_path
 from nedo.bench_v2.runner import _git_sha, _gpu_name, _set_deterministic
 from nedo.bench_v2.scenes_batch1 import build_scene
-from nedo.bench_v2.solvers import LearnedNeDOSolver
 from nedo.bench_v2.unified import DEFAULT_EXTENDED_REF_CACHE, DEFAULT_REF_CACHE, PROFILES
+from nedo.benchmark.adapter import NPCOv2BenchSolver
 
 
 class Overshoot(Exception):
@@ -64,8 +64,13 @@ def trial(ckpt: Path, scene: str, k: int, cache: Path | None, device: str, *, bo
     _set_deterministic(0)
     extended = scene in PROFILES["extended"]["scenes"]
     cache = cache or (DEFAULT_EXTENDED_REF_CACHE if extended else DEFAULT_REF_CACHE)
-    solver = LearnedNeDOSolver.from_checkpoint(ckpt, device=device, use_fused=True)
-    problem = build_scene(scene, device=torch.device(device))
+    dev = torch.device(device)
+    solver = NPCOv2BenchSolver.from_checkpoint(
+        ckpt,
+        device=dev,
+        cfg_overrides={"use_fused_kernels": (dev.type == "cuda")},
+    )
+    problem = build_scene(scene, device=dev)
     path = ref_cache_path(cache, problem)
     if not path.is_file():
         raise FileNotFoundError(f"No cached reference at {path}")

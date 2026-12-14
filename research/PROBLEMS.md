@@ -16,9 +16,9 @@
 | 四路对照特征 | 强制主归因桶 | 允许修改范围 | 禁止行为 |
 |---|---|---|---|
 | `F64 Newton` 本身不收敛、缺物理耦合或违反力学契约 | `physics_model` | `src/nedo/physics/`, `src/nedo/collision/`, `src/nedo/energy/`, `src/nedo/bench_hoi/` | 禁止靠调 NN 权重掩盖建模缺失 |
-| `F64 Newton` 健康，但 `Eager F32`（同算法或无 NN 预条件）发散/震荡/滞后 | `solver_numerics` | `src/nedo/nn/sa_amg.py`, `src/nedo/nn/multigrid.py`, `src/nedo/energy/*_hessian.py`, 步进/摩擦预条件逻辑 | 禁止在未修 `f32`/Hessian 缺陷前直接烧 DDP 调参 |
-| `Eager F32` 与 `Champion` 正常，仅 `Fused` / CUDA Graph 偏离或掉速 | `fused_perf` | `src/nedo/nn/fused/`, Warp/Triton 融合内核、定长缓冲与批并行引擎 | 禁止改变数学语义换速度（Eager/Fused 偏差须 $\le 10^{-4}\text{m}$） |
-| `F64` / `Eager` / `Fused` 数值基座均健康，仅 `Champion NN` 低 $K$ 泛化不足 | `nn_training` | `src/nedo/train/multiphysics/`, 网络结构、课程/采样分布、损失与 autoresearch 配置 | 禁止修改已锁定评测目录与 `src/nedo/nn/fused/` |
+| `F64 Newton` 健康，但 `Eager F32`（同算法或无 NN 预条件）发散/震荡/滞后 | `solver_numerics` | `src/nedo/numerics/`, `src/nedo/solver/`, `src/nedo/energy/*_hessian.py`, 步进/摩擦预条件逻辑 | 禁止在未修 `f32`/Hessian 缺陷前直接烧 DDP 调参 |
+| `Eager F32` 与 `Champion` 正常，仅 `Fused` / CUDA Graph 偏离或掉速 | `fused_perf` | `src/nedo/kernels/`, Warp/Triton 融合内核、定长缓冲与批并行引擎 | 禁止改变数学语义换速度（Eager/Fused 偏差须 $\le 10^{-4}\text{m}$） |
+| `F64` / `Eager` / `Fused` 数值基座均健康，仅 `Champion NN` 低 $K$ 泛化不足 | `nn_training` | `src/nedo/train/`, `src/nedo/network/`, 网络结构、课程/采样分布、损失与训练配置 | 禁止修改已锁定评测目录与 `src/nedo/kernels/` |
 
 ### 1.2 分层 Pareto 反跷跷板护栏（Tiered Pareto Non-Regression Gate）
 为根除单标量 `composite_score` 掩盖跨组退化（如 `t007` 压低 `friction_time` 却将 `manip` 拉坏 `+44.7%`）的问题，所有 `KEEP` / `CHAMPION` 晋级必须通过分层 Pareto 闸门：

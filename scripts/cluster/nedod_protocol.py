@@ -27,9 +27,13 @@ SOLVER_HASH_SUBDIRS: tuple[str, ...] = (
     "src/nedo/bench_v2",
     "src/nedo/eval",
     "src/nedo/physics",
-    "src/nedo/nn",
     "src/nedo/collision",
-    "src/nedo/checkpoint",
+    "src/nedo/network",
+    "src/nedo/solver",
+    "src/nedo/numerics",
+    "src/nedo/kernels",
+    "src/nedo/inference",
+    "src/nedo/benchmark",
 )
 
 _CKPT_SHA_MEMO: dict[tuple[str, int, int], str] = {}

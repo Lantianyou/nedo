@@ -13,7 +13,8 @@ import torch
 
 from nedo.bench_v2.manifest import ALL_SCENE_MANIFESTS, SceneManifest
 from nedo.bench_v2.reference import assert_energy_contract_compatible, load_or_build_reference
-from nedo.bench_v2.solvers import BlockJacobiPCGSolver, LearnedNeDOSolver
+from nedo.bench_v2.solvers import BlockJacobiPCGSolver
+from nedo.benchmark.adapter import NPCOv2BenchSolver
 from nedo.frontier_scenes.manifest import (
     ALL_FRONTIER_MANIFESTS,
     ALL_FRONTIER_SCENE_IDS,
@@ -196,11 +197,7 @@ def test_frontier_cli_dry_run_and_markdown_rendering(tmp_path: Path) -> None:
         str(REPO_ROOT / "scripts" / "frontier_bench.py"),
         "--suite",
         "all",
-        "--ckpt",
-        "checkpoints/2026-12-10-foundation-v2-w128.pt",
-        "--name",
-        "v2_candidate",
-        "--include-original-nedo",
+        "--include-no-gnn",
         "--compare-classical",
         "--device",
         "cpu",
@@ -219,15 +216,15 @@ def test_frontier_cli_dry_run_and_markdown_rendering(tmp_path: Path) -> None:
     assert plan["dry_run"] is True
     assert len(plan["tier4_scenes"]) == 3
     assert len(plan["wave3_scenes"]) == 6
-    assert "v2_candidate" in plan["solvers"]
-    assert "original_nedo_2026_12_05" in plan["solvers"]
+    assert "npco_v2_no_gnn" in plan["solvers"]
     assert "baseline_block_jacobi_pcg" in plan["solvers"]
     assert "baseline_damped_newton_ccd" in plan["solvers"]
 
     # Direct dry-run plan + Markdown rendering smoke
-    plan2 = build_dry_run_plan(suite="wave3", compare_classical=True)
+    plan2 = build_dry_run_plan(suite="wave3", include_no_gnn=True, compare_classical=True)
     assert len(plan2["tier4_scenes"]) == 0
     assert len(plan2["wave3_scenes"]) == 6
+    assert "npco_v2_no_gnn" in plan2["solvers"]
 
     m = Tier4SolverMetrics(
         scene_id="tier4_cloth_76k_60hz",
@@ -389,13 +386,18 @@ def test_wave3_all_scenes_zero_init_penetration_parity_and_certification(tmp_pat
 
 @pytest.mark.cuda
 def test_frontier_shadow_runner_end_to_end_cuda(tmp_path: Path) -> None:
-    ckpt = REPO_ROOT / "checkpoints" / "2026-12-10-foundation-v2-w128.pt"
-    if not ckpt.exists():
-        pytest.skip("Local V2 checkpoint not available")
+    from nedo.network import NPCOv2Net, save_npco_v2_checkpoint
+    from nedo.solver import NPCOv2Config
+
+    torch.manual_seed(19)
+    cfg = NPCOv2Config(width=32, latent_dim=8, use_learned_vcycle=True, use_fused_kernels=True)
+    net = NPCOv2Net(use_learned_vcycle=cfg.use_learned_vcycle, width=cfg.width, latent_dim=cfg.latent_dim)
+    ckpt = tmp_path / "npco_v2_frontier_test.pt"
+    save_npco_v2_checkpoint(ckpt, net, cfg, step=1)
 
     solvers = [
         BlockJacobiPCGSolver(),
-        LearnedNeDOSolver.from_checkpoint(ckpt, device=DEVICE, name="v2_w128", use_fused=True),
+        NPCOv2BenchSolver.from_checkpoint(ckpt, device=DEVICE, name="npco_v2_test"),
     ]
     out_dir = tmp_path / "shadow_e2e"
     summary = run_frontier_benchmark(
@@ -412,11 +414,11 @@ def test_frontier_shadow_runner_end_to_end_cuda(tmp_path: Path) -> None:
     )
     assert (out_dir / "frontier_summary.json").exists()
     assert (out_dir / "frontier_report.md").exists()
-    t4_v2 = summary["tier4"]["results"]["tier4_cloth_76k_60hz"]["v2_w128"]
-    assert t4_v2["backend"] == "fused_triton"
+    t4_v2 = summary["tier4"]["results"]["tier4_cloth_76k_60hz"]["npco_v2_test"]
+    assert t4_v2["backend"].startswith("npco_v2_fused")
     assert not t4_v2["exploded"]
     assert len(t4_v2["amg_level_nodes"]) >= 2
 
-    w3_agg = summary["wave3"]["solver_summary"]["v2_w128"]
+    w3_agg = summary["wave3"]["solver_summary"]["npco_v2_test"]
     assert w3_agg["total_scenes"] == 1
     assert build_frontier_scene("tier4_cable_bundle_10k", device="cpu", scale=0.01).num_nodes >= 32

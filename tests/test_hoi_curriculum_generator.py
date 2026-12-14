@@ -8,53 +8,24 @@ import numpy as np
 import pytest
 import torch
 
-from nedo.checkpoint import build_optimizer_from_config
-from nedo.config import NetworkConfig
-from nedo.energy.tet_hessian import tet_deformation_det
-from nedo.physics.abd import unpack_sym3x3
-from nedo.train.multiphysics.config import (
-    GeneralistConfig,
-    load_generalist_yaml,
-    parse_generalist_config,
-)
-from nedo.train.multiphysics.hoi_manip import (
+from nedo.data.hoi import (
     HOI_MU_RANGE,
     HOI_REGIMES,
     HOI_TRAIN_SEED_DOMAIN,
     HOICurriculumSampler,
-    HOIManipFamilyAdapter,
+    HOISample,
     eval_hoi_system,
 )
+from nedo.energy.tet_hessian import tet_deformation_det
+from nedo.physics.abd import unpack_sym3x3
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-HOI_SOURCE_PATH = REPO_ROOT / "src" / "nedo" / "train" / "multiphysics" / "hoi_manip.py"
-HOI_PRESET_PATH = REPO_ROOT / "configs" / "train" / "hoi_manip_v1.yaml"
+HOI_SOURCE_PATH = REPO_ROOT / "src" / "nedo" / "data" / "hoi.py"
 
 # Disjointness guards from NEDO_HOI_SPEC.md L2/L3 guard sets
 _OOD_TET_CELLS = frozenset({(8, 3, 3), (6, 3, 3), (6, 4, 4), (4, 3, 4)})
 _OOD_CLOTH_LATTICES = frozenset({(21, 5), (5, 21), (12, 12), (10, 10), (16, 16)})
 _GUARD_EXACT_MU = (0.08, 0.25, 0.50, 0.55, 0.60)
-
-
-def _small_net(device: torch.device, *, krylov_dim: int = 6):
-    cfg = NetworkConfig(
-        width=32,
-        depth=1,
-        multigrid=True,
-        coarse_depth=2,
-        coarse_levels=2,
-        post_smooth=True,
-        per_vertex_scale=True,
-        local_features=True,
-        latent_dim=4,
-        hessian_features="diag3x3",
-        coarsen_mode="stiffness_twin_amg",
-        coarse_skip=True,
-        krylov_dim=krylov_dim,
-        krylov_pre_residual=krylov_dim > 0,
-        krylov_res_encoder=krylov_dim > 0,
-    )
-    return build_optimizer_from_config(cfg, device, train=True)
 
 
 def test_hoi_zero_guard_leakage_static_imports() -> None:
@@ -66,10 +37,10 @@ def test_hoi_zero_guard_leakage_static_imports() -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 for fm in forbidden_modules:
-                    assert not alias.name.startswith(fm), f"Forbidden import {alias.name!r} in hoi_manip.py"
+                    assert not alias.name.startswith(fm), f"Forbidden import {alias.name!r} in hoi.py"
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             for fm in forbidden_modules:
-                assert not node.module.startswith(fm), f"Forbidden import-from {node.module!r} in hoi_manip.py"
+                assert not node.module.startswith(fm), f"Forbidden import-from {node.module!r} in hoi.py"
     for guard_scene in (
         "hoi_rigid_block_grasp_lift",
         "hoi_soft_pad_rigid_twist",
@@ -78,7 +49,7 @@ def test_hoi_zero_guard_leakage_static_imports() -> None:
         "hoi_dex_hand_inhand_reorient",
         "hoi_soft_hand_cloth_pinch_fold",
     ):
-        assert guard_scene not in src, f"Hardcoded guard scene ID {guard_scene!r} found in hoi_manip.py"
+        assert guard_scene not in src, f"Hardcoded guard scene ID {guard_scene!r} found in hoi.py"
 
 
 def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
@@ -99,6 +70,7 @@ def test_hoi_32_random_samples_zero_penetration_and_wide_distribution() -> None:
     rigid_only_count = 0
 
     for idx, s in enumerate(samples):
+        assert isinstance(s, HOISample)
         sys = s.system
         meta = s.meta
         x0 = sys.initial_positions
@@ -245,57 +217,10 @@ def test_hoi_so3_equivariance_all_regimes(regime: str) -> None:
     assert s1.system.count_surface_intersections(dat1) == 0
 
 
-def test_hoi_adapter_forward_and_backward_finite_with_bptt_and_aniso3x3() -> None:
-    """HOIManipFamilyAdapter runs multi-step forward + BPTT backward with finite gradients and zero NaN/Inf."""
-    dev = torch.device("cpu")
-    net = _small_net(dev, krylov_dim=6)
-    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
-
-    adapter = HOIManipFamilyAdapter(
-        net,
-        dev,
-        pool_size=8,
-        batch_size=4,
-        unroll_steps=3,
-        grad_norm_mode="asinh",
-        grad_asinh_scale=1.0,
-        seed=202608,
-        loss_mode="precond_3x3_h025",
-        dat_unproj_weight=0.15,
-        dat_waste_weight=0.08,
-        dat_gamma=0.85,
-        use_rigid_dat=True,
-        krylov_cotrain=True,
-        bptt_unroll=True,
-        iteration_budgets=(3, 6),
-        sync_k_steps=False,
-    )
-
-    for step in range(1, 4):
-        opt.zero_grad(set_to_none=True)
-        loss, stats = adapter.forward_loss(step=step)
-        assert loss is not None and bool(torch.isfinite(loss)), f"step={step}: non-finite loss={loss}"
-        loss.backward()
-
-        total_gnorm = 0.0
-        for name, p in net.named_parameters():
-            if p.grad is not None:
-                assert bool(torch.isfinite(p.grad).all()), f"step={step}: NaN/Inf grad in {name}"
-                total_gnorm += float(p.grad.norm().item())
-        assert total_gnorm > 0.0, f"step={step}: zero total gradient norm"
-        assert stats["valid_frac"] == pytest.approx(1.0)
-        opt.step()
-
-    # Verify all pool episodes remain intersection-free
-    for ep in adapter.episodes:
-        assert ep.sample.system.count_surface_intersections(ep.positions) == 0
-
-
 @pytest.mark.cuda
-def test_hoi_adapter_cuda_warp_forward_backward_and_cpu_parity() -> None:
-    """Verify CUDA Warp+SurfaceIPC path runs cleanly with finite BPTT gradients and matches CPU Tet/Cloth fallback."""
+def test_hoi_eval_cpu_vs_cuda_warp_parity() -> None:
+    """Verify CPU Tet & Cloth fallback matches canonical CUDA CoupledSystem.eval_all across regimes."""
     dev = torch.device("cuda")
-    # 1. Verify CPU Tet & Cloth fallback matches canonical CUDA CoupledSystem.eval_all across regimes
     for reg in ("soft_pad_gripper_manip", "multi_finger_articulated_manip", "soft_finger_cloth_pinch_release"):
         s_cpu = HOICurriculumSampler(seed=4242, device="cpu").sample(0, regime_override=reg)
         s_gpu = HOICurriculumSampler(seed=4242, device=dev).sample(0, regime_override=reg)
@@ -318,115 +243,6 @@ def test_hoi_adapter_cuda_warp_forward_backward_and_cpu_parity() -> None:
         if "cloth" in s_cpu.system.slices:
             cl_sl = s_cpu.system.slices["cloth"].sl
             torch.testing.assert_close(h_c[cl_sl], h_g.cpu()[cl_sl], atol=1e-2, rtol=1e-4)
-
-    # 2. Run 2 full forward + BPTT backward steps on CUDA spanning all 6 regimes (pool_size=12, batch_size=6)
-    net = _small_net(dev, krylov_dim=6)
-    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
-    adapter = HOIManipFamilyAdapter(
-        net, dev, pool_size=12, batch_size=6, unroll_steps=3,
-        grad_norm_mode="asinh", grad_asinh_scale=1.0, seed=202609,
-        loss_mode="precond_3x3_h025", use_rigid_dat=True,
-        krylov_cotrain=True, use_dynamic_contact_amg=True, bptt_unroll=True, sync_k_steps=False,
-    )
-    for step in range(1, 3):
-        opt.zero_grad(set_to_none=True)
-        loss, stats = adapter.forward_loss(step=step)
-        assert loss is not None and bool(torch.isfinite(loss))
-        loss.backward()
-        assert all(bool(torch.isfinite(p.grad).all()) for p in net.parameters() if p.grad is not None)
-        assert stats["valid_frac"] == pytest.approx(1.0)
-        opt.step()
-
-
-def test_hoi_preset_yaml_and_opt_in_config_backward_compat(tmp_path: Path) -> None:
-    """hoi_manip_v1.yaml loads cleanly, passes preflight invariants, and keeps default config 100% opt-in."""
-    default_cfg = GeneralistConfig()
-    assert "hoi_manip" not in default_cfg.parsed_families()
-
-    preset = load_generalist_yaml(HOI_PRESET_PATH)
-    assert "hoi_manip" in preset.parsed_families()
-    assert preset.hoi_manip_loss_mode == "precond_3x3_h025"
-    assert preset.hoi_manip_rigid_dat is True
-    assert preset.hoi_manip_bptt_unroll is True
-    assert preset.parsed_grad_norm_spec()["hoi_manip"] == "asinh"
-
-    cli_cfg = parse_generalist_config(
-        [
-            "--out",
-            str(tmp_path / "hoi_cli"),
-            "--families",
-            "hoi_manip",
-            "--batch-spec",
-            "hoi_manip=4",
-            "--pool-spec",
-            "hoi_manip=8",
-            "--hoi-manip-loss-mode",
-            "precond_3x3_h050",
-            "--no-hoi-manip-rigid-dat",
-            "--hoi-manip-krylov-cotrain",
-        ]
-    )
-    assert cli_cfg.parsed_families() == ["hoi_manip"]
-    assert cli_cfg.hoi_manip_loss_mode == "precond_3x3_h050"
-    assert cli_cfg.hoi_manip_rigid_dat is False
-    assert cli_cfg.hoi_manip_krylov_cotrain is True
-    assert default_cfg.hoi_manip_dynamic_contact_amg is False
-
-    cli_dyn = parse_generalist_config(
-        [
-            "--out",
-            str(tmp_path / "hoi_dyn"),
-            "--families",
-            "hoi_manip",
-            "--hoi-manip-dynamic-contact-amg",
-        ]
-    )
-    assert cli_dyn.hoi_manip_dynamic_contact_amg is True
-
-
-def test_hoi_adapter_dynamic_contact_amg_gradient_flow_and_parity() -> None:
-    """HOIManipFamilyAdapter(..., use_dynamic_contact_amg=True) preserves finite BPTT gradient flow & zero penetrations."""
-    dev = torch.device("cpu")
-    net = _small_net(dev, krylov_dim=6)
-    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
-
-    adapter = HOIManipFamilyAdapter(
-        net,
-        dev,
-        pool_size=4,
-        batch_size=2,
-        unroll_steps=2,
-        grad_norm_mode="asinh",
-        grad_asinh_scale=1.0,
-        seed=202612,
-        loss_mode="precond_3x3_h025",
-        dat_unproj_weight=0.15,
-        dat_waste_weight=0.08,
-        dat_gamma=0.85,
-        use_rigid_dat=True,
-        krylov_cotrain=False,
-        use_dynamic_contact_amg=True,
-        bptt_unroll=True,
-        iteration_budgets=(3, 4),
-        sync_k_steps=False,
-    )
-
-    for step in range(1, 3):
-        opt.zero_grad(set_to_none=True)
-        loss, stats = adapter.forward_loss(step=step)
-        assert loss is not None and bool(torch.isfinite(loss)), f"step={step}: non-finite loss={loss}"
-        loss.backward()
-        total_gnorm = 0.0
-        for name, p in net.named_parameters():
-            if p.grad is not None:
-                assert bool(torch.isfinite(p.grad).all()), f"step={step}: NaN/Inf grad in {name}"
-                total_gnorm += float(p.grad.norm().item())
-        assert total_gnorm > 0.0, f"step={step}: zero gradient flow through DynamicContactSAAMG training hook"
-        assert stats["valid_frac"] == pytest.approx(1.0)
-        opt.step()
-
-    for ep in adapter.episodes:
-        assert ep.sample.system.count_surface_intersections(ep.positions) == 0
 
 
 def test_hoi_soft_finger_cloth_covers_articulated_revolute_and_prismatic() -> None:

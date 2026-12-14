@@ -119,7 +119,7 @@ def evaluate(args, ckpt: Path, dest: Path, decision: dict):
             args,
             [
                 "-m",
-                "nedo.bench_v2.unified",
+                "nedo.benchmark.unified_bench",
                 "--profile",
                 profile,
                 "--name",

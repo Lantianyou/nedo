@@ -357,7 +357,8 @@ def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
     )
     launch_tail = sh1.rsplit("export CUDA_VISIBLE_DEVICES=0", 1)[1]
     assert "torch.distributed.run" not in launch_tail
-    assert "-m nedo.train.multiphysics.generalist" in launch_tail
+    assert "-m nedo.train" in launch_tail
+    assert "-m nedo.train.multiphysics" not in launch_tail
 
 
 def test_cmd_bench_precreates_shards_and_avoids_locked_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
