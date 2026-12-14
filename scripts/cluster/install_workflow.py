@@ -29,6 +29,6 @@ if __name__ == "__main__":
     subprocess.run(["t3", "workflow", "list", "--json"], stdout=subprocess.DEVNULL, check=True)
     for name in ("board.py", "submit.py", "preflight.py", "sweep.py", "follow.py"):
         install(src / name, runtime / name)
-    for file in ("nedo-sweep.ts", "nedo-checkpoints.ts", "nedo-autoresearch.ts"):
+    for file in ("nedo-sweep.ts", "nedo-checkpoints.ts"):
         install(src.parent / "workflows" / file, workflows / file)
         print(workflows / file)

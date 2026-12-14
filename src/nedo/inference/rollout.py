@@ -1,26 +1,28 @@
-"""Scene inference rollout engine, Morton reordering, and asynchronous frame recording."""
+"""Single-path NPCO v2 scene rollout engine, Morton reordering, and asynchronous frame recording."""
 from __future__ import annotations
 
 import json
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
 import yaml
 
-from . import profile as _prof
-from .checkpoint import load_checkpoint, load_optimizer
-from .collision.joint import JointBodyConfig
-from .collision.topology import morton_mesh_permutation
-from .config import TetMaterial, load_config, resolve_device
-from .energy import StitchEnergy
-from .model import ModelBuilder, TetModelBuilder
-from .scene import Scene
-from .solver.joint_body import JointBody
-from .solver.solver import Solver
-from .state import Control, State
+from .. import profile as _prof
+from ..collision.joint import JointBodyConfig
+from ..collision.topology import morton_mesh_permutation
+from ..config import Config, TetMaterial, load_config, resolve_device
+from ..energy import Energy, StitchEnergy, TetEnergy
+from ..model import ModelBuilder, TetModelBuilder
+from ..network.checkpoint import load_npco_v2_checkpoint
+from ..scene import Scene
+from ..solver.config import SolverBudget
+from ..solver.oracle import SceneOracle
+from ..solver.state import OptimizerState
+from ..solver.unified import UnifiedSolver
 
 
 def reorder_scene(scene: Scene) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -52,26 +54,34 @@ def reorder_scene(scene: Scene) -> tuple[torch.Tensor | None, torch.Tensor | Non
     return perm, inv_perm
 
 
-def with_scene_constraints(energy, scene: Scene, plan: dict):
+def with_scene_constraints(energy: Any, scene: Scene, plan: dict[str, Any]) -> Any:
+    """Wrap base scene energy with stitch and body-attachment springs when configured."""
     attachment_stiffness = plan.get("attachment_stiffness", 0.0)
     ids = scene.attachment_ids if attachment_stiffness else scene.attachment_ids[:0]
     if not (scene.stitch_indices.numel() or ids.numel()):
         return energy
     stiffness = plan["stitch_stiffness"] if scene.stitch_indices.numel() else 0.0
     return StitchEnergy(
-        energy, scene.stitch_indices, scene.stitch_ratios, stiffness, ids, attachment_stiffness,
+        energy,
+        scene.stitch_indices,
+        scene.stitch_ratios,
+        stiffness,
+        ids,
+        attachment_stiffness,
     )
 
 
 def hold_final_pose(scene: Scene, seconds: float) -> None:
+    """Extend a recorded body trajectory by holding its final pose for ``seconds``."""
     if scene.bodies is None:
         raise ValueError("hold_seconds is only supported for recorded body trajectories")
     scene.bodies = torch.cat((scene.bodies, scene.bodies[-1:]))
     scene.times = np.append(scene.times, scene.times[-1] + seconds)
 
 
-def load_plan_and_scene(path: Path, device: torch.device):
-    plan = yaml.safe_load(path.read_text()) or {}
+def load_plan_and_scene(path: Path, device: torch.device) -> tuple[dict[str, Any], Config, Scene]:
+    """Load a scene rollout YAML plan, merged base config, and geometry/trajectory ``Scene``."""
+    plan: dict[str, Any] = yaml.safe_load(path.read_text()) or {}
     config = load_config(path.parent / plan["base_config"])
     config = replace(
         config,
@@ -79,7 +89,7 @@ def load_plan_and_scene(path: Path, device: torch.device):
         solver=replace(config.solver, **(plan.get("solver") or {})),
     )
     if "scene" in plan:
-        from .scenes import generated_scene
+        from ..scenes import generated_scene
 
         scene = generated_scene(plan, path.parent, config.physics.dt, device)
     else:
@@ -92,24 +102,33 @@ def load_plan_and_scene(path: Path, device: torch.device):
 
 
 @torch.no_grad()
-def compute_metrics(state, model, solver, joint_body, body, terms, dt: float, elapsed: float) -> dict:
-    ratio = model.edge_ratios(state.positions)
-    row = {
-        "step": state.frame,
-        "time": state.frame * dt,
+def compute_metrics(
+    frame: int,
+    positions: torch.Tensor,
+    oracle: SceneOracle,
+    body: torch.Tensor,
+    terms: dict[str, float],
+    dt: float,
+    elapsed: float,
+) -> dict[str, Any]:
+    """Compute per-checkpoint rollout diagnostics for ``metrics.jsonl``."""
+    ratio = oracle.model.edge_ratios(positions)
+    row: dict[str, Any] = {
+        "step": frame,
+        "time": frame * dt,
         "seconds": elapsed,
         "edge_p99": float(torch.quantile(ratio, 0.99)),
         "edge_max": float(ratio.max()),
         "bad_edge_fraction": float((ratio > 4).float().mean()),
         "energy": terms,
     }
-    if solver.body_query is not None:
-        contact = solver.body_query.query(state.positions, body)
-        gap = ((state.positions[:, None] - contact.collision_points) * contact.collision_normals).sum(-1)
+    if oracle.body_query is not None and body.numel() > 0:
+        contact = oracle.body_query.query(positions, body)
+        gap = ((positions[:, None] - contact.collision_points) * contact.collision_normals).sum(-1)
         row["body_max_depth_mm"] = float((-gap).clamp_min(0).max() * 1000)
-    if joint_body is not None:
-        row.update(joint_body.metrics)
-    detector = joint_body.joint.detector if joint_body is not None else solver.detector
+    if oracle.joint is not None and oracle.joint_metrics:
+        row.update(oracle.joint_metrics)
+    detector = oracle.detector
     for kind, capacity in [("vt", detector.config.vt_buffer_size), ("ee", detector.config.ee_buffer_size)]:
         if kind in detector.buffers:
             counts = detector.buffers[kind][1]
@@ -120,18 +139,37 @@ def compute_metrics(state, model, solver, joint_body, body, terms, dt: float, el
 
 
 class RolloutRecorder:
-    """Record rollout frames into pinned host memory asynchronously without GPU-CPU stalls."""
+    """Record rollout frames into host memory asynchronously without GPU-CPU stalls."""
 
-    def __init__(self, max_frames: int, cloth_shape, body_shape, inv_perm=None, skin=None):
+    def __init__(
+        self,
+        max_frames: int,
+        cloth_shape: tuple[int, ...],
+        body_shape: tuple[int, ...],
+        inv_perm: torch.Tensor | None = None,
+        skin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        pin_memory: bool | None = None,
+    ) -> None:
         self.inv_perm = inv_perm
         self.skin = skin
+        self._is_cuda = False
         save_shape = (len(skin[0]), 3) if skin is not None else cloth_shape
-        self.positions = torch.empty((max_frames, *save_shape), dtype=torch.float32, pin_memory=True)
-        self.bodies = torch.empty((max_frames, *body_shape), dtype=torch.float32, pin_memory=True)
+        if pin_memory is None:
+            use_pin = bool(
+                (inv_perm is not None and inv_perm.is_cuda)
+                or (skin is not None and skin[0].is_cuda)
+            )
+        else:
+            use_pin = bool(pin_memory)
+        self.positions = torch.empty((max_frames, *save_shape), dtype=torch.float32, pin_memory=use_pin)
+        self.bodies = torch.empty((max_frames, *body_shape), dtype=torch.float32, pin_memory=use_pin)
         self.saved_steps: list[int] = []
 
     def record(self, frame: int, cloth: torch.Tensor, body: torch.Tensor) -> None:
         idx = len(self.saved_steps)
+        if cloth.is_cuda or body.is_cuda:
+            self._is_cuda = True
         if self.skin is not None:
             skin_tets, skin_weights = self.skin
             ordered = (cloth[skin_tets] * skin_weights[..., None]).sum(1)
@@ -139,16 +177,26 @@ class RolloutRecorder:
             ordered = cloth[self.inv_perm]
         else:
             ordered = cloth
-        self.positions[idx].copy_(ordered, non_blocking=True)
-        self.bodies[idx].copy_(body, non_blocking=True)
+        self.positions[idx].copy_(ordered, non_blocking=self._is_cuda)
+        self.bodies[idx].copy_(body, non_blocking=self._is_cuda)
         self.saved_steps.append(frame)
 
     def save(
-        self, out: Path, *, faces, body_faces, components, face_components=None, dt: float, save_stride: int, result,
+        self,
+        out: Path,
+        *,
+        faces: torch.Tensor,
+        body_faces: torch.Tensor,
+        components: np.ndarray,
+        face_components: np.ndarray | None = None,
+        dt: float,
+        save_stride: int,
+        result: dict[str, Any],
     ) -> None:
-        torch.cuda.synchronize()
+        if self._is_cuda:
+            torch.cuda.synchronize()
         count = len(self.saved_steps)
-        payload = {
+        payload: dict[str, Any] = {
             "positions": self.positions[:count].numpy(),
             "body_positions": self.bodies[:count].numpy(),
             "faces": faces.cpu().numpy(),
@@ -161,7 +209,7 @@ class RolloutRecorder:
         }
         if face_components is not None:
             payload["face_component_id"] = face_components
-        np.savez(str(out / "rollout.npz"), **payload)  # ty: ignore[invalid-argument-type]
+        np.savez(str(out / "rollout.npz"), **payload)
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
@@ -171,23 +219,27 @@ def run_rollout(
     output_dir: Path,
     *,
     profile_trace: str | Path | None = None,
+    device: torch.device | str | None = None,
 ) -> None:
-    """Execute a full physics rollout from a scene YAML config and model checkpoint."""
+    """Execute a full NPCO v2 physics rollout via ``UnifiedSolver`` + ``SceneOracle``."""
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
-    device = resolve_device()
-    plan, config, scene = load_plan_and_scene(path, device)
-    raw_ckpt = load_checkpoint(checkpoint_path)
-    if raw_ckpt.get("arch") == "npco_v2":
-        from .vnext.checkpoint import load_npco_v2_checkpoint
-        from .vnext.inference_adapter import NPCOv2OptimizerAdapter
+    dev = resolve_device() if device is None else torch.device(device)
+    plan, config, scene = load_plan_and_scene(path, dev)
 
-        vnext_model, vnext_cfg, _ = load_npco_v2_checkpoint(
-            checkpoint_path, device=device, use_ema=True, eval_mode=True
-        )
-        network = NPCOv2OptimizerAdapter(vnext_model, vnext_cfg).eval()
-    else:
-        network = load_optimizer(checkpoint_path, device=device, eval_mode=True)
+    net, vnext_cfg, _ = load_npco_v2_checkpoint(
+        checkpoint_path,
+        device=dev,
+        use_ema=True,
+        eval_mode=True,
+    )
+    solver_cfg = replace(
+        vnext_cfg,
+        amg_refresh_interval=15,
+        use_core_cuda_graph=(dev.type == "cuda" and config.solver.cuda_graph),
+        use_fused_kernels=(dev.type == "cuda" and vnext_cfg.use_fused_kernels),
+    )
+    unified_solver = UnifiedSolver(net, solver_cfg)
 
     orig_faces = scene.faces
     orig_components = scene.components
@@ -199,8 +251,8 @@ def run_rollout(
     else:
         collision_faces = scene.body_faces
 
-    skin = None
-    face_components = None
+    skin: tuple[torch.Tensor, torch.Tensor] | None = None
+    face_components: np.ndarray | None = None
     if scene.tets is not None:
         tet_material = TetMaterial(**(plan.get("material") or {}))
         model = TetModelBuilder(
@@ -226,82 +278,95 @@ def run_rollout(
             pinned=scene.pin_mask,
             stitches=(scene.stitch_indices, scene.stitch_ratios),
         ).build(config.material, config.physics, filter_rings=config.solver.filter_rings)
-    solver = Solver(
-        model,
-        network,
-        collision_faces,
-        config=config.solver,
-        prescribe_pins=scene.prescribe_before_step,
-    )
-    solver.energy = with_scene_constraints(solver.energy, scene, plan)
 
-    has_attachments = isinstance(solver.energy, StitchEnergy) and solver.energy.attachment_ids.numel() > 0
+    base_energy = Energy(model, config.solver)
+    energy: Any = TetEnergy(base_energy) if scene.tets is not None else base_energy
+    energy = with_scene_constraints(energy, scene, plan)
+    has_attachments = isinstance(energy, StitchEnergy) and energy.attachment_ids.numel() > 0
+
     previous_body = scene.body_at(0)
-    joint_body = None
-    if "body_motion" in plan:
-        joint_body = JointBody(
-            solver,
-            previous_body,
-            collision_faces,
-            JointBodyConfig(**plan["body_motion"]),
-            scene.targets if has_attachments else None,
-        )
+    joint_body_cfg = JointBodyConfig(**plan["body_motion"]) if "body_motion" in plan else None
+    oracle = SceneOracle(
+        model,
+        collision_faces,
+        solver_config=config.solver,
+        energy=energy,
+        prescribe_pins=scene.prescribe_before_step,
+        joint_body_config=joint_body_cfg,
+        initial_body=previous_body if joint_body_cfg is not None else None,
+        attachment_targets_fn=scene.targets if has_attachments else None,
+    )
 
     out = output_dir.resolve()
     out.mkdir(parents=True, exist_ok=False)
     (out / "plan.yaml").write_text(path.read_text())
 
     started = time.monotonic()
-    state = State(scene.positions.clone(), scene.velocity.clone())
+    positions = scene.positions.clone()
+    velocity = scene.velocity.clone()
+    frame = 0
     dt = config.physics.dt
-    save_stride = plan["save_stride"]
-    check_stride = plan["check_stride"]
-    steps = plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7)))
+    save_stride = int(plan["save_stride"])
+    check_stride = int(plan["check_stride"])
+    steps = int(plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7))))
     max_frames = 1 + (steps + save_stride - 1) // save_stride
+
     recorder = RolloutRecorder(
-        max_frames, state.positions.shape, previous_body.shape, inv_perm=inv_perm, skin=skin,
+        max_frames,
+        tuple(positions.shape),
+        tuple(previous_body.shape),
+        inv_perm=inv_perm,
+        skin=skin,
+        pin_memory=(dev.type == "cuda"),
     )
-    recorder.record(state.frame, state.positions, previous_body)
+    recorder.record(frame, positions, previous_body)
+
+    opt = OptimizerState.zeros(oracle.num_nodes, net.latent_dim, dev)
+    budget = SolverBudget(K=int(config.solver.iterations))
 
     failure: str | None = None
     status = "complete"
-    can_batch = joint_body is None and solver.config.cuda_graph
-    strides = (save_stride, check_stride) if can_batch else (1,)
     try:
         with _prof.trace_context(profile_trace) as prof_handle:
-            while state.frame < steps:
-                start = state.frame
-                step = min(min((start // stride + 1) * stride for stride in strides), steps)
-                controls = []
-                body = previous_body
-                for frame in range(start + 1, step + 1):
-                    t = frame * dt
-                    body = scene.body_at(t)
-                    raw_pins = scene.pins_at(t) if solver.has_pins else None
-                    pins = raw_pins.to(device) if raw_pins is not None else None
-                    att = scene.targets(body) if has_attachments and joint_body is None else None
-                    controls.append(Control(previous_body, body, pins, att))
-                    previous_body = body
+            for next_frame in range(1, steps + 1):
+                t = next_frame * dt
+                body_target = scene.body_at(t)
+                raw_pins = scene.pins_at(t) if oracle.has_pins else None
+                pins = raw_pins.to(dev) if raw_pins is not None else None
+                att = scene.targets(body_target) if has_attachments and joint_body_cfg is None else None
+                measure_step = (next_frame % check_stride == 0) or (next_frame == steps)
 
-                measure_step = step % check_stride == 0 or step == steps
-                _rb_cm = _prof.nvtx_range("infer.rollout_batch") if _prof.ENABLED else None
-                if _rb_cm is not None:
-                    _rb_cm.__enter__()
+                _rs_cm = _prof.nvtx_range("infer.rollout_step") if _prof.ENABLED else None
+                if _rs_cm is not None:
+                    _rs_cm.__enter__()
                 try:
                     with torch.no_grad():
-                        if joint_body is None:
-                            terms = solver.step_many(state, controls, compute_last_energy=measure_step)
-                        else:
-                            terms = joint_body.step(state, controls[0], compute_energy=measure_step)
-                            body = joint_body.positions
+                        positions, velocity, terms, _ = oracle.step_frame(
+                            unified_solver,
+                            opt,
+                            positions,
+                            velocity,
+                            body_curr=previous_body,
+                            body_next=body_target,
+                            pin_targets=pins,
+                            attachment_targets=att,
+                            budget=budget,
+                            compute_energy=measure_step,
+                            record_trace=False,
+                        )
                 finally:
-                    if _rb_cm is not None:
-                        _rb_cm.__exit__(None, None, None)
+                    if _rs_cm is not None:
+                        _rs_cm.__exit__(None, None, None)
 
-                if step % save_stride == 0 or step == steps:
-                    recorder.record(state.frame, state.positions, body)
+                frame = next_frame
+                previous_body = body_target
+                actual_body = oracle.body_positions if oracle.joint is not None else body_target
+                assert actual_body is not None
+
+                if frame % save_stride == 0 or frame == steps:
+                    recorder.record(frame, positions, actual_body)
                 if measure_step:
-                    row = compute_metrics(state, model, solver, joint_body, body, terms, dt, time.monotonic() - started)
+                    row = compute_metrics(frame, positions, oracle, actual_body, terms, dt, time.monotonic() - started)
                     line = json.dumps(row)
                     with (out / "metrics.jsonl").open("a") as handle:
                         handle.write(line + "\n")
@@ -312,13 +377,14 @@ def run_rollout(
         status = "failed"
         raise
     finally:
-        if recorder.saved_steps[-1] != state.frame:
-            actual_body = joint_body.positions if joint_body is not None else scene.body_at(state.frame * dt)
-            recorder.record(state.frame, state.positions, actual_body)
+        if recorder.saved_steps[-1] != frame:
+            actual_body = oracle.body_positions if oracle.joint is not None else scene.body_at(frame * dt)
+            assert actual_body is not None
+            recorder.record(frame, positions, actual_body)
         result = {
             "case": path.stem,
             "weights": str(checkpoint_path),
-            "steps": state.frame,
+            "steps": frame,
             "total_steps": steps,
             "status": status,
             "failure": failure,

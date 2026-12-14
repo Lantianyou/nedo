@@ -3,6 +3,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 export PYTHONPATH := justfile_directory() + "/src"
 py := ".venv/bin/python"
+nedo := ".venv/bin/nedo"
 ruff := ".venv/bin/ruff"
 ty := ".venv/bin/ty"
 pytest := ".venv/bin/pytest"
@@ -219,17 +220,21 @@ aim-setup-remote host="gpu-130" aim_dir="/data/local/aim":
     @echo "[aim] ready on {{host}}:{{aim_dir}} — run sync via: ssh {{host}} '{{aim_dir}}/.venv/bin/python <checkout>/scripts/research/aim_sync.py --runs-root /data/shared/runs/unified --aim-repo {{aim_dir}}/repo'"
     @echo "[aim] UI forward: ssh -L 43800:127.0.0.1:43800 {{host}} '{{aim_dir}}/.venv/bin/aim up --repo {{aim_dir}}/repo --host 127.0.0.1 --port 43800'"
 
-# Run Optuna 4-lane cluster HPO worker (pass --dry-run to validate spec locally without GPUs)
-optuna-run *args:
-    {{py}} scripts/research/optuna_sweep.py run {{args}}
+# Train canonical NPCO v2 solver locally (`python -m nedo.train`)
+train-npco *args="":
+    {{py}} -m nedo.train {{args}}
 
-# Print Optuna study leaderboard, Pareto frontier, and fANOVA parameter importances
-optuna-status *args:
-    {{py}} scripts/research/optuna_sweep.py status {{args}}
+# Certify an NPCO v2 checkpoint across Core 13 / Extended 10 / HOI L2-MVP (`nedo eval npco`)
+eval-npco *args="":
+    {{nedo}} eval npco {{args}}
 
-# Export best Optuna trial as a canonical GeneralistConfig YAML preset
-optuna-export-best *args:
-    {{py}} scripts/research/optuna_sweep.py export-best {{args}}
+# Run canonical NPCO v2 inference rollout (`nedo infer`)
+infer *args="":
+    {{nedo}} infer {{args}}
+
+# Inspect an NPCO v2 checkpoint (`nedo inspect`)
+inspect-ckpt ckpt="checkpoints/npco_v2.pt":
+    {{nedo}} inspect {{quote(ckpt)}}
 
 # Create an isolated jj workspace sharing the main .venv (zero duplicate 6GB venv)
 ws-new name rev="main":
@@ -319,30 +324,6 @@ follow-training name:
 [positional-arguments]
 compare-sweeps +jobs:
     {{py}} scripts/cluster/compare_sweeps.py "$@"
-
-# Preview a NeDO Autoresearch campaign plan, seed wave, and live free DDP lanes
-autoresearch-plan spec="research/autoresearch/newton_parity_wave1.yaml" *args="":
-    {{py}} scripts/research/autoresearch.py plan --spec {{quote(spec)}} {{args}}
-
-# Run a zero-GPU local dry-run of the multi-lane autoresearch loop
-autoresearch-dry-run spec="research/autoresearch/newton_parity_wave1.yaml" state_dir="/tmp/nedo_ar_dry" trials="6":
-    {{py}} scripts/research/autoresearch.py run --spec {{quote(spec)}} --state-dir {{quote(state_dir)}} --max-trials {{trials}} --dry-run --clear-stop
-
-# Run or resume a live multi-lane autoresearch campaign (respects peer sessions on lane0/eval)
-autoresearch-run spec="research/autoresearch/newton_parity_wave1.yaml" state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") *args="":
-    {{py}} scripts/research/autoresearch.py run --spec {{quote(spec)}} --state-dir {{quote(state_dir)}} {{args}}
-
-# Show live champion vs anchor Newton-Parity table and GPU saturation telemetry
-autoresearch-status state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") *args="":
-    {{py}} scripts/research/autoresearch.py status --state-dir {{quote(state_dir)}} {{args}}
-
-# Request a graceful stop so active trials finish training and evaluation cleanly
-autoresearch-stop state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1") reason="manual":
-    {{py}} scripts/research/autoresearch.py stop --state-dir {{quote(state_dir)}} --reason {{quote(reason)}}
-
-# Enqueue a Tier-1 config or Tier-2 worktree code-patch proposal into an active campaign
-autoresearch-propose file state_dir=(env_var('HOME') + "/.local/share/nedo/autoresearch/newton_parity_wave1"):
-    {{py}} scripts/research/autoresearch.py propose --state-dir {{quote(state_dir)}} --file {{quote(file)}}
 
 # Certify NeDO-HOI L2-MVP Float64 references with 4-check anti-bifurcation protocol
 hoi-certify *args="":

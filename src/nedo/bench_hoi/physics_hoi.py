@@ -11,8 +11,8 @@ Implements the core mathematical building blocks specified in `docs/NEDO_HOI_SPE
      force/torque-saturated compliant PD servos (`PROB-004`).
   5. Anti-locking rigid-consistent DAT projection (`PROB-001`) with normal-projected
      tangential/rotational fallback to prevent narrow-slot Zeno lockup.
-  6. Unified `HOIBenchProblem(BenchProblem)` compatible with all existing NeDO solvers
-     (`DampedNewtonCCDSolver`, `BlockJacobiPCGSolver`, `LearnedNeDOSolver`).
+  6. Unified `HOIBenchProblem(BenchProblem)` compatible with all NeDO solvers
+     (`DampedNewtonCCDSolver`, `BlockJacobiPCGSolver`, `NPCOv2BenchSolver`).
 """
 from __future__ import annotations
 
@@ -546,7 +546,7 @@ class HOIBenchProblem(BenchProblem):
             v0 = v0_abd
             pinned = pin_abd
 
-        # Inertia diagonal for SA-AMG / LearnedNeDOSolver feature normalization
+        # Inertia diagonal for SA-AMG / NPCOv2BenchSolver feature normalization
         abd_m_diag = torch.diagonal(self.abd.mass_matrix, dim1=-2, dim2=-1).reshape(-1).to(torch.float32)
         abd_inert = abd_m_diag / (float(manifest.dt) ** 2)
         if tet is not None:
@@ -1112,8 +1112,8 @@ class HOIBenchProblem(BenchProblem):
             (with zero translational leakage and exact diagonal de-duplication against ``eval_f32``).
         Strictly O(3)-equivariant, zero family IDs, zero absolute world coordinates.
         """
-        from ..nn.dynamic_contact_amg import DynamicContactPack
-        from ..nn.dynamic_contact_amg import _psd_safeguard3x3 as _spd_safeguard3x3
+        from ..numerics.dynamic_contact_amg import DynamicContactPack
+        from ..numerics.dynamic_contact_amg import _psd_safeguard3x3 as _spd_safeguard3x3
 
         x64 = x.detach().to(device=self.device, dtype=torch.float64)
         c64 = current.detach().to(device=self.device, dtype=torch.float64)
@@ -1336,7 +1336,7 @@ class HOIBenchProblem(BenchProblem):
         if any(not isinstance(jnt, BallJoint) for jnt in self.abd.joints):
             return None
         if self._fused_engine is None or int(self._fused_engine.max_ls_steps) != int(max_ls_steps):
-            from ..nn.fused.dynamic_contact_kernels import HOIFusedPhysicsEngine
+            from ..kernels.dynamic_contact import HOIFusedPhysicsEngine
 
             self._fused_engine = HOIFusedPhysicsEngine(self, max_ls_steps=max_ls_steps)
         return self._fused_engine

@@ -1,7 +1,7 @@
 """Unified Evaluation Runner, Tier-4 60Hz Wall-Clock Telemetry & Markdown/JSON Reporter.
 
-Provides strictly read-only shadow diagnostics for any candidate NeDO checkpoint against:
-  - Original NeDO (`checkpoints/2026-12-05.pt`)
+Provides strictly read-only shadow diagnostics for any candidate NPCO v2 checkpoint against:
+  - NPCO v2 classical 2D control (`npco_v2_no_gnn`)
   - Block-Jacobi PCG (`baseline_block_jacobi_pcg`)
   - Damped Newton-CCD (`baseline_damped_newton_ccd`)
 
@@ -24,9 +24,9 @@ from ..bench_v2.gates import GM_FLOOR, HARD_GATE_THRESHOLDS, _geomean
 from ..bench_v2.problem import BenchProblem
 from ..bench_v2.protocols import ProtocolAResult, ProtocolBResult, eval_protocol_a, eval_protocol_b
 from ..bench_v2.reference import load_or_build_reference
-from ..bench_v2.scorecard import ORIGINAL_NEDO_DEFAULT_CKPT, ORIGINAL_NEDO_NAME
-from ..bench_v2.solvers import BenchSolver, BlockJacobiPCGSolver, DampedNewtonCCDSolver, LearnedNeDOSolver
-from ..nn.fused import FusedMultigridOptimizer
+from ..bench_v2.solvers import BenchSolver, BlockJacobiPCGSolver, DampedNewtonCCDSolver
+from ..benchmark.adapter import NPCOv2BenchSolver
+from ..solver.config import NPCOv2Config
 from .manifest import (
     FRAME_BUDGET_60HZ_MS,
     FRONTIER_VERSION,
@@ -79,19 +79,31 @@ def _precond_grad_norm(g: torch.Tensor, h6: torch.Tensor, free: torch.Tensor) ->
 
 
 def _solver_backend_info(solver: BenchSolver) -> tuple[str, list[int]]:
+    if isinstance(solver, NPCOv2BenchSolver):
+        oracle = solver._active_oracle
+        dev_type = oracle.device.type if oracle is not None else "cpu"
+        use_fused = bool(solver.cfg.use_fused_kernels) and dev_type == "cuda"
+        if not solver.is_learned:
+            backend = "npco_v2_no_gnn_fused" if use_fused else "npco_v2_no_gnn_eager"
+        elif use_fused:
+            backend = "npco_v2_fused_graph" if solver.cfg.use_core_cuda_graph else "npco_v2_fused"
+        else:
+            backend = "npco_v2_eager"
+        tel = solver.last_telemetry
+        if tel is not None and tel.tier1_escalations > 0:
+            backend = f"{backend}+tier1"
+        graph: Any = oracle.mesh_graph if oracle is not None else None
+        level_nodes: list[int] = []
+        cur: Any = graph
+        while cur is not None:
+            rp = getattr(cur, "row_ptr", None)
+            if isinstance(rp, torch.Tensor) and rp.numel() >= 1:
+                level_nodes.append(int(rp.numel()) - 1)
+            cur = getattr(cur, "coarse", None)
+        return backend, level_nodes
     if not solver.is_learned:
         return "classical", []
-    runner = getattr(solver, "runner", None)
-    backend = "fused_triton" if isinstance(runner, FusedMultigridOptimizer) else "eager_pytorch"
-    graph = getattr(solver, "graph", None)
-    level_nodes: list[int] = []
-    cur = graph
-    while cur is not None:
-        rp = getattr(cur, "row_ptr", None)
-        if isinstance(rp, torch.Tensor) and rp.numel() >= 1:
-            level_nodes.append(int(rp.numel()) - 1)
-        cur = getattr(cur, "coarse", None)
-    return backend, level_nodes
+    return "eager_pytorch", []
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +247,8 @@ def evaluate_tier4_scene(
         x = x_next
         b_cur = b_next
 
+    backend, amg_levels = _solver_backend_info(solver)
+
     peak_mem_mb = 0.0
     if is_cuda:
         torch.cuda.synchronize(device)
@@ -315,7 +329,7 @@ class Wave3SceneScore:
     tunneling: int
     disp_ratio: float
     step_wall_ms_mean: float
-    gain_vs_orig_nedo: float | None = None
+    gain_vs_no_gnn: float | None = None
     newton_parity_ratio: float | None = None
     pcg_ratio: float | None = None
     speedup_vs_pcg: float | None = None
@@ -365,30 +379,36 @@ def build_solvers(
     device: torch.device,
     ckpt: str | None = None,
     name: str | None = None,
-    include_original_nedo: bool = False,
-    orig_ckpt: str = ORIGINAL_NEDO_DEFAULT_CKPT,
+    include_no_gnn: bool = False,
     compare_classical: bool = True,
     use_fused: bool = True,
     newton_cg_iters: int = 24,
 ) -> list[BenchSolver]:
-    """Assemble the requested list of classical and learned solvers."""
+    """Assemble the requested list of classical and NPCO v2 learned solvers."""
     solvers: list[BenchSolver] = []
     if compare_classical:
         solvers.append(BlockJacobiPCGSolver())
         solvers.append(DampedNewtonCCDSolver(cg_iters=newton_cg_iters))
-    if include_original_nedo:
-        orig_path = Path(orig_ckpt)
-        if not orig_path.exists():
-            raise FileNotFoundError(f"Original NeDO anchor checkpoint not found: {orig_path}")
+    if include_no_gnn:
         solvers.append(
-            LearnedNeDOSolver.from_checkpoint(orig_path, device=device, name=ORIGINAL_NEDO_NAME, use_fused=use_fused)
+            NPCOv2BenchSolver.build_no_gnn_control(
+                NPCOv2Config(use_fused_kernels=bool(use_fused and device.type == "cuda")),
+                name="npco_v2_no_gnn",
+            )
         )
     if ckpt is not None:
         ckpt_path = Path(ckpt)
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Candidate checkpoint not found: {ckpt_path}")
         label = name if name else ckpt_path.stem
-        solvers.append(LearnedNeDOSolver.from_checkpoint(ckpt_path, device=device, name=label, use_fused=use_fused))
+        solvers.append(
+            NPCOv2BenchSolver.from_checkpoint(
+                ckpt_path,
+                device=device,
+                name=label,
+                cfg_overrides={"use_fused_kernels": bool(use_fused and device.type == "cuda")},
+            )
+        )
     return solvers
 
 
@@ -514,7 +534,7 @@ def run_frontier_benchmark(
                     flush=True,
                 )
 
-        orig_name = ORIGINAL_NEDO_NAME if ORIGINAL_NEDO_NAME in pa_objs else None
+        no_gnn_name = next((s.name for s in solvers if isinstance(s, NPCOv2BenchSolver) and not s.is_learned), None)
         pcg_name = next((s.name for s in solvers if (not s.is_learned) and "pcg" in s.name.lower()), None)
         newton_name = next((s.name for s in solvers if (not s.is_learned) and "newton" in s.name.lower()), None)
 
@@ -531,7 +551,7 @@ def run_frontier_benchmark(
                     pass_count += 1
                 gaps_all.append(ra.rel_energy_gap_median)
 
-                g_orig = pa_objs[orig_name][sid].rel_energy_gap_median if orig_name else None
+                g_no_gnn = pa_objs[no_gnn_name][sid].rel_energy_gap_median if no_gnn_name else None
                 g_pcg = pa_objs[pcg_name][sid].rel_energy_gap_median if pcg_name else None
                 g_new = pa_objs[newton_name][sid].rel_energy_gap_median if newton_name else None
                 ms_pcg = pa_objs[pcg_name][sid].step_wall_ms_mean if pcg_name else None
@@ -552,7 +572,7 @@ def run_frontier_benchmark(
                     tunneling=int(rb.total_tunneling) if rb is not None else int(ra.tunneling_total),
                     disp_ratio=float(rb.disp_ratio) if rb is not None else 1.0,
                     step_wall_ms_mean=float(ra.step_wall_ms_mean),
-                    gain_vs_orig_nedo=_safe_ratio(g_orig, ra.rel_energy_gap_median),
+                    gain_vs_no_gnn=_safe_ratio(g_no_gnn, ra.rel_energy_gap_median),
                     newton_parity_ratio=_safe_ratio(ra.rel_energy_gap_median, g_new),
                     pcg_ratio=_safe_ratio(ra.rel_energy_gap_median, g_pcg),
                     speedup_vs_pcg=(ms_pcg / ra.step_wall_ms_mean) if (ms_pcg and ra.step_wall_ms_mean > 0) else None,
@@ -562,14 +582,14 @@ def run_frontier_benchmark(
                 rows.append(row)
 
             wave3_scores[solver.name] = [r.to_dict() for r in rows]
-            gains = [r.gain_vs_orig_nedo for r in rows if r.gain_vs_orig_nedo is not None and math.isfinite(r.gain_vs_orig_nedo)]
+            gains = [r.gain_vs_no_gnn for r in rows if r.gain_vs_no_gnn is not None and math.isfinite(r.gain_vs_no_gnn)]
             newt_r = [r.newton_parity_ratio for r in rows if r.newton_parity_ratio is not None and math.isfinite(r.newton_parity_ratio)]
             wave3_solver_summary[solver.name] = {
                 "pass_count": pass_count,
                 "total_scenes": len(selected_wave3),
                 "pass_rate": float(pass_count / max(1, len(selected_wave3))),
                 "gm_rel_energy_gap": _geomean(gaps_all),
-                "median_gain_vs_orig_nedo": float(np.median(gains)) if gains else None,
+                "median_gain_vs_no_gnn": float(np.median(gains)) if gains else None,
                 "median_newton_parity_ratio": float(np.median(newt_r)) if newt_r else None,
                 "mean_step_wall_ms": float(np.mean([r.step_wall_ms_mean for r in rows])),
             }
@@ -659,13 +679,13 @@ def render_frontier_markdown(summary: dict[str, Any]) -> str:
             )
         lines.append("")
 
-        lines.append("### 2.2 Solver Summary (Original NeDO vs NeDO V2 vs PCG vs Newton)")
-        lines.append("| Solver | Stage-1 Pass | GM `relE_gap` | Gain vs Orig NeDO | Newton-Parity | Mean `ms/step` |")
+        lines.append("### 2.2 Solver Summary (NPCO v2 vs No-GNN Control vs PCG vs Newton)")
+        lines.append("| Solver | Stage-1 Pass | GM `relE_gap` | Gain vs No-GNN | Newton-Parity | Mean `ms/step` |")
         lines.append("|---|---|---:|---:|---:|---:|")
         for sname, agg in w3.get("solver_summary", {}).items():
             lines.append(
                 f"| `{sname}` | **{agg['pass_count']}/{agg['total_scenes']}** | {agg['gm_rel_energy_gap']:.3e} "
-                f"| {_fmt_opt(agg.get('median_gain_vs_orig_nedo'), '.2f', 'x')} "
+                f"| {_fmt_opt(agg.get('median_gain_vs_no_gnn'), '.2f', 'x')} "
                 f"| {_fmt_opt(agg.get('median_newton_parity_ratio'), '.2f', 'x')} "
                 f"| {agg['mean_step_wall_ms']:.2f} |"
             )
@@ -675,7 +695,7 @@ def render_frontier_markdown(summary: dict[str, Any]) -> str:
         for sname, rows in w3.get("scorecards", {}).items():
             lines.append(f"#### `{sname}`")
             lines.append(
-                "| Scene | Group | Verts | Gate | `relE_gap` | `pen/tun` | `disp` | `ms` | vs Orig | vs Newton |"
+                "| Scene | Group | Verts | Gate | `relE_gap` | `pen/tun` | `disp` | `ms` | vs No-GNN | vs Newton |"
             )
             lines.append("|---|---|---:|---|---:|---|---:|---:|---:|---:|")
             for r in rows:
@@ -684,7 +704,7 @@ def render_frontier_markdown(summary: dict[str, Any]) -> str:
                     f"| `{r['scene_id']}` | `{r['group']}` | {r['num_nodes']} | {gate} "
                     f"| {r['rel_energy_gap_median']:.3e} | {r['penetrations']}/{r['tunneling']} "
                     f"| {r['disp_ratio']:.3f} | {r['step_wall_ms_mean']:.2f} "
-                    f"| {_fmt_opt(r.get('gain_vs_orig_nedo'), '.2f', 'x')} "
+                    f"| {_fmt_opt(r.get('gain_vs_no_gnn'), '.2f', 'x')} "
                     f"| {_fmt_opt(r.get('newton_parity_ratio'), '.2f', 'x')} |"
                 )
             lines.append("")
@@ -697,7 +717,7 @@ def build_dry_run_plan(
     suite: str = "all",
     ckpt: str | None = None,
     name: str | None = None,
-    include_original_nedo: bool = False,
+    include_no_gnn: bool = False,
     compare_classical: bool = True,
     device: str = "cpu",
     K: int = 15,
@@ -717,8 +737,8 @@ def build_dry_run_plan(
     solver_names: list[str] = []
     if compare_classical:
         solver_names.extend(["baseline_block_jacobi_pcg", "baseline_damped_newton_ccd"])
-    if include_original_nedo:
-        solver_names.append(ORIGINAL_NEDO_NAME)
+    if include_no_gnn:
+        solver_names.append("npco_v2_no_gnn")
     if ckpt is not None:
         solver_names.append(name if name else Path(ckpt).stem)
 

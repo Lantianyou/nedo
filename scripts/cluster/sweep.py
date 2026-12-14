@@ -19,13 +19,25 @@ import board
 import submit
 from preflight import digest, valid_name
 
-W8 = "/data/shared/runs/unified/w8_preres4k_k6_15/weights_ema_002000.pt"
+DEFAULT_CKPT = "/data/shared/runs/unified/npco_v2/weights_ema_000800.pt"
 ALIASES = {
     "membrane": "spec_membrane_lock",
     "buckling": "nonlin_buckling_strip",
     "large_dt": "time_large_dt_coupled",
     "4way": "nonlin_coupled_4way",
 }
+
+FLOAT_NONNEG_PARAMS = frozenset({"w_d", "w_c", "amg_contact_mult"})
+FLOAT_POS_PARAMS = frozenset({"proposal_vcycle_clip", "tier1_init_step"})
+INT_PARAMS: dict[str, tuple[int, int]] = {
+    "tier1_n_cg": (0, 128),
+    "max_escalations": (0, 64),
+    "amg_refresh_interval": (1, 128),
+}
+CHOICE_PARAMS: dict[str, frozenset[str]] = {
+    "subspace_mode": frozenset({"anchored_4d", "num_2d"}),
+}
+VALID_SWEEP_PARAMS = FLOAT_NONNEG_PARAMS | FLOAT_POS_PARAMS | frozenset(INT_PARAMS) | frozenset(CHOICE_PARAMS) | {"baseline"}
 
 
 def write(path, value):
@@ -43,21 +55,36 @@ def location(job):
 def plan(args):
     if args.direct and args.review:
         raise ValueError("--review requires T3")
-    param, _, raw = args.param.partition("=")
-    if param not in {"alpha_n", "gamma_max", "init_step", "n_cg", "baseline"}:
-        raise ValueError("Use alpha_n, gamma_max, init_step, n_cg or baseline")
-    if args.backend == "fused" and param != "baseline":
-        raise ValueError("Eager interventions are not implemented by the fused kernels")
+    param, sep, raw = args.param.partition("=")
+    if param not in VALID_SWEEP_PARAMS:
+        allowed = ", ".join(sorted(VALID_SWEEP_PARAMS))
+        raise ValueError(f"Unknown sweep parameter {param!r}; choose from: {allowed}")
     if param == "baseline":
         if args.param != "baseline":
             raise ValueError("Use --param baseline without values")
-        values = [None]
+        values: list[object] = [None]
     else:
-        values = [int(v) if param == "n_cg" else float(v) for v in raw.split(",")]
-        if not all(math.isfinite(v) and v > 0 for v in values):
-            raise ValueError("Parameters must be finite and positive")
-        if (param == "alpha_n" and max(values) > 1) or (param == "n_cg" and max(values) > 128):
-            raise ValueError("alpha_n must be <= 1 and n_cg <= 128")
+        if not sep or not raw.strip():
+            raise ValueError(f"Expected {param}=<comma-separated values>")
+        tokens = [tok.strip() for tok in raw.split(",")]
+        if param in INT_PARAMS:
+            lo, hi = INT_PARAMS[param]
+            values = [int(v) for v in tokens]
+            if not all(lo <= v <= hi for v in values):
+                raise ValueError(f"{param} values must satisfy {lo} <= v <= {hi}")
+        elif param in FLOAT_NONNEG_PARAMS:
+            values = [float(v) for v in tokens]
+            if not all(math.isfinite(v) and v >= 0.0 for v in values):
+                raise ValueError(f"{param} values must be finite and non-negative")
+        elif param in FLOAT_POS_PARAMS:
+            values = [float(v) for v in tokens]
+            if not all(math.isfinite(v) and v > 0.0 for v in values):
+                raise ValueError(f"{param} values must be finite and positive")
+        else:
+            allowed_choices = CHOICE_PARAMS[param]
+            values = tokens
+            if not all(v in allowed_choices for v in values):
+                raise ValueError(f"{param} values must be in {sorted(allowed_choices)}")
     scenes = [ALIASES.get(s, s) for s in args.scenes.split(",")]
     ks = [int(k) for k in args.K.split(",")]
     if not all(re.fullmatch("[a-z0-9_]+", s) for s in scenes) or not 1 <= min(ks) <= max(ks) <= 1024:
@@ -370,7 +397,7 @@ def main():
         print(json.dumps(stage(args.job, args.action)))
         return
     p.add_argument("name")
-    p.add_argument("--ckpt", default=W8)
+    p.add_argument("--ckpt", default=DEFAULT_CKPT)
     p.add_argument("--param", default="baseline")
     p.add_argument("--scenes", default="membrane")
     p.add_argument("--K", default="8")
@@ -379,7 +406,7 @@ def main():
     p.add_argument("--replicate", default="")
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--pool", choices=["auto", "ddp", "eval"], default="auto")
-    p.add_argument("--backend", choices=["fused", "eager"], default="eager")
+    p.add_argument("--backend", choices=["fused", "eager"], default="fused")
     p.add_argument("--task", help="Optional parent Vercel Board task ID to link updates to")
     for flag in ("stop-on-pass", "plan", "direct", "review"):
         p.add_argument("--" + flag, action="store_true")

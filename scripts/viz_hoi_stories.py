@@ -3,7 +3,7 @@
 
 Runs rollouts of ``CoupledHOIBenchProblem`` user-story scenes (US-1, US-2, and future US-3)
 under Float64 reference (``solve_coupled_reference`` or ``DampedNewtonCCDSolver``) and
-``DynamicContactLearnedNeDOSolver`` (e.g. K=8, K=15), records per-frame physics telemetry and
+``NPCOv2BenchSolver`` (e.g. K=8, K=15), records per-frame physics telemetry and
 stage-by-stage GPU latency breakdown, and exports a single self-contained offline HTML file
 with an interactive 3D renderer (zero external CDNs).
 
@@ -11,7 +11,7 @@ Usage example:
     PYTHONPATH=src .venv/bin/python scripts/viz_hoi_stories.py \\
         --scene story_dex_hand_inhand_reorient \\
         --solvers ref,learned_k8,learned_k15 \\
-        --ckpt /data/shared/runs/unified/soups_4of4_pr29/soup_s200_55_4a4c_30_s400_15.pt \\
+        --ckpt checkpoints/npco_v2.pt \\
         --frames 72 --profile --out-dir artifacts/hoi_stories
 """
 from __future__ import annotations
@@ -31,11 +31,12 @@ from nedo.bench_hoi.coupled_hoi import (
     CoupledHOIBenchProblem,
     profile_dynamic_contact_step,
 )
-from nedo.bench_hoi.eval_hoi import DynamicContactLearnedNeDOSolver
 from nedo.bench_hoi.scenes_stories import USER_STORY_SCENE_IDS, build_user_story_scene
 from nedo.bench_v2.solvers import DampedNewtonCCDSolver
+from nedo.benchmark.adapter import NPCOv2BenchSolver
 from nedo.physics.abd.math import body_nodes, node_weights
 from nedo.physics.abd.surface_ipc import extract_tet_boundary_faces
+from nedo.solver.config import NPCOv2Config
 
 
 @dataclass
@@ -76,7 +77,8 @@ def run_story_rollout(
     Supported ``mode`` values:
       * ``"ref"``: Float64 exact coupled reference (``solve_coupled_reference``).
       * ``"newton_ccd"``: ``DampedNewtonCCDSolver`` baseline (K iterations per frame).
-      * ``"learned"``: ``DynamicContactLearnedNeDOSolver`` (requires ``ckpt_path``).
+      * ``"learned"``: ``NPCOv2BenchSolver`` loaded from ``ckpt_path``.
+      * ``"no_gnn"``: ``NPCOv2BenchSolver.build_no_gnn_control`` classical 2D control.
     """
     n_frames = int(problem.manifest.num_frames if num_frames is None else num_frames)
     run_label = label or (f"{mode}_k{K}" if mode != "ref" else "f64_ref")
@@ -90,20 +92,27 @@ def run_story_rollout(
     if mode == "learned":
         if ckpt_path is None:
             raise ValueError("mode='learned' requires --ckpt path")
-        solver = DynamicContactLearnedNeDOSolver.from_checkpoint(
+        solver = NPCOv2BenchSolver.from_checkpoint(
             ckpt_path,
             device=dev,
             name=run_label,
-            use_line_search=True,
+            cfg_overrides={"use_fused_kernels": dev.type == "cuda"},
         )
         solver.reset_scene(problem)
         # Re-reset servos cleanly after reset_scene() probed frame 0
+        problem.reset_servos(x)
+    elif mode == "no_gnn":
+        solver = NPCOv2BenchSolver.build_no_gnn_control(
+            NPCOv2Config(use_fused_kernels=(dev.type == "cuda")),
+            name=run_label,
+        )
+        solver.reset_scene(problem)
         problem.reset_servos(x)
     elif mode == "newton_ccd":
         solver = DampedNewtonCCDSolver(name=run_label, cg_iters=newton_cg_iters, dense_dof_limit=ref_dense_dof_limit)
         solver.reset_scene(problem)
     elif mode != "ref":
-        raise ValueError(f"Unsupported rollout mode {mode!r}; expected 'ref', 'newton_ccd', or 'learned'")
+        raise ValueError(f"Unsupported rollout mode {mode!r}; expected 'ref', 'newton_ccd', 'learned', or 'no_gnn'")
 
     frames_x: list[np.ndarray] = [x.detach().cpu().numpy().astype(np.float32)]
     telemetry: list[dict[str, Any]] = [problem.frame_telemetry(x, x, step_wall_ms=0.0)]
@@ -125,7 +134,7 @@ def run_story_rollout(
             )
             step_ms = float(info.get("wall_ms", 0.0))
             step_exploded = (not bool(torch.isfinite(x_next).all())) or float(x_next.abs().max().item()) > 1e3
-        elif mode == "learned" and profile_stages:
+        elif mode in ("learned", "no_gnn") and profile_stages:
             outcome, stage_ms = profile_dynamic_contact_step(problem, solver, x, v, ctrl, ctx, K=K)
             x_next = outcome.positions
             step_ms = float(outcome.wall_ms)
@@ -1148,6 +1157,7 @@ function updateStageBars() {
     dat_ms: "#c084fc",
     amg_ms: "#34d399",
     gnn_ms: "#38bdf8",
+    secant_ms: "#fb923c",
     line_search_ms: "#facc15",
   };
   document.getElementById("stageBars").innerHTML = keys.map(k => {
@@ -1258,9 +1268,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--solvers",
         default="ref,learned_k8,learned_k15",
-        help="Comma-separated solver specs: ref, newton_ccd_k8, learned_k8, learned_k15, ...",
+        help="Comma-separated solver specs: ref, newton_ccd_k8, no_gnn_k15, learned_k8, learned_k15, ...",
     )
-    parser.add_argument("--ckpt", default=None, help="Checkpoint path for DynamicContactLearnedNeDOSolver")
+    parser.add_argument("--ckpt", default=None, help="NPCO v2 checkpoint path for NPCOv2BenchSolver")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--frames", type=int, default=72)
     parser.add_argument("--ref-max-iter", type=int, default=45)
@@ -1304,6 +1314,16 @@ def main(argv: list[str] | None = None) -> int:
                     mode="learned",
                     label=spec,
                     ckpt_path=args.ckpt,
+                    K=k_val,
+                    num_frames=args.frames,
+                    profile_stages=args.profile,
+                )
+            elif spec.startswith("no_gnn_k"):
+                k_val = int(spec.split("no_gnn_k", 1)[1])
+                rec = run_story_rollout(
+                    prob,
+                    mode="no_gnn",
+                    label=spec,
                     K=k_val,
                     num_frames=args.frames,
                     profile_stages=args.profile,

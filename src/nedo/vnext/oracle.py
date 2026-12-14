@@ -549,7 +549,7 @@ class BenchProblemOracle:
             g64 = g32.detach().double()
             h6_f32 = h32.detach().float()
 
-        cpack: DynamicContactPack | None = _extract_problem_contact_pack(
+        cpack: Any = _extract_problem_contact_pack(
             self.problem, x64.float(), c64.float(), ctx
         )
         return OracleEval(energy=e_val, grad_f64=g64, hess6_f32=h6_f32, contact_pack=cpack)

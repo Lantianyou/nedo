@@ -4,7 +4,7 @@ Wraps ``nedo.physics.coupled.CoupledSystem`` (ABD + Tet + Cloth + Rod, ``Revolut
 unilateral C^2 ``JointLimit``, Huber ``JointPDServo``, ``UnifiedSurfaceIPC``, and
 ``RigidConsistentDAT``) into a strict ``BenchProblem`` subclass compatible with:
   * Float64 reference solvers (``solve_coupled_reference`` and ``DampedNewtonCCDSolver``),
-  * ``DynamicContactLearnedNeDOSolver`` (live ``extract_surface_ipc_contact_pack`` + SA-AMG),
+  * ``NPCOv2BenchSolver`` (live ``extract_surface_ipc_contact_pack`` + 6-DOF SA-AMG),
   * Classical baselines (``BlockJacobiPCGSolver``),
   * CPU unit tests (pure-PyTorch CPU mirror for Warp-only Tet/Cloth kernels).
 """
@@ -26,7 +26,7 @@ from ..bench_v2.problem import (
     StepContext,
 )
 from ..energy.tet_hessian import HeterogeneousTetSystem, tet_deformation_det
-from ..nn.dynamic_contact_amg import DynamicContactPack, extract_surface_ipc_contact_pack
+from ..numerics.dynamic_contact_amg import DynamicContactPack, extract_surface_ipc_contact_pack
 from ..physics.abd import JointLimit, JointPDServo, RevoluteJoint, abd_metrics
 from ..physics.abd.math import affine_matrices, outer_sym6
 from ..physics.abd.surface_ipc import _classify_vt
@@ -277,6 +277,7 @@ class StageTimingStats:
     dat_ms: float = 0.0
     amg_ms: float = 0.0
     gnn_ms: float = 0.0
+    secant_ms: float = 0.0
     line_search_ms: float = 0.0
     calls: dict[str, int] = field(default_factory=dict)
 
@@ -293,6 +294,7 @@ class StageTimingStats:
             "dat_ms": float(self.dat_ms),
             "amg_ms": float(self.amg_ms),
             "gnn_ms": float(self.gnn_ms),
+            "secant_ms": float(self.secant_ms),
             "line_search_ms": float(self.line_search_ms),
         }
 
@@ -755,8 +757,18 @@ class CoupledHOIBenchProblem(BenchProblem):
         *,
         x_lag: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Differentiable float64 energy hook used by ``DampedNewtonCCDSolver`` and reference solves."""
+        """Differentiable float64 energy hook used by ``NPCOv2BenchSolver``, ``DampedNewtonCCDSolver``, and references."""
         del ctx, x_lag
+        prof = self._stage_profiler
+        if prof is not None and not x64.requires_grad:
+            if self._sync_profile:
+                _sync(self.device)
+            t0 = time.perf_counter()
+            out = self.system.energy_f64(x64, i64, c64)
+            if self._sync_profile:
+                _sync(self.device)
+            prof.add("line_search_ms", (time.perf_counter() - t0) * 1000.0)
+            return out
         return self.system.energy_f64(x64, i64, c64)
 
     def eval_f64(
@@ -1037,67 +1049,30 @@ def profile_dynamic_contact_step(
     *,
     K: int,
 ) -> tuple[Any, dict[str, float]]:
-    """Run one ``DynamicContactLearnedNeDOSolver.solve_step`` with exact stage-by-stage GPU timing.
+    """Run one ``NPCOv2BenchSolver.solve_step`` with exact stage-by-stage GPU timing.
 
     Breaks down:
       * ``eval_ipc_ms`` (UnifiedSurfaceIPC eval_all)
       * ``eval_non_ipc_ms`` (ABD + Tet + Cloth + Couplings)
       * ``contact_pack_ms`` (extract_surface_ipc_contact_pack)
       * ``dat_ms`` (RigidConsistentDAT.project)
-      * ``amg_ms`` (DynamicContactSAAMG preconditioner inside runner)
-      * ``gnn_ms`` (MultigridOptimizer forward + Krylov inside runner)
-      * ``line_search_ms`` (Armijo backtracking energy evals)
+      * ``amg_ms`` (SA-AMG build, V-cycles, and Tier-1 PCG from ``solver.last_telemetry``)
+      * ``gnn_ms`` (NPCO v2 proposal network forward from ``solver.last_telemetry``)
+      * ``secant_ms`` (4D/2D secant micro-subspace from ``solver.last_telemetry``)
+      * ``line_search_ms`` (1D continuous quad/cubic line-search energy evals)
     """
-    from ..nn import dynamic_contact_amg as _dc_amg
-
     stats = StageTimingStats()
     problem.enable_stage_profiling(stats, sync_cuda=(problem.device.type == "cuda"))
-
-    runner = getattr(solver, "runner", None)
-    orig_amg_fn = _dc_amg.dynamic_contact_sa_amg_step
-
-    def _timed_amg_step(*args: Any, **kwargs: Any) -> Any:
-        is_cap = problem.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-        if problem.device.type == "cuda" and (not is_cap):
-            _sync(problem.device)
-        ta0 = time.perf_counter()
-        res = orig_amg_fn(*args, **kwargs)
-        if problem.device.type == "cuda" and (not is_cap):
-            _sync(problem.device)
-        stats.add("amg_ms", (time.perf_counter() - ta0) * 1000.0)
-        return res
-
-    class _TimedRunnerProxy:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        def __call__(self, *args: Any, **kwargs: Any) -> Any:
-            amg_before = stats.amg_ms
-            if problem.device.type == "cuda":
-                _sync(problem.device)
-            tr0 = time.perf_counter()
-            res = self._inner(*args, **kwargs)
-            if problem.device.type == "cuda":
-                _sync(problem.device)
-            total_r = (time.perf_counter() - tr0) * 1000.0
-            amg_delta = stats.amg_ms - amg_before
-            stats.add("gnn_ms", max(0.0, total_r - amg_delta))
-            return res
-
-        def __getattr__(self, item: str) -> Any:
-            return getattr(self._inner, item)
-
-    cast(Any, _dc_amg).dynamic_contact_sa_amg_step = _timed_amg_step
-    if runner is not None:
-        solver.runner = _TimedRunnerProxy(runner)
-
     try:
         outcome = solver.solve_step(problem, x_curr, v_curr, None, ctrl, ctx, K=K)
     finally:
         problem.enable_stage_profiling(None)
-        cast(Any, _dc_amg).dynamic_contact_sa_amg_step = orig_amg_fn
-        if runner is not None:
-            solver.runner = runner
+
+    tel = getattr(solver, "last_telemetry", None)
+    if tel is not None:
+        stats.add("amg_ms", float(getattr(tel, "vcycle_tier1_ms", 0.0)))
+        stats.add("gnn_ms", float(getattr(tel, "gnn_ms", 0.0)))
+        stats.add("secant_ms", float(getattr(tel, "secant_ms", 0.0)))
 
     return outcome, stats.to_dict()
 

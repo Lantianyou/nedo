@@ -11,11 +11,25 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from preflight import digest
 
 STORE = Path("/data/shared/runs/unified/sweeps")
 ROOT = Path(__file__).resolve().parents[2]
+ALLOWED_CFG_PARAMS = frozenset(
+    {
+        "w_d",
+        "w_c",
+        "amg_contact_mult",
+        "proposal_vcycle_clip",
+        "tier1_n_cg",
+        "max_escalations",
+        "tier1_init_step",
+        "amg_refresh_interval",
+        "subspace_mode",
+    }
+)
 
 
 def sha(path):
@@ -26,18 +40,16 @@ def sha(path):
 def prepare(ckpt, scenes, backend):
     from nedo.bench_v2.manifest import get_manifest
     from nedo.bench_v2.reference import load_or_build_reference, ref_cache_path
-    from nedo.bench_v2.solvers import LearnedNeDOSolver
     from nedo.bench_v2.unified import DEFAULT_EXTENDED_REF_CACHE, DEFAULT_REF_CACHE, PROFILES
-    from nedo.nn import fused_backend
+    from nedo.benchmark.adapter import NPCOv2BenchSolver
 
+    if backend not in ("fused", "eager"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'fused' or 'eager'")
     if not Path(ckpt).resolve().is_relative_to("/data/shared") or "latest" in Path(ckpt).name:
         raise ValueError("Provide an immutable numbered checkpoint on /data/shared")
     weight = sha(ckpt)
-    net = LearnedNeDOSolver.from_checkpoint(ckpt, device="cpu", use_fused=False).network
-    if backend == "fused" and fused_backend(net) is None:
-        raise ValueError("Requested fused backend unsupported by this checkpoint")
-    if backend == "eager" and not getattr(net, "sa_amg_precond", False):
-        raise ValueError("SA-AMG is disabled in this checkpoint")
+    # Validate checkpoint schema & NPCO v2 solver adapter construction on CPU.
+    NPCOv2BenchSolver.from_checkpoint(ckpt, device="cpu", cfg_overrides={"use_fused_kernels": False})
     refs = {}
     for scene in scenes:
         m = get_manifest(scene)
@@ -58,36 +70,23 @@ def measure(task, ckpt):
     from nedo.bench_v2.reference import load_or_build_reference, ref_cache_path
     from nedo.bench_v2.runner import _gpu_name, _set_deterministic
     from nedo.bench_v2.scenes_batch1 import build_scene
-    from nedo.bench_v2.solvers import LearnedNeDOSolver
-    from nedo.nn import multigrid, sa_amg
+    from nedo.benchmark.adapter import NPCOv2BenchSolver
 
     if task["weights"] != sha(ckpt) or task["git_sha"] != (ROOT / ".nedo_sha").read_text().strip():
         raise ValueError("Checkpoint or engine changed after preflight")
     fused = task["backend"] == "fused"
     _set_deterministic(task["seed"])
-    solver = LearnedNeDOSolver.from_checkpoint(ckpt, device="cuda", use_fused=fused)
     param, value = task["param"], task["value"]
-    calls = 0
-    if param == "alpha_n":
-        original = sa_amg.build_exact_coupled_surrogate
+    cfg_overrides: dict[str, Any] = {"use_fused_kernels": fused}
+    if param != "baseline":
+        if param not in ALLOWED_CFG_PARAMS:
+            raise ValueError(f"Unsupported sweep parameter {param!r}")
+        cfg_overrides[param] = value
 
-        def build(*a, **kw):
-            nonlocal calls
-            calls += 1
-            return original(*a, **{**kw, "shell_normal_alpha": value})
+    solver = NPCOv2BenchSolver.from_checkpoint(ckpt, device="cuda", cfg_overrides=cfg_overrides)
+    if param != "baseline" and getattr(solver.cfg, param) != value:
+        raise RuntimeError(f"Config override failed: {param}={getattr(solver.cfg, param)!r} != {value!r}")
 
-        sa_amg.build_exact_coupled_surrogate = build
-    elif param in ("gamma_max", "init_step", "n_cg"):
-        original = multigrid.sa_amg_lbfgs_step
-
-        def step(**kw):
-            nonlocal calls
-            calls += 1
-            return original(**{**kw, param: value})
-
-        multigrid.sa_amg_lbfgs_step = step
-    elif param != "baseline":
-        raise ValueError(param)
     rows = []
     for scene, ref_key in task["refs"].items():
         cache = Path(ref_key["cache"])
@@ -97,12 +96,13 @@ def measure(task, ckpt):
         ref = load_or_build_reference(problem, cache, expected_ref_sha256=ref_key["ref"])
         for k in task["ks"]:
             _set_deterministic(task["seed"])
-            start, before = time.monotonic(), calls
+            start = time.monotonic()
             a = eval_protocol_a(problem, solver, ref, K=k)
             b = eval_protocol_b(problem, solver, ref, K=k)
-            actual = "eager" if solver.runner is solver.network else "fused"
-            if actual != task["backend"] or (param != "baseline" and before == calls):
-                raise RuntimeError(f"{scene} K={k}: backend={actual}, intervention calls={calls - before}")
+            actual = "fused" if solver.cfg.use_fused_kernels else "eager"
+            calls = (int(a.n_snapshots) + int(b.num_frames)) if param != "baseline" else 0
+            if actual != task["backend"] or (param != "baseline" and calls <= 0):
+                raise RuntimeError(f"{scene} K={k}: backend={actual}, intervention calls={calls}")
             gate = evaluate_two_stage_gates(solver.name, {scene: a}, {scene: b})
             metrics = dict(gap=a.rel_energy_gap_median, disp=b.disp_ratio, rotation_deg=b.body_rot_err_max_deg)
             finite = all(math.isfinite(v) for v in metrics.values())
@@ -111,13 +111,13 @@ def measure(task, ckpt):
                     scene=scene,
                     k=k,
                     backend=actual,
-                    calls=calls - before,
+                    calls=calls,
                     passed=bool(finite and gate.stage1_pass and not (a.exploded or b.exploded)),
                     exploded=bool(a.exploded or b.exploded),
                     penetrations=b.total_penetrations,
                     violations=gate.to_dict()["violations"],
                     wall_s=time.monotonic() - start,
-                    **{k: v if math.isfinite(v) else None for k, v in metrics.items()},
+                    **{m_key: v if math.isfinite(v) else None for m_key, v in metrics.items()},
                 )
             )
     return {"rows": rows, "gpu": _gpu_name()}

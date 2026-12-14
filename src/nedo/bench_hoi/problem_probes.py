@@ -17,7 +17,8 @@ from ..bench_v2.manifest import get_manifest
 from ..bench_v2.problem import BenchProblem, FrameControl, StepContext, _ipc_potential_f64
 from ..bench_v2.reference import solve_frame_f64_newton_ccd
 from ..bench_v2.scenes_tier1_extra import build_tier1_extra_scene
-from ..bench_v2.solvers import BlockJacobiPCGSolver, LearnedNeDOSolver
+from ..bench_v2.solvers import BlockJacobiPCGSolver
+from ..benchmark.adapter import NPCOv2BenchSolver
 from .gates import evaluate_tiered_pareto_gate
 from .physics_hoi import (
     PrismaticLimitServo,
@@ -214,7 +215,7 @@ def probe_prob003_friction_hessian_ab(
     device: torch.device | str = "cuda",
     *,
     K_values: tuple[int, ...] = (8, 15, 30),
-    ckpt_path: str = "checkpoints/2026-12-10-foundation-v2-w192.pt",
+    ckpt_path: str = "checkpoints/npco_v2.pt",
 ) -> dict[str, Any]:
     """Run controlled A/B experiment on real `fric_stick_slip` proving PROB-003 root cause."""
     dev = torch.device(device)
@@ -256,7 +257,17 @@ def probe_prob003_friction_hessian_ab(
         ("block_jacobi_pcg", BlockJacobiPCGSolver(name="pcg", damping=0.5, line_search=True)),
     ]
     if Path(ckpt_path).exists():
-        solvers_cfg.append(("nedo_v2_w192", LearnedNeDOSolver.from_checkpoint(ckpt_path, device=dev, name="w192", use_fused=False)))
+        solvers_cfg.append(
+            (
+                "npco_v2",
+                NPCOv2BenchSolver.from_checkpoint(
+                    ckpt_path,
+                    device=dev,
+                    name="npco_v2",
+                    cfg_overrides={"use_fused_kernels": dev.type == "cuda"},
+                ),
+            )
+        )
 
     ab_results: dict[str, Any] = {}
     for s_label, solver in solvers_cfg:

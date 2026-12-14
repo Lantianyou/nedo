@@ -1,14 +1,15 @@
 """Unified Typer CLI entrypoint for NeDO (`nedo`)."""
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from .eval import eval_app
-from .multiphysics import multiphysics_app
 
 app = typer.Typer(
     name="nedo",
@@ -17,37 +18,58 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
 )
 app.add_typer(eval_app, name="eval")
-app.add_typer(multiphysics_app, name="multiphysics")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @app.command("infer")
 def infer_cmd(
     config: Annotated[Path, typer.Option("--config", "-c", help="Path to scene YAML configuration.")],
-    weights: Annotated[Path, typer.Option("--weights", "-w", help="Path to pretrained checkpoint (.pt).")],
+    weights: Annotated[Path, typer.Option("--weights", "-w", help="Path to NPCO v2 checkpoint (.pt).")],
     output: Annotated[Path, typer.Option("--output", "-o", help="Output directory for rollout.npz and metrics.")],
     profile_trace: Annotated[
         Path | None,
         typer.Option("--profile-trace", help="Optional output directory for PyTorch profiler trace and summary."),
     ] = None,
 ) -> None:
-    """Run a physics simulation rollout from a scene config and checkpoint."""
+    """Run a physics simulation rollout from a scene config and NPCO v2 checkpoint."""
     from ..inference import run_rollout
 
     run_rollout(config, weights, output, profile_trace=profile_trace)
+
+
+@app.command(
+    "train",
+    add_help_option=False,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    help="Train an NPCO v2 model via the unified W=1 multi-family trainer (`nedo.train.cli`).",
+)
+def train_cmd(ctx: typer.Context) -> None:
+    """Forward arguments to the canonical NPCO v2 training CLI."""
+    from ..train.cli import main
+
+    rc = main(list(ctx.args))
+    if rc:
+        raise typer.Exit(code=int(rc))
 
 
 @app.command("prepare")
 def prepare_cmd(
     config: Annotated[
         Path,
-        typer.Option("--config", "-c", help="Path to training YAML configuration."),
-    ] = Path("configs/train/cloth.yaml"),
+        typer.Option("--config", "-c", help="Path to YAML configuration containing dataset paths."),
+    ] = Path("configs/default.yaml"),
 ) -> None:
     """Prepare cached garment meshes and 30 Hz source motion sequences."""
-    from ..data.prepare import prepare_dataset
-    from ..train import load_train_config
+    from ..data.prepare import load_prepare_config, prepare_dataset
 
-    prepare_dataset(load_train_config(config))
+    prepare_dataset(load_prepare_config(config))
 
 
 @app.command("render")
@@ -66,29 +88,28 @@ def render_cmd(
 
 @app.command("inspect")
 def inspect_cmd(
-    weights: Annotated[Path, typer.Argument(help="Checkpoint (.pt) file to inspect.")],
+    weights: Annotated[Path, typer.Argument(help="NPCO v2 checkpoint (.pt) file to inspect.")],
 ) -> None:
-    """Inspect a NeDO checkpoint's architecture, parameter count, config, lineage, and fused backend."""
-    from ..checkpoint import extract_lineage, load_checkpoint, load_optimizer
-    from ..manifest import sha256_file
-    from ..nn import fused_backend
+    """Inspect a canonical NPCO v2 checkpoint's architecture, parameter count, config, and metadata."""
+    from ..network.checkpoint import NPCO_V2_SCHEMA_VERSION, load_npco_v2_checkpoint
+    from ..network.npco import count_parameters
 
-    ckpt = load_checkpoint(weights)
-    net = load_optimizer(weights, device="cpu", eval_mode=True)
-    n_params = sum(p.numel() for p in net.parameters())
-    backend = fused_backend(net)
-    lineage = extract_lineage(ckpt)
+    model, cfg, meta = load_npco_v2_checkpoint(weights, device="cpu", use_ema=True, eval_mode=True)
+    step = int(meta.get("step", 0))
+    used_ema = bool(meta.get("used_ema", False))
+    extra_meta = {k: v for k, v in meta.items() if k not in ("step", "used_ema")}
     info = {
         "path": str(weights),
-        "checkpoint_sha256": sha256_file(weights),
-        "schema_version": ckpt.get("schema_version"),
-        "architecture": type(net).__name__,
-        "parameters": n_params,
-        "fused_backend": None if backend is None else backend.__name__,
-        "network_config": ckpt.get("config", {}).get("network", {}),
-        "lineage": None if lineage is None else lineage.model_dump(mode="json"),
+        "sha256": _sha256_file(weights),
+        "arch": "npco_v2",
+        "schema_version": NPCO_V2_SCHEMA_VERSION,
+        "step": step,
+        "used_ema": used_ema,
+        "parameters": count_parameters(model),
+        "config": asdict(cfg),
+        "metadata": extra_meta,
     }
-    typer.echo(json.dumps(info, indent=2))
+    typer.echo(json.dumps(info, indent=2, default=str))
 
 
 __all__ = ["app"]

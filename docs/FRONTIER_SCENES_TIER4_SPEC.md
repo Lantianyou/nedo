@@ -9,7 +9,7 @@
 ## 1. Strict Orthogonality & Lock Safety
 
 - **Zero edits to locked exam paths**: `src/nedo/bench_v2/**`, `src/nedo/eval/**`, `.auto/eval_v2_lock.sha256`, and `.auto/bench_v2_lock.sha256` are strictly untouched.
-- **Zero edits to training / solver / autoresearch paths**: `src/nedo/nn/**`, `src/nedo/train/**`, `research/autoresearch/**`, and `Justfile` are untouched.
+- **Zero edits to training / solver / autoresearch paths**: `src/nedo/{network,solver,numerics,kernels}/**`, `src/nedo/train/**`, `research/autoresearch/**`, and `Justfile` are untouched.
 - **Isolated artifacts & reference caches**: `scripts/frontier_bench.py` writes manifests, float64 reference bundles, JSON summaries, and Markdown scorecards exclusively into `--out-dir` (default `/tmp/nedo_frontier_bench`), never mutating `research/EXPERIMENTS.jsonl` or `/data/shared/ref_caches/bench_unified/`.
 - **Protocol compatibility**: `FrontierSceneManifest` in [manifest.py](../src/nedo/frontier_scenes/manifest.py) subclasses `nedo.bench_v2.manifest.SceneManifest` (read-only import) to extend tier support to Tier-4 while remaining 100% compatible with `BenchProblem`, `eval_protocol_a`, `eval_protocol_b`, and `load_or_build_reference`.
 
