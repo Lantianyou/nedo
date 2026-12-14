@@ -251,6 +251,7 @@ def get_eval_specs(
     profile: str = "standard",
     *,
     train_size: int | None = None,
+    seed_offset: int = 0,
 ) -> list[EvalBatchSpec]:
     """Return fixed held-out procedural cloth + zero-shot tet specs, identical across seeds.
 
@@ -302,7 +303,7 @@ def get_eval_specs(
             )
         for dt_inv in dts:
             for b_idx in range(n_batches):
-                seed = EVAL_SEED_BASE + t_idx * 10_000 + dt_inv * 10 + b_idx
+                seed = EVAL_SEED_BASE + seed_offset + t_idx * 10_000 + dt_inv * 10 + b_idx
                 specs.append(
                     EvalBatchSpec(
                         case_id=case_id,
@@ -351,12 +352,13 @@ def build_eval_suite(
     *,
     profile: str = "standard",
     train_size: int | None = None,
+    seed_offset: int = 0,
 ) -> tuple[list[EvalBatch], dict[str, Any]]:
     """Construct the fixed held-out evaluation suite on CPU (for device-invariant initial states),
     then move each batch pool + common ``MeshGraph`` to ``device``.
     """
     v2, v3 = load_external_tiny_modules(inputs_dir)
-    specs = get_eval_specs(profile=profile, train_size=train_size)
+    specs = get_eval_specs(profile=profile, train_size=train_size, seed_offset=seed_offset)
     saved_rng = _save_rng_state()
     batches: list[EvalBatch] = []
     manifest_hasher = hashlib.sha256()

@@ -148,7 +148,9 @@ def analyze(paths: list[Path], refs: Path, draws: int):
             if "_w" in name:
                 width = name.split("_w")[-1]
                 baselines = ["nedo_1205", "nedo_1208", "tiny_v2", "tiny_v3"]
-                baselines += [f"{v}_w{width}" for v in ("a0", "a5", "a7") if f"{v}_w{width}" in arrays]
+                baselines += [f"{v}_w{width}" for v in ("a0", "a5", "a7", "a10") if f"{v}_w{width}" in arrays]
+                if name == "a9_w192" and "a9_w96" in data:
+                    baselines.append("a9_w96")
                 for b in baselines:
                     if b == name:
                         continue
@@ -161,7 +163,7 @@ def analyze(paths: list[Path], refs: Path, draws: int):
                         per_seed=np.median(ratio, axis=1).tolist(),
                         win_rate=(values < arrays[b]).mean(axis=(0, 1)).tolist(),
                     )
-                    if draws and (b == "nedo_1205" or b.startswith(("a0_", "a7_"))):
+                    if draws and (b in ("nedo_1205", "a9_w96", "tiny_v3") or b.startswith(("a0_", "a7_", "a10_"))):
                         pair["ci95"] = interval(ratio, ids, anchor, draws)
                     out["pairs"][b] = pair
             results[name] = out

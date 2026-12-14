@@ -53,7 +53,7 @@ from nedo.solver.state import FrameTelemetry, OptimizerState
 from nedo.solver.unified import UnifiedSolver
 
 VARIANTS: tuple[str, ...] = ("numeric", "npco", "1205", "1208", "ms")
-FUSIONS: tuple[str, ...] = ("always", "early", "gated", "early_all", "early_fine", "early_direction", "early_scale")
+FUSIONS: tuple[str, ...] = ("always", "early", "gated", "early_all", "early_fine", "early_direction", "early_scale", "early_scale_fine")
 RESIDUAL_THRESHOLDS: tuple[tuple[str, float], ...] = (
     ("1e-1", 1e-1),
     ("1e-2", 1e-2),

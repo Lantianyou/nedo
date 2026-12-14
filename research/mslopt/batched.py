@@ -136,7 +136,7 @@ def resolve_variant_model(
     initial_scale: float,
     seed: int,
 ) -> tuple[nn.Module, VariantModelSpec]:
-    """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a9``."""
+    """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a10``."""
     MultiScaleOptimizer = _import_multiscale_optimizer()
     torch.manual_seed(int(seed))
     random.seed(int(seed))
@@ -156,6 +156,8 @@ def resolve_variant_model(
         levels, fusion, actual_width, target_params = 3, ("early_all" if variant == "a6" else "early_fine"), width, None
     elif variant in ("a8", "a9"):
         levels, fusion, actual_width, target_params = 3, ("early_direction" if variant == "a8" else "early_scale"), width, None
+    elif variant == "a10":
+        levels, fusion, actual_width, target_params = 3, "early_scale_fine", width, None
     elif variant == "a5":
         levels, fusion = 1, "always"
         ref_a4 = MultiScaleOptimizer(
@@ -236,13 +238,14 @@ def maybe_warm_start_model(
     ckpt_d = int(net_cfg.get("depth", 1))
     info["warm_start_path"] = str(ckpt_path)
 
-    if spec.width != ckpt_w or spec.depth != ckpt_d:
+    if spec.width % ckpt_w or spec.depth != ckpt_d:
         raise ValueError(
             f"Incompatible --init, specify --init scratch: model(width={spec.width}, depth={spec.depth}) "
             f"!= ckpt(width={ckpt_w}, depth={ckpt_d})"
         )
 
-    load_fn = getattr(model, "load_backbone", None)
+    info["width_multiplier"] = spec.width // ckpt_w
+    load_fn = getattr(model, "load_widened_backbone" if spec.width != ckpt_w else "load_backbone", None)
     if load_fn is None:
         raise AttributeError("MultiScaleOptimizer is missing required .load_backbone(state_dict) method")
     ret = load_fn(ckpt["network"])
@@ -1336,8 +1339,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--variant",
         type=str,
         required=True,
-        choices=["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "references"],
-        help="Variant to train+eval (a0..a9) or frozen external reference suite (references)",
+        choices=["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "references"],
+        help="Variant to train+eval (a0..a10) or frozen external reference suite (references)",
     )
     p.add_argument("--width", type=int, default=96, help="Base hidden width (default: 96)")
     p.add_argument("--depth", type=int, default=1, help="Graph block depth (default: 1)")
@@ -1367,6 +1370,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["standard", "fast", "smoke"],
         help="Held-out evaluation suite size (standard=144, fast=72, smoke=6 samples)",
     )
+    p.add_argument("--eval-offset", type=int, default=0, help="Independent procedural evaluation seed offset")
     p.add_argument("--residual-loss", action="store_true", help="Use two extra training probes for residual descent")
     p.add_argument("--freeze-backbone", action="store_true", help="Train only new residual and gate weights")
     p.add_argument("--first-five", action="store_true", help="Train only the first five steps of each frame")
@@ -1404,6 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
         inputs_dir,
         device,
         profile=args.eval_profile,
+        seed_offset=args.eval_offset,
         train_size=args.train_size if args.variant != "references" else None,
     )
     _atomic_write_json(out_dir / "eval_manifest.json", eval_manifest)
@@ -1427,6 +1432,7 @@ def main(argv: list[str] | None = None) -> int:
         "batch": int(args.batch),
         "train_size": int(args.train_size),
         "eval_profile": args.eval_profile,
+        "eval_offset": args.eval_offset,
         "device": str(device),
         "gpu_name": gpu_name,
         "torch_version": str(torch.__version__),

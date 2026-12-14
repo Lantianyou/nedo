@@ -35,7 +35,7 @@ from ..numerics.coarsening import COARSEN_PASSES, MeshGraph, MultigridMeshGraph
 MIN_LOG_SCALE = -20.0
 EARLY_LEVEL2_ITERS = 5
 VALID_LEVELS = (1, 2, 3)
-VALID_FUSIONS = ("always", "early", "gated", "early_all", "early_fine", "early_direction", "early_scale")
+VALID_FUSIONS = ("always", "early", "gated", "early_all", "early_fine", "early_direction", "early_scale", "early_scale_fine")
 _HIERARCHY_CACHE_MAXSIZE = 128
 
 
@@ -587,6 +587,31 @@ class MultiScaleOptimizer(nn.Module):
             )
         return keys
 
+    def load_widened_backbone(self, state_dict: Mapping[str, torch.Tensor]) -> None:
+        """Replicate every hidden channel uniformly, preserving the original local map.
+
+        Layer norm sees the same moments. Each outgoing weight is shared equally
+        over input copies. Independently initialized residual branches break
+        channel symmetry during adaptation. Only integer widening is exact.
+        """
+        source = state_dict["input_encoder.0.weight"].shape[0]
+        if not source or self.width % source:
+            raise ValueError("The new width must be an integer multiple of the source width")
+        if set(state_dict) != self.backbone_keys():
+            raise ValueError("Widening requires a complete local backbone")
+        factor = self.width // source
+        widened = {}
+        target = self.state_dict()
+        for key, value in state_dict.items():
+            if value.ndim != target[key].ndim:
+                raise ValueError(f"Invalid rank for {key}")
+            copies = tuple(1 if n == m else factor for n, m in zip(value.shape, target[key].shape))
+            expanded = value.repeat(*copies)
+            if expanded.shape != target[key].shape:
+                raise ValueError(f"Invalid shape for {key}")
+            widened[key] = expanded / copies[1] if value.ndim == 2 else expanded
+        self.load_backbone(widened)
+
     def load_backbone(self, state_dict: Mapping[str, torch.Tensor]) -> Any:
         """Strictly load original NeDO ``checkpoint['network']`` base keys, leaving branch params untouched."""
         expected_backbone = self.backbone_keys()
@@ -859,9 +884,10 @@ class MultiScaleOptimizer(nn.Module):
             features = torch.cat((g_hat, g_prev_hat, u_hat), dim=-1)
 
             early = iteration < EARLY_LEVEL2_ITERS
-            fine_control = self.fusion == "early_fine" and early
-            split_head = early and self.fusion in ("early_direction", "early_scale")
-            use_coarse = self.fusion != "early_fine" and (not self.fusion.startswith("early_") or early)
+            fine_only = self.fusion in ("early_fine", "early_scale_fine")
+            fine_control = fine_only and early
+            split_head = early and self.fusion in ("early_direction", "early_scale", "early_scale_fine")
+            use_coarse = not fine_only and (not self.fusion.startswith("early_") or early)
             hierarchy = get_topology_hierarchy(graph, self.levels) if self.levels >= 2 and use_coarse else None
             use_level2 = not (self.fusion == "early" and self.levels == 3 and iteration >= EARLY_LEVEL2_ITERS)
 

@@ -678,7 +678,7 @@ def test_topology_inference_warmup_can_precede_autograd() -> None:
     assert x.grad is not None and torch.isfinite(x.grad).all()
 
 
-@pytest.mark.parametrize("fusion", ["early_all", "early_fine"])
+@pytest.mark.parametrize("fusion", ["early_all", "early_fine", "early_scale_fine"])
 def test_frozen_early_residual_has_identical_late_mapping(fusion: str) -> None:
     graph = MeshGraph.build(_grid2d_edges(10, 10), 100)
     model = MultiScaleOptimizer(24, 3, fusion)
@@ -725,3 +725,20 @@ def test_early_direction_and_scale_are_independently_ablatable() -> None:
         expected = (base_dx / base_ls.exp()) if mode == "early_scale" else (both_dx / both_ls.exp())
         torch.testing.assert_close(dx / ls.exp(), expected)
         assert torch.equal(single(*args, 5)[0], base_dx)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_uniform_widening_preserves_backbone_under_nonzero_history(depth: int) -> None:
+    graph = MeshGraph.build(_grid2d_edges(10, 10), 100)
+    base = MultiScaleOptimizer(24, depth=depth)
+    base.load_backbone(_make_synthetic_original_backbone(width=24, depth=depth, seed=42))
+    args = (torch.randn(2, 100, 3), torch.randn(2, 100, 3), torch.randn(2, 100, 3) * 1e-4,
+            torch.full((2, 1, 3), math.log(1e-4)), torch.rand(2, 100) < 0.1, graph)
+    expected = base(*args)
+    wider = MultiScaleOptimizer(48, 3, "early_all", depth=depth)
+    wider.load_widened_backbone(base.state_dict())
+    dx, ls = wider(*args)
+    torch.testing.assert_close(dx, expected[0], rtol=2e-5, atol=1e-10)
+    torch.testing.assert_close(ls, expected[1], rtol=1e-6, atol=1e-6)
+    with pytest.raises(ValueError, match="integer multiple"):
+        MultiScaleOptimizer(32, depth=depth).load_widened_backbone(base.state_dict())
