@@ -184,6 +184,10 @@ def _build_optimizers(network: torch.nn.Module, train_cfg: Any, lr: float) -> di
 
 @torch.no_grad()
 def _update_ema(ema_params: list[torch.Tensor], src_params: list[torch.Tensor], decay: float) -> None:
+    if decay <= 0.0:
+        for ep, sp in zip(ema_params, src_params):
+            ep.copy_(sp)
+        return
     torch._foreach_lerp_(ema_params, src_params, 1.0 - decay)
 
 
@@ -287,6 +291,7 @@ def main() -> None:
     p.add_argument("--no-two-hop", action="store_true")
     p.add_argument("--local-scale-cap", type=float, default=2.0)
     p.add_argument("--dir-cap", type=float, default=1.0)
+    p.add_argument("--post-rms", action="store_true")
     p.add_argument("--lr", type=float, default=1.5e-4)
     p.add_argument("--min-lr", type=float, default=5e-6)
     p.add_argument("--ema-decay", type=float, default=0.998)
@@ -326,6 +331,8 @@ def main() -> None:
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
         }
+        if args.arch == "equiv_v4" and args.post_rms:
+            model_cfg["post_rms"] = True
     else:
         model_cfg = {
             "width": args.width,

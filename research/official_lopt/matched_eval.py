@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Frozen Matched-State & Iso-Time Official NeDO Benchmark.
+"""Frozen Matched-State & Paired Same-GPU Iso-Time Official NeDO Benchmark.
 
-Eliminates trajectory-drift confounding by evaluating every candidate model from
-the EXACT SAME frozen physical states collected along Official NeDO's rollout
-across all 15 official scenes (including `kick` using its recorded body poses).
-
-Measures:
-  1. Matched-K convergence at K in {5, 10, 15, 30} and scene default K
-     (gm_rel_grad, energy_drop, monotone_rate, hit_1pct_rate).
-  2. Honest trained-weight steady-state GPU ms/iter on the SAME RTX 4090
-     inside Official IterationGraph CUDA Graph.
-  3. Iso-Time convergence at K_iso = max(1, round(K_default * ms_official / ms_model)).
+Eliminates BOTH trajectory-drift confounding AND cross-GPU timing noise:
+  1. Collects frozen physical states + exact Official rollout ``History(last_gradient,
+     last_update, log_scale)`` along Official NeDO's rollout across all 15 official
+     scenes (including ``kick`` with its recorded joint-body poses).
+  2. Evaluates Official NeDO (2026-12-08.pt) and any candidate model from the EXACT
+     SAME warm-started frozen snapshots (and optionally cold-start ``history=None``
+     as a separate diagnostic), measuring K in {5, 10, 15, 30, K_def, K_iso}.
+  3. Measures steady-state GPU ms/frame using **interleaved back-to-back paired timing
+     on the SAME idle RTX 4090** (Official -> Candidate -> Official -> Candidate,
+     median across repeats, with trained weights inside Official IterationGraph CUDA
+     Graphs) so ``K_iso = max(1, round(K_def * ms_official / ms_candidate))`` is
+     100% immune to cross-GPU or warmup drift.
 """
 from __future__ import annotations
 
@@ -98,7 +100,7 @@ def _build_scene_solver(scene_name: str, network: torch.nn.Module, device: torch
 
 @torch.no_grad()
 def collect_reference(scene_name: str, out_dir: Path, *, max_probes: int = 8) -> Path:
-    """Run Official NeDO on one scene and save frozen reference snapshots + steady timing."""
+    """Run Official NeDO on one scene and save frozen reference snapshots INCLUDING live History."""
     from nedo.collision.joint import JointBodyConfig
     from nedo.energy import StitchEnergy
     from nedo.solver.joint_body import JointBody
@@ -130,14 +132,26 @@ def collect_reference(scene_name: str, out_dir: Path, *, max_probes: int = 8) ->
     snapshots: list[dict[str, Any]] = []
     while state.frame < total_steps:
         if state.frame in probe_frames:
-            b_cur = joint_body.positions.detach().cpu() if joint_body is not None else scene.body_at(state.frame * dt).detach().cpu()
+            b_cur = (
+                joint_body.positions.detach().cpu()
+                if joint_body is not None
+                else scene.body_at(state.frame * dt).detach().cpu()
+            )
             b_nxt = scene.body_at((state.frame + 1) * dt).detach().cpu()
+            hist_cpu = None
+            if state.history is not None:
+                hist_cpu = {
+                    "last_gradient": state.history.last_gradient.detach().cpu(),
+                    "last_update": state.history.last_update.detach().cpu(),
+                    "log_scale": state.history.log_scale.detach().cpu(),
+                }
             snapshots.append(
                 {
                     "frame": int(state.frame),
                     "positions": state.positions.detach().cpu(),
                     "velocity": state.velocity.detach().cpu(),
                     "previous_velocity": None if state.previous_velocity is None else state.previous_velocity.detach().cpu(),
+                    "history": hist_cpu,
                     "body_current": b_cur,
                     "body_next": b_nxt,
                 }
@@ -153,7 +167,6 @@ def collect_reference(scene_name: str, out_dir: Path, *, max_probes: int = 8) ->
         else:
             joint_body.step(state, ctrl, compute_energy=False)
             previous_body = joint_body.positions
-            # Update next body target on snapshot we just recorded if joint_body moved
             if snapshots and snapshots[-1]["frame"] == state.frame - 1:
                 snapshots[-1]["body_next"] = joint_body.positions.detach().cpu()
 
@@ -178,7 +191,7 @@ def _measure_steady_ms(
     net: torch.nn.Module,
     device: torch.device,
     *,
-    warmup_frames: int = 15,
+    warmup_frames: int = 20,
     timed_frames: int = 60,
 ) -> float:
     """Measure honest trained-weight steady-state ms/frame inside official CUDA Graph."""
@@ -231,51 +244,69 @@ def _measure_steady_ms(
         for c in ctrls[n_warm : n_warm + n_time]:
             joint_body.step(state, c, compute_energy=False)
         torch.cuda.synchronize(device)
-    return round(1000.0 * (time.perf_counter() - t0) / max(n_time, 1), 3)
+    elapsed = 1000.0 * (time.perf_counter() - t0) / max(n_time, 1)
+    solver.iteration_graph = None
+    return round(elapsed, 3)
 
 
-@torch.no_grad()
-def eval_matched_scene(
+def _paired_measure_ms(
     scene_name: str,
-    weights_path: Path,
-    ref_dir: Path,
+    off_net: torch.nn.Module,
+    cand_net: torch.nn.Module,
+    device: torch.device,
     *,
-    compile_model: bool = True,
-    official_ms: float | None = None,
+    repeats: int = 2,
+    warmup_frames: int = 20,
+    timed_frames: int = 60,
+) -> tuple[float, float]:
+    """Interleaved back-to-back paired same-GPU timing: (Official, Candidate) x repeats."""
+    off_samples: list[float] = []
+    cand_samples: list[float] = []
+    for r in range(repeats):
+        if r % 2 == 0:
+            off_samples.append(_measure_steady_ms(scene_name, off_net, device, warmup_frames=warmup_frames, timed_frames=timed_frames))
+            torch.cuda.empty_cache()
+            cand_samples.append(_measure_steady_ms(scene_name, cand_net, device, warmup_frames=warmup_frames, timed_frames=timed_frames))
+            torch.cuda.empty_cache()
+        else:
+            cand_samples.append(_measure_steady_ms(scene_name, cand_net, device, warmup_frames=warmup_frames, timed_frames=timed_frames))
+            torch.cuda.empty_cache()
+            off_samples.append(_measure_steady_ms(scene_name, off_net, device, warmup_frames=warmup_frames, timed_frames=timed_frames))
+            torch.cuda.empty_cache()
+    return round(float(np.median(off_samples)), 3), round(float(np.median(cand_samples)), 3)
+
+
+def _probe_snapshots(
+    probe_solver: Any,
+    scene: Any,
+    config: Any,
+    snapshots: list[dict[str, Any]],
+    ks: tuple[int, ...],
+    device: torch.device,
+    *,
+    use_warm_history: bool,
 ) -> dict[str, Any]:
-    """Evaluate a trained model on frozen reference snapshots + honest steady-state ms/f + Iso-Time."""
     from nedo.energy import StitchEnergy
-    from nedo.state import Control, State
+    from nedo.state import Control, History, State
 
-    device = torch.device("cuda")
-    ref = torch.load(ref_dir / f"{scene_name}.pt", map_location="cpu", weights_only=False)
-    net, meta = _load_model(weights_path, device)
-    if compile_model and meta["arch"] != "official" and hasattr(net, "compile_for_inference"):
-        net.compile_for_inference()
-
-    steady_ms = _measure_steady_ms(scene_name, net, device)
-    torch.cuda.empty_cache()
-
-    # Probe solver (no CUDA graph overhead on cloned frozen states; fresh history per snapshot)
-    _, config, scene, _, probe_solver, is_tet, _ = _build_scene_solver(
-        scene_name, net, device, use_cuda_graph=False
-    )
     has_attachments = isinstance(probe_solver.energy, StitchEnergy) and probe_solver.energy.attachment_ids.numel() > 0
-    k_def = int(config.solver.iterations)
-    k_iso = k_def
-    if official_ms is not None and steady_ms > 0:
-        k_iso = max(1, min(60, round(k_def * (official_ms / steady_ms))))
-    ks = tuple(sorted({5, 10, 15, 30, k_def, k_iso}))
-
-    probes = []
     dt = config.physics.dt
-    for snap in ref["snapshots"]:
+    probes = []
+    for snap in snapshots:
         f_idx = int(snap["frame"])
+        hist = None
+        if use_warm_history and snap.get("history") is not None:
+            hd = snap["history"]
+            hist = History(
+                hd["last_gradient"].to(device),
+                hd["last_update"].to(device),
+                hd["log_scale"].to(device),
+            )
         st = State(
             snap["positions"].to(device),
             snap["velocity"].to(device),
             previous_velocity=None if snap["previous_velocity"] is None else snap["previous_velocity"].to(device),
-            history=None,
+            history=hist,
             frame=f_idx,
         )
         b_cur = snap["body_current"].to(device)
@@ -298,18 +329,71 @@ def eval_matched_scene(
             "hit_5pct_rate": sum(1 for e in entries if e["hit_5pct"]) / max(len(entries), 1),
             "finite_rate": sum(1 for e in entries if e["finite"]) / max(len(entries), 1),
         }
+    return by_k
+
+
+@torch.no_grad()
+def eval_matched_scene(
+    scene_name: str,
+    weights_path: Path,
+    ref_dir: Path,
+    *,
+    compile_model: bool = True,
+    repeats: int = 2,
+) -> dict[str, Any]:
+    """Evaluate Official vs Candidate on the SAME frozen snapshots + paired same-GPU Iso-Time."""
+    device = torch.device("cuda")
+    ref = torch.load(ref_dir / f"{scene_name}.pt", map_location="cpu", weights_only=False)
+    is_official_self = Path(weights_path).resolve() == OFFICIAL_CKPT.resolve()
+
+    off_net, off_meta = _load_model(OFFICIAL_CKPT, device)
+    if is_official_self:
+        cand_net, cand_meta = off_net, off_meta
+    else:
+        cand_net, cand_meta = _load_model(weights_path, device)
+        if compile_model and cand_meta["arch"] != "official":
+            fused_ok = hasattr(cand_net, "enable_fused_inference") and cand_net.enable_fused_inference()
+            if not fused_ok and hasattr(cand_net, "compile_for_inference"):
+                cand_net.compile_for_inference()
+
+    # Paired back-to-back timing on the EXACT SAME GPU!
+    if is_official_self:
+        off_ms = _measure_steady_ms(scene_name, off_net, device)
+        cand_ms = off_ms
+    else:
+        off_ms, cand_ms = _paired_measure_ms(scene_name, off_net, cand_net, device, repeats=repeats)
+    torch.cuda.empty_cache()
+
+    _, config, scene, _, cand_solver, is_tet, _ = _build_scene_solver(
+        scene_name, cand_net, device, use_cuda_graph=False
+    )
+    k_def = int(config.solver.iterations)
+    k_iso = max(1, min(60, round(k_def * (off_ms / max(cand_ms, 1e-6)))))
+    ks = tuple(sorted({5, 10, 15, 30, k_def, k_iso}))
+
+    # Warm-started matched states (primary metric: matches live rollout with exact saved History)
+    cand_warm = _probe_snapshots(cand_solver, scene, config, ref["snapshots"], ks, device, use_warm_history=True)
+    # Also evaluate Official on the exact same snapshots & K_def for 100% self-contained paired comparison
+    if is_official_self:
+        off_warm = cand_warm
+    else:
+        _, _, _, _, off_solver, _, _ = _build_scene_solver(scene_name, off_net, device, use_cuda_graph=False)
+        off_warm = _probe_snapshots(off_solver, scene, config, ref["snapshots"], (5, 10, 15, 30, k_def), device, use_warm_history=True)
 
     return {
         "scene": scene_name,
         "family": "tet" if is_tet else "cloth",
         "iterations": k_def,
         "k_iso": k_iso,
-        "steady_ms_per_step": steady_ms,
-        "official_ms_ref": official_ms,
-        "model": meta,
-        "by_k": by_k,
-        "iso": by_k[str(k_iso)],
-        "defK": by_k[str(k_def)],
+        "official_ms_paired": off_ms,
+        "steady_ms_per_step": cand_ms,
+        "speedup_vs_official": round(off_ms / max(cand_ms, 1e-6), 4),
+        "model": cand_meta,
+        "by_k": cand_warm,
+        "official_by_k": off_warm,
+        "defK": cand_warm[str(k_def)],
+        "official_defK": off_warm[str(k_def)],
+        "iso": cand_warm[str(k_iso)],
     }
 
 
@@ -326,8 +410,8 @@ def main() -> None:
     pe.add_argument("--scene", type=str, default="all", choices=[*ALL_OFFICIAL_SCENES, "all"])
     pe.add_argument("--weights", type=Path, default=OFFICIAL_CKPT)
     pe.add_argument("--ref-dir", type=Path, required=True)
-    pe.add_argument("--official-timing-dir", type=Path, default=None)
     pe.add_argument("--out", type=Path, required=True)
+    pe.add_argument("--repeats", type=int, default=2)
     pe.add_argument("--no-compile", action="store_true")
 
     args = p.parse_args()
@@ -340,13 +424,6 @@ def main() -> None:
             print(f"[collect] {sc:22s} -> {rp}", flush=True)
         return
 
-    off_ms_map: dict[str, float] = {}
-    if args.official_timing_dir is not None:
-        for sc in scenes:
-            jf = args.official_timing_dir / f"{sc}.json"
-            if jf.exists():
-                off_ms_map[sc] = float(json.loads(jf.read_text())["steady_ms_per_step"])
-
     rows = []
     for sc in scenes:
         res = eval_matched_scene(
@@ -354,14 +431,15 @@ def main() -> None:
             args.weights,
             args.ref_dir,
             compile_model=not args.no_compile,
-            official_ms=off_ms_map.get(sc),
+            repeats=args.repeats,
         )
         rows.append(res)
         (args.out / f"{sc}.json").write_text(json.dumps(res, indent=2) + "\n")
         print(
-            f"[matched {sc:21s}] K={res['iterations']:2d}->{res['defK']['gm_rel_grad']:.4f} "
-            f"isoK={res['k_iso']:2d}->{res['iso']['gm_rel_grad']:.4f} "
-            f"steady={res['steady_ms_per_step']:6.2f}ms/f",
+            f"[matched {sc:21s}] off={res['official_defK']['gm_rel_grad']:.4f} "
+            f"defK({res['iterations']:2d})={res['defK']['gm_rel_grad']:.4f} "
+            f"isoK({res['k_iso']:2d})={res['iso']['gm_rel_grad']:.4f} "
+            f"ms={res['steady_ms_per_step']:5.2f} vs {res['official_ms_paired']:5.2f} ({res['speedup_vs_official']:.2f}x)",
             flush=True,
         )
     (args.out / "summary.json").write_text(json.dumps({"weights": str(args.weights), "scenes": rows}, indent=2) + "\n")

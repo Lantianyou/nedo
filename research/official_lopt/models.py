@@ -832,6 +832,8 @@ class EquivOptV2(EquivVectorScalarOpt):
         elif self.local_scale_mode == "none":
             self.local_scale_head = None  # type: ignore[assignment]
         self._compiled_infer: Any = None
+        self._use_fused: bool = False
+        self._fused_cache: dict[tuple[int, int], Any] = {}
 
     def _compute_local_scale(
         self,
@@ -919,6 +921,15 @@ class EquivOptV2(EquivVectorScalarOpt):
         pinned: torch.Tensor,
         graph: Any,
     ) -> tuple[torch.Tensor, Any]:
+        if not self.training and self._use_fused and gradient.is_cuda and gradient.shape[0] == 1:
+            key = (int(graph.neighbors.data_ptr()), int(gradient.shape[1]))
+            eng = self._fused_cache.get(key)
+            if eng is None:
+                from research.official_lopt.fused_equiv import FusedEquivV4
+
+                eng = FusedEquivV4(self, graph, int(gradient.shape[1]))
+                self._fused_cache[key] = eng
+            return eng(gradient=gradient, history=history, pinned=pinned, graph=graph)
         if not self.training and self._compiled_infer is not None:
             update, log_scale, raw_g = self._compiled_infer(
                 gradient,
@@ -1190,6 +1201,15 @@ class EquivOptV3(EquivOptV2):
         pinned: torch.Tensor,
         graph: Any,
     ) -> tuple[torch.Tensor, Any]:
+        if not self.training and self._use_fused and gradient.is_cuda and gradient.shape[0] == 1:
+            key = (int(graph.neighbors.data_ptr()), int(gradient.shape[1]))
+            eng = self._fused_cache.get(key)
+            if eng is None:
+                from research.official_lopt.fused_equiv import FusedEquivV4
+
+                eng = FusedEquivV4(self, graph, int(gradient.shape[1]))
+                self._fused_cache[key] = eng
+            return eng(gradient=gradient, history=history, pinned=pinned, graph=graph)
         if not self.training and self._compiled_infer is not None:
             update, log_scale, raw_g = self._compiled_infer(
                 gradient,
@@ -1273,6 +1293,7 @@ class EquivOptV4(EquivOptV3):
         local_scale_cap: float = 2.5,
         dir_cap: float = 1.0,
         initial_scale: float = 1e-4,
+        post_rms: bool = False,
     ) -> None:
         super().__init__(
             width=width,
@@ -1284,8 +1305,21 @@ class EquivOptV4(EquivOptV3):
             dir_cap=dir_cap,
             initial_scale=initial_scale,
         )
+        self.post_rms = bool(post_rms)
         # Learnable descent anchor so step-0 starts as a clean unit-RMS descent direction
         self.grad_skip = nn.Parameter(torch.tensor(-0.1, dtype=torch.float32))
+        self._use_fused: bool = False
+        self._fused_cache: dict[tuple[int, int], Any] = {}
+
+    def enable_fused_inference(self) -> bool:
+        """Enable the hand-tuned 4-stage FusedEquivV4 Triton pipeline when supported."""
+        from research.official_lopt.fused_equiv import FusedEquivV4
+
+        if FusedEquivV4.supports(self):
+            self._use_fused = True
+            self._fused_cache.clear()
+            return True
+        return False
 
     def _encode_v4(
         self,
@@ -1307,6 +1341,18 @@ class EquivOptV4(EquivOptV3):
         coeffs = self.coeff_head(ns)
         raw_dir = (coeffs[..., None] * v).sum(dim=1) + self.grad_skip.to(dtype) * vr
         raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
+        local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+
+        if self.post_rms and local_ls is not None:
+            # Apply local preconditioning BEFORE RMS normalization so exp(log_scale) ALWAYS
+            # equals true RMS step size (zero log_scale inflation loophole!).
+            pre_dir = local_ls.exp() * raw_dir
+            if lengths is None or node_ids is None:
+                d_rms = _free_rms_single(pre_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
+            else:
+                d_rms = _free_rms_packed(pre_dir, pinned, lengths, node_ids).clamp_min(1e-6)
+            scaled_dir = _radial_soft_clip(pre_dir / d_rms, self.dir_cap)
+            return ns, scaled_dir
 
         # Free-vertex RMS normalization (exact O(3)-equivariant!) locks exp(log_scale) to true RMS step size
         if lengths is None or node_ids is None:
@@ -1314,7 +1360,6 @@ class EquivOptV4(EquivOptV3):
         else:
             d_rms = _free_rms_packed(raw_dir, pinned, lengths, node_ids).clamp_min(1e-6)
         direction = _radial_soft_clip(raw_dir / d_rms, self.dir_cap)
-        local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
         scaled_dir = direction if local_ls is None else (local_ls.exp() * direction)
         return ns, scaled_dir
 
@@ -1354,6 +1399,15 @@ class EquivOptV4(EquivOptV3):
         pinned: torch.Tensor,
         graph: Any,
     ) -> tuple[torch.Tensor, Any]:
+        if not self.training and self._use_fused and gradient.is_cuda and gradient.shape[0] == 1:
+            key = (int(graph.neighbors.data_ptr()), int(gradient.shape[1]))
+            eng = self._fused_cache.get(key)
+            if eng is None:
+                from research.official_lopt.fused_equiv import FusedEquivV4
+
+                eng = FusedEquivV4(self, graph, int(gradient.shape[1]))
+                self._fused_cache[key] = eng
+            return eng(gradient=gradient, history=history, pinned=pinned, graph=graph)
         if not self.training and self._compiled_infer is not None:
             update, log_scale, raw_g = self._compiled_infer(
                 gradient,

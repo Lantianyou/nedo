@@ -234,8 +234,10 @@ def evaluate_scene(
         config = replace(config, solver=replace(config.solver, cuda_graph=False))
 
     network, model_meta = _load_model(weights_path, device)
-    if compile_model and model_meta["arch"] != "official" and hasattr(network, "compile_for_inference"):
-        network.compile_for_inference()
+    if compile_model and model_meta["arch"] != "official":
+        fused_ok = hasattr(network, "enable_fused_inference") and network.enable_fused_inference()
+        if not fused_ok and hasattr(network, "compile_for_inference"):
+            network.compile_for_inference()
     is_tet = scene.tets is not None
     reorder_scene(scene)
     collision_faces = (

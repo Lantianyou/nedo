@@ -8,7 +8,9 @@ Health gate (per scene):
 
 Unhealthy/failed scenes are NEVER included in geometric means. Every model is
 compared strictly on the PAIRED intersection of scenes where both baseline and
-candidate are healthy (with full failure & regression accounting printed first).
+candidate are healthy, and reports BOTH relative convergence (``gm_rel_grad``)
+AND absolute physical convergence (mean final ``gk``, mean final energy ``ek``,
+monotone energy descent rate ``mono``, worst ``edgeMax``, and ``depMM``).
 """
 from __future__ import annotations
 
@@ -72,6 +74,27 @@ def _probe_mono(row: dict[str, Any], k: str | None = None) -> float:
     return float(ps.get("monotone_rate", float("nan")))
 
 
+def _probe_abs_gk_ek(row: dict[str, Any], k: str | None = None) -> tuple[float, float]:
+    """Return (mean absolute final grad_norm, mean final probe energy) at K."""
+    key = str(row["iterations"]) if k is None else k
+    probes = row.get("probes") or []
+    gks: list[float] = []
+    eks: list[float] = []
+    for pr in probes:
+        entry = (pr.get("by_k") or {}).get(key)
+        if not entry:
+            continue
+        gv = float(entry.get("grad_norm", float("nan")))
+        ev = float(entry.get("energy", float("nan")))
+        if math.isfinite(gv):
+            gks.append(gv)
+        if math.isfinite(ev):
+            eks.append(ev)
+    mean_gk = sum(gks) / len(gks) if gks else float("nan")
+    mean_ek = sum(eks) / len(eks) if eks else float("nan")
+    return mean_gk, mean_ek
+
+
 def summarize_paired(
     name: str,
     scenes: dict[str, dict[str, Any]],
@@ -92,7 +115,6 @@ def summarize_paired(
         else:
             unhealthy[sc] = why
 
-    # Strictly paired healthy scenes (both baseline and candidate healthy)
     paired_names = [
         sc for sc in healthy_names if sc in baseline and scene_health(baseline[sc])[0]
     ]
@@ -102,8 +124,8 @@ def summarize_paired(
     tet_paired = [(scenes[sc], baseline[sc]) for sc in paired_names if scenes[sc]["family"] == "tet"]
 
     def _pair_stats(pairs: list[tuple[dict[str, Any], dict[str, Any]]], k: str | None = None) -> dict[str, Any]:
-        c_vals, b_vals, mono_vals = [], [], []
-        wins, losses = 0, 0
+        c_vals, b_vals, mono_vals, c_gks, b_gks = [], [], [], [], []
+        wins, losses, gk_wins, gk_losses = 0, 0, 0, 0
         for rc, rb in pairs:
             gc, gb = _probe_g(rc, k), _probe_g(rb, k)
             if math.isfinite(gc) and math.isfinite(gb):
@@ -116,23 +138,33 @@ def summarize_paired(
             mc = _probe_mono(rc, k)
             if math.isfinite(mc):
                 mono_vals.append(mc)
+            gkc, _ = _probe_abs_gk_ek(rc, k)
+            gkb, _ = _probe_abs_gk_ek(rb, k)
+            if math.isfinite(gkc) and math.isfinite(gkb):
+                c_gks.append(gkc)
+                b_gks.append(gkb)
+                if gkc < gkb:
+                    gk_wins += 1
+                elif gkc > gkb:
+                    gk_losses += 1
         return {
             "n_probed": len(c_vals),
             "gm_rel_grad": _geomean(c_vals),
             "base_gm_rel_grad": _geomean(b_vals),
+            "gm_abs_gk": _geomean(c_gks),
+            "base_gm_abs_gk": _geomean(b_gks),
             "wins": wins,
             "losses": losses,
+            "gk_wins": gk_wins,
+            "gk_losses": gk_losses,
             "monotone": sum(mono_vals) / len(mono_vals) if mono_vals else float("nan"),
         }
 
     all_pairs = list(zip(paired_rows, paired_base, strict=True))
-
-    # Timing strictly on paired healthy scenes (uses steady_ms_per_step when available)
     ms_c = [float(r.get("steady_ms_per_step", r["ms_per_step"])) for r in paired_rows]
     ms_b = [float(r.get("steady_ms_per_step", r["ms_per_step"])) for r in paired_base]
     faster_count = sum(1 for c, b in zip(ms_c, ms_b, strict=True) if c < b)
 
-    # Worst-case physical integrity across ALL present scenes (never hiding blowups!)
     present = list(scenes.values())
     bad_e_vals = [float(r.get("bad_edge_max", float("nan"))) for r in present if math.isfinite(float(r.get("bad_edge_max", float("nan"))))]
     edge_max_vals = [float(r.get("edge_max", float("nan"))) for r in present if math.isfinite(float(r.get("edge_max", float("nan"))))]
@@ -180,55 +212,59 @@ def main() -> None:
     summaries = [summarize_paired(lbl, sc, base_scenes) for lbl, sc in loaded]
 
     print(
-        f"{'Model':22s} {'Params':>7s} {'Clean':>5s} {'defK_g(vsB)':>16s} {'cloth_g':>8s} "
-        f"{'tet_g':>8s} {'W/L':>5s} {'K5_g':>7s} {'K30_g':>7s} {'ms/f(fast)':>12s} "
-        f"{'badE':>6s} {'edgeMax':>9s} {'depMM':>6s}"
+        f"{'Model':24s} {'Params':>7s} {'Clean':>5s} {'defK_g(vsB)':>15s} {'cloth_g':>8s} "
+        f"{'tet_g':>7s} {'W/L(c/t)':>10s} {'abs_gk(vsB)':>14s} {'mono':>5s} "
+        f"{'ms/f(fast)':>11s} {'badE':>6s} {'eMax':>6s} {'depMM':>6s}"
     )
-    print("-" * 134)
+    print("-" * 144)
     for s in summaries:
         a = s["all_defK"]
         c = s["cloth_defK"]
         t = s["tet_defK"]
-        wl = f"{a['wins']}/{a['losses']}"
+        wl = f"{a['wins']}/{a['losses']}({c['wins']}/{t['wins']})"
         def_str = f"{a['gm_rel_grad']:.4f}({a['base_gm_rel_grad']:.4f})"
+        gk_str = f"{a['gm_abs_gk']:.2f}({a['base_gm_abs_gk']:.2f})"
         ms_str = f"{s['ms_mean']:5.2f}({s['faster_scenes']:2d}/{s['paired_count']:<2d})"
         print(
-            f"{s['name']:22s} {s['n_params']:7,d} {s['healthy_pass']:2d}/15 "
-            f"{def_str:>16s} {c['gm_rel_grad']:8.4f} {t['gm_rel_grad']:8.4f} {wl:>5s} "
-            f"{s['all_K5']['gm_rel_grad']:7.4f} {s['all_K30']['gm_rel_grad']:7.4f} {ms_str:>12s} "
-            f"{s['bad_edge_max_all']:6.3f} {s['edge_max_all']:9.2f} {s['body_depth_max_mm_all']:6.2f}"
+            f"{s['name']:24s} {s['n_params']:7,d} {s['healthy_pass']:2d}/15 "
+            f"{def_str:>15s} {c['gm_rel_grad']:8.4f} {t['gm_rel_grad']:7.4f} {wl:>10s} "
+            f"{gk_str:>14s} {a['monotone']:5.2f} "
+            f"{ms_str:>11s} {s['bad_edge_max_all']:6.3f} {s['edge_max_all']:6.2f} {s['body_depth_max_mm_all']:6.2f}"
         )
 
     print("\nUnhealthy / failed scenes per model (excluded from paired geomeans):")
     for s in summaries:
         if s["unhealthy"]:
             items = ", ".join(f"{k}: {v}" for k, v in sorted(s["unhealthy"].items()))
-            print(f"  {s['name']:22s} -> {items}")
+            print(f"  {s['name']:24s} -> {items}")
         else:
-            print(f"  {s['name']:22s} -> NONE (15/15 strictly healthy)")
+            print(f"  {s['name']:24s} -> NONE (15/15 strictly healthy)")
 
     if args.per_scene and loaded:
-        print("\nPer-scene breakdown (default K gm_rel_grad | steady ms/f | health):")
-        header = f"{'Scene':22s} {'Fam':5s} {'K':>2s} " + " ".join(f"{lbl:>22s}" for lbl, _ in loaded)
-        print(header)
-        print("-" * len(header))
+        print("\nPer-scene breakdown (rel_g | abs_gk | ek | mono | eMax | depMM | health):")
         for scene in ALL_OFFICIAL_SCENES:
             r0 = base_scenes.get(scene)
             if not r0:
                 continue
             k_str = str(r0["iterations"])
-            cols = []
-            for _, sc in loaded:
+            print(f"  [{scene:21s}] ({r0['family']:5s}, K={r0['iterations']:2d})")
+            for lbl, sc in loaded:
                 r = sc.get(scene)
                 if not r:
-                    cols.append(f"{'MISSING':>22s}")
-                else:
-                    ok, _ = scene_health(r)
-                    g = _probe_g(r, k_str)
-                    ms = float(r.get("steady_ms_per_step", r["ms_per_step"]))
-                    tag = "OK" if ok else "FAIL"
-                    cols.append(f"{g:7.4f} {ms:6.2f}ms {tag:>6s}")
-            print(f"{scene:22s} {r0['family']:5s} {r0['iterations']:2d} " + " ".join(cols))
+                    print(f"    {lbl:24s}: MISSING")
+                    continue
+                ok, why = scene_health(r)
+                g = _probe_g(r, k_str)
+                gk, ek = _probe_abs_gk_ek(r, k_str)
+                mono = _probe_mono(r, k_str)
+                emax = float(r.get("edge_max", float("nan")))
+                dep = float(r.get("body_max_depth_mm", 0.0))
+                ms = float(r.get("steady_ms_per_step", r["ms_per_step"]))
+                tag = "OK" if ok else f"FAIL({why})"
+                print(
+                    f"    {lbl:24s}: rel_g={g:7.4f}  gk={gk:8.3f}  ek={ek:9.2f}  "
+                    f"mono={mono:4.2f}  eMax={emax:5.2f}  dep={dep:5.2f}mm  {ms:5.2f}ms  {tag}"
+                )
 
     if args.json_out is not None:
         args.json_out.write_text(json.dumps({"summaries": summaries}, indent=2) + "\n")

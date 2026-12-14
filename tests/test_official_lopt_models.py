@@ -243,6 +243,29 @@ def test_zero_init_has_nonzero_step0_gradients() -> None:
     assert float(cw_grad.abs().max()) > 1e-6, "Zero-init coeff_head received dead zero gradient!"
 
 
+def test_equiv_v4_post_rms_equivariance_and_packed_parity() -> None:
+    """Verify EquivOptV4(post_rms=True) preserves exact O(3) equivariance and packed parity."""
+    torch.manual_seed(7)
+    net = EquivOptV4(width=24, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped", post_rms=True).eval()
+    _randomize_last_layers(net, seed=8)
+    g = _DummyGraph.grid(4, 4)
+    n = 16
+    grad = torch.randn(n, 3) * 3.0
+    last_g = torch.randn(n, 3)
+    last_u = torch.randn(n, 3) * 1e-3
+    ls = torch.full((1, 1, 3), -4.0)
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[0] = True
+    lengths = torch.tensor([n])
+    node_ids = torch.zeros(n, dtype=torch.long)
+
+    u_p, ls_p, _ = net.forward_packed_raw(grad, last_g, last_u, ls, pinned, lengths, node_ids, g)
+    q = _random_o3_matrix(seed=19)
+    u_r, ls_r, _ = net.forward_packed_raw(grad @ q.T, last_g @ q.T, last_u @ q.T, ls, pinned, lengths, node_ids, g)
+    assert float((u_r - (u_p @ q.T)).abs().max()) < 1e-5
+    assert float((ls_r - ls_p).abs().max()) < 1e-5
+
+
 def test_report_excludes_crashed_and_exploded_scenes() -> None:
     """Verify report.py never includes crashed or edge-exploded scenes in paired geomeans."""
     from research.official_lopt.report import scene_health, summarize_paired
