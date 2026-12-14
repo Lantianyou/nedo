@@ -97,9 +97,10 @@ just gpu-run --timeout 840 --env OMP_NUM_THREADS=2 -- python -m scripts.research
 
 | 架构 | 人体接触首次不同 | 梯度首次不同 | 更新后权重首次不同 |
 | --- | ---: | ---: | ---: |
+| 官方架构 | 1,103 | 未观察到 | 未观察到 |
 | V4 | 1,124 | 1,161 | 1,162 |
 | V5 | 1,116 | 1,128 | 1,168 |
 
-这两次干预的最终权重摘要各自与修复前的错误续训相同。另一次干预只撤去分桶恢复，分桶记录在第 1,101 步不同，所测数值和最终权重仍相同。分桶有数量上限，继续保留原来的分配顺序，避免较长运行切换到不同的执行路径。
+在提交 `e4540ab` 的最终回归中，官方架构撤去恢复后也出现了接触差异，但在观测区间内未传播到参数。V4 和 V5 的干预结果各自与修复前的错误续训权重摘要相同。另一次干预只撤去分桶恢复，分桶记录在第 1,101 步不同，所测数值和最终权重仍相同。分桶有数量上限，继续保留原来的分配顺序，避免较长运行切换到不同的执行路径。
 
-集群证据在 `/data/shared/runs/unified/experiment-5ab6d3d8/`。仅保存当帧接触的版本在 `deeper-*`，修复后的回放在 `deepfix-*`，单因素干预在 `isolate-equiv_v4` 和 `isolate-equiv_v5`。干预文件名表示被禁用的恢复函数。检查 `prefix.json` 第 1,101 步起的各字段，分别与 `exact.json`、`restore_query.json` 及 `restore_buckets.json` 比较。该实验隔离了建树起始姿态的影响，未追溯特定最近面的几何并列情况，也未对所有断点作保证。
+集群证据在 `/data/shared/runs/unified/experiment-5ab6d3d8/`。最终四进程复测在 `final-{official,equiv_v4,equiv_v5}`，每组保留两份独立训练轨迹、恢复轨迹、`current-pose.json` 干预和比较报告。仅保存当帧接触的版本在 `deeper-*`，修复后的回放在 `deepfix-*`，单因素干预在 `isolate-equiv_v4` 和 `isolate-equiv_v5`。干预文件名表示被禁用的恢复函数。检查 `prefix.json` 第 1,101 步起的各字段，分别与 `exact.json`、`restore_query.json` 及 `restore_buckets.json` 比较。该实验隔离了建树起始姿态的影响，未追溯特定最近面的几何并列情况，也未对所有断点作保证。
