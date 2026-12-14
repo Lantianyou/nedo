@@ -387,6 +387,7 @@ def build_proc_cloth_cases(
     count: int,
     seed: int,
     no_ls: bool = False,
+    prefer_direct: bool = False,
 ) -> list[EvalCase]:
     """Build deterministic procedural cloth cases matching `src/nedo/train/cli.py`."""
     sampler = ClothCurriculumSampler(seed=seed + 101, device=device)
@@ -406,7 +407,7 @@ def build_proc_cloth_cases(
             cloth_ground_y=None,
             cloth_ground_k=0.0,
         )
-        oracle = CoupledSystemOracle(sys_obj)
+        oracle = CoupledSystemOracle(sys_obj, prefer_direct=prefer_direct)
         configure_oracle_step_policy(oracle, no_ls=no_ls)
         cases.append(
             EvalCase(
@@ -442,6 +443,7 @@ def build_tet_cases(
     count: int,
     seed: int,
     no_ls: bool = False,
+    prefer_direct: bool = False,
 ) -> list[EvalCase]:
     """Build deterministic heterogeneous tet cases matching `src/nedo/train/cli.py`."""
     sampler = TetCurriculumSampler(seed=seed + 202, device=device)
@@ -471,7 +473,7 @@ def build_tet_cases(
             tet_x0=x0,
             tet_v0=v0,
         )
-        oracle = CoupledSystemOracle(sys_obj)
+        oracle = CoupledSystemOracle(sys_obj, prefer_direct=prefer_direct)
         configure_oracle_step_policy(oracle, no_ls=no_ls)
         cases.append(
             EvalCase(
@@ -508,14 +510,15 @@ def build_eval_cases(
     seed: int,
     families: Sequence[str] = ("proc_cloth", "tet"),
     no_ls: bool = False,
+    prefer_direct: bool = False,
 ) -> list[EvalCase]:
     """Build the ordered paired case list for the selected families."""
     cases: list[EvalCase] = []
     for fam in families:
         if fam == "proc_cloth":
-            cases.extend(build_proc_cloth_cases(device, count=count, seed=seed, no_ls=no_ls))
+            cases.extend(build_proc_cloth_cases(device, count=count, seed=seed, no_ls=no_ls, prefer_direct=prefer_direct))
         elif fam == "tet":
-            cases.extend(build_tet_cases(device, count=count, seed=seed, no_ls=no_ls))
+            cases.extend(build_tet_cases(device, count=count, seed=seed, no_ls=no_ls, prefer_direct=prefer_direct))
         else:
             raise ValueError(f"Unsupported family {fam!r}")
     return cases
@@ -1372,6 +1375,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=int(args.seed),
         families=families,
         no_ls=bool(args.no_ls),
+        prefer_direct=solver_spec.solver.direct_model is not None,
     )
     if args.cap_only:
         if args.no_ls:

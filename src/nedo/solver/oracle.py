@@ -19,11 +19,12 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import replace as dc_replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 
-from ..numerics.coarsening import MultigridMeshGraph, build_graph
+from ..numerics.coarsening import MeshGraph, MultigridMeshGraph, build_graph
 from ..numerics.dynamic_contact_amg import (
     DynamicContactPack,
     extract_abd_joint_contact_pack,
@@ -296,12 +297,30 @@ class CoupledSystemOracle:
         coarse_levels: int = 2,
         max_coarse: int = 16,
         step_policy_override: StepPolicy | None = None,
+        prefer_direct: bool = False,
     ) -> None:
         self.system = system
         self._dev = torch.device(system.device)
         self._rest_positions = system.initial_positions.detach().clone()
         self._step_policy = step_policy_override if step_policy_override is not None else StepPolicy()
 
+        self._sa_cache = SAAMGStateCache(max_entries=16)
+        self._empty_hess6 = torch.empty((0, 6), dtype=torch.float32, device=self._dev)
+        self._max_coarse = int(max_coarse)
+
+        self._coarse_levels = int(coarse_levels)
+        self.direct_graph: MeshGraph | None = None
+        if prefer_direct and self._can_use_direct_fast_eval():
+            self.direct_graph = build_graph(system.adjacency, int(system.num_nodes), multigrid=False)
+            graph = self.direct_graph
+        else:
+            graph = self.mesh_graph
+        self._deg = (graph.row_ptr[1:] - graph.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
+
+    @cached_property
+    def mesh_graph(self) -> MultigridMeshGraph:
+        """Numerical setup is lazy for direct-only rollouts. Switching back remains safe."""
+        system = self.system
         x0 = system.initial_positions.detach().float()
         _, _, h_rest = system.eval_all(x0, x0, x0, need_energy=False, need_grad=False, need_hess=True)
         assert h_rest is not None
@@ -310,19 +329,15 @@ class CoupledSystemOracle:
             system.adjacency,
             int(system.num_nodes),
             multigrid=True,
-            coarse_levels=int(coarse_levels),
+            coarse_levels=self._coarse_levels,
             coarsen_mode="stiffness_twin_amg",
             target_coarsen_ratio=10.0,
             vertex_stiffness=v_stiff,
             amg_ratio_threshold=10.0,
         )
         assert isinstance(raw_graph, MultigridMeshGraph)
-        self._graph: MultigridMeshGraph = raw_graph
-        self._deg = (self._graph.row_ptr[1:] - self._graph.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
-
-        self._sa_cache = SAAMGStateCache(max_entries=16)
         self._rest_h6 = h_rest.detach().clone()
-        self._max_coarse = int(max_coarse)
+        return raw_graph
 
     @property
     def num_nodes(self) -> int:
@@ -361,10 +376,6 @@ class CoupledSystemOracle:
         return self._step_policy
 
     @property
-    def mesh_graph(self) -> MultigridMeshGraph:
-        return self._graph
-
-    @property
     def vertex_degree(self) -> torch.Tensor:
         return self._deg
 
@@ -373,7 +384,7 @@ class CoupledSystemOracle:
         # Direct neural updates never need the numerical coarse solver.
         if not self._sa_cache._by_graph:
             self._sa_cache.get_or_build(
-                self._graph,
+                self.mesh_graph,
                 self._rest_positions,
                 self._rest_h6,
                 self.inertia_diag,
@@ -427,6 +438,76 @@ class CoupledSystemOracle:
     def advance_moving_bodies(self, phys: PhysicsState) -> bool:
         del phys
         return False
+
+    def _can_use_direct_fast_eval(self) -> bool:
+        """True only for plain single-domain procedural cloth or tet systems without contact/ABD/couplings."""
+        sys = self.system
+        if not callable(getattr(sys, "eval_all", None)):
+            return False
+        if getattr(sys, "surface_ipc_engine", None) is not None:
+            return False
+        if getattr(sys, "surface_ipc_config", None) is not None:
+            return False
+        if getattr(sys, "rigid_dat", None) is not None:
+            return False
+        if getattr(sys, "abd", None) is not None:
+            return False
+        if getattr(sys, "rod", None) is not None:
+            return False
+        if getattr(sys, "body_vertex_couplings", None):
+            return False
+        if getattr(sys, "vertex_spring_couplings", None):
+            return False
+        slices = getattr(sys, "slices", None)
+        if not isinstance(slices, dict) or len(slices) != 1:
+            return False
+        if "cloth" in slices:
+            return getattr(sys, "cloth_model", None) is not None and getattr(sys, "tet", None) is None
+        if "tet" in slices:
+            return getattr(sys, "tet", None) is not None and getattr(sys, "cloth_model", None) is None
+        return False
+
+    @torch.no_grad()
+    def evaluate_direct_step(
+        self,
+        phys: PhysicsState,
+        x_f64: torch.Tensor,
+        *,
+        x_lag: torch.Tensor | None = None,
+        need_energy: bool = True,
+    ) -> OracleEval:
+        """Direct-inference fast evaluation for plain procedural cloth/tet; falls back to full ``evaluate``."""
+        if not self._can_use_direct_fast_eval():
+            return self.evaluate(phys, x_f64, x_lag=x_lag)
+        del x_lag
+        x32 = x_f64.detach().to(device=self._dev, dtype=torch.float32)
+        i32 = phys.inertial.detach().to(device=self._dev, dtype=torch.float32)
+        c32 = phys.x_prev.detach().to(device=self._dev, dtype=torch.float32)
+        has_e64 = callable(getattr(self.system, "energy_f64", None))
+        e32, g32, _ = self.system.eval_all(
+            x32,
+            i32,
+            c32,
+            need_energy=bool(need_energy and not has_e64),
+            need_grad=True,
+            need_hess=False,
+        )
+        assert g32 is not None
+        if need_energy:
+            if has_e64:
+                e_val = float(self.system.energy_f64(x_f64.detach().double(), phys.inertial, phys.x_prev).item())
+            else:
+                assert e32 is not None
+                e_val = float(e32.item())
+        else:
+            e_val = 0.0
+        return OracleEval(
+            energy=e_val,
+            grad_f64=g32.detach().double().masked_fill(self.pinned[:, None], 0.0),
+            hess6_f32=self._empty_hess6,
+            contact_pack=None,
+            direct_fast_path=True,
+        )
 
     @torch.no_grad()
     def evaluate(

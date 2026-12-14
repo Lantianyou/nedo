@@ -173,12 +173,14 @@ class UnifiedSolver:
 
     @staticmethod
     def _cap_step(dx: torch.Tensor, max_norm: float) -> torch.Tensor:
-        """Differentiable infinity-norm step cap preventing catastrophic overshoot."""
+        """Differentiable infinity-norm step cap preventing catastrophic overshoot (no host sync)."""
         peak = dx.detach().norm(dim=-1).amax()
-        peak_val = float(peak.item())
-        if peak_val > max_norm and peak_val > 1e-18:
-            return dx * (max_norm / peak)
-        return dx
+        scale = torch.where(
+            (peak > max_norm) & (peak > 1e-18),
+            max_norm / peak.clamp_min(1e-18),
+            peak.new_ones(()),
+        )
+        return dx * scale
 
     def iterate(
         self,
@@ -261,21 +263,40 @@ class UnifiedSolver:
         else:
             need_energy_eval = bool(record_trace or policy.use_line_search or allow_tier1)
             had_cached_energy = phys.cached_energy is not None
-            eval_step = getattr(oracle, "evaluate_step", None)
-            if callable(eval_step):
-                ev = eval_step(
+            used_direct_fast = False
+            eval_direct = (
+                getattr(oracle, "evaluate_direct_step", None)
+                if (self.direct_model is not None and not record_trace)
+                else None
+            )
+            if callable(eval_direct):
+                ev = eval_direct(
                     phys,
                     phys.x,
                     x_lag=phys.x_lag,
                     need_energy=need_energy_eval,
-                    need_contact_pack=need_amg,
                 )
+                used_direct_fast = bool(getattr(ev, "direct_fast_path", False))
             else:
-                ev = oracle.evaluate(phys, phys.x, x_lag=phys.x_lag)
+                eval_step = getattr(oracle, "evaluate_step", None)
+                if callable(eval_step):
+                    ev = eval_step(
+                        phys,
+                        phys.x,
+                        x_lag=phys.x_lag,
+                        need_energy=need_energy_eval,
+                        need_contact_pack=need_amg,
+                    )
+                else:
+                    ev = oracle.evaluate(phys, phys.x, x_lag=phys.x_lag)
             consumed_cached_energy = had_cached_energy and (phys.cached_energy is None)
             phys.cached_energy = None
             if telemetry is not None:
                 telemetry.grad_evals += 1
+                if used_direct_fast:
+                    telemetry.direct_fast_evals += 1
+                else:
+                    telemetry.full_evals += 1
                 if need_energy_eval and not consumed_cached_energy:
                     telemetry.energy_evals += 1
         if telemetry is not None:
@@ -403,7 +424,9 @@ class UnifiedSolver:
             contact_active = hybrid.amg.contact_active
         else:
             # Never pass the stiffness-aware hierarchy or a classical direction to a direct model.
-            mesh = oracle.mesh_graph
+            mesh = getattr(oracle, "direct_graph", None)
+            if mesh is None:
+                mesh = oracle.mesh_graph
             fine = self._fine_graph
             if fine is None or fine.neighbors is not mesh.neighbors or fine.row_ptr is not mesh.row_ptr:
                 fine = self._fine_graph = MeshGraph(mesh.neighbors, mesh.row_ptr)
@@ -446,6 +469,8 @@ class UnifiedSolver:
                         else cfg.step_cap_smooth
                     )
                 dx_raw = self._cap_step(dx_raw, cap_val)
+                if telemetry is not None:
+                    telemetry.global_cap_applied += 1
             dx_tier0 = dx_raw.masked_fill(pin_m, 0.0)
 
         # 4. Tier-0 Safety Gate: 1D Line Search OR Direct Feasible Projection (JointBody damped stepping)
@@ -453,6 +478,8 @@ class UnifiedSolver:
         t_ls0 = time.perf_counter()
         ls_out = None
         if policy.use_line_search:
+            if telemetry is not None:
+                telemetry.line_search_calls += 1
             ls_out = run_line_search_1d(
                 oracle,
                 phys,
@@ -584,6 +611,8 @@ class UnifiedSolver:
                     p_t1 = p_t1 * (float(policy.per_vertex_cap) / dn1).clamp_max(1.0)
                 if cap_val is not None:
                     p_t1 = self._cap_step(p_t1, cap_val)
+                    if telemetry is not None:
+                        telemetry.global_cap_applied += 1
                 p_t1 = p_t1.masked_fill(pin_m, 0.0)
                 if telemetry is not None:
                     telemetry.pcg_iters += n_pcg_i
@@ -595,6 +624,8 @@ class UnifiedSolver:
                 if oracle.dat_enabled and not t0_rejected:
                     # Tier-0 accepted a step (potentially updating DAT snapshot), but Tier-1 searches from phys.x.
                     oracle.sync_feasible_state(phys, phys.x, phys.body_pos)
+                if telemetry is not None:
+                    telemetry.line_search_calls += 1
                 ls_t1 = run_line_search_1d(
                     oracle,
                     phys,

@@ -26,6 +26,7 @@ class OracleEval:
     grad_f64: torch.Tensor              # (N, 3) float64
     hess6_f32: torch.Tensor             # (N, 6) float32
     contact_pack: DynamicContactPack | None = None
+    direct_fast_path: bool = False
 
 
 @dataclass
@@ -203,6 +204,10 @@ class FrameTelemetry:
     pcg_col_iters: int = 0
     energy_evals: int = 0
     grad_evals: int = 0
+    direct_fast_evals: int = 0
+    full_evals: int = 0
+    line_search_calls: int = 0
+    global_cap_applied: int = 0
     fd_hvps: int = 0
     exact_hvps: int = 0
     history_subspace_attempts: int = 0
