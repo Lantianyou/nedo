@@ -155,7 +155,7 @@ def _make_native(folder, name, model):
     for i in schedule(n, spec["check_stride"]):
         metrics, energy = telemetry(name)
         row = dict.fromkeys(metrics, 0)
-        row.update(step=i, energy=dict.fromkeys(energy,1.0), edge_max=2.0)
+        row.update(step=i, energy=dict.fromkeys(energy, 1.0), edge_max=2.0)
         if name == "kick":
             row.update(iterations=spec["iterations"], body_target_max_mm=0.75)
         rows.append(row)
@@ -182,8 +182,15 @@ def _make_native(folder, name, model):
 def _make_cold(folder, name, model):
     spec = SCENES[name]
     endpoint = dict(
-        finite=True, grad_norm=0.25, energy=1.1, endpoint_nonincrease=False, rel_grad=0.125, stationary_start=False,
-        energy_drop=1.0-1.1, hit_1pct=False, hit_5pct=False,
+        finite=True,
+        grad_norm=0.25,
+        energy=1.1,
+        endpoint_nonincrease=False,
+        rel_grad=0.125,
+        stationary_start=False,
+        energy_drop=1.0 - 1.1,
+        hit_1pct=False,
+        hit_5pct=False,
     )
     probes = [
         dict(frame=i, e0=1.0, g0=2.0, by_k={str(k): endpoint for k in budgets(name)})
@@ -303,3 +310,282 @@ def test_legacy_counters_and_missing_depth():
     assert summary["all_defK"]["n_probed"] == summary["all_defK"]["n_abs_gk"] == summary["depth_count"] == 0
     assert not scene_health({**row, "steps": 43})[0]
     assert not scene_health({**row, "probe_summary": {"5": {"finite_rate": 0.75, "gm_rel_grad": 0.001}}})[0]
+
+
+def _release_model():
+    return dict(
+        weights="release.pt",
+        weights_kind="online",
+        state_key="network",
+        step=-1,
+        arch="official",
+        model_config={},
+        n_params=10,
+        checkpoint_sha256=RELEASE[0],
+    )
+
+
+def _cold_records(root):
+    for name in COLD_SCENES:
+        _make_cold(root, name, _release_model())
+    return {name: json.loads((root / f"{name}.cold.json").read_bytes()) for name in COLD_SCENES}
+
+
+def _set_endpoint(record, frame, ratio):
+    row = record["candidate"][frame]
+    row["by_k"][str(record["iterations"])].update(grad_norm=row["g0"] * ratio, rel_grad=ratio)
+
+
+def test_frame_metric_does_not_average_scenes_or_clip(tmp_path):
+    import math
+    import statistics
+
+    from research.official_lopt.metrics import geometric, score
+
+    records = _cold_records(tmp_path)
+    # The high outlier would reverse the ranking with the GM of per-scene arithmetic means.
+    for data in records.values():
+        for i in range(8):
+            _set_endpoint(data, i, 1e-8 if i < 7 else 8.0)
+    paired = score(records)["groups"]["all"]
+    assert paired["frames"] == 112
+    assert paired["candidate"]["gm_relative"] == pytest.approx(math.exp(7 / 8 * math.log(1e-8) + math.log(8) / 8))
+    assert paired["candidate"]["gm_relative"] < paired["release"]["gm_relative"] < statistics.fmean([1e-8] * 7 + [8.0])
+    assert paired["candidate"]["worst_abs"] == 16.0
+    _set_endpoint(records["basketball"], 0, 0.0)
+    assert score(records)["groups"]["all"]["gm_relative_ratio"] is None
+    records.pop("basketball")
+    with pytest.raises(ValueError, match="every predeclared"):
+        score(records)
+    for invalid in ([], [1, math.inf], [math.nan, 2], [-1, 3]):
+        with pytest.raises(ValueError):
+            geometric(invalid)
+
+
+def test_only_a_complete_stable_repeated_result_can_reach_review(tmp_path):
+    import copy
+
+    from research.official_lopt.decision import screen
+    from research.official_lopt.metrics import score
+
+    records = _cold_records(tmp_path)
+    for rec in records.values():
+        for i in range(8):
+            _set_endpoint(rec, i, 0.1)
+    native = {
+        scene: {side: dict(edge_max=2.0, bad_edge_fraction=0.0) for side in ("release", "candidate")}
+        for scene in SCENES
+    }
+    trial = dict(native=native, score=score(records))
+    trials = [copy.deepcopy(trial) for _ in range(3)]
+    assert screen(trials, control=False)["verdict"] == "eligible_for_review"
+    assert screen(trials, control=True)["verdict"] == "unstable"
+    with pytest.raises(ValueError, match="insufficient"):
+        screen(trials[:2], control=False)
+    # A single recovered mid-trajectory failure in the reference invalidates even a very strong candidate.
+    for side in ("release", "candidate"):
+        peak = trials[1]["native"]["basketball"][side]
+        peak["bad_edge_fraction"] = 0.1338
+        assert screen(trials, control=False)["verdict"] == "unsafe"
+        peak.update(bad_edge_fraction=0.0, edge_max=2.3)
+        assert screen(trials, control=False)["verdict"] == "unstable"
+        peak["edge_max"] = 2.0
+    scene = trials[0]["score"]["scenes"]["basketball"]
+    scene["candidate"]["worst_abs"] = 10
+    assert screen(trials, control=False)["verdict"] == "regression"
+    scene["release"]["stationary_starts"] = 1
+    assert screen(trials, control=False)["verdict"] == "undefined"
+    for rec in records.values():
+        for i in range(8):
+            _set_endpoint(rec, i, 0.124)
+    trial["score"] = score(records)
+    assert screen([trial] * 3, control=False)["verdict"] == "inconclusive"
+
+
+def test_reject_ambiguous_or_missing_raw_evidence(tmp_path):
+    from research.official_lopt.protocol import cold_checks, native_checks, parse
+
+    for raw in ('{"step":1,"step":2}', '{"a":[{"n":1e400}]}', "[NaN]"):
+        with pytest.raises(ValueError):
+            parse(raw)
+    name = "basketball"
+    _make_native(tmp_path, name, _release_model())
+    saved = parse((tmp_path / f"{name}.native.json").read_bytes())["saved_frames"]
+    result = parse((tmp_path / f"{name}.result.json").read_bytes())
+    rows = [parse(line) for line in (tmp_path / f"{name}.metrics.jsonl").read_bytes().splitlines()]
+    for row in rows:
+        del row["vt_dropped_last_query"]
+    with pytest.raises(ValueError, match="telemetry"):
+        native_checks(name, result, rows, saved)
+    cold = _cold_records(tmp_path)[name]
+    endpoint = cold["candidate"][0]["by_k"]["1"]
+    for key, value in (("rel_grad", True), ("energy_drop", 0.0), ("hit_1pct", True), ("endpoint_nonincrease", 0)):
+        old = endpoint[key]
+        endpoint[key] = value
+        with pytest.raises(ValueError, match="inconsistent"):
+            cold_checks(name, cold)
+        endpoint[key] = old
+
+
+def test_step_addressing_and_exposure_are_distinct():
+    from dataclasses import dataclass
+
+    from research.official_lopt.sampling import SPLIT, Exposure, compare_exposures, scheduled_slots
+    from research.official_lopt.training_log import SCHEMA
+
+    @dataclass
+    class Sequence:
+        motion: torch.Tensor
+
+    @dataclass
+    class Material:
+        density: float
+
+    def exposure(motion, frame=0):
+        ep = _episode()
+        ep.sequence = Sequence(torch.tensor(motion))
+        ep.cloth_contact = True
+        ep.solver.model.material = Material(0.5)
+        return Exposure().fingerprint({3: (ep, frame, 0)})
+
+    # Step 709 in Wave 5 reset an extra slot, changing torch.randperm at step 710.
+    initial = torch.Generator().manual_seed(317)
+    again = torch.Generator().manual_seed(317)
+    torch.rand(7, generator=initial)
+    assert torch.randperm(64, generator=initial).tolist() != torch.randperm(64, generator=again).tolist()
+    slots = [scheduled_slots(317, i, 64, 8) for i in range(1, 712)]
+    assert slots[709:] == [scheduled_slots(317, i, 64, 8) for i in (710, 711)]
+    assert all(len(set(s)) == 8 for s in slots)
+    a = dict(step=709, selected=[3], reset={}, exposure_sha256=exposure([1.0, 2.0]))
+    b = {**a, "step": 710}
+    c = {**a, "reset": {"3": "bad_edges"}}
+    d = {**b, "exposure_sha256": exposure([1.0, 3.0])}
+    assert exposure([1.0, 2.0], 1) != a["exposure_sha256"]
+    result = compare_exposures(map(json.dumps, [a, b]), map(json.dumps, [c, d]))
+    assert result["first_difference"] == {"reset": 709, "selected": None, "exposure_sha256": 710}
+    assert not result["same_exposure"]
+    event = {**_attempt(11), "exposure_sha256": "f" * 64}
+    meta = {**_meta(), "schema": SCHEMA, "sampling": SPLIT, "seed": 317}
+    event["selected"] = list(reversed(scheduled_slots(317, 11, 3, 3)))
+    with pytest.raises(ValueError, match="schedule"):
+        Accounting(meta).add(event)
+
+
+def _synthetic_batch(root):
+    from research.official_lopt import study
+
+    reg = study.registration("a" * 40, "0" * 32, 3, str(study.OFFICIAL), *RELEASE)
+    batch = study.manifest(reg)
+    lock = study.digest(reg)
+    job = study.job_id(reg, batch)
+    events = []
+    for point in batch["points"]:
+        key = point["name"]
+        trial, scene = key.split("-", 1)
+        out = root / key
+        data = out / "data"
+        for side in ("release", "candidate"):
+            (data / side).mkdir(parents=True)
+            _make_native(data / side, scene, _release_model())
+        if scene in COLD_SCENES:
+            (data / "cold").mkdir()
+            _make_cold(data / "cold", scene, _release_model())
+        path = f"/batch/{job}/{key}"
+        identity = dict(job=job, name=key, slot="gpu-130:0")
+        cmd = ["python", "-u", "-m", study.MODULE, *point["args"], "--out", path]
+        _write(out / "metadata.json", dict(**identity, sha=reg["revision"], started=1, command=cmd))
+        events.append(dict(**identity, path=path, finished=2, rc=0, cached=False, timed_out=False))
+        _write(out / "exit.json", events[-1])
+        _write(
+            out / "attempt.json",
+            dict(registration=lock, trial=int(trial[1:]), scene=scene, metadata=sha(out / "metadata.json")),
+        )
+        env = dict.fromkeys(("python", "torch", "warp", "cuda", "driver", "numpy", "triton"), "pinned")
+        env.update(gpu="NVIDIA GeForce RTX 4090", capability=[8, 9], tf32_override=None, omp="2")
+        _write(out / "receipt.json", dict(attempt=sha(out / "attempt.json"), files=study._files(data), runtime=env))
+    _write(
+        root / "summary.json",
+        dict(
+            job=job,
+            sha=reg["revision"],
+            name=batch["name"],
+            status="complete",
+            failed=[],
+            pending=[],
+            error=None,
+            results=events,
+            planned=45,
+            completed=45,
+            succeeded=45,
+        ),
+    )
+    return reg, lock
+
+
+def test_study_requires_every_original_execution_and_recomputes_offline(tmp_path):
+    from research.official_lopt import study
+
+    reg, lock = _synthetic_batch(tmp_path)
+
+    def check():
+        return study.audit(reg, lock, tmp_path)
+
+    report = check()
+    assert report["verdict"] == "control_only" and report["promotion"] == "not_assessed"
+    assert len(report["trials"]) == 3 and report["trials"][0]["score"]["groups"]["all"]["frames"] == 112
+    with pytest.raises(ValueError, match="digest"):
+        study.audit({**reg, "repeats": 4}, lock, tmp_path)
+    with pytest.raises(ValueError, match="changed"):
+        study.manifest({**reg, "code": "0" * 64})
+    folder = tmp_path / "r002-ballet"
+    with pytest.raises(FileExistsError):
+        study.worker(reg, 2, "ballet", folder)
+
+    def invalid(path, modify):
+        old = path.read_bytes()
+        obj = json.loads(old)
+        modify(obj)
+        _write(path, obj)
+        result = check()
+        assert result["verdict"] == "invalid" and result["errors"] and "trials" not in result
+        path.write_bytes(old)
+
+    invalid(folder / "exit.json", lambda r: r.update(rc=255))
+    invalid(folder / "metadata.json", lambda r: r.update(sha="b" * 40))
+    invalid(folder / "receipt.json", lambda r: r["runtime"].update(warp="other"))
+    invalid(folder / "data/cold/ballet.cold.json", lambda r: r["model"].update(weights_kind="ema"))
+    invalid(tmp_path / "summary.json", lambda r: r["results"].append(r["results"][0]))
+    (folder / "attempt.json").write_bytes((tmp_path / "r001-ballet/attempt.json").read_bytes())
+    assert check()["verdict"] == "invalid"
+    (folder / "exit.json").unlink()
+    assert check()["verdict"] == "invalid"
+
+
+@pytest.mark.cuda
+def test_official_reference_replays_a_prepared_tet_step():
+    import subprocess
+    import sys
+
+    from research.official_lopt.protocol import ROOT
+
+    if not ROOT.is_dir():
+        pytest.skip("pinned official assets are provisioned on the cluster")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "research.official_lopt.reference",
+            "--scene",
+            "beam-mass-ratio",
+            "--iterations",
+            "2",
+            "--repeats",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=160,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout.splitlines()[-1])
+    assert report["first_difference"]["ordered"] == [None]
