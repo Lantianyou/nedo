@@ -269,3 +269,33 @@ def test_research_training_after_reset_matches_uninterrupted(tmp_path):
     assert r["first_difference"] is None
     assert r["resume"]["resets_before_cut"] > 0
     assert r["resume"]["first_difference"] is None and r["resume"]["final_weights_match"]
+
+
+def test_controlled_requires_recording_before_both_arms(tmp_path):
+    reg = plan(mode="controlled")
+    with pytest.raises(ValueError, match="audited recording"):
+        ex.manifest(reg)
+    record = ex.recordings(reg)
+    assert [point["name"] for point in record["points"]] == ["s317"]
+    stream = {"path": "/data/s317", "stream_manifest_sha256": "1" * 64}
+    train = ex.manifest(reg, streams={"317": stream})
+    for i, batch in enumerate((record, train)):
+        path = tmp_path / f"{i}.json"
+        ex.study.write(path, batch)
+        assert ex.batch_run.load_manifest(path) == batch
+    for point in train["points"]:
+        assert point["args"][:5] == ["train", "--stream", stream["path"], "--registered-stream", "1" * 64]
+        assert "--sampling" not in point["args"]
+    for opts in (dict(steps=513), dict(evaluation="suite")):
+        with pytest.raises(ValueError):
+            plan(mode="controlled", **opts)
+
+
+def test_registration_requires_first_incident_evidence(tmp_path):
+    ex.study.write(tmp_path / "summary.json", {"first_incident_capture": None})
+    assert ex.incident_evidence(tmp_path, None, dict(review_reasons=[]), collect=False) is None
+    with pytest.raises(ValueError, match="missing"):
+        ex.incident_evidence(tmp_path, None, dict(review_reasons=["bad_edges"]), collect=False)
+    (tmp_path / "first_incident").mkdir()
+    with pytest.raises(ValueError, match="unexplained"):
+        ex.incident_evidence(tmp_path, None, dict(review_reasons=[]), collect=False)

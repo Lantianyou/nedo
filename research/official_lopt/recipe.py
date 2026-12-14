@@ -1,4 +1,4 @@
-"""The paired, closed-loop research recipe. The released model is a separate control."""
+"""Common paired research recipe for closed-loop and fixed-input training. The released model is a separate control."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def config(seed, steps):
     return cfg
 
 
-def train_args(arm, seed, steps):
+def train_args(arm, seed, steps, *, controlled=False):
     net = model(arm)
     start, end = RECIPE["config"]["train"]["lr_schedule"]
     args = [
@@ -49,10 +49,7 @@ def train_args(arm, seed, steps):
         str(seed),
         "--steps",
         str(steps),
-        "--sampling",
-        SPLIT,
-        "--curriculum",
-        "official",
+        *([] if controlled else ["--sampling", SPLIT, "--curriculum", "official"]),
         "--lr",
         str(start["rate"]),
         "--min-lr",
@@ -98,16 +95,56 @@ def provenance(arm):
     )
 
 
-def check_meta(meta, arm, seed, steps):
+def stream_provenance():
+    return dict(
+        source_sha256=PINS["source_sha256"],
+        train_yaml_sha256=PINS["train_yaml_sha256"],
+        data_sha256=RECIPE["data_sha256"],
+        recorder_sha256=sha(HERE / "controlled.py"),
+        stream_code_sha256=sha(HERE / "controlled_stream.py"),
+        donor_weights_sha256=PINS["release_sha256"],
+        donor_arch="official",
+    )
+
+
+def controlled_provenance(arm, stream):
+    from research.official_lopt.controlled_stream import PROTOCOL, SAMPLING_MODE, TRAINING_MODE
+
+    prov = stream_provenance()
+    return dict(
+        sampling=SAMPLING_MODE,
+        protocol=PROTOCOL,
+        training_mode=TRAINING_MODE,
+        closed_loop=False,
+        official_closed_loop_equivalent=False,
+        source_sha256=prov["source_sha256"],
+        train_yaml_sha256=prov["train_yaml_sha256"],
+        data_sha256=prov["data_sha256"],
+        trainer_sha256=prov["recorder_sha256"],
+        stream_code_sha256=prov["stream_code_sha256"],
+        model_source_sha256=provenance(arm)["model_source_sha256"],
+        stream_manifest_sha256=stream["stream_manifest_sha256"],
+        stream_sha256=stream["stream_sha256"],
+    )
+
+
+def check_meta(meta, arm, seed, steps, stream=None):
     cfg = config(seed, steps)
-    expected = dict(
-        **provenance(arm),
-        schema=SCHEMA,
+    if stream is None:
+        prov = provenance(arm)
+        expected = dict(schema=SCHEMA, start_resets=0, resume_sha256=None)
+    else:
+        from research.official_lopt.controlled_stream import TRAINING_SCHEMA
+
+        prov = controlled_provenance(arm, stream)
+        expected = dict(
+            schema=TRAINING_SCHEMA, stream_source="donor", step_digests_sha256=stream["step_digests_sha256"]
+        )
+    expected.update(
+        **prov,
         seed=seed,
         step=0,
         total_steps=steps,
-        start_resets=0,
-        resume_sha256=None,
         config=cfg,
         curriculum="official",
         arch=arm["arch"],
@@ -123,6 +160,7 @@ def check_meta(meta, arm, seed, steps):
     for key, value in expected.items():
         if digest(meta[key]) != digest(value):
             raise ValueError(f"training recipe changed: {key}")
+    return prov
 
 
 def check_schedule(folder, steps):

@@ -20,6 +20,7 @@ from scripts.cluster import batch_run
 from scripts.cluster.preflight import digest
 
 ROLES = ("baseline", "candidate")
+CONTROLLED = "research.official_lopt.controlled"
 PROBE = "scripts.research.official_perturbation"
 SCRIPTS = study.REPO / "scripts/research"
 
@@ -38,7 +39,8 @@ def register(spec, revision, nonce):
         or type(spec["steps"]) is not int
         or not 1 <= spec["steps"] <= 500000
         or spec["kind"] not in ("online", "ema")
-        or spec["mode"] != "closed_loop"
+        or spec["mode"] not in ("closed_loop", "controlled")
+        or (spec["mode"] == "controlled" and (spec["evaluation"] != "pilot" or spec["steps"] > 512))
         or spec["evaluation"] not in ("pilot", "suite")
     ):
         raise ValueError("invalid training plan")
@@ -79,11 +81,53 @@ def arms(reg):
             yield f"s{seed}-{role}", seed, spec[role]
 
 
-def manifest(reg, trained=None):
+def point(name, module, args, timeout):
+    return dict(name=name, module=module, args=args, timeout=timeout, script=None, env={}, out_flag="--out")
+
+
+def recordings(reg):
+    spec = reg["spec"]
+    start, end = recipe.RECIPE["config"]["train"]["lr_schedule"]
+    points = []
+    for seed in spec["seeds"]:
+        args = [
+            "record",
+            "--steps",
+            str(spec["steps"]),
+            "--source",
+            "donor",
+            "--seed",
+            str(seed),
+            "--curriculum",
+            "official",
+            "--lr",
+            str(start["rate"]),
+            "--min-lr",
+            str(end["rate"]),
+        ]
+        points.append(point(f"s{seed}", CONTROLLED, args, 1800))
+    return dict(name=f"record-{digest(reg)[:24]}", points=points)
+
+
+def manifest(reg, trained=None, *, streams=None):
     spec = reg["spec"]
     points = []
     for name, seed, arm in arms(reg):
-        if trained is None:
+        if trained is None and reg["spec"]["mode"] == "controlled":
+            if streams is None:
+                raise ValueError("training requires an audited recording")
+            stream = streams[str(seed)]
+            module = CONTROLLED
+            args = [
+                "train",
+                "--stream",
+                stream["path"],
+                "--registered-stream",
+                stream["stream_manifest_sha256"],
+                *recipe.train_args(arm, seed, spec["steps"], controlled=True),
+            ]
+            timeout = 3600
+        elif trained is None:
             module = "research.official_lopt.train"
             args = [*recipe.train_args(arm, seed, spec["steps"]), "--registered-recipe", "--capture-first-incident"]
             timeout = 14400
@@ -106,7 +150,7 @@ def manifest(reg, trained=None):
                 "{out}/probe",
             ]
             timeout = 900
-        points.append(dict(name=name, module=module, args=args, timeout=timeout, script=None, env={}, out_flag="--out"))
+        points.append(point(name, module, args, timeout))
     stage = "train" if trained is None else "probe"
     return dict(name=f"{stage}-{digest(reg)[:24]}", points=points)
 
@@ -181,7 +225,71 @@ def collect_file(remote, target):
         os.link(path, target)
 
 
-def training(reg, root, store, *, collect=False):
+def freeze(reg, root, store, *, collect):
+    import torch
+    from research.official_lopt.controlled_stream import validate_stream_manifest, verify_stream_payload
+
+    streams = {}
+    steps = reg["spec"]["steps"]
+    for seed in reg["spec"]["seeds"]:
+        name = f"s{seed}"
+        folder = root / name
+        path = folder / "stream_manifest.json"
+        m = read(path)
+        if (
+            m["stream_file"] != "stream.pt"
+            or m["seed"] != seed
+            or m["steps"] != steps
+            or m["schedule_steps"] != steps
+            or m["curriculum"] != "official"
+            or m["source"] != "donor"
+            or m["provenance"] != recipe.stream_provenance()
+            or m["config"] != recipe.config(seed, steps)
+        ):
+            raise ValueError("frozen inputs do not match the registered donor or schedule")
+        if collect:
+            collect_file(store / name / "stream.pt", folder / "stream.pt")
+        validate_stream_manifest(m, manifest_dir=folder, verify_stream_bytes=True)
+        verify_stream_payload(torch.load(folder / "stream.pt", map_location="cpu", weights_only=True), m)
+        streams[str(seed)] = dict(
+            path=str(store / name),
+            stream_manifest_sha256=sha(path),
+            stream_sha256=m["stream_sha256"],
+            step_digests_sha256=m["step_digests_sha256"],
+            nonzero_history_items=m["nonzero_history_items"],
+        )
+    return streams
+
+
+def incident_evidence(folder, remote, row, *, collect):
+    from research.official_lopt import incident
+
+    cap = read(folder / "summary.json")["first_incident_capture"]
+    bundle = folder / incident.INCIDENT_DIRNAME
+    if not row["review_reasons"]:
+        if cap is not None or bundle.exists():
+            raise ValueError("unexplained incident evidence")
+        return None
+    if cap is None or not bundle.is_dir():
+        raise ValueError("missing first incident evidence")
+    if collect:
+        collect_file(remote / bundle.name / incident.SNAPSHOT_FILENAME, bundle / incident.SNAPSHOT_FILENAME)
+    _, m, _, checks, provenance = incident.load_and_verify_bundle(bundle, verify_official_source=False)
+    if (
+        not all(
+            checks[k] for k in ("meta_verified", "attempts_verified", "summary_verified", "is_first_incident_in_log")
+        )
+        or not all(v for k, v in provenance.items() if k != "official_source_verified")
+        or cap["dir"] != bundle.name
+        or cap["categories"] != m["incident_categories"]
+        or cap["incident_resets"] != m["incident_resets"]
+        or cap["incident_resets"] != {i: r for i, r in m["recorded_event"]["reset"].items() if r != "horizon"}
+    ):
+        raise ValueError("incident bundle disagrees with the first anomaly or implementation")
+    return cap
+
+
+def training(reg, root, store, *, collect=False, streams=None):
     from scripts.research.official_checkpoint import load_verified_checkpoint, resolve_checkpoint_spec
 
     spec = reg["spec"]
@@ -190,13 +298,26 @@ def training(reg, root, store, *, collect=False):
     for name, seed, arm in arms(reg):
         folder = root / name
         start = read(folder / "meta.json")
-        recipe.check_meta(start, arm, seed, steps)
+        stream = streams[str(seed)] if streams is not None else None
+        provenance = recipe.check_meta(start, arm, seed, steps, stream)
         study.check_runtime(start["runtime"])
         recipe.check_schedule(folder, steps)
         weights = f"weights_{steps:06d}.pt"
         if collect:
             collect_file(store / name / weights, folder / weights)
-        row = training_log.audit(folder)
+        if stream is None:
+            if start["capture_first_incident"] is not True:
+                raise ValueError("missing incident capture")
+            row = training_log.audit(folder)
+            row["first_incident_capture"] = incident_evidence(folder, store / name, row, collect=collect)
+        else:
+            from research.official_lopt.controlled_stream import audit_run, hash_tensors
+
+            row = audit_run(folder, stream_manifest=root.parent / "streams" / f"s{seed}", verify_stream_bytes=True)
+            online = resolve_checkpoint_spec((folder / weights).absolute(), row["weights_sha256"], "online", steps)
+            state, _ = load_verified_checkpoint(online)
+            if hash_tensors(*state.values()) != row["final_weights_tensor_sha256"]:
+                raise ValueError("controlled final parameters disagree with checkpoint")
         if not row["weights_verified"] or not row["optimizer_steps"]:
             raise ValueError(f"missing numbered checkpoint or no optimizer updates: {name}")
         checkpoint = resolve_checkpoint_spec((folder / weights).absolute(), row["weights_sha256"], spec["kind"], steps)
@@ -207,7 +328,8 @@ def training(reg, root, store, *, collect=False):
             or identity["model_config"] != row["model_config"]
             or identity["n_params"] != row["parameters"]
             or identity["ema_decay"] != row["ema_decay"]
-            or identity["provenance"] != recipe.provenance(arm)
+            or identity["provenance"] != provenance
+            or meta["train_sha"] != reg["revision"]
         ):
             raise ValueError(f"wrong checkpoint contents: {name}")
         trained[name] = dict(row, path=str(store / name / weights), identity=identity, runtime=start["runtime"])
@@ -216,7 +338,14 @@ def training(reg, root, store, *, collect=False):
     for seed in spec["seeds"]:
         left, right = [root / f"s{seed}-{role}" / "attempts.jsonl" for role in ROLES]
         with left.open() as a, right.open() as b:
-            exposure[str(seed)] = compare_exposures(a, b)
+            if streams is None:
+                exposure[str(seed)] = compare_exposures(a, b)
+            else:
+                from research.official_lopt.controlled_stream import compare_controlled_exposures
+
+                exposure[str(seed)] = compare_controlled_exposures(a, b)
+                if not exposure[str(seed)]["same_exposure"]:
+                    raise ValueError("controlled training diverged from the frozen samples")
     return trained, exposure
 
 
@@ -283,8 +412,12 @@ def execute(out, lock, action, wait=0):
     reg = read(out / "registration.json")
     if digest(reg) != lock or reg != register(reg["spec"], reg["revision"], reg["nonce"]):
         raise ValueError("registration digest, code or policy mismatch")
-    root, store = stage(out, reg, "training", manifest(reg), action, wait)
-    trained, exposure = training(reg, root, store, collect=action != "audit")
+    streams = None
+    if reg["spec"]["mode"] == "controlled":
+        root, store = stage(out, reg, "streams", recordings(reg), action, wait)
+        streams = freeze(reg, root, store, collect=action != "audit")
+    root, store = stage(out, reg, "training", manifest(reg, streams=streams), action, wait)
+    trained, exposure = training(reg, root, store, collect=action != "audit", streams=streams)
     probe_root, _ = stage(out, reg, "probes", manifest(reg, trained), action, wait)
     probes = {name: audit_probe(probe_root / name / "probe", reg, row) for name, row in trained.items()}
     if len({digest(probe["runtime"]) for probe in probes.values()}) != 1:
@@ -297,6 +430,7 @@ def execute(out, lock, action, wait=0):
         **verdict(reg, trained, exposure, probes, studies),
         registration=lock,
         change=reg["change"],
+        streams=streams,
         training=trained,
         exposure=exposure,
         probes=probes,
@@ -327,7 +461,10 @@ def main():
             reg = register(read(args.spec), rev, secrets.token_hex(16))
             args.out.mkdir(parents=True, exist_ok=False)
             study.write(args.out / "registration.json", reg)
-            study.write(args.out / "training.json", manifest(reg))
+            if reg["spec"]["mode"] == "controlled":
+                study.write(args.out / "streams.json", recordings(reg))
+            else:
+                study.write(args.out / "training.json", manifest(reg))
             print(digest(reg))
             return
         with redirect_stdout(sys.stderr):

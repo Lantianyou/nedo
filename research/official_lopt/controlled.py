@@ -737,6 +737,7 @@ def run_controlled_loop(
     replayer: Any,
     device: torch.device,
     gpu_name: str,
+    registered: bool = False,
 ) -> dict[str, Any]:
     """Execute the controlled replay training loop on a pre-verified frozen stream."""
     if not 1 <= total_steps <= manifest["steps"]:
@@ -790,6 +791,13 @@ def run_controlled_loop(
         "total_steps": total_steps,
         "initial_weights_sha256": initial_weights_sha,
     }
+    if registered:
+        from research.official_lopt import recipe, study
+
+        meta["runtime"] = study.runtime()
+        study.check_runtime(meta["runtime"])
+        arm = dict(arch=arch, post_rms=model_config.get("post_rms", False))
+        recipe.check_meta(json.loads(json.dumps(meta)), arm, seed, total_steps, meta)
     print(json.dumps(meta, allow_nan=False), flush=True)
     _write_json_exclusive(out / "meta.json", meta)
 
@@ -983,6 +991,7 @@ def run_controlled_train(
     log_every: int = 16,
     save_every: int = 64,
     eager: bool = False,
+    registered_stream: str | None = None,
 ) -> dict[str, Any]:
     """Run controlled fixed-external-sample training against pinned official NeDO assets."""
     if min(log_every, save_every) <= 0 or not 0.0 <= ema_decay < 1.0:
@@ -990,7 +999,11 @@ def run_controlled_train(
 
     manifest_path = resolve_stream_manifest(stream)
     raw_manifest = manifest_path.read_bytes()
-    manifest_sha = sha(manifest_path)
+    import hashlib
+
+    manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
+    if registered_stream is not None and (manifest_sha != registered_stream or eager):
+        raise ValueError("registered stream or execution mode changed")
     manifest = validate_stream_manifest(
         parse(raw_manifest),
         manifest_dir=manifest_path.parent,
@@ -1092,6 +1105,7 @@ def run_controlled_train(
         replayer=replayer,
         device=device,
         gpu_name=gpu_name,
+        registered=registered_stream is not None,
     )
     if not summary["optimizer_steps"]:
         raise SystemExit("controlled training produced zero optimizer updates")
@@ -1116,6 +1130,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     tr = sub.add_parser("train", help="Run controlled fixed-external-sample replay training on a frozen stream.")
     tr.add_argument("--stream", type=Path, required=True)
+    tr.add_argument("--registered-stream", help="Require this frozen manifest SHA and the registered research recipe")
     tr.add_argument("--arch", type=str, required=True, choices=SUPPORTED_ARCHES)
     tr.add_argument("--out", type=Path, required=True)
     tr.add_argument("--steps", type=int, default=None)
@@ -1166,6 +1181,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "train":
         run_controlled_train(
             stream=args.stream,
+            registered_stream=args.registered_stream,
             arch=args.arch,
             out=args.out,
             steps=args.steps,
