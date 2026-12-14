@@ -13,7 +13,7 @@
 | 真实部署能否稳定运行 | 官方完整场景、运行时、推理后端、原有记录与检查边界 | 任何一次执行失败、越限、丢对、翻转或峰值不稳定，基线同样受检 |
 | 两次训练有没有看到相同数据 | 逐步样本内容、材料、边界条件、帧号、迭代号和槽位顺序 | 任一暴露指纹不同，或缺少逐步证据 |
 
-从训练开始请使用[成对实验登记与验收](EXPERIMENT.md)，命令为 `python -m research.official_lopt.experiment`。已有固定检查点的正式评测入口是 `python -m research.official_lopt.study`。结果只针对指定检查点，不能据此声称架构、训练方法、速度或跨种子的普遍优势。任何路径都不会自动给出 KEEP。
+需要在相同问题上比较候选时，选[固定输入训练](CONTROLLED.md)。从训练开始请使用[成对实验登记与验收](EXPERIMENT.md)，命令为 `python -m research.official_lopt.experiment`。已有固定检查点的正式评测入口是 `python -m research.official_lopt.study`。结果只针对指定检查点，不能据此声称架构、训练方法、速度或跨种子的普遍优势。任何路径都不会自动给出 KEEP。
 
 ## 先登记，再运行，最后从原始记录验收
 
@@ -82,17 +82,24 @@ just gpu-run -- python -m research.official_lopt.reference --scene basketball --
 
 ### 首次异常现场捕获与离线重放
 
-`training_incidents` 只从日志定位异常，无法单独复算失败批次。在 `research.official_lopt.train` 上传入可选参数 `--capture-first-incident` 后，训练会在**首次**出现非 `horizon` 异常重置（`invalid_proposal`、`nonfinite_gradient` 或 `bad_edges`）时，在 `batch.iterate_and_backward` 返回后、且在 `pool.reset` / `optim.step` / `pool.accept_many` 修改状态之前，一次性保存现场快照到 `$TRAIN/first_incident/`（包含 `snapshot.pt` 和严格 JSON `manifest.json`）。正常步和捕获后的后续步不做模型深拷贝，不影响 500k 步长训；未发生异常时不写捕获目录并在 `summary.json` 中记录 `"first_incident_capture": null`。
+`training_incidents` 只从日志定位异常，无法单独复算失败批次。在 `research.official_lopt.train` 上传入可选参数 `--capture-first-incident` 后，训练会在**首次**出现非 `horizon` 异常重置（`invalid_proposal`、`nonfinite_gradient` 或 `bad_edges`）时，在 `batch.iterate_and_backward` 返回后、且在 `pool.reset` / `optim.step` / `pool.accept_many` 修改状态之前，一次性保存现场快照到 `$TRAIN/first_incident/`（包含 `snapshot.pt` 和严格 JSON `manifest.json`）。平时无需复制整套模型，仍要检查是否首次触发异常。未触发时不写捕获目录。
 
-在仓库根目录用集群 GPU 独立离线重放（参数可传训练目录 `$TRAIN` 或单独的 `first_incident` 目录；可选 `--execution live|dynamic`、`--strict-determinism`、`--allow-code-drift`、`--out "$REPORT_DIR/incident_replay.json"`）：
+在仓库根目录运行以下命令。`TRAIN` 指向共享存储中的训练目录或单独复制的 `first_incident` 目录。保留父目录的元数据和逐步日志，才能验证捕获的是第一条异常。`REPORT_DIR` 使用新的共享输出路径。
 
 ```bash
+just check-main-sync
+just verify-diff
 just gpu-run -- python -m research.official_lopt.incident "$TRAIN" --out "$REPORT_DIR/incident_replay.json"
 ```
 
-- **核对内容**：校验 `snapshot.pt` SHA-256、官方锁定源码与配置摘要、步号、`selected`、复用 `Exposure` 复算的 `exposure_sha256`、网络权重与全部选定槽位的步前状态哈希（含 `body_contact`、`collision_snapshot` 接触对、`vertex_mass` 和活动梯度缓存）；若父目录存在 `meta.json` / `attempts.jsonl` / `summary.json`，同时核对所捕步确为日志中的首次异常。随后用与训练相同的 `_build_training_batch` 独立重算该单步，比较异常类别、逐槽重置原因、`finite_gradient` 及候选能量、提议位置、参数梯度与帧末边长统计的数值漂移。
-- **退出码与状态**：输出带 `diagnostic_only=true` 的严格 JSON。`status` 为 `reproduced_exact`（逐位一致）或 `reproduced_with_drift`（同类同槽复现但存在浮点漂移，附完整漂移指标）时 `reproduced=true`、退出码 `0`；未能复现同类同槽异常或 `finite_gradient` 不一致时诚实标记 `status=not_reproduced`、`reproduced=false` 并列出 `mismatch_reasons`，退出码 `1`；缺失或篡改证据、输入/日志校验失败退出码 `2`。
-- **支持范围与限制**：当前为**单步步前现场重算**（`single-step-pre-incident-v1`），支持 `train.py` 全部 8 种架构及三类异常（含同一步混合异常），无需原始数据集即可离线复算该步；但只捕获每个训练段的首次异常，不从第 0 步重新训练，不回放异常步之后的优化器/EMA 更新，也不能仅凭单步复现证明上游多步轨迹逐位一致。由于默认 Warp/CUDA 归约非逐位确定，跨次或跨 `--execution live`/`dynamic` 运行可能出现数值漂移或边界阈值附近 `not_reproduced`，结果均如实记录。
+重放会核对快照摘要、官方源码、权重、步号、槽位和完整步前输入，再重新计算该步的提议能量、位置、参数梯度与坏边。默认 `--execution live` 使用训练时的批处理入口，`--execution dynamic` 走动态路径。结果只说明该步能否再次触发相同异常，无法验证更早的历史或此后的优化器更新。
+
+| 状态 | 退出码 | 解释 |
+| --- | --- | --- |
+| `reproduced_exact` | 0 | 复现同一事件且所比较的数值相同 |
+| `reproduced_with_drift` | 0 | 异常重现，浮点差异见 `drift` |
+| `not_reproduced` | 1 | 异常未重现或关键判定不同，检查 `mismatch_reasons` |
+| 无有效报告 | 2 | 输入或证据校验失败 |
 
 ## 旧数据的单次诊断
 
