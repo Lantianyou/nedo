@@ -16,6 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import unified_eval as ue  # noqa: E402
+from response import predict_log_gain  # noqa: E402
 
 from nedo.solver.unified import UnifiedSolver  # noqa: E402
 
@@ -42,7 +43,8 @@ def positive_ratio(num, den):
 class Prefix:
     """A per-solve wrapper. A new frame never inherits a previous frame's probe."""
 
-    def __init__(self, net, method, initial_scale, steps, damping, sync):
+    def __init__(self, net, method, initial_scale, steps, damping, sync, weights=None):
+        self.weights = weights
         self.net = net
         self.initial_scale = initial_scale
         self.method = method
@@ -78,6 +80,10 @@ class Prefix:
             self.extra_grads += 1
             if not trial.direct_fast_path:
                 raise RuntimeError("Gradient probes require a gradient-only oracle")
+            if self.method == "learned":
+                # No explicit step cap, line minimizer, acceptance test or retry.
+                log_gain = predict_log_gain(g, d, trial.grad_f64 - g, self.weights).float()
+                return dx * log_gain.exp(), next_log + log_gain
             obj = "residual" if self.method == "minres" else "energy"
             a = secant_factor(g, d, trial.grad_f64 - g, objective=obj)
         a = a.float() * self.damping
@@ -111,7 +117,9 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--variant", choices=("1205", "1208", "ms"), default="1208")
     p.add_argument("--checkpoint", type=Path)
-    p.add_argument("--method", choices=("ls", "plain", "probe", "minres", "energy", "history"), required=True)
+    p.add_argument(
+        "--method", choices=("ls", "plain", "probe", "minres", "energy", "history", "learned"), required=True
+    )
     p.add_argument("--scale", type=float, default=1e-4)
     p.add_argument("--damping", type=float, default=1.0)
     p.add_argument("--steps", type=int, default=1)
@@ -137,7 +145,13 @@ def main():
         variant=args.variant, device=device, inputs_dir=args.inputs, checkpoint=args.checkpoint, **saved
     )
     net = spec.solver.direct_model
-    prefix = Prefix(net, args.method, args.scale, args.steps, args.damping, not args.no_sync)
+    weights = None
+    if args.method == "learned":
+        if args.no_sync or args.damping != 1.0:
+            p.error("The learned head always updates memory and has no damping")
+        head = json.loads(Path(__file__).with_name("response.json").read_text())
+        weights = torch.tensor(head["weights"], device=device, dtype=torch.float64)
+    prefix = Prefix(net, args.method, args.scale, args.steps, args.damping, not args.no_sync, weights)
     solver = PrefixSolver(prefix, spec.solver.cfg)
     plain = args.method != "ls"
     torch.manual_seed(args.seed)
@@ -157,7 +171,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     meta = dict(
         git_sha=ue._git_head_short(),
-        params=spec.num_params,
+        params=spec.num_params + (weights.numel() if weights is not None else 0),
         sha256=spec.checkpoint_sha256,
         args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         ks=list(ks),

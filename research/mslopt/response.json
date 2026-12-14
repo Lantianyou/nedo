@@ -1,0 +1,17 @@
+{
+  "variant": "1208",
+  "teacher_sha": "5df65e05d5b5f9247aa3b35abc78bd22505d395375afcaa14f8263476f85762a",
+  "train_seed": 634281,
+  "domain": "proc_cloth",
+  "count": 128,
+  "steps": 5,
+  "observations": 640,
+  "invalid": 0,
+  "median_log_error": 0.0323072119856711,
+  "weights": [
+    1.015182670128196,
+    1.8677183625351683,
+    -2.0817466976311976,
+    0.1230902249959576
+  ]
+}

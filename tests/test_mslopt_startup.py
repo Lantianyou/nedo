@@ -56,3 +56,32 @@ def test_history_keeps_actual_first_move_in_budget(startup):
     torch.testing.assert_close(step + last, -prev * 0.25)
     torch.testing.assert_close(sc, torch.zeros_like(scale))
     assert w.extra_grads == w.extra_energies == 0
+
+
+def test_learned_gain_has_no_energy_gate_or_projection_limit(startup):
+    g = torch.tensor([[1.0, 0.0, 0.0]])
+    d = -g
+    log = torch.zeros_like(g)
+    # Choose an intentionally large gain to detect any silent trust region.
+    weights = torch.tensor([0.0, 0.0, 0.0, math.log(125.0)], dtype=torch.float64)
+    w = startup.Prefix(lambda *args: (d, log), "learned", 1e-4, 1, 1.0, True, weights)
+    w.oracle = SimpleNamespace(
+        evaluate_direct_step=lambda phys, x, x_lag, need_energy: SimpleNamespace(
+            grad_f64=x, direct_fast_path=not need_energy
+        )
+    )
+    w.phys = SimpleNamespace(x=g.double())
+    dx, scale = w(g, g, d, log, None, None, 0)
+    torch.testing.assert_close(dx, d * 125)
+    torch.testing.assert_close(scale.exp(), torch.full_like(log, 125))
+    assert w.extra_grads == 1 and w.extra_energies == 0
+
+
+def test_response_rotation_and_common_force_scale_invariance(startup):
+    g = torch.tensor([[1.0, -2.0, 3.0], [0.3, -0.5, 1.0]], dtype=torch.float64)
+    d = -g.roll(1, 0)
+    y = d * 3 - 0.5 * g
+    w = torch.tensor([1.0, 1.1, -1.2, 0.2], dtype=g.dtype)
+    pred = startup.predict_log_gain(g, d, y, w)
+    other = startup.predict_log_gain(g.flip(-1) * 13, d.flip(-1), y.flip(-1) * 13, w)
+    torch.testing.assert_close(pred, other)
