@@ -24,23 +24,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 OFFICIAL_CKPT = OFFICIAL_ROOT / "checkpoints" / "2026-12-08.pt"
 
-ALL_OFFICIAL_SCENES: tuple[str, ...] = (
-    "ballet",
-    "basketball",
-    "beam-mass-ratio",
-    "beam-stiffness-ratio",
-    "breakdancing",
-    "franka",
-    "jump",
-    "kick",
-    "rumba",
-    "sphere",
-    "squishy-ball",
-    "teapot-flat",
-    "teapot-random",
-    "twist",
-    "two-layers",
-)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+from research.official_lopt.protocol import SCENES, diagnostic_json, finite_tree, sha
+
+ALL_OFFICIAL_SCENES = tuple(SCENES)
 
 
 def _ensure_official_import() -> None:
@@ -75,12 +63,19 @@ def checkpoint(weights_path: Path, weights_kind: str, expected_step: int | None 
         "weights": str(weights_path.resolve()), "n_params": sum(t.numel() for t in state.values()),
     }
     source = weights_path.parent / "metadata.json"
+    if arch != "official":
+        info["model_source_sha256"] = sha(Path(__file__).with_name("models.py"))
+    if "ema_decay" in raw:
+        info["ema_decay"] = float(raw["ema_decay"])
     if source.is_file():
         training = json.loads(source.read_text())
         args = training.get("command", [])
         info["train_sha"] = training.get("sha")
         if "--ema-decay" in args:
-            info["ema_decay"] = float(args[args.index("--ema-decay") + 1])
+            decay = float(args[args.index("--ema-decay") + 1])
+            if info.get("ema_decay", decay) != decay:
+                raise ValueError("checkpoint EMA decay disagrees with job command")
+            info["ema_decay"] = decay
     return state, info
 
 
@@ -101,6 +96,21 @@ def _clone_history(hist: Any) -> Any:
     if hasattr(hist, "clone"):
         return hist.clone()
     return hist
+
+
+def _diagnostic_backend(network, meta, *, use_fused: bool, compile_model: bool) -> str:
+    if use_fused:
+        if meta["arch"] != "equiv_v4" or not network.enable_fused_inference():
+            raise ValueError(f"unsupported FusedEquivV4 request: {meta['arch']} {meta['model_config']}")
+        return "FusedEquivV4"
+    if meta["arch"] == "official":
+        return "official"
+    if compile_model:
+        if not hasattr(network, "compile_for_inference"):
+            raise ValueError(f"cannot compile {meta['arch']}")
+        network.compile_for_inference()
+        return "compiled"
+    return "eager"
 
 
 @torch.no_grad()
@@ -241,11 +251,7 @@ def evaluate_scene(
         config = replace(config, solver=replace(config.solver, cuda_graph=False))
 
     network, model_meta = _load_model(weights_path, device, weights_kind)
-    if use_fused and model_meta["arch"] != "official" and hasattr(network, "enable_fused_inference"):
-        if not network.enable_fused_inference():
-            raise ValueError(f"--fused requested, but FusedEquivV4 does not support {model_meta['arch']} {model_meta['model_config']}")
-    elif compile_model and model_meta["arch"] != "official" and hasattr(network, "compile_for_inference"):
-        network.compile_for_inference()
+    backend = _diagnostic_backend(network, model_meta, use_fused=use_fused, compile_model=compile_model)
     is_tet = scene.tets is not None
     reorder_scene(scene)
     collision_faces = (
@@ -380,6 +386,8 @@ def evaluate_scene(
 
             if measure_step:
                 row = compute_metrics(state, model, solver, joint_body, body, terms, dt, rollout_sec)
+                if not row.get("energy") or not finite_tree(row):
+                    raise ValueError(f"missing energy or nonfinite rollout metrics at frame {state.frame}")
                 metrics_rows.append(row)
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
@@ -426,7 +434,7 @@ def evaluate_scene(
     edge_max = max((r["edge_max"] for r in metrics_rows), default=float("nan"))
     bad_edge_max = max((r["bad_edge_fraction"] for r in metrics_rows), default=float("nan"))
     body_depth_vals = [r["body_max_depth_mm"] for r in metrics_rows if "body_max_depth_mm" in r]
-    body_depth_max = max(body_depth_vals) if body_depth_vals else 0.0
+    body_depth_max = max(body_depth_vals, default=None)
     total_energies = [
         float(r["energy"]["total"])
         if "total" in r["energy"]
@@ -463,7 +471,8 @@ def evaluate_scene(
         "cuda_graph": bool(config.solver.cuda_graph),
         "weights": str(weights_path),
         "model": model_meta,
-        "status": "failed" if failure else "complete",
+        "status": "failed" if failure else ("complete" if done_steps == full_steps else "partial"),
+        "diagnostic_backend": backend,
         "failure": failure,
         "steps": done_steps,
         "total_steps": full_steps,
@@ -500,6 +509,8 @@ def main() -> None:
     p.add_argument("--compile", action="store_true")
     p.add_argument("--fused", action="store_true", help="Opt-in FP16 FusedEquivV4 Triton kernel (never auto-enabled).")
     args = p.parse_args()
+    if args.fused and args.compile:
+        p.error("choose one diagnostic backend")
 
     device = torch.device("cuda")
     probe_ks = tuple(int(x) for x in args.probe_ks.split(",") if x.strip())
@@ -522,7 +533,7 @@ def main() -> None:
             use_fused=args.fused,
         )
         results.append(res)
-        (args.out / f"{name}.json").write_text(json.dumps(res, indent=2) + "\n")
+        (args.out / f"{name}.json").write_text(diagnostic_json(res))
         k_def = str(res["iterations"])
         ps = res["probe_summary"].get(k_def, {})
         print(
@@ -530,12 +541,15 @@ def main() -> None:
             f"K={res['iterations']:2d} {res['ms_per_step']:6.2f} ms/f "
             f"gm_g={ps.get('gm_rel_grad', float('nan')):.4f} "
             f"end_nonincrease={ps.get('endpoint_nonincrease_rate', float('nan')):.2f} "
-            f"bad_e={res['bad_edge_max']:.4f} depth={res['body_max_depth_mm']:.2f}mm",
+            f"bad_e={res['bad_edge_max']:.4f} depth_mm={res['body_max_depth_mm']}",
             flush=True,
         )
 
-    summary = {"weights": str(args.weights), "scenes": results}
-    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    summary = {"protocol": "development-native-history", "weights": str(args.weights), "scenes": results}
+    (args.out / "summary.json").write_text(diagnostic_json(summary))
+    if any(r["status"] != "complete" or not 0 <= r["bad_edge_max"] <= 0.05 or not 0 <= r["edge_max"] <= 50
+           or any(p["finite_rate"] != 1.0 for p in r["probe_summary"].values()) for r in results):
+        raise SystemExit("diagnostic rollout, edge or finite-probe check failed")
 
 
 if __name__ == "__main__":

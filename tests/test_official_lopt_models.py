@@ -367,3 +367,99 @@ def test_report_excludes_crashed_and_exploded_scenes() -> None:
     assert s_expl["healthy_pass"] == 1
     assert s_expl["bad_edge_max_all"] == pytest.approx(0.99)
     assert abs(s_expl["all_defK"]["gm_rel_grad"] - 0.2) < 1e-6
+
+
+def test_extreme_radial_clip_and_backward_normalization(device) -> None:
+    from research.official_lopt.models import _NormalizeBackward, _NormalizePackedBackward, _radial_soft_clip
+
+    v = torch.full((1, 3), torch.finfo(torch.float32).max, device=device)
+    torch.testing.assert_close(_radial_soft_clip(v), torch.full_like(v, 10 / math.sqrt(3)))
+    z = torch.zeros_like(v, requires_grad=True)
+    _radial_soft_clip(z).sum().backward()
+    torch.testing.assert_close(z.grad, torch.ones_like(z))
+    upstream = torch.cat([v, -v, torch.zeros_like(v), torch.full_like(v, 1e-30)])
+    lengths = torch.tensor([2, 1, 1], device=device)
+    ids = torch.tensor([0, 0, 1, 2], device=device)
+    x = torch.zeros_like(upstream, requires_grad=True)
+    _NormalizePackedBackward.apply(x, lengths, ids).backward(upstream)
+    for i, sl in enumerate((slice(0, 2), slice(2, 3), slice(3, 4))):
+        single = torch.zeros_like(upstream[sl][None], requires_grad=True)
+        _NormalizeBackward.apply(single).backward(upstream[sl][None])
+        torch.testing.assert_close(x.grad[sl], single.grad[0])
+        assert x.grad[sl].norm().item() == pytest.approx(0 if i == 1 else 1, abs=2e-6)
+
+
+@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5])
+@pytest.mark.parametrize("post_rms", [False, True])
+def test_history_extremes_single_packed_and_inference(cls, post_rms, device) -> None:
+    from nedo.state import History
+
+    torch.manual_seed(231)
+    net = cls(width=24, n_vecs=6, depth=1, two_hop=False, post_rms=post_rms)
+    _randomize_last_layers(net)
+    net.to(device)
+    cpu = _DummyGraph.grid(3, 4)
+    graph = _DummyGraph(cpu.neighbors.to(device), cpu.row_ptr.to(device))
+    pinned = torch.zeros(12, device=device, dtype=torch.bool)
+    pinned[2] = True
+    g = torch.zeros((1, 12, 3), device=device)
+    lg = torch.full_like(g, 8.0)
+    lu = torch.full_like(g, 1e-3)
+    ls = torch.full((1, 1, 3), math.log(1e-3), device=device)
+    with pytest.raises(ValueError, match="batch size 1"):
+        net(gradient=g.expand(2, -1, -1), history=History(lg, lu, ls), pinned=pinned, graph=graph)
+    for scale in (0.0, 1.0, 2e38):
+        g.fill_(scale)
+        lg.fill_(-max(scale, 8.0))
+        update, history = net(gradient=g, history=History(lg, lu, ls), pinned=pinned, graph=graph)
+        packed = net.forward_packed_raw(g[0], lg[0], lu[0], ls, pinned, torch.tensor([12], device=device),
+                                        torch.zeros(12, dtype=torch.long, device=device), graph)
+        infer = net._single_step(g, lg, lu, ls, pinned, graph, normalize_backward=False)
+        assert torch.isfinite(update).all() and not update[:, pinned].any()
+        torch.testing.assert_close(update, packed[0][None], atol=1e-7, rtol=2e-5)
+        torch.testing.assert_close(history.log_scale, packed[1])
+        torch.testing.assert_close(infer[0], update)
+        torch.testing.assert_close(infer[1], history.log_scale)
+        update.sum().backward()
+        assert all(p.grad is None or torch.isfinite(p.grad).all() for p in net.parameters())
+        net.zero_grad(set_to_none=True)
+
+
+@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5])
+def test_feedback_history_threshold_invariant_under_rotation(cls):
+    # Same norm on both sides of the rotation, but no rotated component exceeds 1e-12.
+    aligned = torch.tensor([[1.2e-12, 0.0, 0.0]])
+    diagonal = torch.full_like(aligned, 1.2e-12 / math.sqrt(3))
+    for u in (aligned, diagonal):
+        fb = cls._feedback_single(u, u, u)
+        assert fb[0, 0, 0] == 1
+        torch.testing.assert_close(fb, cls._feedback_packed(u, u, u, torch.tensor([1]), torch.tensor([0])))
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("post_rms", [False, True])
+@torch.no_grad()
+def test_fused_v4_history_boundaries(cuda_device, post_rms):
+    from research.official_lopt.fused_equiv import FusedEquivV4
+
+    from nedo.state import History
+
+    torch.manual_seed(36)
+    net = EquivOptV4(width=32, n_vecs=6, depth=1, two_hop=False, post_rms=post_rms).eval()
+    _randomize_last_layers(net)
+    net.to(cuda_device)
+    cpu = _DummyGraph.grid(9, 9)
+    graph = _DummyGraph(cpu.neighbors.to(cuda_device), cpu.row_ptr.to(cuda_device))
+    pinned = torch.zeros(81, device=cuda_device, dtype=torch.bool)
+    pinned[0] = True
+    ls = torch.full((1, 1, 3), math.log(1e-3), device=cuda_device)
+    engine = FusedEquivV4(net, graph, 81)
+    for value in (0.0, 2e38):
+        g = torch.full((1, 81, 3), value, device=cuda_device)
+        history = History(torch.full_like(g, -max(8.0, value)), torch.full_like(g, 1e-3), ls)
+        kwargs = dict(gradient=g, history=history, pinned=pinned, graph=graph)
+        reference, ref_history = net(**kwargs)
+        actual, actual_history = engine(**kwargs)
+        assert torch.isfinite(actual).all() and not actual[:, pinned].any()
+        torch.testing.assert_close(actual_history.log_scale, ref_history.log_scale, atol=0.01, rtol=0)
+        assert (actual - reference).norm() <= 0.05 * reference.norm() + 1e-8

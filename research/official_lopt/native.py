@@ -14,7 +14,16 @@ import torch
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 from research.official_lopt.eval_official import OFFICIAL_CKPT, _ensure_official_import, checkpoint
-from research.official_lopt.protocol import PINS, SCENES, native_checks, plan_for, sha, validate_source
+from research.official_lopt.protocol import (
+    PINS,
+    SCENES,
+    native_checks,
+    native_maxima,
+    passes_edges,
+    plan_for,
+    sha,
+    validate_source,
+)
 
 
 def run_native(name, weights, kind, step, out, compile_model=False):
@@ -69,6 +78,8 @@ def run_native(name, weights, kind, step, out, compile_model=False):
         return row
 
     out.mkdir(parents=True, exist_ok=True)
+    if any((out / f"{name}.{suffix}").exists() for suffix in ("native.json", "metrics.jsonl", "result.json")):
+        raise FileExistsError(f"existing native evidence for {name} in {out}")
     with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
         folder = Path(temp) / name
         if not official or kind == "ema":
@@ -82,7 +93,8 @@ def run_native(name, weights, kind, step, out, compile_model=False):
         finally:
             for file in ("result.json", "metrics.jsonl"):
                 if (folder / file).exists():
-                    (out / f"{name}.{file}").write_bytes((folder / file).read_bytes())
+                    with (out / f"{name}.{file}").open("xb") as f:
+                        f.write((folder / file).read_bytes())
         result = json.loads((folder / "result.json").read_text())
         rows = [json.loads(line) for line in (folder / "metrics.jsonl").read_text().splitlines()]
         with np.load(folder / "rollout.npz", allow_pickle=False) as archive:
@@ -95,17 +107,16 @@ def run_native(name, weights, kind, step, out, compile_model=False):
         native_checks(name, result, rows, saved)
         if sha(weights) != meta["checkpoint_sha256"]:
             raise ValueError("checkpoint changed during evaluation")
-    maxima = {k: max(r[k] for r in rows) for k in (
-        "edge_max", "bad_edge_fraction", "body_max_depth_mm", "inverted_fraction",
-        "body_target_max_mm", "vt_dropped_last_query", "ee_dropped_last_query") if k in rows[0]}
+    maxima = native_maxima(rows)
     record = {
         **result, **observed, "protocol": "official-native-v1", "model": meta,
         "compiled": compile_model, "source_sha256": PINS["source_sha256"],
         "plan_sha256": SCENES[name]["plan_sha256"], "saved_frames": saved,
         "maxima": maxima, "metrics_sha256": sha(out / f"{name}.metrics.jsonl"),
-        "edge_pass": maxima["edge_max"] <= 50 and maxima["bad_edge_fraction"] <= 0.05,
+        "edge_pass": passes_edges(maxima),
     }
-    (out / f"{name}.native.json").write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    with (out / f"{name}.native.json").open("x") as f:
+        json.dump(record, f, indent=2, allow_nan=False)
     return record
 
 
@@ -118,9 +129,14 @@ def main():
     p.add_argument("--compile", action="store_true")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
+    failures = []
     for name in SCENES if a.scene == "all" else [a.scene]:
         row = run_native(name, a.weights, a.weights_kind, a.step, a.out, a.compile)
         print(name, row["engine"], row["maxima"], flush=True)
+        if not row["edge_pass"]:
+            failures.append(name)
+    if failures:
+        raise SystemExit(f"native edge gate failed: {failures}")
 
 
 if __name__ == "__main__":

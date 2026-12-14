@@ -25,7 +25,8 @@ OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 if str(OFFICIAL_ROOT) not in sys.path:
     sys.path.insert(0, str(OFFICIAL_ROOT))
 
-from research.official_lopt.models import build_model, count_params  # noqa: E402
+from research.official_lopt.models import build_model, count_params
+from research.official_lopt.training_log import SCHEMA, Accounting, capture_slots, digest, step_record
 
 
 def _build_training_batch(network: torch.nn.Module) -> Any:
@@ -152,7 +153,7 @@ def _build_training_batch(network: torch.nn.Module) -> Any:
 
 
 def _build_optimizers(network: torch.nn.Module, train_cfg: Any, lr: float) -> dict[str, torch.optim.Optimizer]:
-    """Use Muon on hidden 2D weights and AdamW on 1D/output-head params (matching Official NeDO)."""
+    """Research models also exclude narrow matrices and the final vector gates from Muon."""
     output_ids: set[int] = set()
     for head_name in ("direction_head", "coeff_head", "local_scale_head", "scale_head"):
         head = getattr(network, head_name, None)
@@ -180,6 +181,25 @@ def _build_optimizers(network: torch.nn.Module, train_cfg: Any, lr: float) -> di
             matrix, lr=lr, weight_decay=train_cfg.weight_decay, adjust_lr_fn="match_rms_adamw"
         )
     return opts
+
+
+@torch.no_grad()
+def _measure_peak(event, previous_peak, completed, before):
+    """Only synchronize extra tensors for new window maxima. Exclude prescribed motion."""
+    if event["peak"] is None:
+        return
+    slot = event["peak"][0]
+    energy = event["proposal_energy"][event["selected"].index(slot)]
+    if previous_peak is not None and energy <= previous_peak["energy"]:
+        return
+    history = next(r.history for i, r in completed if i == slot)
+    pinned = before[slot][0].solver.model.pinned
+    n_free = (~pinned).sum()
+    update = history.last_update[0].double().masked_fill(pinned[:, None], 0)
+    rms = update.norm() / (3 * n_free.clamp_min(1)).double().sqrt()
+    scale = history.log_scale.double().exp().reshape(3)
+    count, value, *xyz = torch.cat((n_free.view(1), rms.view(1), scale)).tolist()
+    event["peak_update"] = {"free_vertices": int(count), "rms": value if count else None, "scale_xyz": xyz}
 
 
 @torch.no_grad()
@@ -244,15 +264,20 @@ def _save_payload(
     pool: Any,
     generator: torch.Generator,
     cfg: Any,
+    ema_decay: float,
 ) -> Path:
     from nedo.config import save_checkpoint
 
+    for label, model in (("online", network), ("ema", ema_net)):
+        if not torch.stack([torch.isfinite(t).all() for t in model.state_dict().values()]).all():
+            raise FloatingPointError(f"step {step}: nonfinite {label} checkpoint")
     weights_payload = {
         "arch": arch,
         "model_config": model_config,
         "curriculum": curriculum,
         "step": step,
         "config": cfg.to_dict(),
+        "ema_decay": ema_decay,
         "network": network.state_dict(),
         "state_dict": network.state_dict(),
         "ema_state_dict": ema_net.state_dict(),
@@ -299,11 +324,19 @@ def main() -> None:
     p.add_argument("--save-every", type=int, default=20000)
     p.add_argument("--resume", type=Path, default=None)
     args = p.parse_args()
+    if args.post_rms and (args.arch not in ("equiv_v4", "equiv_v5") or args.local_scale_mode == "none"):
+        p.error("--post-rms requires equiv_v4 or equiv_v5 with local scaling")
+    if min(args.log_every, args.save_every, args.steps) <= 0 or not 0 <= args.ema_decay < 1:
+        p.error("expected positive steps and intervals, and 0 <= ema-decay < 1")
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    if any((out / n).exists() for n in ("meta.json", "train.jsonl", "attempts.jsonl", "summary.json", "checkpoint.pt")) or any(out.glob("weights_*.pt")):
+        p.error("use a fresh --out directory for each segment, including --resume")
 
     from nedo.config import load_checkpoint, resolve_device
     from nedo.train import load_train_config
     from nedo.train.pool import EpisodePool
-    from nedo.train.runner import GraphedOptimizers, contact_scale, learning_rate
+    from nedo.train.runner import GraphedOptimizers, build_optimizers, contact_scale, learning_rate
 
     cfg = load_train_config(OFFICIAL_ROOT / "train.yaml")
     cfg = replace(cfg, seed=args.seed)
@@ -311,6 +344,7 @@ def main() -> None:
 
     if args.arch == "official":
         model_cfg: dict[str, Any] = {"width": args.width, "depth": args.depth, "initial_scale": 1e-4}
+        cfg = replace(cfg, network=replace(cfg.network, **model_cfg))
     elif args.arch == "local_scale_gnn":
         model_cfg = {
             "width": args.width,
@@ -348,14 +382,22 @@ def main() -> None:
     generator = torch.Generator().manual_seed(args.seed)
     network = build_model(args.arch, **model_cfg).to(device).train()
     ema_net = copy.deepcopy(network).eval()
-    optimizers = _build_optimizers(network, cfg.train, args.lr)
+    optimizers = (build_optimizers(network, cfg.train) if args.arch == "official"
+                  else _build_optimizers(network, cfg.train, args.lr))
 
     start = 0
     saved_pool = None
+    resume_digest = None
     if args.resume is not None:
+        resume_digest = digest(args.resume)
         ckpt = load_checkpoint(args.resume)
+        if (ckpt["arch"] != args.arch or ckpt["model_config"] != model_cfg
+                or ckpt["curriculum"] != args.curriculum or ckpt.get("ema_decay", args.ema_decay) != args.ema_decay
+                or ckpt["config"] != cfg.to_dict()
+                or not 0 < ckpt["step"] < args.steps):
+            raise ValueError("incompatible resume checkpoint or training already complete")
         network.load_state_dict(ckpt["network"])
-        ema_net.load_state_dict(ckpt.get("ema_state_dict", ckpt["network"]))
+        ema_net.load_state_dict(ckpt["ema_state_dict"])
         for k, opt in optimizers.items():
             opt.load_state_dict(ckpt["optimizers"][k])
         start = int(ckpt["step"])
@@ -369,11 +411,27 @@ def main() -> None:
     ema_params = list(ema_net.parameters())
     src_params = list(network.parameters())
 
-    out = args.out
-    out.mkdir(parents=True, exist_ok=True)
+    names = {id(t): name for name, t in network.named_parameters()}
     started = time.monotonic()
     meta = {
         "event": "start",
+        "schema": SCHEMA,
+        "trainer_sha256": digest(Path(__file__)),
+        "model_source_sha256": digest(Path(__file__).with_name("models.py")) if args.arch != "official" else None,
+        "train_yaml_sha256": digest(OFFICIAL_ROOT / "train.yaml"),
+        "config": cfg.to_dict(),
+        "seed": args.seed,
+        "ema_decay": args.ema_decay,
+        "log_every": args.log_every,
+        "save_every": args.save_every,
+        "batch_size": cfg.train.batch_size,
+        "pool_size": cfg.train.pool_size,
+        "start_resets": pool.resets,
+        "resume_sha256": resume_digest,
+        "optimizer_parameters": {
+            kind: [names[id(t)] for group in opt.param_groups for t in group["params"]]
+            for kind, opt in optimizers.items()
+        },
         "arch": args.arch,
         "model_config": model_cfg,
         "curriculum": args.curriculum,
@@ -384,87 +442,96 @@ def main() -> None:
         "step": start,
         "total_steps": args.steps,
     }
-    print(json.dumps(meta), flush=True)
-    (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(json.dumps(meta, allow_nan=False), flush=True)
+    with (out / "meta.json").open("x") as f:
+        json.dump(meta, f, indent=2, allow_nan=False)
 
-    recent_losses: list[float] = []
-    accepted_total = 0
-    for step in range(start + 1, args.steps + 1):
-        scale = contact_scale(cfg, step)
-        rate = learning_rate(cfg.train, step)
-        optim.set_lr(rate)
+    book = Accounting(meta)
+    with (out / "attempts.jsonl").open("x") as attempts, (out / "train.jsonl").open("x") as windows:
+        for step in range(start + 1, args.steps + 1):
+            scale = contact_scale(cfg, step)
+            rate = learning_rate(cfg.train, step)
+            optim.set_lr(rate)
 
-        selected = torch.randperm(len(pool.episodes), generator=generator)[: cfg.train.batch_size].tolist()
-        completed, losses, finite = batch.iterate_and_backward(
-            pool.episodes,
-            selected,
-            body_stiffness=cfg.physics.body_contact_stiffness * scale,
-            cloth_stiffness=cfg.physics.cloth_contact_stiffness * scale,
-        )
-        accepted_ids = {index for index, _ in completed}
-        for index in selected:
-            if index not in accepted_ids:
-                pool.reset(index, step)
-
-        gradients = [p.grad for p in network.parameters() if p.grad is not None]
-        if completed and finite:
-            optim.step(gradients, len(selected))
-            _update_ema(ema_params, src_params, args.ema_decay)
-            pool.accept_many(completed, step)
-            accepted_total += len(completed)
-            if losses is not None:
-                recent_losses.append(float(losses.detach().mean().item()))
-        elif not finite:
-            for index, _ in completed:
-                pool.reset(index, step)
-        pool.prepare_pending()
-
-        if step == 1 or step % args.log_every == 0 or step == args.steps:
-            elapsed = time.monotonic() - started
-            row = {
-                "step": step,
-                "loss_mean": sum(recent_losses) / len(recent_losses) if recent_losses else None,
-                "accepted": len(completed) if finite else 0,
-                "lr": rate,
-                "contact_scale": round(scale, 5),
-                "resets": pool.resets,
-                "steps_per_s": round((step - start) / max(elapsed, 1e-3), 1),
-                "seconds": round(elapsed, 2),
-            }
-            recent_losses.clear()
-            line = json.dumps(row)
-            print(line, flush=True)
-            with (out / "train.jsonl").open("a") as fh:
-                fh.write(line + "\n")
-
-        if step % args.save_every == 0 or step == args.steps:
-            _save_payload(
-                out,
-                arch=args.arch,
-                model_config=model_cfg,
-                curriculum=args.curriculum,
-                step=step,
-                network=network,
-                ema_net=ema_net,
-                optimizers=optimizers,
-                pool=pool,
-                generator=generator,
-                cfg=cfg,
+            selected = torch.randperm(len(pool.episodes), generator=generator)[: cfg.train.batch_size].tolist()
+            before = capture_slots(pool, selected)
+            completed, losses, finite = batch.iterate_and_backward(
+                pool.episodes,
+                selected,
+                body_stiffness=cfg.physics.body_contact_stiffness * scale,
+                cloth_stiffness=cfg.physics.cloth_contact_stiffness * scale,
             )
+            accepted_ids = {index for index, _ in completed}
+            for index in selected:
+                if index not in accepted_ids:
+                    pool.reset(index, step)
+
+            gradients = [p.grad for p in network.parameters() if p.grad is not None]
+            if completed and finite:
+                if not gradients:
+                    raise RuntimeError(f"step {step}: optimizer has no gradients")
+                optim.step(gradients, len(selected))
+                _update_ema(ema_params, src_params, args.ema_decay)
+                pool.accept_many(completed, step)
+            elif not finite:
+                for index, _ in completed:
+                    pool.reset(index, step)
+            event = step_record(step, before, pool, completed, losses, finite)
+            _measure_peak(event, book.window_peak, completed, before)
+            attempts.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
+            book.add(event)
+            if event["anomalies"] or step % args.save_every == 0:
+                attempts.flush()
+            del before
+            pool.prepare_pending()
+
+            if step == 1 or step % args.log_every == 0 or step == args.steps:
+                elapsed = time.monotonic() - started
+                row = {
+                    **book.close_window(pool.resets),
+                    "lr": rate,
+                    "contact_scale": round(scale, 5),
+                    "steps_per_s": round((step - start) / max(elapsed, 1e-3), 1),
+                    "seconds": round(elapsed, 2),
+                }
+                attempts.flush()
+                line = json.dumps(row, allow_nan=False)
+                windows.write(line + "\n")
+                windows.flush()
+                print(line, flush=True)
+
+            if step % args.save_every == 0 or step == args.steps:
+                _save_payload(
+                    out,
+                    arch=args.arch,
+                    model_config=model_cfg,
+                    curriculum=args.curriculum,
+                    step=step,
+                    network=network,
+                    ema_net=ema_net,
+                    optimizers=optimizers,
+                    pool=pool,
+                    generator=generator,
+                    cfg=cfg,
+                    ema_decay=args.ema_decay,
+                )
 
     summary = {
         "arch": args.arch,
         "model_config": model_cfg,
         "curriculum": args.curriculum,
         "parameters": count_params(network),
-        "steps": args.steps,
-        "resets": pool.resets,
-        "accepted_total": accepted_total,
+        **book.summary(),
+        "sha256": {name: digest(out / name) for name in
+                   ("meta.json", "attempts.jsonl", "train.jsonl", f"weights_{args.steps:06d}.pt")},
         "seconds": round(time.monotonic() - started, 2),
         "weights_latest": str(out / "weights_latest.pt"),
     }
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps({"event": "done", **summary}), flush=True)
+    with (out / "summary.json").open("x") as f:
+        json.dump(summary, f, indent=2, allow_nan=False)
+    print(json.dumps({"event": "execution_complete", **summary}), flush=True)
+    if not summary["optimizer_steps"]:
+        raise SystemExit("training produced zero optimizer updates")
 
 
 if __name__ == "__main__":

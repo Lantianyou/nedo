@@ -11,6 +11,24 @@ REFERENCE = ROOT.parent / "official_nedo_matched_ref_v2"
 PINS = json.loads(Path(__file__).with_suffix(".json").read_text())
 SCENES = PINS["scenes"]
 COLD_SCENES = tuple(name for name in SCENES if name != "kick")
+MAX_METRICS = (
+    "edge_max", "bad_edge_fraction", "body_max_depth_mm", "inverted_fraction",
+    "body_target_max_mm", "vt_dropped_last_query", "ee_dropped_last_query",
+)
+
+
+def native_maxima(rows: list[dict]) -> dict:
+    maxima = {}
+    for key in MAX_METRICS:
+        if any(key in r for r in rows):
+            if not all(key in r and math.isfinite(r[key]) and r[key] >= 0 for r in rows):
+                raise ValueError(f"invalid or incomplete metric: {key}")
+            maxima[key] = max(r[key] for r in rows)
+    return maxima
+
+
+def passes_edges(maxima: dict) -> bool:
+    return maxima["edge_max"] <= 50 and maxima["bad_edge_fraction"] <= 0.05
 
 
 def sha(path: Path) -> str:
@@ -57,6 +75,18 @@ def finite_tree(obj):
     return not isinstance(obj, float) or math.isfinite(obj)
 
 
+def diagnostic_json(obj) -> str:
+    """Retain failed observations as missing values in strict JSON. Never use on evidence."""
+    def clean(item):
+        if isinstance(item, dict):
+            return {k: clean(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [clean(v) for v in item]
+        return None if isinstance(item, float) and not math.isfinite(item) else item
+
+    return json.dumps(clean(obj), indent=2, allow_nan=False) + "\n"
+
+
 def native_checks(name: str, result: dict, rows: list[dict], saved: list[int]) -> None:
     spec = SCENES[name]
     total = spec["total_steps"]
@@ -67,7 +97,7 @@ def native_checks(name: str, result: dict, rows: list[dict], saved: list[int]) -
         raise ValueError("wrong recorded frame IDs")
     if [row["step"] for row in rows] != schedule(total, spec["check_stride"]):
         raise ValueError("missing or duplicate metric frames")
-    if not finite_tree(rows):
+    if not finite_tree(rows) or not finite_tree(result):
         raise ValueError("nonfinite metric")
     for r in rows:
         if not r["energy"] or not all(math.isfinite(v) for v in r["energy"].values()):
@@ -76,8 +106,9 @@ def native_checks(name: str, result: dict, rows: list[dict], saved: list[int]) -
             raise ValueError("invalid edge statistics")
         if name == "kick" and ("pair_contact" not in r["energy"] or "body_target_max_mm" not in r):
             raise ValueError("missing joint-body metrics")
-        if spec["family"] == "tet" and "inverted_fraction" not in r:
-            raise ValueError("missing tet diagnostics")
+        if spec["family"] == "tet" and (not 0 <= r["inverted_fraction"] <= 1
+                                       or not math.isfinite(r["min_signed_volume"])):
+            raise ValueError("invalid tet diagnostics")
 
 
 def budgets(name: str) -> list[int]:

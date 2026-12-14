@@ -1,26 +1,19 @@
 #!/usr/bin/env python3
-"""Strict, zero-loophole Official 15-scene NeDO comparison reporter.
-
-Health gate (per scene):
-  - ``status == "complete"`` AND ``steps == total_steps``
-  - finite ``bad_edge_max <= 0.05``
-  - finite ``edge_max <= 50.0``
-
-Unhealthy/failed scenes are NEVER included in geometric means. Every model is
-compared strictly on the PAIRED intersection of scenes where both baseline and
-candidate are healthy, and reports BOTH relative convergence (``gm_rel_grad``)
-AND absolute physical convergence (mean final ``gk``, mean final energy ``ek``,
-monotone energy descent rate ``mono``, worst ``edgeMax``, and ``depMM``).
-"""
+"""Legacy survivor-only diagnostics. Use acceptance.py for a complete comparison."""
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
-from research.official_lopt.eval_official import ALL_OFFICIAL_SCENES
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from research.official_lopt.protocol import COLD_SCENES, SCENES, diagnostic_json
+from research.official_lopt.training_log import check_job
+
+ALL_OFFICIAL_SCENES = tuple(SCENES)
 
 BAD_EDGE_LIMIT = 0.05
 EDGE_MAX_LIMIT = 50.0
@@ -34,17 +27,25 @@ def _geomean(vals: list[float], floor: float = 1e-6) -> float:
 
 
 def scene_health(row: dict[str, Any]) -> tuple[bool, str]:
-    """Return ``(is_healthy, reason)`` under strict physical integrity gates."""
+    """Check legacy rollout completion and edges only."""
     if row.get("status") != "complete":
         return False, f"status={row.get('status')} ({row.get('steps', 0)}/{row.get('total_steps', 0)})"
-    if int(row.get("steps", 0)) < int(row.get("total_steps", 0)):
+    if row.get("steps", 0) <= 0 or row["steps"] != row.get("total_steps"):
         return False, f"short_rollout={row.get('steps', 0)}/{row.get('total_steps', 0)}"
-    bad_e = float(row.get("bad_edge_max", float("nan")))
-    edge_max = float(row.get("edge_max", float("nan")))
-    if not math.isfinite(bad_e) or bad_e > BAD_EDGE_LIMIT:
+    if row.get("bad_edge_max") is None or row.get("edge_max") is None:
+        return False, "missing_edges"
+    bad_e = float(row["bad_edge_max"])
+    edge_max = float(row["edge_max"])
+    if not math.isfinite(bad_e) or not 0 <= bad_e <= BAD_EDGE_LIMIT:
         return False, f"bad_edge_max={bad_e:.4f}"
-    if not math.isfinite(edge_max) or edge_max > EDGE_MAX_LIMIT:
+    if not math.isfinite(edge_max) or not 0 <= edge_max <= EDGE_MAX_LIMIT:
         return False, f"edge_max={edge_max:.2f}"
+    if any(v.get("finite_rate", 1) != 1 or not math.isfinite(v.get("gm_rel_grad", math.nan))
+           for v in row.get("probe_summary", {}).values()):
+        return False, "invalid_probe_summary"
+    if any(not v["finite"] or not math.isfinite(v["grad_norm"]) or not math.isfinite(v["energy"])
+           for p in row.get("probes", []) for v in p["by_k"].values()):
+        return False, "invalid_probe"
     return True, "ok"
 
 
@@ -53,8 +54,11 @@ def load_run_dir(run_dir: Path) -> dict[str, dict[str, Any]]:
     for scene in ALL_OFFICIAL_SCENES:
         for cand in (run_dir / scene / f"{scene}.json", run_dir / f"{scene}.json"):
             if cand.exists():
-                out[scene] = json.loads(cand.read_text())
-                break
+                check_job(cand.parent)
+                record = json.loads(cand.read_text())
+                if record["scene"] != scene or scene in out:
+                    raise ValueError(f"ambiguous legacy record for {scene}")
+                out[scene] = record
     return out
 
 
@@ -82,8 +86,8 @@ def _probe_abs_gk_ek(row: dict[str, Any], k: str | None = None) -> tuple[float, 
     eks: list[float] = []
     for pr in probes:
         entry = (pr.get("by_k") or {}).get(key)
-        if not entry:
-            continue
+        if not entry or entry.get("grad_norm") is None or entry.get("energy") is None:
+            return math.nan, math.nan
         gv = float(entry.get("grad_norm", float("nan")))
         ev = float(entry.get("energy", float("nan")))
         if math.isfinite(gv):
@@ -117,6 +121,8 @@ def summarize_paired(
 
     paired_names = [
         sc for sc in healthy_names if sc in baseline and scene_health(baseline[sc])[0]
+        and all(scenes[sc].get(k) == baseline[sc].get(k)
+                for k in ("iterations", "family", "total_steps", "protocol", "dat", "cuda_graph"))
     ]
     paired_rows = [scenes[sc] for sc in paired_names]
     paired_base = [baseline[sc] for sc in paired_names]
@@ -149,6 +155,7 @@ def summarize_paired(
                     gk_losses += 1
         return {
             "n_probed": len(c_vals),
+            "n_abs_gk": len(c_gks),
             "gm_rel_grad": _geomean(c_vals),
             "base_gm_rel_grad": _geomean(b_vals),
             "gm_abs_gk": _geomean(c_gks),
@@ -157,18 +164,20 @@ def summarize_paired(
             "losses": losses,
             "gk_wins": gk_wins,
             "gk_losses": gk_losses,
-            "monotone": sum(mono_vals) / len(mono_vals) if mono_vals else float("nan"),
+            "endpoint_nonincrease": sum(mono_vals) / len(mono_vals) if mono_vals else float("nan"),
         }
 
     all_pairs = list(zip(paired_rows, paired_base, strict=True))
-    ms_c = [float(r.get("steady_ms_per_step", r["ms_per_step"])) for r in paired_rows]
-    ms_b = [float(r.get("steady_ms_per_step", r["ms_per_step"])) for r in paired_base]
+    timing = "steady_ms_per_step" if all("steady_ms_per_step" in r for r in paired_rows + paired_base) else "ms_per_step"
+    ms_c = [float(r[timing]) for r in paired_rows]
+    ms_b = [float(r[timing]) for r in paired_base]
     faster_count = sum(1 for c, b in zip(ms_c, ms_b, strict=True) if c < b)
 
     present = list(scenes.values())
-    bad_e_vals = [float(r.get("bad_edge_max", float("nan"))) for r in present if math.isfinite(float(r.get("bad_edge_max", float("nan"))))]
-    edge_max_vals = [float(r.get("edge_max", float("nan"))) for r in present if math.isfinite(float(r.get("edge_max", float("nan"))))]
-    depth_vals = [float(r.get("body_max_depth_mm", 0.0)) for r in present if math.isfinite(float(r.get("body_max_depth_mm", 0.0)))]
+    bad_e_vals = [float(r.get("bad_edge_max", float("nan"))) for r in present if r.get("bad_edge_max") is not None and math.isfinite(r["bad_edge_max"])]
+    edge_max_vals = [float(r.get("edge_max", float("nan"))) for r in present if r.get("edge_max") is not None and math.isfinite(r["edge_max"])]
+    depth_vals = [r["body_max_depth_mm"] for r in present if r.get("body_max_depth_mm") is not None
+                  and math.isfinite(r["body_max_depth_mm"])]
 
     return {
         "name": name,
@@ -188,7 +197,10 @@ def summarize_paired(
         "faster_scenes": faster_count,
         "bad_edge_max_all": max(bad_e_vals) if bad_e_vals else float("nan"),
         "edge_max_all": max(edge_max_vals) if edge_max_vals else float("nan"),
-        "body_depth_max_mm_all": max(depth_vals) if depth_vals else 0.0,
+        "body_depth_max_mm_all": max(depth_vals, default=math.nan),
+        "depth_count": len(depth_vals),
+        "timing": timing,
+        "diagnostic_only": True,
     }
 
 
@@ -211,9 +223,10 @@ def main() -> None:
     base_scenes = loaded[0][1]
     summaries = [summarize_paired(lbl, sc, base_scenes) for lbl, sc in loaded]
 
+    print("DIAGNOSTIC ONLY — surviving pairs, model-specific histories. No promotion or physical verdict.")
     print(
-        f"{'Model':24s} {'Params':>7s} {'Clean':>5s} {'defK_g(vsB)':>15s} {'cloth_g':>8s} "
-        f"{'tet_g':>7s} {'W/L(c/t)':>10s} {'abs_gk(vsB)':>14s} {'mono':>5s} "
+        f"{'Model':24s} {'Params':>7s} {'Pairs':>5s} {'Probed':>6s} {'defK_g(vsB)':>15s} {'cloth_g':>8s} "
+        f"{'tet_g':>7s} {'W/L(c/t)':>10s} {'abs_gk(vsB)':>14s} {'endOK':>5s} "
         f"{'ms/f(fast)':>11s} {'badE':>6s} {'eMax':>6s} {'depMM':>6s}"
     )
     print("-" * 144)
@@ -226,9 +239,9 @@ def main() -> None:
         gk_str = f"{a['gm_abs_gk']:.2f}({a['base_gm_abs_gk']:.2f})"
         ms_str = f"{s['ms_mean']:5.2f}({s['faster_scenes']:2d}/{s['paired_count']:<2d})"
         print(
-            f"{s['name']:24s} {s['n_params']:7,d} {s['healthy_pass']:2d}/15 "
+            f"{s['name']:24s} {s['n_params']:7,d} {s['paired_count']:2d}/15 {a['n_probed']:6d} "
             f"{def_str:>15s} {c['gm_rel_grad']:8.4f} {t['gm_rel_grad']:7.4f} {wl:>10s} "
-            f"{gk_str:>14s} {a['monotone']:5.2f} "
+            f"{gk_str:>14s} {a['endpoint_nonincrease']:5.2f} "
             f"{ms_str:>11s} {s['bad_edge_max_all']:6.3f} {s['edge_max_all']:6.2f} {s['body_depth_max_mm_all']:6.2f}"
         )
 
@@ -238,10 +251,10 @@ def main() -> None:
             items = ", ".join(f"{k}: {v}" for k, v in sorted(s["unhealthy"].items()))
             print(f"  {s['name']:24s} -> {items}")
         else:
-            print(f"  {s['name']:24s} -> NONE (15/15 strictly healthy)")
+            print(f"  {s['name']:24s} -> NONE (legacy rollout checks only)")
 
     if args.per_scene and loaded:
-        print("\nPer-scene breakdown (rel_g | abs_gk | ek | mono | eMax | depMM | health):")
+        print("\nPer-scene breakdown (rel_g | abs_gk | ek | endOK | eMax | depMM | health):")
         for scene in ALL_OFFICIAL_SCENES:
             r0 = base_scenes.get(scene)
             if not r0:
@@ -257,17 +270,21 @@ def main() -> None:
                 g = _probe_g(r, k_str)
                 gk, ek = _probe_abs_gk_ek(r, k_str)
                 mono = _probe_mono(r, k_str)
-                emax = float(r.get("edge_max", float("nan")))
-                dep = float(r.get("body_max_depth_mm", 0.0))
+                emax = float(r["edge_max"]) if r.get("edge_max") is not None else math.nan
+                dep = float(r["body_max_depth_mm"]) if r.get("body_max_depth_mm") is not None else math.nan
                 ms = float(r.get("steady_ms_per_step", r["ms_per_step"]))
                 tag = "OK" if ok else f"FAIL({why})"
                 print(
                     f"    {lbl:24s}: rel_g={g:7.4f}  gk={gk:8.3f}  ek={ek:9.2f}  "
-                    f"mono={mono:4.2f}  eMax={emax:5.2f}  dep={dep:5.2f}mm  {ms:5.2f}ms  {tag}"
+                    f"endOK={mono:4.2f}  eMax={emax:5.2f}  dep={dep:5.2f}mm  {ms:5.2f}ms  {tag}"
                 )
 
     if args.json_out is not None:
-        args.json_out.write_text(json.dumps({"summaries": summaries}, indent=2) + "\n")
+        args.json_out.write_text(diagnostic_json({"summaries": summaries}))
+    if any(s["paired_count"] < len(ALL_OFFICIAL_SCENES) or s["all_defK"]["n_probed"] != len(COLD_SCENES)
+           or s["all_defK"]["n_abs_gk"] != len(COLD_SCENES)
+           for s in summaries):
+        raise SystemExit("incomplete legacy comparison")
 
 
 if __name__ == "__main__":

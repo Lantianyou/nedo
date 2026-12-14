@@ -39,9 +39,18 @@ def _radial_soft_clip(v: torch.Tensor, limit: float = 10.0) -> torch.Tensor:
     scale_c = v.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
     vs = v / scale_c
     norm_s = vs.square().sum(dim=-1, keepdim=True).add(1e-24).sqrt()
-    norm = scale_c * norm_s
-    factor = (limit * torch.tanh(norm / limit)) / norm
-    return v * factor
+    # A finite FP32 vector can have an unrepresentable norm. Keep the
+    # direction in scaled coordinates. tanh is saturated well before 32.
+    arg = (scale_c.clamp_max(max(1.0, 32.0 * limit)) / limit) * norm_s
+    return vs * ((limit * torch.tanh(arg)) / norm_s)
+
+
+def _history_ratio(value: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Keep FP32 history features finite even when the current field vanishes."""
+    peak = value.detach().abs().amax(-1, keepdim=True).clamp_min(1.0)
+    scaled_norm = (value / peak).square().sum(-1, keepdim=True).add(1e-24).sqrt()
+    # Bound the ratio by its radial norm, not a component-wise cutoff.
+    return value / torch.maximum(scale, (peak * 1e-30) * scaled_norm)
 
 
 class _NormalizeBackward(torch.autograd.Function):
@@ -1023,7 +1032,7 @@ def _global_feedback_single(
     lg_n_s = lg_s.square().sum().add(1e-24).sqrt()
     lu_n_s = lu_s.square().sum().add(1e-24).sqrt()
 
-    has_hist = ((last_u.abs().amax() > 1e-12) & (last_g.abs().amax() > 1e-30)).to(raw_g.dtype)
+    has_hist = ((lu_n_s > 1e-12 / lu_p) & (lg_n_s > 1e-30 / lg_p)).to(raw_g.dtype)
     log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
     cos_g_lg = has_hist * ((g_s * lg_s).sum() / (g_n_s * lg_n_s))
 
@@ -1060,7 +1069,7 @@ def _global_feedback_packed(
     lg_n_s = torch.segment_reduce(lg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
     lu_n_s = torch.segment_reduce(lu_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
 
-    has_hist = ((lu_raw_p > 1e-12) & (lg_raw_p > 1e-30)).to(raw_g.dtype)
+    has_hist = ((lu_n_s > 1e-12 / lu_p) & (lg_n_s > 1e-30 / lg_p)).to(raw_g.dtype)
     log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
     dot_g_lg = torch.segment_reduce((g_s * lg_s).sum(-1), "sum", lengths=lengths, unsafe=True)
     cos_g_lg = has_hist * (dot_g_lg / (g_n_s * lg_n_s))
@@ -1112,6 +1121,10 @@ class EquivOptV3(EquivOptV2):
         nn.init.zeros_(self.scale_head[-1].weight)
         nn.init.constant_(self.scale_head[-1].bias, math.log(3.0))
 
+    @staticmethod
+    def _input_vectors(v0, v1, v2, v3, u0, u2, u3, n0):
+        return torch.stack((v0, v1, v2, v3), dim=1)
+
     def _build_inputs(
         self,
         raw_g: torch.Tensor,
@@ -1123,15 +1136,14 @@ class EquivOptV3(EquivOptV2):
         # Overflow-safe exact O(3)-equivariant inputs (never squares unnormalized huge vectors!)
         u_iso = u_scale.mean(dim=-1, keepdim=True)
         g_n = raw_g / g_rms
-        lg_n = last_g / g_rms
-        lu_n = last_u / u_iso
+        lg_n = _history_ratio(last_g, g_rms)
+        lu_n = _history_ratio(last_u, u_iso)
         dg_n = g_n - lg_n
 
         v0 = _radial_soft_clip(g_n, 10.0)
         v1 = _radial_soft_clip(lg_n, 10.0)
         v2 = _radial_soft_clip(lu_n, 10.0)
         v3 = _radial_soft_clip(dg_n, 10.0)
-        vecs = torch.stack((v0, v1, v2, v3), dim=1)
 
         # Safe unit vectors & log norms via peak-normalized norms (zero FP32 overflow at 1e35!)
         n0 = _safe_vec_norm(g_n).clamp_min(1e-12)
@@ -1143,6 +1155,7 @@ class EquivOptV3(EquivOptV2):
         u1 = lg_n / n1
         u2 = lu_n / n2
         u3 = dg_n / n3
+        vecs = self._input_vectors(v0, v1, v2, v3, u0, u2, u3, n0)
 
         m0 = v0.square().sum(-1, keepdim=True).add(1e-12).sqrt()
         m1 = v1.square().sum(-1, keepdim=True).add(1e-12).sqrt()
@@ -1269,19 +1282,19 @@ class EquivOptV3(EquivOptV2):
 
 
 # ---------------------------------------------------------------------------
-# 6. EquivOptV4: RMS-Direction-Normalized O(3)-equivariant (eliminates log_scale inflation!)
+# 6. EquivOptV4: RMS-Direction-Normalized O(3)-equivariant
 # ---------------------------------------------------------------------------
 
 
 class EquivOptV4(EquivOptV3):
-    """Exact O(3)-equivariant Learned Optimizer with free-vertex RMS direction normalization.
+    """Free-vertex RMS normalization followed by radial clipping.
 
-    Fixes the Frame-1 log_scale inflation discovered on ``teapot-random``:
-    Normalizing ``raw_dir`` by its free-vertex RMS before radial clipping guarantees
-    that ``rms(direction) ~ O(1)`` and ``max(||direction_i||) <= dir_cap`` at every
-    step, so ``exp(history.log_scale)`` always matches the true physical RMS step size
-    and cannot inflate 10x to compensate for tiny raw vector outputs.
+    post_rms puts local scaling before RMS normalization. In either mode the
+    stored scale is a multiplier, not a measurement of the final update RMS.
     """
+
+    _feedback_single = staticmethod(_global_feedback_single)
+    _feedback_packed = staticmethod(_global_feedback_packed)
 
     def __init__(
         self,
@@ -1344,8 +1357,6 @@ class EquivOptV4(EquivOptV3):
         local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
 
         if self.post_rms and local_ls is not None:
-            # Apply local preconditioning BEFORE RMS normalization so exp(log_scale) ALWAYS
-            # equals true RMS step size (zero log_scale inflation loophole!).
             pre_dir = local_ls.exp() * raw_dir
             if lengths is None or node_ids is None:
                 d_rms = _free_rms_single(pre_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
@@ -1354,7 +1365,6 @@ class EquivOptV4(EquivOptV3):
             scaled_dir = _radial_soft_clip(pre_dir / d_rms, self.dir_cap)
             return ns, scaled_dir
 
-        # Free-vertex RMS normalization (exact O(3)-equivariant!) locks exp(log_scale) to true RMS step size
         if lengths is None or node_ids is None:
             d_rms = _free_rms_single(raw_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
         else:
@@ -1373,8 +1383,14 @@ class EquivOptV4(EquivOptV3):
         neighbors: torch.Tensor,
         row_ptr: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if gradient.shape[0] != 1:
+            raise ValueError("single-mesh inference requires batch size 1")
         from nedo.nn.network import MeshGraph
 
+        return self._single_step(gradient, last_gradient, last_update, previous_log_scale, pinned,
+                                 MeshGraph(neighbors, row_ptr), normalize_backward=False)
+
+    def _single_step(self, gradient, last_gradient, last_update, previous_log_scale, pinned, graph, *, normalize_backward):
         mask = pinned[None, :, None]
         raw_g = gradient.detach().masked_fill(mask, 0)
         lg = last_gradient.masked_fill(mask, 0)
@@ -1383,12 +1399,16 @@ class EquivOptV4(EquivOptV3):
         tiny = torch.finfo(last_update.dtype).tiny
         u_scale = previous_log_scale.exp().clamp_min(tiny)
         scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
-        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, MeshGraph(neighbors, row_ptr))
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
         pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
-        fb = _global_feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
+        fb = self._feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
         controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
+        scaled_dir = scaled_dir.unsqueeze(0)
+        if normalize_backward:
+            scaled_dir = _NormalizeBackward.apply(scaled_dir)
+            controller = _NormalizeBackward.apply(controller)
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        update = log_scale.exp() * scaled_dir.unsqueeze(0)
+        update = log_scale.exp() * scaled_dir
         return update, log_scale, raw_g
 
     def forward(
@@ -1399,7 +1419,9 @@ class EquivOptV4(EquivOptV3):
         pinned: torch.Tensor,
         graph: Any,
     ) -> tuple[torch.Tensor, Any]:
-        if not self.training and self._use_fused and gradient.is_cuda and gradient.shape[0] == 1:
+        if gradient.shape[0] != 1:
+            raise ValueError("single-mesh forward requires batch size 1, use forward_packed_raw for multiple meshes")
+        if not self.training and self._use_fused and gradient.is_cuda:
             key = (int(graph.neighbors.data_ptr()), int(gradient.shape[1]))
             eng = self._fused_cache.get(key)
             if eng is None:
@@ -1420,21 +1442,9 @@ class EquivOptV4(EquivOptV3):
             )
             return update, _make_history(raw_g, update, log_scale)
 
-        mask = pinned[None, :, None]
-        raw_g = gradient.detach().masked_fill(mask, 0)
-        lg = history.last_gradient.masked_fill(mask, 0)
-        lu = history.last_update.masked_fill(mask, 0)
-        g_rms = _free_rms_single(raw_g, pinned)
-        tiny = torch.finfo(history.last_update.dtype).tiny
-        u_scale = history.log_scale.exp().clamp_min(tiny)
-        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
-        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
-        scaled_dir = _NormalizeBackward.apply(scaled_dir.unsqueeze(0))
-        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
-        fb = _global_feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
-        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
-        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        update = log_scale.exp() * scaled_dir
+        update, log_scale, raw_g = self._single_step(
+            gradient, history.last_gradient, history.last_update, history.log_scale, pinned, graph, normalize_backward=True
+        )
         return update, _make_history(raw_g, update, log_scale)
 
     def forward_packed_raw(
@@ -1459,7 +1469,7 @@ class EquivOptV4(EquivOptV3):
         ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
         scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
         pooled = _pool_mean(ns, lengths, node_ids)[:, None]
-        fb = _global_feedback_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
+        fb = self._feedback_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
         controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
@@ -1493,7 +1503,7 @@ def _global_feedback_v5_single(
     lg_n_s = lg_s.square().sum().add(1e-24).sqrt()
     lu_n_s = lu_s.square().sum().add(1e-24).sqrt()
 
-    has_hist = ((last_u.abs().amax() > 1e-12) & (last_g.abs().amax() > 1e-30)).to(raw_g.dtype)
+    has_hist = ((lu_n_s > 1e-12 / lu_p) & (lg_n_s > 1e-30 / lg_p)).to(raw_g.dtype)
     log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
     cos_g_lg = has_hist * ((g_s * lg_s).sum() / (g_n_s * lg_n_s))
     cos_g_lu = has_hist * ((g_s * lu_s).sum() / (g_n_s * lu_n_s))
@@ -1536,7 +1546,7 @@ def _global_feedback_v5_packed(
     lg_n_s = torch.segment_reduce(lg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
     lu_n_s = torch.segment_reduce(lu_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
 
-    has_hist = ((lu_raw_p > 1e-12) & (lg_raw_p > 1e-30)).to(raw_g.dtype)
+    has_hist = ((lu_n_s > 1e-12 / lu_p) & (lg_n_s > 1e-30 / lg_p)).to(raw_g.dtype)
     log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
     dot_g_lg = torch.segment_reduce((g_s * lg_s).sum(-1), "sum", lengths=lengths, unsafe=True)
     cos_g_lg = has_hist * (dot_g_lg / (g_n_s * lg_n_s))
@@ -1602,154 +1612,15 @@ class EquivOptV5(EquivOptV4):
         nn.init.zeros_(self.scale_head[-1].weight)
         nn.init.constant_(self.scale_head[-1].bias, math.log(3.0))
 
-    def _build_inputs(
-        self,
-        raw_g: torch.Tensor,
-        last_g: torch.Tensor,
-        last_u: torch.Tensor,
-        g_rms: torch.Tensor,
-        u_scale: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        u_iso = u_scale.mean(dim=-1, keepdim=True)
-        g_n = raw_g / g_rms
-        lg_n = last_g / g_rms
-        lu_n = last_u / u_iso
-        dg_n = g_n - lg_n
+    _feedback_single = staticmethod(_global_feedback_v5_single)
+    _feedback_packed = staticmethod(_global_feedback_v5_packed)
 
-        v0 = _radial_soft_clip(g_n, 10.0)
-        v1 = _radial_soft_clip(lg_n, 10.0)
-        v2 = _radial_soft_clip(lu_n, 10.0)
-        v3 = _radial_soft_clip(dg_n, 10.0)
-
-        n0 = _safe_vec_norm(g_n).clamp_min(1e-12)
-        n1 = _safe_vec_norm(lg_n).clamp_min(1e-12)
-        n2 = _safe_vec_norm(lu_n).clamp_min(1e-12)
-        n3 = _safe_vec_norm(dg_n).clamp_min(1e-12)
-
-        u0 = g_n / n0
-        u1 = lg_n / n1
-        u2 = lu_n / n2
-        u3 = dg_n / n3
-
-        # Exact O(3)-equivariant anisotropic curvature & step projections + log-compressed gradient
+    @staticmethod
+    def _input_vectors(v0, v1, v2, v3, u0, u2, u3, n0):
         v4 = (v0 * u3).sum(-1, keepdim=True) * u3
         v5 = (v0 * u2).sum(-1, keepdim=True) * u2
-        v6 = u0 * (1.0 + n0).log().clamp_max(6.0)
-        vecs = torch.stack((v0, v1, v2, v3, v4, v5, v6), dim=1)
-
-        m0 = v0.square().sum(-1, keepdim=True).add(1e-12).sqrt()
-        m1 = v1.square().sum(-1, keepdim=True).add(1e-12).sqrt()
-        m2 = v2.square().sum(-1, keepdim=True).add(1e-12).sqrt()
-        m3 = v3.square().sum(-1, keepdim=True).add(1e-12).sqrt()
-
-        l0 = _soft_clip(n0.log(), 6.0)
-        l1 = _soft_clip(n1.log(), 6.0)
-        l2 = _soft_clip(n2.log(), 6.0)
-        l3 = _soft_clip(n3.log(), 6.0)
-        l_sec = _soft_clip((n3.log() - (n2 + 1e-4).log()), 6.0)
-
-        c01 = (u0 * u1).sum(-1, keepdim=True)
-        c02 = (u0 * u2).sum(-1, keepdim=True)
-        c03 = (u0 * u3).sum(-1, keepdim=True)
-        c12 = (u1 * u2).sum(-1, keepdim=True)
-        c13 = (u1 * u3).sum(-1, keepdim=True)
-        c23 = (u2 * u3).sum(-1, keepdim=True)
-
-        scalars = torch.cat((l0, l1, l2, l3, l_sec, m0, m1, m2, m3, c01, c02, c03, c12, c13, c23), dim=-1)
-        return scalars, vecs, v0
-
-    def _infer_step(
-        self,
-        gradient: torch.Tensor,
-        last_gradient: torch.Tensor,
-        last_update: torch.Tensor,
-        previous_log_scale: torch.Tensor,
-        pinned: torch.Tensor,
-        neighbors: torch.Tensor,
-        row_ptr: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from nedo.nn.network import MeshGraph
-
-        mask = pinned[None, :, None]
-        raw_g = gradient.detach().masked_fill(mask, 0)
-        lg = last_gradient.masked_fill(mask, 0)
-        lu = last_update.masked_fill(mask, 0)
-        g_rms = _free_rms_single(raw_g, pinned)
-        tiny = torch.finfo(last_update.dtype).tiny
-        u_scale = previous_log_scale.exp().clamp_min(tiny)
-        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
-        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, MeshGraph(neighbors, row_ptr))
-        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
-        fb = _global_feedback_v5_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
-        controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
-        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        update = log_scale.exp() * scaled_dir.unsqueeze(0)
-        return update, log_scale, raw_g
-
-    def forward(
-        self,
-        *,
-        gradient: torch.Tensor,
-        history: Any,
-        pinned: torch.Tensor,
-        graph: Any,
-    ) -> tuple[torch.Tensor, Any]:
-        if not self.training and self._compiled_infer is not None:
-            update, log_scale, raw_g = self._compiled_infer(
-                gradient,
-                history.last_gradient,
-                history.last_update,
-                history.log_scale,
-                pinned,
-                graph.neighbors,
-                graph.row_ptr,
-            )
-            return update, _make_history(raw_g, update, log_scale)
-
-        mask = pinned[None, :, None]
-        raw_g = gradient.detach().masked_fill(mask, 0)
-        lg = history.last_gradient.masked_fill(mask, 0)
-        lu = history.last_update.masked_fill(mask, 0)
-        g_rms = _free_rms_single(raw_g, pinned)
-        tiny = torch.finfo(history.last_update.dtype).tiny
-        u_scale = history.log_scale.exp().clamp_min(tiny)
-        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
-        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
-        scaled_dir = _NormalizeBackward.apply(scaled_dir.unsqueeze(0))
-        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
-        fb = _global_feedback_v5_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
-        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
-        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        update = log_scale.exp() * scaled_dir
-        return update, _make_history(raw_g, update, log_scale)
-
-    def forward_packed_raw(
-        self,
-        gradient: torch.Tensor,
-        last_gradient: torch.Tensor,
-        last_update: torch.Tensor,
-        previous_log_scale: torch.Tensor,
-        pinned: torch.Tensor,
-        lengths: torch.Tensor,
-        node_ids: torch.Tensor,
-        graph: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        mask = pinned[:, None]
-        raw_g = gradient.detach().masked_fill(mask, 0)
-        lg = last_gradient.masked_fill(mask, 0)
-        lu = last_update.masked_fill(mask, 0)
-        g_rms = _free_rms_packed(raw_g, pinned, lengths, node_ids)
-        tiny = torch.finfo(last_update.dtype).tiny
-        u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
-        scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_scale)
-        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
-        scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
-        pooled = _pool_mean(ns, lengths, node_ids)[:, None]
-        fb = _global_feedback_v5_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
-        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
-        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
-        return update, log_scale, raw_g
+        v6 = u0 * torch.log1p(n0).clamp_max(6.0)
+        return torch.stack((v0, v1, v2, v3, v4, v5, v6), dim=1)
 
 
 # ---------------------------------------------------------------------------

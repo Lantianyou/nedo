@@ -62,6 +62,13 @@ def _safe_norm3(vx, vy, vz):
 
 
 @triton.jit
+def _history_denominator(vx, vy, vz, scale):
+    peak = tl.maximum(tl.maximum(tl.abs(vx), tl.abs(vy)), tl.maximum(tl.abs(vz), 1.0))
+    x, y, z = vx / peak, vy / peak, vz / peak
+    return tl.maximum(scale, (peak * 1e-30) * tl.sqrt(x * x + y * y + z * z + 1e-24))
+
+
+@triton.jit
 def _radial_clip3(vx, vy, vz, limit: tl.constexpr):
     nrm = _safe_norm3(vx, vy, vz)
     fac = (limit * libdevice.tanh(nrm * (1.0 / limit))) / nrm
@@ -100,9 +107,10 @@ def fused_equiv_reduce(
     luy = tl.where(free, tl.load(LU + rows * 3 + 1, valid, 0.0), 0.0)
     luz = tl.where(free, tl.load(LU + rows * 3 + 2, valid, 0.0), 0.0)
 
-    dgx = gx - lgx
-    dgy = gy - lgy
-    dgz = gz - lgz
+    # Only the direction is used. Half-scale before subtracting opposite FP32 extremes.
+    dgx = 0.5 * gx - 0.5 * lgx
+    dgy = 0.5 * gy - 0.5 * lgy
+    dgz = 0.5 * gz - 0.5 * lgz
 
     g_p = tl.max(tl.maximum(tl.abs(gx), tl.maximum(tl.abs(gy), tl.abs(gz))), 0)
     lg_p = tl.max(tl.maximum(tl.abs(lgx), tl.maximum(tl.abs(lgy), tl.abs(lgz))), 0)
@@ -195,7 +203,7 @@ def fused_equiv_encode(
         lu_ns = tl.sqrt(tl.sum(lu_sqs * rlu_f * rlu_f, 0) + 1e-24)
         dg_ns = tl.sqrt(tl.sum(dg_sqs * rdg_f * rdg_f, 0) + 1e-24)
 
-        has_hist = tl.where((lu_peak > 1e-12) & (lg_peak > 1e-30), 1.0, 0.0)
+        has_hist = tl.where((lu_ns > 1e-12 / lup_c) & (lg_ns > 1e-30 / lgp_c), 1.0, 0.0)
         log_ratio = has_hist * _soft_clip(
             (tl.log(gp_c) + tl.log(g_ns)) - (tl.log(lgp_c) + tl.log(lg_ns)), 6.0
         )
@@ -227,9 +235,10 @@ def fused_equiv_encode(
     luz = tl.where(free, tl.load(LU + rows * 3 + 2, valid, 0.0), 0.0)
 
     inv_g = 1.0 / g_rms
-    inv_u = 1.0 / u_iso
+    inv_lg = 1.0 / _history_denominator(lgx, lgy, lgz, g_rms)
+    inv_u = 1.0 / _history_denominator(lux, luy, luz, u_iso)
     gnx, gny, gnz = gx * inv_g, gy * inv_g, gz * inv_g
-    lgnx, lgny, lgnz = lgx * inv_g, lgy * inv_g, lgz * inv_g
+    lgnx, lgny, lgnz = lgx * inv_lg, lgy * inv_lg, lgz * inv_lg
     lunx, luny, lunz = lux * inv_u, luy * inv_u, luz * inv_u
     dgnx, dgny, dgnz = gnx - lgnx, gny - lgny, gnz - lgnz
 

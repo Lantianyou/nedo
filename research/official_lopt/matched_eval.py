@@ -33,6 +33,7 @@ sys.path.insert(0, str(OFFICIAL_ROOT))
 
 from research.official_lopt.eval_official import (  # noqa: E402
     ALL_OFFICIAL_SCENES,
+    _diagnostic_backend,
     _load_model,
     _probe_frame_convergence,
 )
@@ -43,6 +44,7 @@ from research.official_lopt.protocol import (  # noqa: E402
     SCENES,
     budgets,
     cold_checks,
+    diagnostic_json,
     plan_for,
     validate_source,
 )
@@ -362,11 +364,7 @@ def eval_matched_scene(
         cand_net, cand_meta = off_net, off_meta
     else:
         cand_net, cand_meta = _load_model(weights_path, device, weights_kind)
-        if use_fused and cand_meta["arch"] != "official" and hasattr(cand_net, "enable_fused_inference"):
-            if not cand_net.enable_fused_inference():
-                raise ValueError(f"--fused requested, but FusedEquivV4 does not support {cand_meta['arch']}")
-        elif compile_model and cand_meta["arch"] != "official" and hasattr(cand_net, "compile_for_inference"):
-            cand_net.compile_for_inference()
+    backend = _diagnostic_backend(cand_net, cand_meta, use_fused=use_fused, compile_model=compile_model)
 
     # Paired back-to-back timing on the EXACT SAME GPU!
     if is_official_self:
@@ -396,6 +394,7 @@ def eval_matched_scene(
     off_warm = _donor_summary(off_warm, sorted({5, 10, 15, 30, k_def}))
     return {
         "protocol": "diagnostic-donor-history",
+        "diagnostic_backend": backend,
         "scene": scene_name,
         "family": "tet" if is_tet else "cloth",
         "iterations": k_def,
@@ -418,6 +417,8 @@ def cold_scene(name: str, weights: Path, kind: str, step: int, out: Path, ref_di
 
     if name not in COLD_SCENES:
         raise ValueError("joint kick requires native.py")
+    if any((out / f"{name}.{suffix}.json").exists() for suffix in ("cold", "invalid")):
+        raise FileExistsError(f"existing cold evidence for {name} in {out}")
     plan_for(name)
     spec = SCENES[name]
     raw = (ref_dir / f"{name}.pt").read_bytes()
@@ -452,9 +453,11 @@ def cold_scene(name: str, weights: Path, kind: str, step: int, out: Path, ref_di
     try:
         cold_checks(name, data)
     except Exception:
-        (out / f"{name}.invalid.json").write_text(json.dumps(data, indent=2) + "\n")
+        with (out / f"{name}.invalid.json").open("x") as f:
+            f.write(diagnostic_json(data))
         raise
-    (out / f"{name}.cold.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    with (out / f"{name}.cold.json").open("x") as f:
+        json.dump(data, f, indent=2, allow_nan=False)
     print(name, len(candidate), "paired probes", flush=True)
 
 
@@ -517,7 +520,7 @@ def main() -> None:
             repeats=args.repeats,
         )
         rows.append(res)
-        (args.out / f"{sc}.json").write_text(json.dumps(res, indent=2) + "\n")
+        (args.out / f"{sc}.json").write_text(diagnostic_json(res))
         print(
             f"[matched {sc:21s}] off={res['official_defK']['gm_rel_grad']:.4f} "
             f"defK({res['iterations']:2d})={res['defK']['gm_rel_grad']:.4f} "
@@ -525,7 +528,9 @@ def main() -> None:
             f"ms={res['steady_ms_per_step']:5.2f} vs {res['official_ms_paired']:5.2f} ({res['speedup_vs_official']:.2f}x)",
             flush=True,
         )
-    (args.out / "summary.json").write_text(json.dumps({"weights": str(args.weights), "scenes": rows}, indent=2) + "\n")
+    (args.out / "summary.json").write_text(diagnostic_json({"weights": str(args.weights), "scenes": rows}))
+    if any(p["finite_rate"] != 1 for row in rows for key in ("by_k", "official_by_k") for p in row[key].values()):
+        raise SystemExit("nonfinite donor-history diagnostic")
 
 
 if __name__ == "__main__":
