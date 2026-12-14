@@ -191,6 +191,10 @@ if __name__ == "__main__":
     args = p.parse_args()
     points = []
     for root in args.roots:
+        ledger = root / "results.jsonl"
+        if ledger.is_file():
+            points.extend(root / json.loads(line)["name"] for line in ledger.read_text().splitlines())
+            continue
         plan = json.loads((root / f"{root.name}.json").read_text())
         points.extend(root / item["name"] for item in plan if item["script"] == "batched")
     stats = analyze(points, args.refs, args.draws, split_init=args.split_init)

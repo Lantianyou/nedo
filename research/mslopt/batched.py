@@ -28,11 +28,14 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 from torch import nn
+
+if TYPE_CHECKING:
+    from nedo.network.multiscale import MultiScaleOptimizer as OptimizerModel
 
 # Support running either as `python research/mslopt/batched.py` or `python -m research.mslopt.batched`
 _THIS_DIR = Path(__file__).resolve().parent
@@ -107,7 +110,7 @@ def _count_params(module: nn.Module) -> int:
     return sum(int(p.numel()) for p in module.parameters())
 
 
-def _import_multiscale_optimizer() -> type[nn.Module]:
+def _import_multiscale_optimizer() -> type[OptimizerModel]:
     """Lazily import ``MultiScaleOptimizer`` from local ``src/nedo/network/multiscale.py``."""
     bdata.ensure_local_src_on_path()
     from nedo.network.multiscale import MultiScaleOptimizer
@@ -135,7 +138,7 @@ def resolve_variant_model(
     depth: int,
     initial_scale: float,
     seed: int,
-) -> tuple[nn.Module, VariantModelSpec]:
+) -> tuple[OptimizerModel, VariantModelSpec]:
     """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a10``."""
     MultiScaleOptimizer = _import_multiscale_optimizer()
     torch.manual_seed(int(seed))
@@ -714,6 +717,20 @@ def build_reference_adapters(inputs_dir: Path, device: torch.device) -> list[Eva
 # Batched Fresh Cloth Training Loop
 # ---------------------------------------------------------------------------
 
+@torch.no_grad()
+def _restore_reset_slots(
+    pool: Any, indices: torch.Tensor, x: torch.Tensor, grad: torch.Tensor,
+    last_grad: torch.Tensor, last_step: torch.Tensor, log_scale: torch.Tensor,
+    initial_scale: float,
+) -> None:
+    """Restore the selected state, including history. Indexed reads return copies."""
+    x[indices] = pool.candidate[indices]
+    grad[indices] = pool.compute_grads(x)[indices]
+    last_grad[indices] = 0
+    last_step[indices] = 0
+    log_scale[indices] = math.log(initial_scale)
+
+
 def train_variant(
     *,
     model: nn.Module,
@@ -914,11 +931,9 @@ def train_variant(
                         pool, bad_slots, max_horizon=1, reset_seed=_next_reset_seed()
                     )
                     b_idx = torch.tensor(bad_slots, dtype=torch.long, device=device)
-                    x[b_idx] = pool.candidate[b_idx].detach()
-                    grad[b_idx] = pool.compute_grads(x)[b_idx].detach()
-                    last_grad[b_idx] = 0
-                    last_step[b_idx] = 0
-                    log_scale[b_idx] = math.log(spec.initial_scale)
+                    _restore_reset_slots(
+                        pool, b_idx, x, grad, last_grad, last_step, log_scale, spec.initial_scale
+                    )
 
                 # End of sampled iteration horizon -> commit frame or reset fresh cloth
                 if iteration >= k_horizon:

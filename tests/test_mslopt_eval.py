@@ -694,4 +694,3 @@ def test_real_multiscale_direct_variants_cpu_end_to_end(tmp_path: Path) -> None:
         assert row["telemetry"]["tier1_escalations"] == 0
         if no_ls:
             assert row["telemetry"]["energy_evals"] == 0
-

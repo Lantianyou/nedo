@@ -64,14 +64,24 @@ def stats(rows, base, keys):
     )
 
 
-def analyze(roots, *, baseline="1205_ls"):
+def analyze(roots, *, baseline="1205_ls", prefix=""):
     groups = defaultdict(list)
     jobs = set()
     reference = None
     shas = set()
     events = []
     for root in roots:
-        for task in json.loads((root / (root.name + ".json")).read_text()):
+        results = root / "results.jsonl"
+        # New batch-run outputs include the result ledger. Keep accepting
+        # the original manifests for historical runs.
+        tasks = (
+            [json.loads(line) for line in results.read_text().splitlines()]
+            if results.is_file()
+            else json.loads((root / (root.name + ".json")).read_text())
+        )
+        for task in tasks:
+            if not task["name"].startswith(prefix):
+                continue
             path = root / task["name"]
             event = json.loads((path / "exit.json").read_text())
             if event["rc"] != 0:
@@ -152,8 +162,9 @@ if __name__ == "__main__":
     parser.add_argument("roots", nargs="+", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline", default="1205_ls")
+    parser.add_argument("--prefix", default="", help="Select a study in a mixed batch")
     args = parser.parse_args()
-    result = analyze(args.roots, baseline=args.baseline)
+    result = analyze(args.roots, baseline=args.baseline, prefix=args.prefix)
     args.out.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     for name, data in result["models"].items():
         print(
