@@ -100,14 +100,8 @@ class BenchProblemOracle:
 
         n_coarse = adaptive_max_coarse(problem.num_nodes) if max_coarse is None else int(max_coarse)
         self._sa_cache = SAAMGStateCache(max_entries=16)
-        self._sa_cache.get_or_build(
-            self._graph,
-            self._rest_positions,
-            h_rest,
-            problem.inertia_diag,
-            max_coarse=n_coarse,
-            is_cold_start=True,
-        )
+        self._rest_h6 = h_rest.detach().clone()
+        self._max_coarse = n_coarse
 
         self._step_cap_contact = 0.04
         if problem.dat_enabled:
@@ -238,6 +232,16 @@ class BenchProblemOracle:
 
     @property
     def sa_cache(self) -> SAAMGStateCache:
+        # Direct neural updates never need the numerical coarse solver.
+        if not self._sa_cache._by_graph:
+            self._sa_cache.get_or_build(
+                self._graph,
+                self._rest_positions,
+                self._rest_h6,
+                self.inertia_diag,
+                max_coarse=self._max_coarse,
+                is_cold_start=True,
+            )
         return self._sa_cache
 
     @property

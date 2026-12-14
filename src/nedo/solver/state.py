@@ -74,6 +74,8 @@ class OptimizerState:
     step_in_frame: int = 0
     secant_s: list[torch.Tensor] = field(default_factory=list)
     secant_y: list[torch.Tensor] = field(default_factory=list)
+    # Per-axis step controller used only by the direct learned optimizer.
+    log_scale: torch.Tensor | None = None
     frame_dx_history: list[torch.Tensor] = field(default_factory=list)
 
     @classmethod
@@ -99,6 +101,7 @@ class OptimizerState:
         self.de_ref = 0.0
         self.g_met_0 = None
         self.step_in_frame = 0
+        self.log_scale = None
         self.secant_s.clear()
         self.secant_y.clear()
 

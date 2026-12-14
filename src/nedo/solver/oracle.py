@@ -321,14 +321,8 @@ class CoupledSystemOracle:
         self._deg = (self._graph.row_ptr[1:] - self._graph.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
 
         self._sa_cache = SAAMGStateCache(max_entries=16)
-        self._sa_cache.get_or_build(
-            self._graph,
-            self._rest_positions,
-            h_rest,
-            system.inertia_diag,
-            max_coarse=int(max_coarse),
-            is_cold_start=True,
-        )
+        self._rest_h6 = h_rest.detach().clone()
+        self._max_coarse = int(max_coarse)
 
     @property
     def num_nodes(self) -> int:
@@ -376,6 +370,16 @@ class CoupledSystemOracle:
 
     @property
     def sa_cache(self) -> SAAMGStateCache:
+        # Direct neural updates never need the numerical coarse solver.
+        if not self._sa_cache._by_graph:
+            self._sa_cache.get_or_build(
+                self._graph,
+                self._rest_positions,
+                self._rest_h6,
+                self.inertia_diag,
+                max_coarse=self._max_coarse,
+                is_cold_start=True,
+            )
         return self._sa_cache
 
     def reset_frame_caches(self) -> None:
@@ -787,14 +791,6 @@ class SceneOracle:
         self._graph = raw
         self._deg = (raw.row_ptr[1:] - raw.row_ptr[:-1]).to(device=self._dev, dtype=torch.float32)
         self._sa_cache = SAAMGStateCache(max_entries=8)
-        self._sa_cache.get_or_build(
-            self._graph,
-            self._rest,
-            self._rest_h6,
-            self._rest_inertia,
-            max_coarse=adaptive_max_coarse(self._n),
-            is_cold_start=False,
-        )
 
     @property
     def num_nodes(self) -> int:
@@ -850,6 +846,16 @@ class SceneOracle:
 
     @property
     def sa_cache(self) -> SAAMGStateCache:
+        # Direct neural updates never need the numerical coarse solver.
+        if not self._sa_cache._by_graph:
+            self._sa_cache.get_or_build(
+                self._graph,
+                self._rest,
+                self._rest_h6,
+                self._rest_inertia,
+                max_coarse=adaptive_max_coarse(self._n),
+                is_cold_start=False,
+            )
         return self._sa_cache
 
     @property
