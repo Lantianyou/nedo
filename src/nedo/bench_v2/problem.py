@@ -764,7 +764,14 @@ class ClothIPCProblem(BenchProblem):
         h_out = None
         if need_hess:
             h6, _ = cloth_block_hessian6(self.model, x32, geometric=False)
-            add_contact_hessian6(self.model, x32, h6, body_contact=ctx.body_contact, cloth_pairs=pairs)
+            add_contact_hessian6(
+                self.model,
+                x32,
+                h6,
+                body_contact=ctx.body_contact,
+                cloth_pairs=pairs,
+                current=c32,
+            )
             h_out = h6
 
         return e_out, g_out, h_out

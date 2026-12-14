@@ -420,3 +420,47 @@ def test_gpu_packed_cloth_hessian_with_friction_matches_single() -> None:
         )
         torch.testing.assert_close(packed_h6[offset:offset + len(x)], single_h6, rtol=1e-5, atol=1e-4)
         offset += len(x)
+
+
+@pytest.mark.cuda
+def test_cloth_ipc_problem_eval_f64_hess6_includes_contact_friction() -> None:
+    """Regression test: ClothIPCProblem.eval_f64(..., need_hess_diag=True) must pass ``current``
+    into ``add_contact_hessian6`` so body-contact tangential friction curvature is populated
+    even when eval_f32 skips energy/grad (keeping cloth_friction opt-in per docstring)."""
+    from nedo.bench_v2.scenes_batch1 import build_scene
+
+    device = torch.device("cuda:0")
+    prob = build_scene("manip_cloth_pinch_lift", device=device)
+    x_c = prob.initial_positions.clone()
+    b_c = prob.initial_body()
+    # Compress layers within d_hat=2mm of plates (y=0, y=11mm) so body-contact IPC & friction are active.
+    x_c[prob.layer_slices[0], 1] = 0.0010
+    x_c[prob.layer_slices[1], 1] = 0.0022
+    x_c[prob.layer_slices[2], 1] = 0.0100
+    ctrl = prob.control_at(0)
+    ctx = prob.prepare_step(x_c.clone(), None if b_c is None else b_c.clone(), ctrl)
+    x_test = x_c.clone()
+    x_test[:, 0] += 5e-5    # tangential slip inside stick/transition friction zone
+    _, _, h6 = prob.eval_f64(x_test, x_c, x_c, ctx, need_grad=True, need_hess_diag=True)
+    assert h6 is not None
+    h33 = sym6_to_matrix(h6.double())
+    eigvals = torch.linalg.eigvalsh(h33)
+    assert float(eigvals.min().item()) > 0.0
+    # Verify body-contact friction is present (never silently zeroed by current=None)
+    # and matches explicit current=x_c with default opt-in cloth_friction=0.0.
+    pairs = ctx.collision_snapshot.contacts if ctx.collision_snapshot is not None else prob._empty_pairs
+    h6_nofric, _ = cloth_block_hessian6(prob.model, x_test.float(), geometric=False)
+    add_contact_hessian6(
+        prob.model, x_test.float(), h6_nofric,
+        body_contact=ctx.body_contact, cloth_pairs=pairs,
+        current=None, body_friction=0.0, cloth_friction=0.0,
+    )
+    h6_expected, _ = cloth_block_hessian6(prob.model, x_test.float(), geometric=False)
+    add_contact_hessian6(
+        prob.model, x_test.float(), h6_expected,
+        body_contact=ctx.body_contact, cloth_pairs=pairs,
+        current=x_c.float(),
+    )
+    body_diff = float((h6.float() - h6_nofric).norm().item())
+    assert body_diff > 1e3, f"Expected active body friction Hessian, got body_diff={body_diff:.3e}"
+    torch.testing.assert_close(h6.float(), h6_expected, rtol=1e-5, atol=1e-4)
