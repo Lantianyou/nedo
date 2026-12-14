@@ -45,9 +45,14 @@ ALL_OFFICIAL_SCENES: tuple[str, ...] = (
 
 
 def _ensure_official_import() -> None:
-    for p in (str(REPO_ROOT), str(OFFICIAL_ROOT)):
-        if p not in sys.path:
-            sys.path.insert(0, p)
+    # OFFICIAL_ROOT must precede REPO_ROOT so `import examples.scenes` resolves to 5f9e94f
+    repo_s = str(REPO_ROOT)
+    off_s = str(OFFICIAL_ROOT)
+    if repo_s not in sys.path:
+        sys.path.append(repo_s)
+    if off_s in sys.path:
+        sys.path.remove(off_s)
+    sys.path.insert(0, off_s)
 
 
 def _load_model(weights_path: Path, device: torch.device) -> tuple[torch.nn.Module, dict[str, Any]]:
@@ -207,6 +212,7 @@ def evaluate_scene(
     probe_ks: tuple[int, ...] = (5, 10, 15, 30),
     max_probes: int = 8,
     use_cuda_graph: bool = True,
+    compile_model: bool = False,
 ) -> dict[str, Any]:
     """Run one official NeDO scene and return structured rollout + convergence metrics."""
     _ensure_official_import()
@@ -228,6 +234,8 @@ def evaluate_scene(
         config = replace(config, solver=replace(config.solver, cuda_graph=False))
 
     network, model_meta = _load_model(weights_path, device)
+    if compile_model and model_meta["arch"] != "official" and hasattr(network, "compile_for_inference"):
+        network.compile_for_inference()
     is_tet = scene.tets is not None
     reorder_scene(scene)
     collision_faces = (
@@ -460,6 +468,7 @@ def main() -> None:
     p.add_argument("--probe-ks", type=str, default="5,10,15,30")
     p.add_argument("--max-probes", type=int, default=8)
     p.add_argument("--no-cuda-graph", action="store_true")
+    p.add_argument("--compile", action="store_true")
     args = p.parse_args()
 
     device = torch.device("cuda")
@@ -478,6 +487,7 @@ def main() -> None:
             probe_ks=probe_ks,
             max_probes=args.max_probes,
             use_cuda_graph=not args.no_cuda_graph,
+            compile_model=args.compile,
         )
         results.append(res)
         (args.out / f"{name}.json").write_text(json.dumps(res, indent=2) + "\n")

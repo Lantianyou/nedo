@@ -677,6 +677,303 @@ class EquivMultiHopOpt(EquivVectorScalarOpt):
 
 
 # ---------------------------------------------------------------------------
+# 4. EquivOptV2: Fused-gather, drift-free, exact O(3)-equivariant learned optimizer
+# ---------------------------------------------------------------------------
+
+
+class _EquivV2Block(nn.Module):
+    """Exact O(3)-equivariant block with SINGLE fused graph gather for [vectors, scalars].
+
+    Cuts `embedding_bag` launches by 2x (1-hop) or 2x (2-hop) while keeping exact
+    O(3) equivariance, graph Laplacian vector diffusion, and O(N) global context.
+    """
+
+    def __init__(self, width: int, n_vecs: int, *, two_hop: bool = True) -> None:
+        super().__init__()
+        self.width = width
+        self.n_vecs = n_vecs
+        self.two_hop = bool(two_hop)
+
+        self.vec_self = nn.Linear(n_vecs, n_vecs, bias=False)
+        self.vec_nbr = nn.Linear(n_vecs, n_vecs, bias=False)
+        self.s_norm = nn.LayerNorm(width)
+        self.s_nbr_proj = nn.Linear(width, width)
+        self.s_nbr2_proj = nn.Linear(width, width) if self.two_hop else None
+        self.s_glob_proj = nn.Linear(width, width)
+        n_inv = (5 if self.two_hop else 4) * n_vecs
+        self.s_inv_proj = nn.Linear(n_inv, width)
+        self.s_mlp = nn.Sequential(
+            nn.LayerNorm(width),
+            nn.Linear(width, 2 * width),
+            nn.SiLU(),
+            nn.Linear(2 * width, width),
+        )
+        n_gates = 4 if self.two_hop else 3
+        self.vec_gate = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, n_gates * n_vecs))
+        nn.init.zeros_(self.vec_gate[-1].weight)
+        nn.init.zeros_(self.vec_gate[-1].bias)
+
+    def forward(
+        self,
+        s: torch.Tensor,
+        v: torch.Tensor,
+        v_ref: torch.Tensor,
+        graph: Any,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n = s.shape[0]
+        v_dim = self.n_vecs * 3
+        v_t = v.transpose(1, 2)
+        v_s = self.vec_self(v_t).transpose(1, 2)
+        v_nbr_in = self.vec_nbr(v_t).transpose(1, 2).reshape(n, v_dim)
+        ns = self.s_norm(s)
+
+        # Single fused neighbor_mean over concatenated [vectors, scalars]
+        packed_in = torch.cat((v_nbr_in, ns), dim=-1)
+        h1 = graph.neighbor_mean(packed_in)
+        v_h1 = h1[:, :v_dim].reshape(n, self.n_vecs, 3)
+        sn1 = h1[:, v_dim:]
+        v_d = v_s - v_h1
+
+        ns_v = v_s.square().sum(-1).add(1e-12).sqrt()
+        n1_v = v_h1.square().sum(-1).add(1e-12).sqrt()
+        dot_s1 = (v_s * v_h1).sum(-1) / (ns_v * n1_v)
+        dot_sg = (v_s * v_ref[:, None, :]).sum(-1) / ns_v
+
+        if self.two_hop:
+            h2 = graph.neighbor_mean(h1)
+            v_h2 = h2[:, :v_dim].reshape(n, self.n_vecs, 3)
+            sn2 = h2[:, v_dim:]
+            n2_v = v_h2.square().sum(-1).add(1e-12).sqrt()
+            vec_inv = torch.cat(
+                (_soft_clip(ns_v, 6.0), _soft_clip(n1_v, 6.0), _soft_clip(n2_v, 6.0), dot_s1, _soft_clip(dot_sg, 6.0)),
+                dim=-1,
+            )
+        else:
+            v_h2 = None
+            sn2 = None
+            vec_inv = torch.cat(
+                (_soft_clip(ns_v, 6.0), _soft_clip(n1_v, 6.0), dot_s1, _soft_clip(dot_sg, 6.0)),
+                dim=-1,
+            )
+
+        if lengths is None or node_ids is None:
+            sg = ns.mean(dim=0, keepdim=True).expand_as(ns)
+        else:
+            sg = _pool_mean(ns, lengths, node_ids)[node_ids]
+
+        s = s + self.s_nbr_proj(sn1) + self.s_glob_proj(sg) + self.s_inv_proj(vec_inv)
+        if self.two_hop and self.s_nbr2_proj is not None and sn2 is not None:
+            s = s + self.s_nbr2_proj(sn2)
+        s = s + self.s_mlp(s)
+
+        gates = 2.0 * torch.tanh(self.vec_gate(s) / 2.0)
+        if self.two_hop and v_h2 is not None:
+            g_s, g_1, g_2, g_d = gates.chunk(4, dim=-1)
+            v_next = v + g_s[..., None] * v_s + g_1[..., None] * v_h1 + g_2[..., None] * v_h2 + g_d[..., None] * v_d
+        else:
+            g_s, g_1, g_d = gates.chunk(3, dim=-1)
+            v_next = v + g_s[..., None] * v_s + g_1[..., None] * v_h1 + g_d[..., None] * v_d
+        return s, _radial_soft_clip(v_next, 12.0)
+
+
+class EquivOptV2(EquivVectorScalarOpt):
+    """Drift-free, fused-gather, exact O(3)-equivariant Learned Optimizer.
+
+    Key fixes over Wave-1 EquivVectorScalarOpt:
+    1. Single joint backward normalization on ``exp(local_ls) * direction`` (never
+       independently amplifying local_ls gradients to unit norm!).
+    2. Drift-free per-vertex local scale modes:
+       - ``centered``: zero-mean across mesh so geometric-mean step == exp(history.log_scale)
+       - ``damped``: strictly ``<= 0`` so eff_scale <= exp(history.log_scale) everywhere (DAT-safe)
+       - ``none``: pure global isotropic scale ablation
+    3. ``dir_cap = 1.0`` matching Official NeDO's tanh peak bound, preventing single-vertex spikes.
+    4. Single fused ``neighbor_mean`` gather per hop (2x fewer graph gathers).
+    """
+
+    def __init__(
+        self,
+        width: int = 48,
+        n_vecs: int = 8,
+        depth: int = 2,
+        two_hop: bool = True,
+        local_scale_mode: str = "centered",
+        local_scale_cap: float = 2.0,
+        dir_cap: float = 1.0,
+        initial_scale: float = 1e-4,
+    ) -> None:
+        if local_scale_mode not in ("centered", "damped", "none"):
+            raise ValueError(f"Invalid local_scale_mode: {local_scale_mode!r}")
+        super().__init__(
+            width=width,
+            n_vecs=n_vecs,
+            depth=depth,
+            local_scale_cap=local_scale_cap,
+            dir_cap=dir_cap,
+            initial_scale=initial_scale,
+        )
+        self.two_hop = bool(two_hop)
+        self.local_scale_mode = str(local_scale_mode)
+        self.blocks = nn.ModuleList(_EquivV2Block(width, n_vecs, two_hop=self.two_hop) for _ in range(depth))
+        if self.local_scale_mode == "damped":
+            # Start near 0 damping: -cap * sigmoid(-3.0) ~= -0.05 * cap
+            nn.init.constant_(self.local_scale_head[-1].bias, -3.0)
+        elif self.local_scale_mode == "none":
+            self.local_scale_head = None  # type: ignore[assignment]
+        self._compiled_infer: Any = None
+
+    def _compute_local_scale(
+        self,
+        ns: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        if self.local_scale_mode == "none" or self.local_scale_head is None:
+            return None
+        raw = self.local_scale_head(ns)
+        cap = self.local_scale_cap
+        if self.local_scale_mode == "damped":
+            return -cap * torch.sigmoid(raw)
+        # centered: zero-mean per mesh, bounded in [-cap, +cap]
+        bounded = cap * torch.tanh(raw / cap)
+        if lengths is None or node_ids is None:
+            mean = bounded.mean(dim=0, keepdim=True)
+        else:
+            mean = _pool_mean(bounded, lengths, node_ids)[node_ids]
+        return (bounded - mean).clamp(-cap, cap)
+
+    def _encode_v2(
+        self,
+        scalars: torch.Tensor,
+        vecs: torch.Tensor,
+        v_ref: torch.Tensor,
+        graph: Any,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dtype = self.scalar_in[0].weight.dtype
+        s = self.scalar_in(scalars.to(dtype))
+        v = self.vec_in(vecs.to(dtype).transpose(1, 2)).transpose(1, 2)
+        vr = v_ref.to(dtype)
+        for block in self.blocks:
+            s, v = block(s, v, vr, graph, lengths=lengths, node_ids=node_ids)
+        ns = self.out_norm(s)
+        coeffs = self.coeff_head(ns)
+        raw_dir = (coeffs[..., None] * v).sum(dim=1)
+        direction = _radial_soft_clip(raw_dir, self.dir_cap)
+        local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+        scaled_dir = direction if local_ls is None else (local_ls.exp() * direction)
+        return ns, scaled_dir
+
+    def _infer_step(
+        self,
+        gradient: torch.Tensor,
+        last_gradient: torch.Tensor,
+        last_update: torch.Tensor,
+        previous_log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        neighbors: torch.Tensor,
+        row_ptr: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from nedo.nn.network import MeshGraph
+
+        mask = pinned[None, :, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        g_rms = _free_rms_single(raw_g, pinned)
+        tiny = torch.finfo(last_update.dtype).tiny
+        u_scale = previous_log_scale.exp().clamp_min(tiny)
+        scalars, vecs, v_ref = self._build_inputs(
+            raw_g[0],
+            last_gradient.masked_fill(mask, 0)[0],
+            last_update.masked_fill(mask, 0)[0],
+            g_rms[0],
+            u_scale[0],
+        )
+        ns, scaled_dir = self._encode_v2(scalars, vecs, v_ref, MeshGraph(neighbors, row_ptr))
+        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
+        controller = self.scale_controller(pooled)
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp() * scaled_dir.unsqueeze(0)
+        return update, log_scale, raw_g
+
+    def compile_for_inference(self) -> None:
+        """Compile the full single-mesh inference step for CUDA-Graph-compatible Inductor fusion."""
+        self._compiled_infer = torch.compile(self._infer_step, mode="default")
+
+    def forward(
+        self,
+        *,
+        gradient: torch.Tensor,
+        history: Any,
+        pinned: torch.Tensor,
+        graph: Any,
+    ) -> tuple[torch.Tensor, Any]:
+        if not self.training and self._compiled_infer is not None:
+            update, log_scale, raw_g = self._compiled_infer(
+                gradient,
+                history.last_gradient,
+                history.last_update,
+                history.log_scale,
+                pinned,
+                graph.neighbors,
+                graph.row_ptr,
+            )
+            return update, _make_history(raw_g, update, log_scale)
+
+        mask = pinned[None, :, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        g_rms = _free_rms_single(raw_g, pinned)
+        tiny = torch.finfo(history.last_update.dtype).tiny
+        u_scale = history.log_scale.exp().clamp_min(tiny)
+        scalars, vecs, v_ref = self._build_inputs(
+            raw_g[0],
+            history.last_gradient.masked_fill(mask, 0)[0],
+            history.last_update.masked_fill(mask, 0)[0],
+            g_rms[0],
+            u_scale[0],
+        )
+        ns, scaled_dir = self._encode_v2(scalars, vecs, v_ref, graph)
+        scaled_dir = _NormalizeBackward.apply(scaled_dir.unsqueeze(0))
+        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
+        controller = _NormalizeBackward.apply(self.scale_controller(pooled))
+        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp() * scaled_dir
+        return update, _make_history(raw_g, update, log_scale)
+
+    def forward_packed_raw(
+        self,
+        gradient: torch.Tensor,
+        last_gradient: torch.Tensor,
+        last_update: torch.Tensor,
+        previous_log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+        graph: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mask = pinned[:, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        g_rms = _free_rms_packed(raw_g, pinned, lengths, node_ids)
+        tiny = torch.finfo(last_update.dtype).tiny
+        u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
+        scalars, vecs, v_ref = self._build_inputs(
+            raw_g,
+            last_gradient.masked_fill(mask, 0),
+            last_update.masked_fill(mask, 0),
+            g_rms,
+            u_scale,
+        )
+        ns, scaled_dir = self._encode_v2(scalars, vecs, v_ref, graph, lengths=lengths, node_ids=node_ids)
+        scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
+        pooled = _pool_mean(ns, lengths, node_ids)
+        controller = _NormalizeBackward.apply(self.scale_controller(pooled[:, None]))
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
+        return update, log_scale, raw_g
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -692,6 +989,8 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivVectorScalarOpt(**kwargs)
     if arch == "equiv_multihop":
         return EquivMultiHopOpt(**kwargs)
+    if arch == "equiv_v2":
+        return EquivOptV2(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")
 
 

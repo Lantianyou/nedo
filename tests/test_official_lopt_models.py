@@ -8,6 +8,7 @@ import pytest
 import torch
 from research.official_lopt.models import (
     EquivMultiHopOpt,
+    EquivOptV2,
     EquivVectorScalarOpt,
     LocalScaleGlobalGNN,
     count_params,
@@ -77,10 +78,19 @@ def _random_o3_matrix(seed: int) -> torch.Tensor:
     return q
 
 
-@pytest.mark.parametrize("cls", [EquivVectorScalarOpt, EquivMultiHopOpt])
-def test_exact_o3_equivariance(cls: type[torch.nn.Module]) -> None:
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: EquivVectorScalarOpt(width=32, n_vecs=6, depth=2),
+        lambda: EquivMultiHopOpt(width=32, n_vecs=6, depth=2),
+        lambda: EquivOptV2(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="centered"),
+        lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="damped"),
+        lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
+    ],
+)
+def test_exact_o3_equivariance(factory) -> None:
     torch.manual_seed(11)
-    net = cls(width=32, n_vecs=6, depth=2)
+    net = factory()
     _randomize_last_layers(net, seed=13)
     net.eval()
 
@@ -104,9 +114,9 @@ def test_exact_o3_equivariance(cls: type[torch.nn.Module]) -> None:
             grad @ rot.T, last_g @ rot.T, last_u @ rot.T, log_scale, pinned, lengths, node_ids, g
         )
         expected = u_ref @ rot.T
-        rel_err = float((u_rot - expected).norm() / expected.norm().clamp_min(1e-12))
-        assert rel_err < 1e-5, f"{cls.__name__} O(3) rel_err={rel_err}"
-        assert float((ls_rot - ls_ref).abs().max()) < 1e-5
+        rel_err = float((u_rot - expected).detach().norm() / expected.detach().norm().clamp_min(1e-12))
+        assert rel_err < 1e-5, f"{type(net).__name__} O(3) rel_err={rel_err}"
+        assert float((ls_rot - ls_ref).detach().abs().max()) < 1e-5
 
 
 @pytest.mark.parametrize(
@@ -115,6 +125,9 @@ def test_exact_o3_equivariance(cls: type[torch.nn.Module]) -> None:
         lambda: LocalScaleGlobalGNN(width=32, depth=2),
         lambda: EquivVectorScalarOpt(width=32, n_vecs=6, depth=2),
         lambda: EquivMultiHopOpt(width=32, n_vecs=6, depth=2),
+        lambda: EquivOptV2(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="centered"),
+        lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="damped"),
+        lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
     ],
 )
 def test_gradient_scale_invariance_and_packed_parity_and_grads(factory) -> None:

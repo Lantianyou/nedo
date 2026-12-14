@@ -269,7 +269,12 @@ def _save_payload(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--arch", type=str, required=True, choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop"))
+    p.add_argument(
+        "--arch",
+        type=str,
+        required=True,
+        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2"),
+    )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
     p.add_argument("--seed", type=int, default=317)
@@ -278,8 +283,10 @@ def main() -> None:
     p.add_argument("--depth", type=int, default=2)
     p.add_argument("--n-vecs", type=int, default=8)
     p.add_argument("--mlp-mult", type=int, default=3)
-    p.add_argument("--local-scale-cap", type=float, default=3.0)
-    p.add_argument("--dir-cap", type=float, default=2.0)
+    p.add_argument("--local-scale-mode", type=str, default="centered", choices=("centered", "damped", "none"))
+    p.add_argument("--no-two-hop", action="store_true")
+    p.add_argument("--local-scale-cap", type=float, default=2.0)
+    p.add_argument("--dir-cap", type=float, default=1.0)
     p.add_argument("--lr", type=float, default=1.5e-4)
     p.add_argument("--min-lr", type=float, default=5e-6)
     p.add_argument("--ema-decay", type=float, default=0.998)
@@ -304,6 +311,17 @@ def main() -> None:
             "width": args.width,
             "depth": args.depth,
             "mlp_mult": args.mlp_mult,
+            "local_scale_cap": args.local_scale_cap,
+            "dir_cap": args.dir_cap,
+            "initial_scale": 1e-4,
+        }
+    elif args.arch == "equiv_v2":
+        model_cfg = {
+            "width": args.width,
+            "n_vecs": args.n_vecs,
+            "depth": args.depth,
+            "two_hop": not args.no_two_hop,
+            "local_scale_mode": args.local_scale_mode,
             "local_scale_cap": args.local_scale_cap,
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
