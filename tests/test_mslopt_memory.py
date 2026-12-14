@@ -89,3 +89,24 @@ def test_sequence_memory_controls(mem):
         assert at("response", i) == at("prime", i) == (0, True, True)
         assert at("pure_carry", i) == at("pure_reset", i) == (0, False, False)
         assert at("probe", i) == (1, False, False)
+
+
+def test_sequence_retains_early_abort(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "research/mslopt"))
+    report = importlib.import_module("memory_report")
+    good = dict(
+        base=[10.0, 1.0, 1.0, 0.0], first=[8.0, 0.7, 1.0, 0.0], g8=[7.0, 0.2, 1.0, 0.0], g30=[6.0, 0.001, 1.0, 0.0]
+    )
+    aborted = dict(good, g30=[None, None, None, None])
+    group = {
+        (s, f, 0): dict(rows=dict(probe=[good] * 4, lock=[good, aborted]))
+        for s in [3, 11]
+        for f in ("proc_cloth", "tet")
+    }
+    z = report.sequence_stats(group, 4)
+    assert z["all"]["lock"]["bad"] == 12 and z["all"]["lock"]["hit30"] == 4
+    d = z["all"]["lock"]["vs"]["probe"]
+    assert d["hit30"]["ci"] == [-12.0, -12.0] and d["first_up_or_failed"]["net"] == 12
+    group[3, "tet", 0]["rows"]["probe"][0] = dict(good, base=[10.0, 1.1, 1.0, 0.0])
+    with pytest.raises(ValueError, match="Unmatched start"):
+        report.sequence_stats(group, 4)

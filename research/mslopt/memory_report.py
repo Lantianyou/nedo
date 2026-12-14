@@ -83,7 +83,7 @@ def sequence_stats(group, frames):
         keys = sorted(k for k in group if fam == "all" or k[1] == fam)
         rows = [group[k] for k in keys]
         methods = list(rows[0]["rows"])
-        # Initial positions, pins and FP64 energy must match bitwise. Each
+        # Max position, pin drift and FP64 energy must match bitwise. Each
         # trajectory freshly computes the Warp FP32 gradient (atomic sums).
         base = np.array([[r["rows"][m][0]["base"] for m in methods] for r in rows])
         gap = np.abs(base - base[:, 0:1])
@@ -92,6 +92,7 @@ def sequence_stats(group, frames):
             raise ValueError("Unmatched start")
         out[fam] = {}
         total = {}
+        regressions = {}
         for method in methods:
             data = np.full((len(keys), frames, 4, 4), np.nan)
             for idx, row in enumerate(rows):
@@ -107,6 +108,7 @@ def sequence_stats(group, frames):
             good = (ratios <= 0.01) & ~up & valid[:, :, None]
             hits = good[:, :, 3]
             total[method] = hits
+            regressions[method] = up[:, :, 1] | ~valid
             out[fam][method] = dict(
                 max_init_grad_drift=grad_delta,
                 scenes=len(rows),
@@ -126,12 +128,29 @@ def sequence_stats(group, frames):
                 bad_by_frame=(~valid).sum(0).tolist(),
                 retained_obs=np.isfinite(data[:, :, 1, :]).all(2).sum(0).tolist(),
             )
-        for m, x in total.items():
-            diff = x.astype(int) - total["probe"].astype(int)
-            seeds = np.array([k[0] for k in keys])
+        seeds = np.array([k[0] for k in keys])
+
+        def paired_count(a, b, seeds=seeds):
+            diff = a.astype(int) - b.astype(int)
             sums = np.array([diff[seeds == s].sum() for s in np.unique(seeds)])
             sampled = np.random.default_rng(420).choice(sums, size=(5000, len(sums))).sum(1)
-            out[fam][m].update(net_hits=int(diff.sum()), seed_ci=np.quantile(sampled, [0.025, 0.975]).tolist())
+            return dict(
+                net=int(diff.sum()),
+                ci=np.quantile(sampled, [0.025, 0.975]).tolist(),
+                gained=int((a & ~b).sum()),
+                lost=int((b & ~a).sum()),
+            )
+
+        for m, x in total.items():
+            d = paired_count(x, total["probe"])
+            out[fam][m].update(net_hits=d["net"], seed_ci=d["ci"])
+            out[fam][m]["vs"] = {
+                other: dict(
+                    hit30=paired_count(x, y), first_up_or_failed=paired_count(regressions[m], regressions[other])
+                )
+                for other, y in total.items()
+                if other != m
+            }
     return out
 
 
