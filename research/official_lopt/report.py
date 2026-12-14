@@ -56,7 +56,8 @@ def summarize_run(name: str, scenes: dict[str, dict[str, Any]]) -> dict[str, Any
         "n_scenes": len(scenes),
         "completed": completed,
         "n_params": n_params,
-        "ms_per_step_mean": sum(r["ms_per_step"] for r in scenes.values()) / max(len(scenes), 1),
+        "ms_per_step_mean": sum(r.get("steady_ms_per_step", r["ms_per_step"]) for r in scenes.values())
+        / max(len(scenes), 1),
         "bad_edge_max": max((r["bad_edge_max"] for r in scenes.values()), default=float("nan")),
         "body_depth_max_mm": max((r["body_max_depth_mm"] for r in scenes.values()), default=0.0),
         "all_defK": _group_k(list(scenes.values()), None),
@@ -120,7 +121,8 @@ def main() -> None:
                 else:
                     g = (r.get("probe_summary") or {}).get(k_str, {}).get("gm_rel_grad", float("nan"))
                     tag = "OK" if r["status"] == "complete" else "FAIL"
-                    cols.append(f"{g:7.4f} {r['ms_per_step']:6.2f}ms {tag:>4s}")
+                    ms = r.get("steady_ms_per_step", r["ms_per_step"])
+                    cols.append(f"{g:7.4f} {ms:6.2f}ms {tag:>4s}")
             print(f"{scene:22s} {r0['family']:5s} {r0['iterations']:2d} " + " ".join(cols))
 
     if args.json_out is not None:

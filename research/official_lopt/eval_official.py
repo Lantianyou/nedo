@@ -302,6 +302,9 @@ def evaluate_scene(
     probes: list[dict[str, Any]] = []
     failure: str | None = None
     rollout_sec = 0.0
+    steady_sec = 0.0
+    steady_steps = 0
+    first_chunk_done = False
 
     # Main rollout: 100% faithful to official infer.py (zero interference from probing)
     can_batch = joint_body is None and solver.config.cuda_graph
@@ -353,7 +356,13 @@ def evaluate_scene(
                 terms = joint_body.step(state, controls[0], compute_energy=measure_step)
                 body = joint_body.positions
             torch.cuda.synchronize(device)
-            rollout_sec += time.perf_counter() - t0
+            dt_chunk = time.perf_counter() - t0
+            rollout_sec += dt_chunk
+            if first_chunk_done:
+                steady_sec += dt_chunk
+                steady_steps += step_to - start
+            else:
+                first_chunk_done = True
 
             if not bool(torch.isfinite(state.positions).all()):
                 raise FloatingPointError(f"Non-finite positions at frame {state.frame}")
@@ -447,6 +456,9 @@ def evaluate_scene(
         "total_steps": total_steps,
         "rollout_seconds": round(rollout_sec, 4),
         "ms_per_step": round(1000.0 * rollout_sec / max(done_steps, 1), 3),
+        "steady_ms_per_step": round(
+            1000.0 * (steady_sec / steady_steps) if steady_steps > 0 else 1000.0 * rollout_sec / max(done_steps, 1), 3
+        ),
         "edge_p99_max": edge_p99_max,
         "edge_max": edge_max,
         "bad_edge_max": bad_edge_max,
