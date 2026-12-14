@@ -46,11 +46,37 @@ just verify-diff
 just batch-run research/demo/manifest.json --task "$task_id" --max-gpus 22 --collect-dir ~/.local/share/nedo/reviews/demo
 ```
 
-- **动态工作窃取（work stealing）**：不必把点数凑成与空卡数相等。40 个点遇到 12 张空卡会立即起 12 个 worker，任一卡跑完立刻接下一个点；遇并发占卡（`busy`）自动归队重派；重跑同一 manifest 自动跳过 `rc == 0` 且未超时的已完成点（`--force` 或 `--replicate` 强制重跑）。
-- **防呆护栏（dirty 检查 / 断连恢复 / 卡死检测 / 失败隔离）**：默认拒绝在 dirty 工作树上直接跑 `HEAD`（开发态传 `--snapshot` 打包脏工作树，或显式 `--allow-dirty-head`）；远端 worker 忽略 `SIGHUP`，遇到 SSH 断连（`rc=255`）自动基于 `lease` 文件锁重连回收 `exit.json` 而不重复派发；可配 `--stall-timeout`（或在 manifest 中设 `stall_timeout`）提前终止无日志输出的卡死 GPU 内核；`--collect-dir` 仅将干净完成的点镜像至主目录，失败/超时点隔离在 `_failed/`；且调度层始终区分 `execution_status` 与科学验收（统一用 `nedo.benchmark.acceptance` 做五轴固定分母验收，禁止自写幸存者子集统计）。
+- **动态工作窃取（work stealing）**：不必把点数凑成与空卡数相等。40 个点遇到 12 张空卡会立即起 12 个 worker，任一卡跑完立刻接下一个点；遇并发占卡（`busy`）自动归队重派；再次提交同一清单只派发没有尝试记录的点。已失败、超时或已开始但没有终态的点均保留。使用新的 `--replicate` 区分有意重复，`--force` 只允许全新批次。
+- **防呆护栏（dirty 检查 / 断连恢复 / 卡死检测 / 验收分离）**：默认拒绝在 dirty 工作树上直接跑 `HEAD`（开发态传 `--snapshot` 打包脏工作树，或显式 `--allow-dirty-head`）；远端 worker 独立会话并忽略 `SIGHUP`，遇到 SSH 断连（`rc=255`）自动基于 `lease` 文件锁重连回收 `exit.json` 而不重复派发；可配 `--stall-timeout`（或在 manifest 中设 `stall_timeout`）提前终止无日志输出的卡死 GPU 内核；且调度层始终区分 `execution_status` 与科学验收（统一用 `nedo.benchmark.acceptance` 做五轴固定分母验收，禁止自写幸存者子集统计）。
 - **Manifest 格式**：支持点数组，或带公共默认字段的对象（`name`、`script` 或 `module`、`common_args`、`out_flag`、`env`、`timeout`、`points`）。参数支持 `{out}`、`{name}`、`{slot}` 占位符；默认自动追加 `--out <nfs_point_dir>`（设 `"out_flag": null` 可关闭）。
 - **自动同步与汇总**：默认调用 `sync_sha.sh`（同步并在 `gpu-130`/`gpu-131`/`gpu-133` 并行刷新 NFS 目录缓存，避免新 checkout 的跨节点负缓存 `ENOENT`）；结束后原子写入 `/data/shared/runs/unified/batch/<job>/summary.json` 与 `results.jsonl`，传 `--collect-dir` 自动流式拉回轻量日志与结果（跳过 `*.pt`）。
 - **共享参考资产**：跨会话复用的只读权重、基线代码和固定评测清单统一放在 `/data/shared/assets/`（附 `inputs.sha256` 与索引 `README.md`，例如 `/data/shared/assets/tiny_nedo_ref/`），禁止跨会话依赖 `/tmp/`。
+
+### 长任务与断连恢复
+
+长训练包括单点辅助任务都用 `batch-run`。需要独立官方入口时，在清单中调用仓库中的启动脚本，让它把目标文件写到 `{out}` 下。交互式 `gpu-run` 的退出码和日志尾部不足以证明远端训练完成。提交前固定并保存清单、原始 Git 提交号、计划中的任务号和所有覆盖选项，特别是 `--name`、`--replicate` 与默认 `--timeout`。
+
+```bash
+REV=$(git rev-parse HEAD)
+just batch-run "$MANIFEST" --ref "$REV" --plan > "$RUN/plan.json"
+just batch-run "$MANIFEST" --ref "$REV" --collect-dir "$RUN/initial"
+```
+
+本地进程退出或连接丢失时，可以从另一个终端独立执行以下命令。它只读取原批次，在共享文件系统上等候退出记录，超时后可再次执行。不会同步代码、占用 GPU、重发任务、修改远端记录或结算看板。若覆盖过计划选项，恢复时也必须带上同样的选项。核对任务号与原计划一致。
+
+```bash
+just batch-run "$MANIFEST" --ref "$REV" --reconcile --wait-exit 10800 --collect-dir "$RUN/recovered"
+```
+
+| 调度器退出码 | 证据含义 | 后续动作 |
+| --- | --- | --- |
+| 0 | 所有任务的启动记录与成功退出记录匹配 | 另行核验产物、物理门槛和训练日志 |
+| 1 | 任务均有终态，至少一项失败或超时 | 保留失败原因，不按成功子集评分 |
+| 2 | `pending` 等待记录，或 `unknown` 无法读取 | 先恢复读取。先前派发日志与目录均表明从未启动时，可重新提交原清单补齐缺项 |
+| 3 | `invalid` 记录损坏或身份冲突 | 保留证据，禁止混合和覆盖 |
+| 4 | 镜像传输或校验失败 | 任务状态单独保留，换空目录重新只读回收 |
+
+只在全部任务都有可核验终态时发布本地目录。镜像以逐点退出记录重建汇总，把下载到的调度汇总保留为 `dispatch-summary.json` 和 `dispatch-results.jsonl`。轻量镜像不包含权重，单独读取登记的编号权重并校验摘要。下游验收需检查调度器退出码及实际产物，不能仅等待本地进程消失。若断连后原派发器已退出，`--reconcile` 不会替它启动尚在队列的点。
 
 ## 迭代节奏与多 Agent 并行约定
 

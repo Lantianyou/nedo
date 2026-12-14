@@ -38,6 +38,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -53,6 +54,7 @@ import board  # noqa: E402
 import submit  # noqa: E402
 import sweep  # noqa: E402
 from autobench import available, publish  # noqa: E402
+from batch_evidence import build_point_command, observe, validate  # noqa: E402
 from preflight import digest, valid_name  # noqa: E402
 
 STORE = Path("/data/shared/runs/unified/batch")
@@ -222,25 +224,6 @@ def load_manifest(
     return {"name": batch_name, "points": points}
 
 
-def build_point_command(point: dict[str, Any], out_dir: Path, slot: str, *, python_exe: str = sys.executable) -> list[str]:
-    """Build the worker subprocess argv with placeholder substitution and optional out_flag."""
-    mapping = {"out": str(out_dir), "name": str(point["name"]), "slot": slot}
-    had_out_placeholder = any("{out}" in arg for arg in point["args"])
-    rendered_args = [
-        arg.replace("{out}", mapping["out"]).replace("{name}", mapping["name"]).replace("{slot}", mapping["slot"])
-        for arg in point["args"]
-    ]
-    out_flag = point.get("out_flag")
-    if out_flag and not had_out_placeholder:
-        has_flag = any(a == out_flag or a.startswith(f"{out_flag}=") for a in rendered_args)
-        if not has_flag:
-            rendered_args.extend([out_flag, str(out_dir)])
-
-    if point.get("module"):
-        return [python_exe, "-u", "-m", str(point["module"]), *rendered_args]
-    return [python_exe, "-u", str(point["script"]), *rendered_args]
-
-
 def _parse_worker_event(stdout: str) -> dict[str, Any] | None:
     for line in reversed(stdout.splitlines()):
         if line.startswith(EVENT_PREFIX):
@@ -255,7 +238,6 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
     plan = request["plan"]
     index = int(request["index"])
     store = Path(str(request.get("store") or STORE))
-    force = bool(request.get("force", False))
 
     if lane not in submit.ALL_LANES or lane == "solo0":
         raise ValueError(f"Invalid batch lane: {lane}")
@@ -272,6 +254,8 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
         raise FileNotFoundError(f"Script not found in checkout: {point['script']}")
 
     job = str(plan["job"])
+    if job != digest({k: plan[k] for k in ("name", "sha", "replicate", "points")}):
+        raise ValueError("batch plan has changed")
     job_dir = store / job
     out = job_dir / point["name"]
     out.mkdir(parents=True, exist_ok=True)
@@ -280,10 +264,16 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
     with (out / "lease").open("a+") as job_lock, Path(f"/tmp/nedo-autobench-{dev}.lock").open("a+") as gpu_lock:
         try:
             fcntl.flock(job_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if exit_path.is_file() and not force:
-                cached = json.loads(exit_path.read_text(encoding="utf-8"))
-                if cached.get("rc") == 0 and cached.get("job") == job and cached.get("name") == point["name"]:
-                    return {**cached, "cached": True}
+            meta = out / "metadata.json"
+            if meta.exists() or exit_path.exists():
+                event = validate(
+                    plan, point, out, exit_path.read_text() if exit_path.exists() else None, meta.read_text()
+                )
+                if event is None:
+                    raise RuntimeError(f"existing attempt without exit at {out}")
+                return {**event, "cached": True}
+            if any(p.name != "lease" for p in out.iterdir()):
+                raise ValueError(f"orphaned artifacts in {out}")
             fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"busy": True, "name": point["name"], "slot": f"{host}:{dev}"}
@@ -303,17 +293,16 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
             "CUDA_VISIBLE_DEVICES": dev,
             "PYTHONPATH": str(ROOT / "src"),
         }
-        publish(
-            out / "metadata.json",
-            {
-                "job": job,
-                "name": point["name"],
-                "sha": plan["sha"],
-                "slot": slot,
-                "command": command,
-                "started": time.time(),
-            },
-        )
+        metadata = {
+            "job": job,
+            "name": point["name"],
+            "sha": plan["sha"],
+            "slot": slot,
+            "command": command,
+            "started": time.time(),
+            "point_sha256": digest(point),
+        }
+        publish(meta, metadata)
         start = time.monotonic()
         timed_out = False
         stalled = False
@@ -321,51 +310,54 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
         stall_timeout = point.get("stall_timeout")
         stall_limit = None if stall_timeout is None else float(stall_timeout)
         with (out / "run.log").open("w", encoding="utf-8") as log_file:
-            proc = subprocess.Popen(
+            # Keep children off the SSH pipes. A timed-out or stalled study can itself own
+            # solver processes, so stop its process group before dropping the lease.
+            with subprocess.Popen(
                 command,
                 cwd=ROOT,
+                stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 env=env,
                 start_new_session=True,
-            )
-            last_output_ts = start
-            last_size = 0
-            deadline = start + float(point_timeout)
-            rc = 1
-            while True:
-                now = time.monotonic()
-                remaining = deadline - now
-                if remaining <= 0.0:
-                    timed_out = True
-                    rc = 124
-                    _kill_process_group(proc)
-                    log_file.write(f"\n[batch_run] TIMEOUT after {point_timeout}s\n")
-                    log_file.flush()
-                    break
-                if stall_limit is not None:
-                    cur_size = os.fstat(log_file.fileno()).st_size
-                    if cur_size > last_size:
-                        last_size = cur_size
-                        last_output_ts = now
-                    elif (now - last_output_ts) >= stall_limit:
-                        stalled = True
+            ) as proc:
+                last_output_ts = start
+                last_size = 0
+                deadline = start + float(point_timeout)
+                rc = 1
+                while True:
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    if remaining <= 0.0:
                         timed_out = True
                         rc = 124
                         _kill_process_group(proc)
-                        log_file.write(
-                            f"\n[batch_run] STALLED (no log output for {int(stall_limit)}s)\n"
-                        )
+                        log_file.write(f"\n[batch_run] TIMEOUT after {point_timeout}s\n")
                         log_file.flush()
                         break
-                    wait_step = min(remaining, max(0.05, min(1.0, stall_limit / 4.0)))
-                else:
-                    wait_step = remaining
-                try:
-                    rc = int(proc.wait(timeout=wait_step))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+                    if stall_limit is not None:
+                        cur_size = os.fstat(log_file.fileno()).st_size
+                        if cur_size > last_size:
+                            last_size = cur_size
+                            last_output_ts = now
+                        elif (now - last_output_ts) >= stall_limit:
+                            stalled = True
+                            timed_out = True
+                            rc = 124
+                            _kill_process_group(proc)
+                            log_file.write(
+                                f"\n[batch_run] STALLED (no log output for {int(stall_limit)}s)\n"
+                            )
+                            log_file.flush()
+                            break
+                        wait_step = min(remaining, max(0.05, min(1.0, stall_limit / 4.0)))
+                    else:
+                        wait_step = remaining
+                    try:
+                        rc = int(proc.wait(timeout=wait_step))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         elapsed_s = round(time.monotonic() - start, 3)
         tail = ""
         if rc != 0 and (out / "run.log").is_file():
@@ -380,6 +372,7 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
             "stalled": stalled,
             "elapsed_s": elapsed_s,
             "finished": time.time(),
+            "metadata_sha256": digest(metadata),
             "cached": False,
         }
         if tail:
@@ -464,7 +457,8 @@ def _run_remote_worker(
 ) -> dict[str, Any]:
     cmd = shlex.join(
         [
-            "nohup",
+            "setsid",
+            "--wait",
             "timeout",
             "--kill-after=10s",
             str(timeout_s + 30),
@@ -522,42 +516,10 @@ def _run_remote_worker(
     raise RuntimeError(f"{host} worker exited {proc.returncode} without event: {detail}")
 
 
-def _fetch_existing_results(job_dir: Path, point_names: list[str]) -> dict[str, dict[str, Any]]:
-    """Create the shared job directory once before fan-out and discover completed points."""
-    script = (
-        "import json, pathlib, sys\n"
-        "base = pathlib.Path(sys.argv[1])\n"
-        "base.mkdir(parents=True, exist_ok=True)\n"
-        "names = json.loads(sys.argv[2])\n"
-        "found = {}\n"
-        "for n in names:\n"
-        "  p = base / n / 'exit.json'\n"
-        "  if p.is_file():\n"
-        "    try:\n"
-        "      d = json.loads(p.read_text())\n"
-        "      if d.get('rc') == 0 and not d.get('timed_out') and not d.get('stalled'):\n"
-        "        found[n] = {**d, 'cached': True}\n"
-        "    except Exception:\n"
-        "      pass\n"
-        "print(json.dumps(found))\n"
-    )
-    cmd = shlex.join([submit.REMOTE_PYTHON, "-c", script, str(job_dir), json.dumps(point_names)])
-    proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", submit.LOCK_HOST, cmd],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(f"cannot prepare batch directory {job_dir}: {proc.stderr.strip()}")
-    return json.loads(proc.stdout.strip().splitlines()[-1])
-
-
 def _write_remote_summary(job_dir: Path, report: dict[str, Any]) -> None:
     """Persist summary.json and results.jsonl atomically to NFS on LOCK_HOST."""
     script = (
-        "import json, os, pathlib, sys\n"
+        "import hashlib, json, os, pathlib, sys\n"
         "base = pathlib.Path(sys.argv[1])\n"
         "base.mkdir(parents=True, exist_ok=True)\n"
         "report = json.loads(sys.stdin.read())\n"
@@ -565,6 +527,15 @@ def _write_remote_summary(job_dir: Path, report: dict[str, Any]) -> None:
         "  ('summary.json', json.dumps(report, indent=2) + '\\n'),\n"
         "  ('results.jsonl', ''.join(json.dumps(r) + '\\n' for r in report.get('results', []))),\n"
         "]:\n"
+        "  previous = base / fname\n"
+        "  if previous.exists():\n"
+        "    old = previous.read_bytes()\n"
+        "    if old != content.encode():\n"
+        "      archive = base / f'previous-{hashlib.sha256(old).hexdigest()}-{fname}'\n"
+        "      if not archive.exists():\n"
+        "        archive.write_bytes(old)\n"
+        "      if archive.read_bytes() != old:\n"
+        "        raise RuntimeError('could not archive prior dispatcher evidence')\n"
         "  tmp = base / f'{fname}.{os.getpid()}.tmp'\n"
         "  tmp.write_text(content, encoding='utf-8')\n"
         "  tmp.replace(base / fname)\n"
@@ -589,49 +560,101 @@ def _stream_tar_subset(job_dir: Path, dest_dir: Path, members: list[str]) -> Non
         "tar -czf - --ignore-failed-read --exclude='*.pt' --exclude='*.pth' "
         f"--exclude='*.ckpt' --exclude='*.safetensors' {quoted_members}"
     )
-    ssh_proc = subprocess.Popen(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", submit.LOCK_HOST, remote_tar],
+    with subprocess.Popen(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=20",
+            "-o",
+            "ServerAliveCountMax=3",
+            submit.LOCK_HOST,
+            remote_tar,
+        ],
         stdout=subprocess.PIPE,
-    )
-    try:
-        tar_proc = subprocess.run(
-            ["tar", "-C", str(dest_dir), "-xzf", "-"],
-            stdin=ssh_proc.stdout,
-            check=True,
-        )
-        assert tar_proc.returncode == 0
-    finally:
-        if ssh_proc.stdout:
-            ssh_proc.stdout.close()
-        ssh_rc = ssh_proc.wait()
-        if ssh_rc != 0:
-            raise RuntimeError(f"Artifact stream from {submit.LOCK_HOST}:{job_dir} failed (exit {ssh_rc})")
+    ) as ssh:
+        assert ssh.stdout is not None
+        with ssh.stdout:
+            subprocess.run(["tar", "-C", str(dest_dir), "-xzf", "-"], stdin=ssh.stdout, check=True)
+        if ssh.wait():
+            raise RuntimeError(f"artifact stream from {job_dir} failed (exit {ssh.returncode})")
+
+
+def _download(job_dir: Path, dest_dir: Path) -> None:
+    _stream_tar_subset(job_dir, dest_dir, ["."])
 
 
 def collect_artifacts(
-    job_dir: Path,
-    dest_dir: Path,
+    plan_or_job_dir: dict[str, Any] | Path,
+    report_or_dest: dict[str, Any] | Path,
+    dest: Path | None = None,
     *,
     succeeded_names: list[str] | None = None,
     failed_names: list[str] | None = None,
-) -> Path:
-    """Mirror lightweight job artifacts (excluding checkpoints) from NFS to a local directory.
+) -> Path | None:
+    """Publish a verified complete mirror or stream a clean/quarantined subset.
 
-    When ``succeeded_names`` / ``failed_names`` are supplied, ONLY clean ``rc == 0`` (non-timed-out)
-    points are mirrored into ``dest_dir/`` alongside top-level ``summary.json`` and ``results.jsonl``;
-    failed or timed-out points are quarantined under ``dest_dir/_failed/`` so downstream evaluators
-    cannot accidentally ingest partial outputs.
+    Supports both:
+    - ``collect_artifacts(plan, report, dest)``: atomic verified mirror preserving
+      contradictory dispatcher summaries as ``dispatch-summary.json``.
+    - ``collect_artifacts(job_dir, dest_dir, succeeded_names=..., failed_names=...)``:
+      subset mirror quarantining failed/timed-out points under ``dest_dir/_failed/``.
     """
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    if succeeded_names is None and failed_names is None:
-        _stream_tar_subset(job_dir, dest_dir, ["."])
+    if isinstance(plan_or_job_dir, Path):
+        job_dir = plan_or_job_dir
+        assert isinstance(report_or_dest, Path)
+        dest_dir = report_or_dest
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if succeeded_names is None and failed_names is None:
+            _stream_tar_subset(job_dir, dest_dir, ["."])
+            return dest_dir
+        clean_members = ["summary.json", "results.jsonl", *(succeeded_names or [])]
+        _stream_tar_subset(job_dir, dest_dir, clean_members)
+        if failed_names:
+            _stream_tar_subset(job_dir, dest_dir / "_failed", list(failed_names))
         return dest_dir
 
-    clean_members = ["summary.json", "results.jsonl", *(succeeded_names or [])]
-    _stream_tar_subset(job_dir, dest_dir, clean_members)
-    if failed_names:
-        _stream_tar_subset(job_dir, dest_dir / "_failed", list(failed_names))
-    return dest_dir
+    plan = plan_or_job_dir
+    assert isinstance(report_or_dest, dict) and dest is not None
+    report = report_or_dest
+    if report["status"] not in {"complete", "failed"}:
+        return None
+    job_dir = Path(report["store"])
+    try:
+        if dest.is_symlink() or (dest.exists() and any(dest.iterdir())):
+            raise FileExistsError(f"collect into a new or empty directory: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as temp:
+            stage = Path(temp)
+            _download(job_dir, stage)
+            for pt, event in zip(plan["points"], report["results"], strict=True):
+                folder = stage / pt["name"]
+                copied = validate(
+                    plan,
+                    pt,
+                    job_dir / pt["name"],
+                    (folder / "exit.json").read_text(),
+                    (folder / "metadata.json").read_text(),
+                )
+                if copied != event:
+                    raise ValueError(f"exit changed during collection: {pt['name']}")
+            for name, data in (
+                ("summary.json", json.dumps(report, allow_nan=False, indent=2) + "\n"),
+                ("results.jsonl", "".join(json.dumps(e, allow_nan=False) + "\n" for e in report["results"])),
+            ):
+                path = stage / name
+                if path.exists():
+                    path.rename(stage / f"dispatch-{name}")
+                path.write_text(data)
+            stage.rename(dest)
+        report["collected_to"] = str(dest)
+        return dest
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        report["collection_error"] = str(exc)
+        return None
 
 
 def dispatch(
@@ -651,6 +674,8 @@ def dispatch(
     force: bool = False,
     fail_fast: bool = False,
     dry_run: bool = False,
+    reconcile: bool = False,
+    wait_exit: int = 0,
     store: Path = STORE,
     collect_dir: Path | None = None,
     no_board: bool = False,
@@ -661,6 +686,8 @@ def dispatch(
     if pool not in {"auto", "ddp", "eval"}:
         raise ValueError(f"pool must be one of auto|ddp|eval, got {pool}")
 
+    if wait_exit < 0 or (wait_exit and not reconcile) or (reconcile and (force or dry_run)):
+        raise ValueError("--wait-exit requires --reconcile, which excludes --plan and --force")
     start_wall = time.monotonic()
     normalized = load_manifest(
         manifest_path,
@@ -671,7 +698,7 @@ def dispatch(
     points: list[dict[str, Any]] = normalized["points"]
     batch_name: str = normalized["name"]
 
-    if ref == "HEAD" and not snapshot and not allow_dirty_head and _is_worktree_dirty(ROOT):
+    if not reconcile and ref == "HEAD" and not snapshot and not allow_dirty_head and _is_worktree_dirty(ROOT):
         raise RuntimeError(
             "Working tree has uncommitted changes while dispatching ref='HEAD'. "
             "Commit your changes, pass --snapshot to run dirty worktree edits, "
@@ -715,6 +742,37 @@ def dispatch(
             "points": [p["name"] for p in points],
         }
 
+    if reconcile:
+        report = observe(plan, job_dir, wait=wait_exit)
+        report.update(
+            reconciled=True,
+            snapshot=snapshot,
+            execution_status=report["status"],
+            scientific_status="unverified_execution_only",
+        )
+        if collect_dir is not None:
+            collect_artifacts(plan, report, collect_dir)
+        return report
+
+    # Only start never-attempted points. Failures and uncertain attempts keep
+    # their directory and exit record even if a later dispatcher is restarted.
+    before = observe(plan, job_dir, prepare=True)
+    before.update(
+        snapshot=snapshot,
+        execution_status=before["status"],
+        scientific_status="unverified_execution_only",
+    )
+    if before["status"] in {"unknown", "invalid"}:
+        return before
+    if force and len(before["missing"]) != len(points):
+        raise ValueError("existing batch evidence cannot be overwritten; use a new --replicate")
+    missing = set(before["missing"])
+    todo = deque(i for i, pt in enumerate(points) if pt["name"] in missing)
+    if not todo or (fail_fast and before["failed"]):
+        if collect_dir is not None:
+            collect_artifacts(plan, before, collect_dir)
+        return before
+
     setup_start = time.monotonic()
     if sync:
         sync_cmd = ["bash", str(submit.SYNC_SCRIPT), *(("--snapshot",) if snapshot else ()), ref]
@@ -739,20 +797,7 @@ def dispatch(
         )
     setup_s = round(time.monotonic() - setup_start, 3)
 
-    results_by_idx: dict[int, dict[str, Any]] = {}
-    todo: deque[int] = deque()
-    # Racing mkdir(parents=True) across clients can see both ENOENT and EEXIST for
-    # the same parent. Create it on one host before any point may observe it.
-    existing = _fetch_existing_results(job_dir, [] if force else [p["name"] for p in points])
-    if not force:
-        for idx, pt in enumerate(points):
-            if pt["name"] in existing:
-                results_by_idx[idx] = existing[pt["name"]]
-            else:
-                todo.append(idx)
-    else:
-        todo.extend(range(len(points)))
-
+    transport_errors: dict[str, str] = {}
     board_task: str | None = None
     if not no_board:
         board_task = board.register(job, batch_name, task_parent, prefix="batch")
@@ -780,7 +825,6 @@ def dispatch(
                     "plan": plan,
                     "index": idx,
                     "store": str(store),
-                    "force": force,
                 }
                 return _run_remote_worker(host, checkout, req, int(points[idx]["timeout"]))
 
@@ -799,19 +843,10 @@ def dispatch(
                         try:
                             event = fut.result()
                         except Exception as exc:
-                            event = {
-                                "job": job,
-                                "name": pt_name,
-                                "slot": f"{submit.ALL_LANES[slot[0]][0]}:{slot[1]}",
-                                "path": str(job_dir / pt_name),
-                                "rc": 1,
-                                "error": str(exc),
-                                "elapsed_s": 0.0,
-                                "cached": False,
-                            }
-                            results_by_idx[idx] = event
-                            print(json.dumps(event), flush=True)
-                            choices.append(slot)
+                            # The worker may still own this slot and be writing.
+                            # Never fabricate an rc or schedule more work on it.
+                            transport_errors[pt_name] = str(exc)
+                            print(json.dumps(dict(name=pt_name, transport_error=str(exc))), flush=True)
                             if fail_fast:
                                 aborted = True
                             continue
@@ -821,7 +856,6 @@ def dispatch(
                             todo.appendleft(idx)
                             continue
 
-                        results_by_idx[idx] = event
                         print(json.dumps(event), flush=True)
                         choices.append(slot)
                         if event.get("rc", 1) != 0 and fail_fast:
@@ -834,60 +868,33 @@ def dispatch(
         except Exception:
             pass
 
-    ordered = [results_by_idx[i] for i in sorted(results_by_idx)]
-    succeeded_names = [
-        r["name"]
-        for r in ordered
-        if r.get("rc") == 0 and not r.get("timed_out") and not r.get("stalled")
-    ]
-    succeeded_set = set(succeeded_names)
-    succeeded = len(succeeded_names)
-    failed_names = [r["name"] for r in ordered if r["name"] not in succeeded_set]
-    pending_names = [points[i]["name"] for i in range(len(points)) if i not in results_by_idx]
-    status = "complete" if (not run_error and not failed_names and not pending_names) else "failed"
-
-    report: dict[str, Any] = {
-        "job": job,
-        "name": batch_name,
-        "sha": sha,
-        "snapshot": snapshot,
-        "status": status,
-        "execution_status": status,
-        "scientific_status": "unverified_execution_only",
-        "store": str(job_dir),
-        "board_task": board_task,
-        "planned": len(points),
-        "completed": len(ordered),
-        "succeeded": succeeded,
-        "failed": failed_names,
-        "pending": pending_names,
-        "setup_s": setup_s,
-        "wall_s": round(time.monotonic() - start_wall, 3),
-        "gpu_s": round(sum(float(r.get("elapsed_s", 0.0)) for r in ordered if not r.get("cached")), 3),
-        "error": run_error,
-        "results": ordered,
-    }
+    report = observe(plan, job_dir)
+    report.update(
+        snapshot=snapshot,
+        execution_status=report["status"],
+        scientific_status="unverified_execution_only",
+        board_task=board_task,
+        setup_s=setup_s,
+        wall_s=round(time.monotonic() - start_wall, 3),
+        gpu_s=round(sum(r["elapsed_s"] for r in report["results"] if r["name"] in missing), 3),
+        reused=[r["name"] for r in before["results"]],
+        transport_errors=transport_errors,
+        dispatch_error=run_error,
+    )
+    if report["status"] not in {"complete", "failed"}:
+        return report
     try:
         _write_remote_summary(job_dir, report)
     except Exception as exc:
         report["summary_write_error"] = str(exc)
 
-    if collect_dir is not None and ordered:
-        collect_artifacts(
-            job_dir,
-            collect_dir,
-            succeeded_names=succeeded_names,
-            failed_names=failed_names,
-        )
-        report["collected_to"] = str(collect_dir)
-        if failed_names:
-            report["failed_quarantined_to"] = str(collect_dir / "_failed")
+    if collect_dir is not None:
+        collect_artifacts(plan, report, collect_dir)
 
-    if board_task is not None:
-        outcome = "complete" if status == "complete" else "failed"
+    if board_task is not None and "summary_write_error" not in report:
         board.finish(
             job,
-            outcome,
+            report["status"],
             str(job_dir / "summary.json"),
             task_id=board_task,
             parent_task=task_parent,
@@ -940,9 +947,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Explicitly allow dispatching committed HEAD even when the working tree has uncommitted edits",
     )
-    ap.add_argument("--force", action="store_true", help="Re-run even if point already has rc=0 exit.json")
+    ap.add_argument(
+        "--force", action="store_true", help="Require a fresh batch. Use --replicate for intentional repeats"
+    )
     ap.add_argument("--fail-fast", action="store_true", help="Stop launching new points after first failure")
     ap.add_argument("--plan", action="store_true", help="Validate manifest and print job plan without running")
+    ap.add_argument(
+        "--reconcile", action="store_true", help="Read original exits without sync, launch, board or remote writes"
+    )
+    ap.add_argument("--wait-exit", type=int, default=0, metavar="SECONDS", help="Wait for durable exits in --reconcile")
     ap.add_argument("--collect-dir", type=Path, help="Automatically mirror lightweight artifacts (no *.pt) here")
     ap.add_argument("--no-board", action="store_true", help="Skip Vercel Board registration (e.g. local smoke)")
     args = ap.parse_args(raw)
@@ -963,11 +976,17 @@ def main(argv: list[str] | None = None) -> int:
         force=args.force,
         fail_fast=args.fail_fast,
         dry_run=args.plan,
+        reconcile=args.reconcile,
+        wait_exit=args.wait_exit,
         collect_dir=args.collect_dir,
         no_board=args.no_board,
     )
     print(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2))
-    return 0 if report.get("dry_run") or report.get("status") == "complete" else 1
+    if report.get("dry_run"):
+        return 0
+    if "collection_error" in report:
+        return 4
+    return {"complete": 0, "failed": 1, "pending": 2, "unknown": 2, "invalid": 3}[report["status"]]
 
 
 if __name__ == "__main__":
