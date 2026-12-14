@@ -442,3 +442,23 @@ def test_sync_sha_script_passes_shell_syntax_check() -> None:
     text = sync_script.read_text(encoding="utf-8")
     assert "NEDO_CLUSTER_HOSTS" in text
     assert "NEDO_SKIP_NFS_WARM" in text
+
+
+def test_prepare_shared_directory_before_fanout(tmp_path, monkeypatch):
+    import shlex
+
+    run = subprocess.run
+
+    def simulate_remote(command, **kwargs):
+        _, flag, script, base, names = shlex.split(command[-1])
+        return run([sys.executable, flag, script, base, names], **kwargs)
+
+    monkeypatch.setattr(batch_run.subprocess, "run", simulate_remote)
+    job = tmp_path / "batch" / "job"
+    assert batch_run._fetch_existing_results(job, ["p0", "p1"]) == {}
+    assert job.is_dir()
+    (job / "p1").mkdir()
+    (job / "p1" / "exit.json").write_text('{"rc":0}')
+    assert batch_run._fetch_existing_results(job, ["p0", "p1"]) == {"p1": {"rc": 0, "cached": True}}
+    with pytest.raises(RuntimeError, match="cannot prepare"):
+        batch_run._fetch_existing_results(job / "p1" / "exit.json", [])

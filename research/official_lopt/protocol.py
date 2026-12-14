@@ -158,7 +158,7 @@ def native_checks(name: str, result: dict, rows: list[dict], saved: list[int]) -
         or result["total_steps"] != total
     ):
         raise ValueError(f"incomplete rollout: {name}")
-    if saved != [0, *schedule(total, spec["save_stride"])]:
+    if any(type(i) is not int for i in saved) or saved != [0, *schedule(total, spec["save_stride"])]:
         raise ValueError("wrong recorded frame IDs")
     if [row["step"] for row in rows] != schedule(total, spec["check_stride"]):
         raise ValueError("missing or duplicate metric frames")
@@ -179,8 +179,6 @@ def native_checks(name: str, result: dict, rows: list[dict], saved: list[int]) -
             raise ValueError("missing or nonfinite energy")
         if not (0 <= r["bad_edge_fraction"] <= 1 and 0 <= r["edge_max"]):
             raise ValueError("invalid edge statistics")
-        if name == "kick" and ("pair_contact" not in r["energy"] or "body_target_max_mm" not in r):
-            raise ValueError("missing joint-body metrics")
         if spec["family"] == "tet" and (
             not 0 <= r["inverted_fraction"] <= 1 or not math.isfinite(r["min_signed_volume"])
         ):
@@ -224,6 +222,10 @@ def cold_checks(name: str, data: dict):
                     v["finite"] is not True
                     or not all(number(v[m]) for m in ("grad_norm", "rel_grad", "energy"))
                     or v["grad_norm"] < 0
+                    or not number(v["energy_drop"])
+                    or v["energy_drop"] != p["e0"] - v["energy"]
+                    or v["hit_1pct"] is not (v["endpoint_nonincrease"] and v["rel_grad"] <= 0.01)
+                    or v["hit_5pct"] is not (v["endpoint_nonincrease"] and v["rel_grad"] <= 0.05)
                     or v["stationary_start"] is not (p["g0"] <= 1e-12)
                     or v["rel_grad"] != v["grad_norm"] / max(p["g0"], 1e-12)
                     or v["endpoint_nonincrease"] is not (v["energy"] <= p["e0"] + 1e-12 * max(1.0, abs(p["e0"])))

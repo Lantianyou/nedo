@@ -523,10 +523,11 @@ def _run_remote_worker(
 
 
 def _fetch_existing_results(job_dir: Path, point_names: list[str]) -> dict[str, dict[str, Any]]:
-    """Inspect NFS once on LOCK_HOST to discover already-completed points for resumable runs."""
+    """Create the shared job directory once before fan-out and discover completed points."""
     script = (
         "import json, pathlib, sys\n"
         "base = pathlib.Path(sys.argv[1])\n"
+        "base.mkdir(parents=True, exist_ok=True)\n"
         "names = json.loads(sys.argv[2])\n"
         "found = {}\n"
         "for n in names:\n"
@@ -549,7 +550,7 @@ def _fetch_existing_results(job_dir: Path, point_names: list[str]) -> dict[str, 
         check=False,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
-        return {}
+        raise RuntimeError(f"cannot prepare batch directory {job_dir}: {proc.stderr.strip()}")
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
@@ -740,8 +741,10 @@ def dispatch(
 
     results_by_idx: dict[int, dict[str, Any]] = {}
     todo: deque[int] = deque()
+    # Racing mkdir(parents=True) across clients can see both ENOENT and EEXIST for
+    # the same parent. Create it on one host before any point may observe it.
+    existing = _fetch_existing_results(job_dir, [] if force else [p["name"] for p in points])
     if not force:
-        existing = _fetch_existing_results(job_dir, [p["name"] for p in points])
         for idx, pt in enumerate(points):
             if pt["name"] in existing:
                 results_by_idx[idx] = existing[pt["name"]]

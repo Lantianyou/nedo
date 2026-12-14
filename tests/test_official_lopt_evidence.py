@@ -182,7 +182,8 @@ def _make_native(folder, name, model):
 def _make_cold(folder, name, model):
     spec = SCENES[name]
     endpoint = dict(
-        finite=True, grad_norm=0.25, energy=1.1, endpoint_nonincrease=False, rel_grad=0.125, stationary_start=False
+        finite=True, grad_norm=0.25, energy=1.1, endpoint_nonincrease=False, rel_grad=0.125, stationary_start=False,
+        energy_drop=1.0-1.1, hit_1pct=False, hit_5pct=False,
     )
     probes = [
         dict(frame=i, e0=1.0, g0=2.0, by_k={str(k): endpoint for k in budgets(name)})

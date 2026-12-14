@@ -51,6 +51,8 @@ def _identity(model: dict, expected: tuple) -> dict:
         or model["step"] != step
         or model["state_key"] != {"online": "network", "ema": "ema_state_dict"}[kind]
         or (sha == RELEASE[0] and (expected != RELEASE or model["arch"] != "official"))
+        or type(model["step"]) is not int
+        or type(model["n_params"]) is not int
         or model["n_params"] <= 0
         or not finite_tree(model)
     ):

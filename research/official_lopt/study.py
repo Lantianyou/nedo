@@ -230,6 +230,8 @@ def _read_point(folder, reg, point, job, trial, scene, event):
     maxima = {}
     for role, spec in zip(ROLES, (RELEASE, target), strict=True):
         model, m, compiled = read_native(data / role, scene, spec)
+        if model["arch"] != "official" and model["model_source_sha256"] != sha(HERE / "models.py"):
+            raise ValueError("wrong model implementation")
         if compiled:
             raise ValueError("unexpected compiled model")
         models[role] = model
@@ -283,6 +285,8 @@ def audit(reg, lock, root):
             key = point["name"]
             try:
                 event = events.get(key)
+                if event and event.get("error"):
+                    raise ValueError(event["error"])
                 stamp, n, c = _read_point(root / key, reg, point, job, i, name, event)
                 if identity is None:
                     identity = stamp
