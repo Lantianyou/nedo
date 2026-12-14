@@ -9,6 +9,7 @@ import torch
 from research.official_lopt.models import (
     EquivMultiHopOpt,
     EquivOptV2,
+    EquivOptV3,
     EquivVectorScalarOpt,
     LocalScaleGlobalGNN,
     count_params,
@@ -86,6 +87,8 @@ def _random_o3_matrix(seed: int) -> torch.Tensor:
         lambda: EquivOptV2(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="centered"),
         lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="damped"),
         lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
+        lambda: EquivOptV3(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"),
+        lambda: EquivOptV3(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="centered"),
     ],
 )
 def test_exact_o3_equivariance(factory) -> None:
@@ -128,6 +131,8 @@ def test_exact_o3_equivariance(factory) -> None:
         lambda: EquivOptV2(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="centered"),
         lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="damped"),
         lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
+        lambda: EquivOptV3(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"),
+        lambda: EquivOptV3(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="centered"),
     ],
 )
 def test_gradient_scale_invariance_and_packed_parity_and_grads(factory) -> None:
@@ -189,3 +194,23 @@ def test_gradient_scale_invariance_and_packed_parity_and_grads(factory) -> None:
     assert all(gr is not None and bool(torch.isfinite(gr).all()) for gr in grads)
     assert sum(1 for gr in grads if float(gr.abs().max()) > 0.0) >= len(grads) - 1
     assert count_params(net) > 0
+
+
+def test_equiv_v3_overflow_immunity_at_extreme_gradient() -> None:
+    """Verify EquivOptV3 stays strictly finite even when a vertex gradient hits 1e30."""
+    torch.manual_seed(42)
+    net = EquivOptV3(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="damped").eval()
+    _randomize_last_layers(net, seed=43)
+    g = _DummyGraph.grid(4, 4)
+    n = 16
+    grad = torch.randn(n, 3)
+    grad[5] *= 1e30  # extreme inverted-tet gradient spike
+    last_g = torch.randn(n, 3) * 1e5
+    last_u = torch.randn(n, 3) * 1e-2
+    ls = torch.full((1, 1, 3), math.log(1e-2))
+    pinned = torch.zeros(n, dtype=torch.bool)
+    u, next_ls, _ = net.forward_packed_raw(
+        grad, last_g, last_u, ls, pinned, torch.tensor([n]), torch.zeros(n, dtype=torch.long), g
+    )
+    assert bool(torch.isfinite(u).all())
+    assert bool(torch.isfinite(next_ls).all())
