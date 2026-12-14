@@ -1249,6 +1249,170 @@ class EquivOptV3(EquivOptV2):
 
 
 # ---------------------------------------------------------------------------
+# 6. EquivOptV4: RMS-Direction-Normalized O(3)-equivariant (eliminates log_scale inflation!)
+# ---------------------------------------------------------------------------
+
+
+class EquivOptV4(EquivOptV3):
+    """Exact O(3)-equivariant Learned Optimizer with free-vertex RMS direction normalization.
+
+    Fixes the Frame-1 log_scale inflation discovered on ``teapot-random``:
+    Normalizing ``raw_dir`` by its free-vertex RMS before radial clipping guarantees
+    that ``rms(direction) ~ O(1)`` and ``max(||direction_i||) <= dir_cap`` at every
+    step, so ``exp(history.log_scale)`` always matches the true physical RMS step size
+    and cannot inflate 10x to compensate for tiny raw vector outputs.
+    """
+
+    def __init__(
+        self,
+        width: int = 48,
+        n_vecs: int = 8,
+        depth: int = 2,
+        two_hop: bool = True,
+        local_scale_mode: str = "damped",
+        local_scale_cap: float = 2.5,
+        dir_cap: float = 1.0,
+        initial_scale: float = 1e-4,
+    ) -> None:
+        super().__init__(
+            width=width,
+            n_vecs=n_vecs,
+            depth=depth,
+            two_hop=two_hop,
+            local_scale_mode=local_scale_mode,
+            local_scale_cap=local_scale_cap,
+            dir_cap=dir_cap,
+            initial_scale=initial_scale,
+        )
+        # Learnable descent anchor so step-0 starts as a clean unit-RMS descent direction
+        self.grad_skip = nn.Parameter(torch.tensor(-0.1, dtype=torch.float32))
+
+    def _encode_v4(
+        self,
+        scalars: torch.Tensor,
+        vecs: torch.Tensor,
+        v_ref: torch.Tensor,
+        pinned: torch.Tensor,
+        graph: Any,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dtype = self.scalar_in[0].weight.dtype
+        s = self.scalar_in(scalars.to(dtype))
+        v = self.vec_in(vecs.to(dtype).transpose(1, 2)).transpose(1, 2)
+        vr = v_ref.to(dtype)
+        for block in self.blocks:
+            s, v = block(s, v, vr, graph, lengths=lengths, node_ids=node_ids)
+        ns = self.out_norm(s)
+        coeffs = self.coeff_head(ns)
+        raw_dir = (coeffs[..., None] * v).sum(dim=1) + self.grad_skip.to(dtype) * vr
+        raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
+
+        # Free-vertex RMS normalization (exact O(3)-equivariant!) locks exp(log_scale) to true RMS step size
+        if lengths is None or node_ids is None:
+            d_rms = _free_rms_single(raw_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
+        else:
+            d_rms = _free_rms_packed(raw_dir, pinned, lengths, node_ids).clamp_min(1e-6)
+        direction = _radial_soft_clip(raw_dir / d_rms, self.dir_cap)
+        local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+        scaled_dir = direction if local_ls is None else (local_ls.exp() * direction)
+        return ns, scaled_dir
+
+    def _infer_step(
+        self,
+        gradient: torch.Tensor,
+        last_gradient: torch.Tensor,
+        last_update: torch.Tensor,
+        previous_log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        neighbors: torch.Tensor,
+        row_ptr: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from nedo.nn.network import MeshGraph
+
+        mask = pinned[None, :, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        lg = last_gradient.masked_fill(mask, 0)
+        lu = last_update.masked_fill(mask, 0)
+        g_rms = _free_rms_single(raw_g, pinned)
+        tiny = torch.finfo(last_update.dtype).tiny
+        u_scale = previous_log_scale.exp().clamp_min(tiny)
+        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, MeshGraph(neighbors, row_ptr))
+        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
+        fb = _global_feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
+        controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp() * scaled_dir.unsqueeze(0)
+        return update, log_scale, raw_g
+
+    def forward(
+        self,
+        *,
+        gradient: torch.Tensor,
+        history: Any,
+        pinned: torch.Tensor,
+        graph: Any,
+    ) -> tuple[torch.Tensor, Any]:
+        if not self.training and self._compiled_infer is not None:
+            update, log_scale, raw_g = self._compiled_infer(
+                gradient,
+                history.last_gradient,
+                history.last_update,
+                history.log_scale,
+                pinned,
+                graph.neighbors,
+                graph.row_ptr,
+            )
+            return update, _make_history(raw_g, update, log_scale)
+
+        mask = pinned[None, :, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        lg = history.last_gradient.masked_fill(mask, 0)
+        lu = history.last_update.masked_fill(mask, 0)
+        g_rms = _free_rms_single(raw_g, pinned)
+        tiny = torch.finfo(history.last_update.dtype).tiny
+        u_scale = history.log_scale.exp().clamp_min(tiny)
+        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
+        scaled_dir = _NormalizeBackward.apply(scaled_dir.unsqueeze(0))
+        pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
+        fb = _global_feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
+        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
+        log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp() * scaled_dir
+        return update, _make_history(raw_g, update, log_scale)
+
+    def forward_packed_raw(
+        self,
+        gradient: torch.Tensor,
+        last_gradient: torch.Tensor,
+        last_update: torch.Tensor,
+        previous_log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        lengths: torch.Tensor,
+        node_ids: torch.Tensor,
+        graph: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mask = pinned[:, None]
+        raw_g = gradient.detach().masked_fill(mask, 0)
+        lg = last_gradient.masked_fill(mask, 0)
+        lu = last_update.masked_fill(mask, 0)
+        g_rms = _free_rms_packed(raw_g, pinned, lengths, node_ids)
+        tiny = torch.finfo(last_update.dtype).tiny
+        u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
+        scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_scale)
+        ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
+        scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
+        pooled = _pool_mean(ns, lengths, node_ids)[:, None]
+        fb = _global_feedback_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
+        controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
+        log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+        update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
+        return update, log_scale, raw_g
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -1268,6 +1432,8 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV2(**kwargs)
     if arch == "equiv_v3":
         return EquivOptV3(**kwargs)
+    if arch == "equiv_v4":
+        return EquivOptV4(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")
 
 

@@ -273,7 +273,7 @@ def main() -> None:
         "--arch",
         type=str,
         required=True,
-        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3"),
+        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3", "equiv_v4"),
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
@@ -315,7 +315,7 @@ def main() -> None:
             "dir_cap": args.dir_cap,
             "initial_scale": 1e-4,
         }
-    elif args.arch in ("equiv_v2", "equiv_v3"):
+    elif args.arch in ("equiv_v2", "equiv_v3", "equiv_v4"):
         model_cfg = {
             "width": args.width,
             "n_vecs": args.n_vecs,

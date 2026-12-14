@@ -10,6 +10,7 @@ from research.official_lopt.models import (
     EquivMultiHopOpt,
     EquivOptV2,
     EquivOptV3,
+    EquivOptV4,
     EquivVectorScalarOpt,
     LocalScaleGlobalGNN,
     count_params,
@@ -89,6 +90,8 @@ def _random_o3_matrix(seed: int) -> torch.Tensor:
         lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
         lambda: EquivOptV3(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"),
         lambda: EquivOptV3(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="centered"),
+        lambda: EquivOptV4(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"),
+        lambda: EquivOptV4(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
     ],
 )
 def test_exact_o3_equivariance(factory) -> None:
@@ -133,6 +136,8 @@ def test_exact_o3_equivariance(factory) -> None:
         lambda: EquivOptV2(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
         lambda: EquivOptV3(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"),
         lambda: EquivOptV3(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="centered"),
+        lambda: EquivOptV4(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"),
+        lambda: EquivOptV4(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="none"),
     ],
 )
 def test_gradient_scale_invariance_and_packed_parity_and_grads(factory) -> None:
