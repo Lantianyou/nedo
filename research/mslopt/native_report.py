@@ -52,6 +52,7 @@ def stats(rows, base, keys):
                 "line_search_calls",
                 "global_cap_applied",
                 "direct_fast_evals",
+                "direct_energy_reuses",
                 "full_evals",
                 "vcycles",
                 "pcg_iters",
@@ -63,7 +64,7 @@ def stats(rows, base, keys):
     )
 
 
-def analyze(roots):
+def analyze(roots, *, baseline="1205_ls"):
     groups = defaultdict(list)
     jobs = set()
     reference = None
@@ -87,11 +88,15 @@ def analyze(roots):
             name += "_" + ("cap" if summary["cap_only"] else ("plain" if summary["no_ls"] else "ls"))
             if summary.get("search") or summary.get("search_budget"):
                 name += f"_{summary.get('search') or 'continuous'}_{summary.get('search_budget') or 'default'}"
+            if summary.get("reuse_energy"):
+                name += "_reuse"
             groups[name].append(rows)
-            if name == "1205_ls":
+            if name == baseline:
+                if reference is not None:
+                    raise ValueError(f"Multiple runs for baseline {baseline}")
                 reference = rows
     if reference is None or len(shas) != 1:
-        raise ValueError("Require 1205 with line search and matching worker commits")
+        raise ValueError(f"Require {baseline} and matching worker commits")
     for name, runs in groups.items():
         for run in runs:
             if run.keys() != reference.keys():
@@ -134,6 +139,7 @@ def analyze(roots):
         out[name] = result
     return dict(
         git_sha=shas.pop(),
+        baseline=baseline,
         jobs=sorted(jobs),
         worker_seconds=sum(e["elapsed_s"] for e in events),
         explosions=sum(r["exploded"] for runs in groups.values() for run in runs for r in run.values()),
@@ -145,14 +151,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("roots", nargs="+", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--baseline", default="1205_ls")
     args = parser.parse_args()
-    result = analyze(args.roots)
+    result = analyze(args.roots, baseline=args.baseline)
     args.out.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     for name, data in result["models"].items():
         print(
             name,
             *[
-                (family, round(g.get("30", g["20"])["median_ratio"], 3), g.get("budget_to_1pct", {}).get("hits"))
+                (
+                    family,
+                    round(g[str(max(int(k) for k in g if k.isdigit()))]["median_ratio"], 3),
+                    g.get("budget_to_1pct", {}).get("hits"),
+                )
                 for family, g in data.items()
             ],
         )

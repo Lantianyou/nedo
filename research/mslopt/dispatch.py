@@ -27,7 +27,7 @@ from autobench import publish, reserve
 from preflight import digest, valid_name
 
 INPUT_SHA = "ba19c3bc27b5fe231af0380166d0885c30c47963057076926f2a43ae36000197"
-INPUTS = Path("/data/shared/scratch/mslopt") / f"inputs-{INPUT_SHA[:12]}"
+INPUTS = Path("/data/shared/assets/tiny_nedo_ref")
 STORE = Path("/data/shared/runs/unified/mslopt")
 
 

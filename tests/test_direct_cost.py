@@ -356,3 +356,39 @@ def test_plain_direct_setup_defers_stiffness_and_allows_switching_to_hybrid() ->
     assert torch.equal(oracle.direct_graph.neighbors, oracle.mesh_graph.neighbors)
     assert sum(flags[2] for flags in system.eval_all_calls) == 1
     assert oracle.sa_cache is not None
+
+
+@pytest.mark.parametrize("domain", ["cloth", "tet"])
+@pytest.mark.parametrize("gain", [0.02, -0.02])
+def test_accepted_trial_reuse_is_frame_local(domain, gain):
+    def run(reuse, trace=False):
+        system = _FakeSystem(domain=domain)
+        oracle = CoupledSystemOracle(system, prefer_direct=True)
+        solver = UnifiedSolver(None, direct_model=_SimpleDirectModel(gain), reuse_direct_energy=reuse)
+        phys = oracle.make_physics_state()
+        opt = OptimizerState.zeros(oracle.num_nodes, 0, oracle.device)
+        # A caller may hand iterate a stale value. Only consecutive steps of
+        # solve_frame may reuse accepted trials.
+        phys.cached_energy = -999999.0
+        solver.iterate(oracle, phys, opt, iter_idx=2, max_escalations=0)
+        assert system.energy_f64_calls >= 2
+        system.energy_f64_calls = 0
+        runs = []
+        for _ in range(2):
+            phys.cached_energy = -999999.0
+            result = solver.solve_frame(oracle, phys, opt, SolverBudget(K=4), record_trace=trace)
+            runs.append(result.telemetry)
+            phys.inertial = phys.inertial.clone() + 0.01
+        if not trace:
+            assert system.energy_f64_calls == sum(t.energy_evals for t in runs)
+        return phys.x, runs
+
+    orig, base = run(False)
+    cached, reuse = run(True)
+    torch.testing.assert_close(orig, cached, atol=0, rtol=0)
+    for b, r in zip(base, reuse):
+        assert b.direct_energy_reuses == 0
+        assert r.direct_energy_reuses == (3 if gain > 0 else 0)
+        assert b.energy_evals - r.energy_evals == r.direct_energy_reuses
+        assert b.tier0_rejects == r.tier0_rejects
+    assert all(t.direct_energy_reuses == 0 for t in run(True, trace=True)[1])

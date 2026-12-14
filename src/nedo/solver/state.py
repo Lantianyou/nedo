@@ -205,6 +205,7 @@ class FrameTelemetry:
     energy_evals: int = 0
     grad_evals: int = 0
     direct_fast_evals: int = 0
+    direct_energy_reuses: int = 0
     full_evals: int = 0
     line_search_calls: int = 0
     global_cap_applied: int = 0

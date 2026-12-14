@@ -68,7 +68,7 @@ def interval(x, ids, rows, draws):
     return np.quantile(np.median(values, axis=(1, 2)), [0.025, 0.975], axis=0).T.tolist()
 
 
-def analyze(paths: list[Path], refs: Path, draws: int):
+def analyze(paths: list[Path], refs: Path, draws: int, *, split_init: bool = False):
     ref, refs_by_name, _ = read_run(refs)
     anchor = refs_by_name["nedo_1205"]
     manifest = ref["eval_manifest"]["manifest_sha256"]
@@ -94,6 +94,8 @@ def analyze(paths: list[Path], refs: Path, draws: int):
             if cfg["init_requested"] != cfg["init_applied"]:
                 raise ValueError(f"Unintended initialization at {path}")
             key = f"{name}_w{cfg['width']}"
+            if split_init:
+                key = f"{cfg['init_applied']}_{key}"
             seed = cfg["seed"]
             if seed in data[key]:
                 raise ValueError(f"Duplicate {key} s{seed}")
@@ -148,7 +150,13 @@ def analyze(paths: list[Path], refs: Path, draws: int):
             if "_w" in name:
                 width = name.split("_w")[-1]
                 baselines = ["nedo_1205", "nedo_1208", "tiny_v2", "tiny_v3"]
-                baselines += [f"{v}_w{width}" for v in ("a0", "a5", "a7", "a10") if f"{v}_w{width}" in arrays]
+                prefix = name.split("_", 1)[0] + "_" if split_init else ""
+                for arm in ("a0", "a5", "a7", "a10"):
+                    control = f"{prefix}{arm}_w{width}"
+                    if control in arrays:
+                        baselines.append(control)
+                if split_init and name.startswith("1208_") and (old := name.replace("1208_", "1205_", 1)) in arrays:
+                    baselines.append(old)
                 if name == "a9_w192" and "a9_w96" in data:
                     baselines.append("a9_w96")
                 for b in baselines:
@@ -163,7 +171,9 @@ def analyze(paths: list[Path], refs: Path, draws: int):
                         per_seed=np.median(ratio, axis=1).tolist(),
                         win_rate=(values < arrays[b]).mean(axis=(0, 1)).tolist(),
                     )
-                    if draws and (b in ("nedo_1205", "a9_w96", "tiny_v3") or b.startswith(("a0_", "a7_", "a10_"))):
+                    if draws and (
+                        split_init or b in ("nedo_1205", "a9_w96", "tiny_v3") or b.startswith(("a0_", "a7_", "a10_"))
+                    ):
                         pair["ci95"] = interval(ratio, ids, anchor, draws)
                     out["pairs"][b] = pair
             results[name] = out
@@ -177,12 +187,13 @@ if __name__ == "__main__":
     p.add_argument("--refs", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--draws", type=int, default=2000)
+    p.add_argument("--split-init", action="store_true", help="Separate paired warm starts of the same variant")
     args = p.parse_args()
     points = []
     for root in args.roots:
         plan = json.loads((root / f"{root.name}.json").read_text())
         points.extend(root / item["name"] for item in plan if item["script"] == "batched")
-    stats = analyze(points, args.refs, args.draws)
+    stats = analyze(points, args.refs, args.draws, split_init=args.split_init)
     args.out.write_text(json.dumps(stats, indent=2, allow_nan=False) + "\n")
     print(args.out, stats["explosions"], "failed")
     for name, runs in sorted(stats["runs"].items()):

@@ -1289,6 +1289,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Output directory for per-row JSONL and summary JSON",
     )
+    parser.add_argument("--reuse-energy", action="store_true", help="Reuse the previous accepted trial for plain direct physics")
     parser.add_argument("--search", choices=("continuous_quad_cubic", "discrete_armijo", "first_accept_quad_backtrack"))
     parser.add_argument("--search-budget", type=int, help="Maximum trial energy evaluations, at least two")
     parser.add_argument("--cap-only", action="store_true", help="Remove search but retain global cap")
@@ -1369,6 +1370,10 @@ def main(argv: list[str] | None = None) -> int:
         fusion=str(args.fusion),
     )
 
+    if args.reuse_energy:
+        if args.cap_only or args.no_ls or solver_spec.solver.direct_model is None:
+            raise ValueError("Energy reuse requires a direct model with line search")
+        solver_spec.solver.reuse_direct_energy = True
     if args.search is not None or args.search_budget is not None:
         if args.cap_only or args.no_ls or (args.search_budget is not None and args.search_budget < 2):
             raise ValueError("Search overrides require line search and at least two trials")
@@ -1447,6 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
         "no_ls": not effective_policy["use_line_search"],
         "cap_only": bool(args.cap_only),
         "search": args.search,
+        "reuse_energy": args.reuse_energy,
         "search_budget": args.search_budget,
         "step_policy": effective_policy,
         "seed": int(args.seed),
