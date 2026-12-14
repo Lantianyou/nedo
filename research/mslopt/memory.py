@@ -17,7 +17,7 @@ from typing import NamedTuple
 import torch
 import unified_eval as ue
 from response import predict_log_gain
-from transition import fit, get_grad
+from transition import fit, get_grad, history
 
 RADIUS = json.loads(Path(__file__).with_name("radius.json").read_text())
 TRAIN_SEEDS = [18392071 + i * 113 for i in range(8)]
@@ -136,12 +136,160 @@ def train(args, net, w):
     )
 
 
+ITERATIONS = ("kept", "no_prev", "no_step", "no_pair", "permuted", "unit_prev", "reset_log", "reset_all", "scale_only")
+FRAMES = (
+    "probe",
+    "raw",
+    "carry_all",
+    "carry_log",
+    "reuse",
+    "unit",
+    "present",
+    "length",
+    "response",
+    "minimal",
+    "swapped",
+    "minimal_109",
+    "minimal_257",
+    "response_109",
+    "response_257",
+)
+
+
+def intervene(a, mode, pin):
+    """One intervention before the third proposal. Keep the physical state fixed."""
+    g, u, log = a.prev, a.last, a.log
+    if mode in ("no_prev", "no_pair", "reset_all"):
+        g = torch.zeros_like(g)
+    if mode in ("no_step", "no_pair", "reset_all"):
+        u = torch.zeros_like(u)
+    if mode == "unit_prev":
+        g = g * (a.g.norm() / g.double().norm().clamp_min(1e-30)).float()
+    if mode == "permuted":
+        # Jointly move (g_prev,u_prev) by a cyclic half shift over free vertices.
+        idx = (~pin).nonzero().flatten()
+        src = idx.roll(len(idx) // 2)
+        g = g.index_copy(0, idx, g[src])
+        u = u.index_copy(0, idx, u[src])
+    if mode in ("reset_log", "reset_all", "scale_only"):
+        reset = torch.full_like(log, math.log(RADIUS["radius"]))
+        if mode == "scale_only":
+            # Hold the actual network input u / exp(log) constant.
+            u = u * (reset - log).exp()
+        log = reset
+    return a._replace(prev=g, last=u, log=log)
+
+
+def learnable(mode):
+    if mode == "swapped":
+        return "minimal_43"
+    return mode + "_43" if mode in CHANNELS else mode
+
+
+def read_gain(mode, stored, g, d, n, weights):
+    if mode == "raw" or mode.startswith("carry"):
+        return None
+    if mode == "reuse":
+        return stored[0]
+    if mode == "unit":
+        # Frozen constant-compliance control, no estimated coefficients.
+        return log_rms(g, n) - log_rms(d, n) + stored[2] - stored[3]
+    read, write, bias = weights[learnable(mode)]
+    latent = write @ stored
+    return read @ read_features(g, d, n) + latent + bias
+
+
+def handoff(a, d, w):
+    z = history(a.prev.double(), a.g, a.last.double(), d.double())
+    return (z @ w[4:-1] + w[-1]).float()
+
+
+def measure(o, st, a):
+    e = o.system.energy_f64(a.x, st.inertial, st.x_prev)
+    pin = ((a.x - st.x) * o.pinned[:, None]).abs().max()
+    return torch.stack([e, a.g.norm(), a.x.abs().max(), pin])
+
+
+def clean(arr):
+    return {k: [v if math.isfinite(v) else None for v in row] for k, row in arr.items()}
+
+
+def run_branch(o, st, initial, net, w, mode, *, frame=None, limit=30):
+    """K including all trials. Last gradient is for measurement only."""
+    a = initial
+    n = 3 * (~o.pinned).sum().clamp_min(1)
+    data = {"base": measure(o, st, initial)}
+    i = 0
+    probes = 0
+    if frame is None:
+        a = intervene(a, mode, o.pinned)
+        i = probes = 2
+    else:
+        end, stored, other, weights = frame
+        if mode == "carry_all":
+            a = a._replace(prev=end.prev, last=end.last, log=end.log)
+        if mode == "carry_log":
+            a = a._replace(log=end.log)
+    while i + probes < limit:
+        d, log = propose(o, net, a, i)
+        s = None
+        if i == 0 and frame is not None:
+            if mode == "probe":
+                s = observed(o, st, a, d, w)
+                probes += 1
+            else:
+                s = read_gain(mode, other if mode == "swapped" else stored, a.g, d.double(), n, weights)
+        if i == 1:
+            s = handoff(a, d, w)
+        a = commit(o, st, a, d, log, s)
+        i += 1
+        if i == (1 if frame is not None else 3):
+            data["first"] = measure(o, st, a)
+        if i == 2:
+            data["second"] = measure(o, st, a)
+        if i + probes in (8, 30):
+            data[f"g{i + probes}"] = measure(o, st, a)
+    return clean(dict(zip(data, torch.stack(list(data.values())).tolist(), strict=True)))
+
+
+@torch.no_grad()
+def evaluate(args, net, w):
+    if args.seed in TRAIN_SEEDS + RADIUS["train_seeds"]:
+        raise ValueError("Overlapping seed")
+    torch.manual_seed(args.seed)
+    cases = ue.build_eval_cases(
+        w.device, count=args.count, seed=args.seed, families=("proc_cloth", "tet"), no_ls=True, prefer_direct=True
+    )
+    heads = json.loads(Path(__file__).with_name("memory_weights.json").read_text())
+    weights = {k: split_weights(v, k.split("_")[0], w.device) for k, v in heads.items()}
+    anchors = [anchor(c, net, w) for c in cases]
+    with (args.out / "branches.jsonl").open("w") as out:
+        for j, (c, (st, prefix, end, stored)) in enumerate(zip(cases, anchors, strict=True)):
+            o = c.oracle
+            if args.mode == "within":
+                rows = {m: run_branch(o, st, prefix[2], net, w, m) for m in ITERATIONS}
+                e, g = measure(o, st, prefix[0])[:2].tolist()
+                swap = None
+            else:
+                nxt = advance(o, st, end, c.dt)
+                a = start(o, nxt)
+                swap = j // args.count * args.count + (j + args.count // 2) % args.count
+                if cases[swap].family != c.family or j == swap:
+                    raise ValueError("Shuffling must change the scene but preserve domain")
+                ctx = (end, stored, anchors[swap][-1], weights)
+                rows = {m: run_branch(o, nxt, a, net, w, m, frame=ctx) for m in FRAMES}
+                e, g = measure(o, nxt, a)[:2].tolist()
+            rec = dict(family=c.family, index=c.sample_idx, meta=c.metadata, swap=swap, rows=rows, e0=e, g0=g)
+            out.write(json.dumps(rec, allow_nan=False) + "\n")
+    return dict(mode=args.mode, n=len(cases), keys=list(rows))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--inputs", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--mode", required=True)
+    p.add_argument("--mode", choices=(*CHANNELS, "within", "across"), required=True)
     p.add_argument("--count", type=int, default=16)
     a = p.parse_args()
     device = torch.device("cuda")
@@ -151,7 +299,7 @@ def main():
     w = torch.tensor(RADIUS["first"] + RADIUS["second"], device=device, dtype=torch.float64)
     a.out.mkdir(parents=True, exist_ok=True)
     net = spec.solver.direct_model
-    result = train(a, net, w)
+    result = train(a, net, w) if a.mode in CHANNELS else evaluate(a, net, w)
     result.update(
         sha=ue._git_head_short(), seed=a.seed, checkpoint=spec.checkpoint_sha256, device=torch.cuda.get_device_name()
     )
