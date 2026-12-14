@@ -1,17 +1,36 @@
 #!/usr/bin/env bash
-# sync_sha.sh [--resolve-only] [jj-revset-or-git-ref]
+# sync_sha.sh [--resolve-only] [--snapshot] [jj-revset-or-git-ref]
 # Resolves a jj revision (or git ref) to an immutable 40-char commit SHA,
 # pushes it to the NFS bare mirror (/data/shared/nedo-mirror.git),
 # and materializes an immutable checkout at /data/shared/checkouts/<short_sha>.
+# With --snapshot, packages uncommitted/untracked (non-ignored) edits into an
+# ephemeral commit object using a temporary GIT_INDEX_FILE without touching the
+# working tree, staging area, or HEAD — enabling dirty-worktree cluster runs.
 # Prints the remote checkout path (or resolved FULL_SHA with --resolve-only) on stdout.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RESOLVE_ONLY=0
-if [ "${1:-}" = "--resolve-only" ]; then
-  RESOLVE_ONLY=1
-  shift
-fi
+SNAPSHOT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --resolve-only)
+      RESOLVE_ONLY=1
+      shift
+      ;;
+    --snapshot)
+      SNAPSHOT=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 REF="${1:-HEAD}"
 HOST="${NEDO_SYNC_HOST:-gpu-130}"
 CLUSTER_HOSTS="${NEDO_CLUSTER_HOSTS:-gpu-130 gpu-131 gpu-133}"
@@ -19,6 +38,40 @@ MIRROR="/data/shared/nedo-mirror.git"
 CHECKOUT_BASE="/data/shared/checkouts"
 
 cd "$REPO_ROOT"
+
+_make_git_snapshot() {
+  local base_ref="$1"
+  local base_sha
+  base_sha="$(git rev-parse "$base_ref")"
+  if [ "$base_ref" != "HEAD" ] || [ -z "$(git status --porcelain)" ]; then
+    echo "$base_sha"
+    return 0
+  fi
+  local tmp_idx
+  tmp_idx="$(mktemp "${TMPDIR:-/tmp}/nedo-sync-index.XXXXXX")"
+  trap 'rm -f "${tmp_idx:-}"' RETURN
+  rm -f "$tmp_idx"
+  GIT_INDEX_FILE="$tmp_idx" git read-tree "$base_sha"
+  GIT_INDEX_FILE="$tmp_idx" git add -A -- .
+  local tree_sha
+  tree_sha="$(GIT_INDEX_FILE="$tmp_idx" git write-tree)"
+  rm -f "$tmp_idx"
+  local base_tree
+  base_tree="$(git rev-parse "${base_sha}^{tree}")"
+  if [ "$tree_sha" = "$base_tree" ]; then
+    echo "$base_sha"
+    return 0
+  fi
+  local base_date
+  base_date="$(git show -s --format=%cd --date=raw "$base_sha")"
+  GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-nedo-snapshot}" \
+  GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-snapshot@nedo.local}" \
+  GIT_AUTHOR_DATE="$base_date" \
+  GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-nedo-snapshot}" \
+  GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-snapshot@nedo.local}" \
+  GIT_COMMITTER_DATE="$base_date" \
+    git commit-tree "$tree_sha" -p "$base_sha" -m "nedo-snapshot (ephemeral dirty worktree)"
+}
 
 GIT_DIR_ARG=()
 if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then
@@ -32,7 +85,7 @@ if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then
       TARGET_REV="@-"
     else
       TARGET_REV="@"
-      if [ -z "$AT_DESC" ]; then
+      if [ -z "$AT_DESC" ] && [ "$SNAPSHOT" -eq 0 ]; then
         AT_CHG="$(jj --no-pager log --no-graph -r '@' -T 'change_id.short(8)')"
         echo "NOTE: jj working copy @ ($AT_CHG) has no description; syncing snapshot" >&2
       fi
@@ -45,10 +98,15 @@ if command -v jj >/dev/null 2>&1 && jj --no-pager root >/dev/null 2>&1; then
   fi
   SHORT_SHA="${FULL_SHA:0:10}"
 else
-  FULL_SHA="$(git rev-parse "$REF")"
-  SHORT_SHA="$(git rev-parse --short=10 "$FULL_SHA")"
-  if ! git diff-index --quiet HEAD --; then
-    echo "WARNING: working tree has uncommitted changes; syncing committed SHA $SHORT_SHA" >&2
+  if [ "$SNAPSHOT" -eq 1 ]; then
+    FULL_SHA="$(_make_git_snapshot "$REF")"
+    SHORT_SHA="${FULL_SHA:0:10}"
+  else
+    FULL_SHA="$(git rev-parse "$REF")"
+    SHORT_SHA="$(git rev-parse --short=10 "$FULL_SHA")"
+    if ! git diff-index --quiet HEAD --; then
+      echo "WARNING: working tree has uncommitted changes; syncing committed SHA $SHORT_SHA" >&2
+    fi
   fi
 fi
 
@@ -57,7 +115,7 @@ if [ "$RESOLVE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-if [ "$REF" = "HEAD" ] && [ "${NEDO_ALLOW_STALE_MAIN:-0}" != "1" ]; then
+if [ "$REF" = "HEAD" ] && [ "$SNAPSHOT" -eq 0 ] && [ "${NEDO_ALLOW_STALE_MAIN:-0}" != "1" ]; then
   for BASE_REF in main refs/remotes/origin/main; do
     if BASE_SHA="$(git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} rev-parse --verify --quiet "${BASE_REF}^{commit}" 2>/dev/null)"; then
       if ! git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} merge-base --is-ancestor "$BASE_SHA" "$FULL_SHA" 2>/dev/null; then

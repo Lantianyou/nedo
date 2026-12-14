@@ -18,6 +18,24 @@ just board tasks claim "$task_id" --as solver-a
 - 租约与结案：Vercel 托管 Board 单次认领租约上限 5 分钟，token 由 `vb` 自动保存在 `~/.config/board/claims/`，不会打印到终端。续租用 `just board tasks renew "$task_id" --as solver-a`，让出用 `release`，等待人工介入用 `block "$task_id" "reason"`，结案用 `complete "$task_id" "decision and evidence"`。
 - 关联集群作业：提交 Sweep 或 Batch 时传 `--task "$task_id"`，执行器会在 `nedo` 频道幂等登记并持有对应的集群执行任务（`--kind running` 避免 5 分钟租约过期），并在父任务线程中回复派发与完成证据，同时创建带 `--needs` 依赖的 `kind=review` 复核任务。研究主线自身的长期任务也建议用 `--kind running` 登记，避免每 5 分钟手工 `renew`。集群的训练意图、运行目录和 GPU 租约仍独立保存在 NFS，禁止因 Board 认领到期而重发训练。
 
+## 集群优先单卡执行（`just gpu-run`）与多卡并行测试
+
+本机 `alan`（NVIDIA GB10）仅作桌面与控制端；**包括所有 subagent 在内，所有 GPU 测试、profiling、评测与原型验证默认直接上 23 卡 RTX 4090 集群并尽可能多卡并行**，不要先在 CPU 上试再切 GPU，也不要默认占用本机 GB10（仅在明确要求时传 `--local` 或 `NEDO_GPU_TARGET=local`）：
+
+```bash
+# 在 1 张自动加锁的空闲 RTX 4090 上运行任意脚本 / 模块 / 命令（自动快照未提交改动，不污染工作树）
+just gpu-run scripts/bench_hoi.py probes
+just gpu-run -c "import torch; print(torch.cuda.get_device_name(0))"
+
+# 多卡 work-stealing 并行跑 GPU 单测或全量快测（默认最多借 8 张空闲 RTX 4090）
+just test-gpu
+just test-gpu --max-gpus 12 tests/test_kernels.py tests/test_npco.py
+just test-fast
+```
+
+- **Dirty worktree 零摩擦**：`sync_sha.sh --snapshot` 使用临时 `GIT_INDEX_FILE` 将未提交改动打包为内容寻址的临时 commit 快照并同步到 `/data/shared/checkouts/<sha>`，不会修改 `HEAD`、暂存区或工作树；subagent 在独立 worktree 里无需反复临时提交即可直接上集群空卡。
+- **优先借评测卡、不足再借空闲 DDP 卡**：优先调度 `gpu-131`/`gpu-133` 空闲评测卡，自动避开已加锁训练 lane 与排队中的 DDP 作业，遇并发抢卡自动换卡（无轮询 sleep）。
+
 ## 通用多卡批量实验（`just batch-run`）与共享资产
 
 当实验不是 `UnifiedSolver` 单超参 Sweep（例如多架构/多种子训练、批量评测或自定义研究脚本）时，直接使用仓库内置的动态工作池调度器，不要手写全量占位脚本：
@@ -35,9 +53,9 @@ just batch-run research/demo/manifest.json --task "$task_id" --max-gpus 22 --col
 
 ## 迭代节奏与多 Agent 并行约定
 
-- **分层验证门禁**：开发迭代用 `just check-changed` + 定向 `pytest`（约 15 秒）；集群同步前跑 `just verify-diff`（含锁校验与 `check-fast`）；阶段晋级或开 PR 前再跑完整 `just check`（CPU 阶段已开启 xdist 并行）。
-- **消除空卡期与主线程瓶颈**：规划或第一波编码期间即可先派发零代码改动的强基线占满集群；给实现/审计子 agent 分配独立 `worktree` 或只读分析目录，让其直接产出结构化摘要与短结论，避免主 agent 单线吞吐全部日志。
-- **训练框架上卡前必带三项 CPU 不变量单测**：(1) 发散/NaN 样本 reset 后梯度与状态历史逐比特清零；(2) warm-start 零初始化分支与原模型输出恒等；(3) 单步反传所有可训练分支梯度有限且非零。
+- **并行省时间是第一要义**：开发迭代直接用 `just check-changed`（改动测试文件并行上集群 GPU）与 `just test-gpu` / `just gpu-run`，不再先在 CPU 慢试再切 GPU；集群正式提交前跑 `just verify-diff`；晋级或开 PR 前跑 `just check`（CPU 测试与多卡集群 GPU 测试并发执行）。
+- **消除空卡期与主线程瓶颈**：规划或第一波编码期间即可先派发零代码改动的强基线占满集群；给实现/审计子 agent 分配独立 `worktree` 或只读分析目录，并要求其直接通过 `just gpu-run` / `just test-gpu` / `just batch-run` 使用集群 RTX 4090，产出结构化摘要与短结论，避免主 agent 单线吞吐全部日志。
+- **训练框架上卡前必带三项快测不变量**（直接随 `just test-gpu` / `just check-changed` 在集群跑通）：(1) 发散/NaN 样本 reset 后梯度与状态历史逐比特清零；(2) warm-start 零初始化分支与原模型输出恒等；(3) 单步反传所有可训练分支梯度有限且非零。
 - **外部简化模拟器切换门槛**：快速外部模拟器仅用于排错和架构初筛；一旦候选在简化器上连续两轮满足目标且零样本不退化，应尽早切回 `UnifiedSolver` 原生训练与评测闭环。
 
 ## 单变量筛查薄壳锁死
