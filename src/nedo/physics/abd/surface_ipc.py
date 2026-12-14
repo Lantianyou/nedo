@@ -1069,7 +1069,7 @@ class UnifiedSurfaceIPC:
 
     def _get_warp_workspace(self):
         if self._warp_ws is None:
-            from ...nn.fused.surface_ipc_kernels import SurfaceIPCWarpWorkspace
+            from ...kernels.surface_ipc import SurfaceIPCWarpWorkspace
 
             self._warp_ws = SurfaceIPCWarpWorkspace(self)
         return self._warp_ws
