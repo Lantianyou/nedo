@@ -11,6 +11,8 @@ import torch
 from research.official_lopt.models import (
     EquivOptV5Feedback,
     EquivOptV5FeedbackResponse,
+    EquivOptV5FeedbackResponseLevel,
+    EquivOptV5FeedbackResponseLevelZero,
     EquivOptV5FeedbackResponseZero,
     EquivOptV5Gated,
 )
@@ -87,13 +89,22 @@ def _randomize_zero_params(model: torch.nn.Module, seed: int = 19) -> None:
         for name, p in model.named_parameters():
             if float(p.abs().max()) == 0.0:
                 p.normal_(0.0, 0.2, generator=gen)
-            elif name == "scale_head.0.weight" and p.ndim == 2 and float(p[:, -1].abs().max()) == 0.0:
-                p[:, -1].normal_(0.0, 0.2, generator=gen)
+            elif name == "scale_head.0.weight" and p.ndim == 2:
+                for col in range(p.shape[1]):
+                    if float(p[:, col].abs().max()) == 0.0:
+                        p[:, col].normal_(0.0, 0.2, generator=gen)
 
 
 @pytest.mark.parametrize(
     "cls",
-    [EquivOptV5Gated, EquivOptV5Feedback, EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse],
+    [
+        EquivOptV5Gated,
+        EquivOptV5Feedback,
+        EquivOptV5FeedbackResponseZero,
+        EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
+    ],
 )
 def test_packed_forward_backward_equivalence_and_cross_graph_isolation(cls, device) -> None:
     """Packed forward/backward matches single-mesh sum and isolates dummy/neighbor graphs."""
@@ -286,7 +297,14 @@ def _import_official():
 @pytest.mark.cuda
 @pytest.mark.parametrize(
     "cls",
-    [EquivOptV5Gated, EquivOptV5Feedback, EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse],
+    [
+        EquivOptV5Gated,
+        EquivOptV5Feedback,
+        EquivOptV5FeedbackResponseZero,
+        EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
+    ],
 )
 def test_cuda_graph_static_replay_uneven_padding_and_grad_equivalence(cuda_device, cls) -> None:
     """_StaticGraphBucket forward+backward replay matches eager grads on uneven/empty-row padding."""
@@ -381,7 +399,16 @@ def test_cuda_graph_static_replay_uneven_padding_and_grad_equivalence(cuda_devic
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("cls", [EquivOptV5Feedback, EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse])
+@pytest.mark.parametrize(
+    "cls",
+    [
+        EquivOptV5Feedback,
+        EquivOptV5FeedbackResponseZero,
+        EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
+    ],
+)
 def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound(cuda_device, cls) -> None:
     """Regression test: alternating bucketed CUDAGraph and dynamic fallback >32x stays stable.
 
@@ -475,7 +502,15 @@ def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("cls", [EquivOptV5FeedbackResponseZero, EquivOptV5FeedbackResponse])
+@pytest.mark.parametrize(
+    "cls",
+    [
+        EquivOptV5FeedbackResponseZero,
+        EquivOptV5FeedbackResponse,
+        EquivOptV5FeedbackResponseLevelZero,
+        EquivOptV5FeedbackResponseLevel,
+    ],
+)
 def test_cuda_infer_step_and_compiled_inference_parity(cuda_device, cls) -> None:
     """Verify eager _single_step, _infer_step, forward_packed_raw, and compiled inference match on CUDA."""
     MeshGraph, _, _ = _import_official()

@@ -267,6 +267,8 @@ def main():
             "equiv_v5_feedback",
             "equiv_v5_feedback_response_zero",
             "equiv_v5_feedback_response",
+            "equiv_v5_feedback_response_level_zero",
+            "equiv_v5_feedback_response_level",
         ),
     )
     p.add_argument("--resume-after", type=int, default=0)

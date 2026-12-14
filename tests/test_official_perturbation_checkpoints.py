@@ -111,6 +111,14 @@ def test_expected_backend_resolution_and_ambiguous_guard():
     assert expected_backend("equiv_v5", {"width": 32, "depth": 1}) == "EquivOptV5"
     assert expected_backend("equiv_v5_feedback_response_zero", {"width": 32, "depth": 1}) == "EquivOptV5FeedbackResponseZero"
     assert expected_backend("equiv_v5_feedback_response", {"width": 32, "depth": 1}) == "EquivOptV5FeedbackResponse"
+    assert (
+        expected_backend("equiv_v5_feedback_response_level_zero", {"width": 32, "depth": 1})
+        == "EquivOptV5FeedbackResponseLevelZero"
+    )
+    assert (
+        expected_backend("equiv_v5_feedback_response_level", {"width": 32, "depth": 1})
+        == "EquivOptV5FeedbackResponseLevel"
+    )
     with pytest.raises(ValueError, match="ambiguous dispatch"):
         expected_backend("equiv_v4", {"width": 96, "depth": 1})
     with pytest.raises(ValueError, match="ambiguous dispatch"):
