@@ -30,6 +30,7 @@ from ..numerics.vcycle import (
     solve_tier1_pcg,
 )
 from .config import NPCOv2Config, SolverBudget, StepPolicy
+from .history_subspace import try_history_subspace_step
 from .oracle import PhysicsOracle, adaptive_max_coarse
 from .safety import (
     LossBreakdown,
@@ -384,10 +385,105 @@ class UnifiedSolver:
             sa_state = self._cached_sa_state
             sa_state.step_in_frame.fill_(iter_idx)
 
+        # 2b. Optional strictly causal k=0 cross-frame history subspace warm-start (C7, opt-in).
+        # Skip while a moving rigid body has an unreached target or active BodyDAT advancement so
+        # cross-frame cloth displacements never preempt moving-body collision resolution.
+        if (
+            cfg.use_history_subspace
+            and (not record_trace)
+            and iter_idx == 0
+            and policy.use_line_search
+            and (not body_pending)
+            and (not (oracle.dat_enabled and oracle.moving_body))
+            and len(opt.frame_dx_history) > 0
+        ):
+            cap_val_hist: float | None = None
+            if not policy.disable_global_cap:
+                if policy.global_cap_override is not None:
+                    cap_val_hist = float(policy.global_cap_override)
+                else:
+                    cap_val_hist = (
+                        oracle.step_cap_contact
+                        if (amg_bundle.contact_active or oracle.dat_enabled)
+                        else cfg.step_cap_smooth
+                    )
+            t_h0 = time.perf_counter()
+            hist_res = try_history_subspace_step(
+                oracle,
+                phys,
+                amg_bundle,
+                opt.frame_dx_history,
+                e_before,
+                g_f64,
+                mode=cfg.history_subspace_mode,
+                max_rank=cfg.history_subspace_max_rank,
+                use_exact_hvp=cfg.use_exact_subspace_hvp,
+                armijo_c1=cfg.armijo_c1,
+                cap_val=cap_val_hist,
+                per_vertex_cap=policy.per_vertex_cap,
+            )
+            if telemetry is not None:
+                telemetry.secant_ms += (time.perf_counter() - t_h0) * 1000.0
+                telemetry.history_subspace_attempts += 1
+                telemetry.energy_evals += hist_res.energy_evals
+                telemetry.exact_hvps += hist_res.exact_hvps
+            if hist_res.accepted:
+                x_hist = hist_res.x_new_f64.detach()
+                b_hist = hist_res.body_pos
+                actual_hist = (x_hist - phys.x).detach().double().masked_fill(pin_m, 0.0)
+                if telemetry is not None:
+                    telemetry.history_subspace_accepts += 1
+                    telemetry.tier0_accepts += 1
+                    telemetry.tier0_first_try_accepts += 1
+                    telemetry.iters_run = iter_idx + 1
+                    if hist_res.proj is not None:
+                        clip_frac_h = float(hist_res.proj.clipped_mask[free].float().sum().item()) / n_free
+                        telemetry.dat_clip_frac_mean = clip_frac_h
+                        if hist_res.proj.needs_refresh:
+                            telemetry.dat_refreshes += 1
+                if tracker is not None and oracle.dat_enabled and hist_res.proj is not None:
+                    nrm_h = pick_dat_normals(hist_res.proj, cfg.dat_normal_mode)
+                    tracker.record(
+                        phys.x.float(),
+                        x_hist.float(),
+                        x_hist.float(),
+                        hist_res.proj.clipped_mask,
+                        nrm_h.float(),
+                        hist_res.proj.needs_refresh,
+                        e_before,
+                        hist_res.e_after,
+                    )
+                if hist_res.proj is not None and hist_res.proj.needs_refresh:
+                    self.invalidate_caches()
+                opt.commit_step(
+                    accepted=True,
+                    actual_step_f64=actual_hist,
+                    grad_before_f64=g_f64,
+                    next_latent=opt.latent,
+                    pinned=pinned,
+                    keep_latent_grad=False,
+                )
+                phys.x = x_hist
+                phys.body_pos = b_hist
+                phys.cached_energy = (
+                    hist_res.e_after
+                    if (
+                        math.isfinite(hist_res.e_after)
+                        and (hist_res.proj is None or not hist_res.proj.needs_refresh)
+                    )
+                    else None
+                )
+                if (not bool(torch.isfinite(phys.x).all())) or float(phys.x.abs().max().item()) > 1e3:
+                    if telemetry is not None:
+                        telemetry.exploded = True
+                    return True, None
+                return False, None
+
         # 3. Tier-0 local metric + neural proposal + single 6-DOF V-cycle + 0-HVP Secant Micro-Subspace
         use_neural = self.model is not None and cfg.subspace_mode == "anchored_4d"
         want_core_graph = (
             cfg.use_core_cuda_graph
+            and (not cfg.use_exact_subspace_hvp)
             and (not record_trace)
             and cfg.use_fused_kernels
             and (dev.type == "cuda")
@@ -565,14 +661,54 @@ class UnifiedSolver:
                         b0s_list=b0s_use,
                     )
                 if not use_neural:
+                    hv_exact_2d: torch.Tensor | None = None
+                    if cfg.use_exact_subspace_hvp:
+                        hvp_fn_2d = getattr(oracle, "apply_exact_hvp_batched", None)
+                        if callable(hvp_fn_2d):
+                            v_2d = torch.stack(
+                                [
+                                    p_vcycle.detach().double().masked_fill(pin_m, 0.0),
+                                    opt.last_step.detach().double().masked_fill(pin_m, 0.0),
+                                ],
+                                dim=-1,
+                            )
+                            hv_cand_2d = hvp_fn_2d(phys, v_2d)
+                            if isinstance(hv_cand_2d, torch.Tensor) and hv_cand_2d.shape == v_2d.shape:
+                                hv_exact_2d = hv_cand_2d
+                                if telemetry is not None:
+                                    telemetry.exact_hvps += 2
                     sub_out = solve_subspace_2d_num(
-                        p_vcycle, opt.last_step, g_f64, pinned, secant_op, reg_eps=cfg.subspace_reg_eps,
+                        p_vcycle,
+                        opt.last_step,
+                        g_f64,
+                        pinned,
+                        secant_op,
+                        reg_eps=cfg.subspace_reg_eps,
+                        precomputed_hv=hv_exact_2d,
                     )
                 else:
                     assert z_fine is not None and z_coarse is not None
                     z_fine, z_coarse = clip_proposals_to_vcycle(
                         z_fine, z_coarse, p_vcycle, pinned, clip_mult=cfg.proposal_vcycle_clip,
                     )
+                    hv_exact_4d: torch.Tensor | None = None
+                    if cfg.use_exact_subspace_hvp:
+                        hvp_fn_4d = getattr(oracle, "apply_exact_hvp_batched", None)
+                        if callable(hvp_fn_4d):
+                            v_4d = torch.stack(
+                                [
+                                    z_fine.detach().double().masked_fill(pin_m, 0.0),
+                                    z_coarse.detach().double().masked_fill(pin_m, 0.0),
+                                    p_vcycle.detach().double().masked_fill(pin_m, 0.0),
+                                    opt.last_step.detach().double().masked_fill(pin_m, 0.0),
+                                ],
+                                dim=-1,
+                            )
+                            hv_cand_4d = hvp_fn_4d(phys, v_4d)
+                            if isinstance(hv_cand_4d, torch.Tensor) and hv_cand_4d.shape == v_4d.shape:
+                                hv_exact_4d = hv_cand_4d
+                                if telemetry is not None:
+                                    telemetry.exact_hvps += 4
                     sub_out = solve_subspace_4d_anchored(
                         z_fine,
                         z_coarse,
@@ -587,6 +723,7 @@ class UnifiedSolver:
                         compute_critics=record_trace,
                         use_fused=cfg.use_fused_kernels,
                         return_coeffs_cpu=record_trace,
+                        precomputed_hv=hv_exact_4d,
                         workspace=self._sec4_ws if not record_trace else None,
                     )
             if telemetry is not None:
@@ -963,6 +1100,13 @@ class UnifiedSolver:
                 break
 
         self._frame_counts[oid] = self._frame_counts.get(oid, 0) + 1
+
+        if self.cfg.use_history_subspace and (not record_trace) and (not telemetry.exploded):
+            opt.record_frame_delta(
+                phys.x - phys.x_prev,
+                oracle.pinned,
+                max_window=self.cfg.history_subspace_window,
+            )
 
         # Populate any remaining post-step gradients (e.g. final trace or after moving-body shift)
         if traces is not None and len(traces) > 0 and not telemetry.exploded:

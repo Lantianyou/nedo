@@ -88,6 +88,7 @@ exclude = [
     "**/__pycache__",
     # GPU DSL kernel modules (NVIDIA Warp @wp.kernel / Triton @triton.jit lack PEP 484 stubs)
     "src/nedo/kernels/dynamic_contact.py",
+    "src/nedo/kernels/exact_hvp.py",
     "src/nedo/kernels/npco_kernels.py",
     "src/nedo/kernels/surface_ipc.py",
     "src/nedo/collision/**",

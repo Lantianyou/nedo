@@ -46,6 +46,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "dc_spd_project_dense_fast": (".dynamic_contact", "dc_spd_project_dense_fast"),
     "dc_spd_project_dense_warp": (".dynamic_contact", "dc_spd_project_dense_warp"),
     "spd_project_9x9_batched_wp": (".dynamic_contact", "spd_project_9x9_batched_wp"),
+    # exact_hvp
+    "ExactHVPDynamicContacts": (".exact_hvp", "ExactHVPDynamicContacts"),
+    "ExactHVPStaticData": (".exact_hvp", "ExactHVPStaticData"),
+    "apply_warp_exact_hvp_batched": (".exact_hvp", "apply_warp_exact_hvp_batched"),
+    "build_exact_hvp_static": (".exact_hvp", "build_exact_hvp_static"),
+    "pack_cloth_dynamic_contacts": (".exact_hvp", "pack_cloth_dynamic_contacts"),
     # surface_ipc
     "SurfaceIPCWarpWorkspace": (".surface_ipc", "SurfaceIPCWarpWorkspace"),
 }

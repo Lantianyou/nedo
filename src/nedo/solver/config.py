@@ -9,6 +9,7 @@ DATNormalMode = Literal["winning_plane", "clip_waste", "avg_contact"]
 DATJacMode = Literal["scaled_tangent", "tangent", "exact_oblique", "iso_ste"]
 SubspaceMode = Literal["anchored_4d", "num_2d"]
 GraphDispatchMode = Literal["auto", "cond_if", "chunk_c3", "eager"]
+HistorySubspaceMode = Literal["conservative", "safeguarded"]
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,13 @@ class NPCOv2Config:
     use_fused_kernels: bool = True
     graph_dispatch_mode: GraphDispatchMode = "auto"
 
+    # Opt-in exact batched Warp FP64 subspace HVP & causal cross-frame history subspace (PI-4)
+    use_exact_subspace_hvp: bool = False
+    use_history_subspace: bool = False
+    history_subspace_window: int = 8
+    history_subspace_max_rank: int = 4
+    history_subspace_mode: HistorySubspaceMode = "safeguarded"
+
 
 @dataclass(frozen=True)
 class SolverBudget:
@@ -105,6 +113,7 @@ __all__ = [
     "DATJacMode",
     "DATNormalMode",
     "GraphDispatchMode",
+    "HistorySubspaceMode",
     "LSMode",
     "NPCOv2Config",
     "SolverBudget",
