@@ -29,10 +29,10 @@ def _forward_argv(module_main: Callable[[], Any], extra_args: list[str]) -> None
     "bench",
     add_help_option=False,
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-    help="Run the unified NeDO V2 benchmark (`nedo.bench_v2.unified`).",
+    help="Run the unified NeDO V2 benchmark with NPCO v2 (`nedo.benchmark.unified_bench`).",
 )
 def eval_bench_cmd(ctx: typer.Context) -> None:
-    from ..bench_v2.unified import main
+    from ..benchmark.unified_bench import main
 
     _forward_argv(main, ctx.args)
 

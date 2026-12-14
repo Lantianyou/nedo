@@ -14,6 +14,7 @@ pinch, lift, stick-slip, and two-way rigid-soft HOI states:
 from __future__ import annotations
 
 import argparse
+import os
 import random
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from ..config import Material, PhysicsConfig, SolverConfig, TetMaterial
 from ..data.cloth.curriculum import ClothCurriculumSampler
@@ -595,6 +597,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Unified coarse subspace trust weight (default: 0.15, or checkpoint value on warm-start)",
     )
+    parser.add_argument(
+        "--amg-refresh-interval",
+        type=int,
+        default=None,
+        help="AMG refresh interval inside each frame (default: 1, or checkpoint value on warm-start)",
+    )
+    parser.add_argument(
+        "--amg-frame-refresh",
+        type=int,
+        default=None,
+        help="AMG frame refresh interval (default: 1, or checkpoint value on warm-start)",
+    )
     parser.add_argument("--lr", type=float, default=8e-4, help="Peak AdamW learning rate")
     parser.add_argument("--min-lr", type=float, default=1e-4, help="Final cosine LR")
     parser.add_argument("--k-choices", type=str, default="8,15", help="Comma-separated K budgets sampled per step")
@@ -608,131 +622,217 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--auto-bench",
         type=str,
+        choices=("funnel", "fast", "standard", "extended"),
         default=None,
-        help="Optional cluster checkpoint screening mode metadata (handled externally by cluster control plane)",
+        help="Emit atomic auto_bench/*.ready checkpoint notices for asynchronous screening/promotion",
+    )
+    parser.add_argument(
+        "--screen-scene",
+        type=str,
+        default="extreme_stiff_1e8_coupled",
+        help="Development screen scene ID published in auto_bench/*.ready events",
+    )
+    parser.add_argument("--screen-k", type=int, default=30, help="Iteration budget K for auto_bench screening")
+    parser.add_argument(
+        "--screen-patience",
+        type=int,
+        default=0,
+        help="Consecutive rejected screens before early stop (0 disables early stop)",
     )
     parser.add_argument("--seed", type=int, default=0, help="Random seed")
     parser.add_argument("--device", type=str, default="cuda", help="Training device")
     return parser
 
 
+def _init_distributed(requested_device: str) -> tuple[int, int, int, torch.device, bool]:
+    """Initialize process group when launched under ``torch.distributed.run`` (WORLD_SIZE > 1)."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    req_dev = torch.device(requested_device)
+    created_pg = False
+    if world_size > 1:
+        if req_dev.type == "cuda":
+            torch.cuda.set_device(local_rank)
+            dev = torch.device(f"cuda:{local_rank}")
+            backend = "nccl"
+        else:
+            dev = torch.device("cpu")
+            backend = "gloo"
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend)
+            created_pg = True
+        return rank, world_size, local_rank, dev, created_pg
+    return 0, 1, 0, req_dev, False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    dev = torch.device(args.device)
-    torch.manual_seed(args.seed)
-    k_choices = tuple(int(tok.strip()) for tok in args.k_choices.split(",") if tok.strip())
+    if args.amg_refresh_interval is not None and args.amg_refresh_interval < 1:
+        raise ValueError(f"--amg-refresh-interval must be >= 1, got {args.amg_refresh_interval}")
+    if args.amg_frame_refresh is not None and args.amg_frame_refresh < 1:
+        raise ValueError(f"--amg-frame-refresh must be >= 1, got {args.amg_frame_refresh}")
+    if args.screen_k < 1:
+        raise ValueError(f"--screen-k must be >= 1, got {args.screen_k}")
+    if args.screen_patience < 0:
+        raise ValueError(f"--screen-patience must be >= 0, got {args.screen_patience}")
 
-    train_cfg = NPCOv2TrainConfig(
-        total_steps=args.steps,
-        lr=args.lr,
-        min_lr=args.min_lr,
-        episodes_per_step=args.episodes_per_step,
-        k_choices=k_choices,
-        max_escalations_train=args.max_escalations_train,
-        log_interval=args.log_interval,
-        save_interval=args.save_interval,
-        seed=args.seed,
-    )
+    rank, world_size, _local_rank, dev, created_pg = _init_distributed(args.device)
+    try:
+        rank_seed = int(args.seed) + 1000 * rank
+        torch.manual_seed(rank_seed)
+        k_choices = tuple(int(tok.strip()) for tok in args.k_choices.split(",") if tok.strip())
 
-    episodes: list[TrainingEpisode] = []
-    if args.cloth_count > 0:
-        episodes.extend(_build_proc_cloth_episodes(dev, count=args.cloth_count, horizon=args.horizon, seed=args.seed))
-    if args.tet_count > 0:
-        episodes.extend(_build_tet_episodes(dev, count=args.tet_count, horizon=args.horizon, seed=args.seed))
-    if args.coupled_per_combo > 0:
-        episodes.extend(
-            _build_coupled_episodes(dev, per_combo=args.coupled_per_combo, horizon=args.horizon, seed=args.seed)
+        train_cfg = NPCOv2TrainConfig(
+            total_steps=args.steps,
+            lr=args.lr,
+            min_lr=args.min_lr,
+            episodes_per_step=args.episodes_per_step,
+            k_choices=k_choices,
+            max_escalations_train=args.max_escalations_train,
+            log_interval=args.log_interval,
+            save_interval=args.save_interval,
+            seed=args.seed,
+            auto_bench=args.auto_bench,
+            screen_scene=args.screen_scene,
+            screen_k=args.screen_k,
+            screen_patience=args.screen_patience,
         )
-    if args.hoi_count > 0:
-        episodes.extend(_build_hoi_episodes(dev, count=args.hoi_count, horizon=args.horizon, seed=args.seed))
-    if not args.no_contact_manip:
-        episodes.extend(_build_contact_manip_episodes(dev, horizon=args.horizon))
-    if args.garment_count > 0:
-        if args.dataset_root is None:
-            raise ValueError("--dataset-root is required when --garment-count > 0")
-        episodes.extend(
-            _build_garment_rollout_episodes(
-                dev,
-                dataset_root=args.dataset_root,
-                count=args.garment_count,
-                horizon=args.garment_horizon,
-                family_slots=args.garment_family_slots,
-                seed=args.seed,
+
+        episodes: list[TrainingEpisode] = []
+        if args.cloth_count > 0:
+            episodes.extend(_build_proc_cloth_episodes(dev, count=args.cloth_count, horizon=args.horizon, seed=rank_seed))
+        if args.tet_count > 0:
+            episodes.extend(_build_tet_episodes(dev, count=args.tet_count, horizon=args.horizon, seed=rank_seed))
+        if args.coupled_per_combo > 0:
+            episodes.extend(
+                _build_coupled_episodes(dev, per_combo=args.coupled_per_combo, horizon=args.horizon, seed=rank_seed)
             )
-        )
-    if args.tet_untangle_count > 0:
-        episodes.extend(
-            _build_tet_untangle_episodes(
-                dev,
-                count=args.tet_untangle_count,
-                horizon=args.horizon,
-                seed=args.seed,
+        if args.hoi_count > 0:
+            episodes.extend(_build_hoi_episodes(dev, count=args.hoi_count, horizon=args.horizon, seed=rank_seed))
+        if not args.no_contact_manip:
+            episodes.extend(_build_contact_manip_episodes(dev, horizon=args.horizon))
+        if args.garment_count > 0:
+            if args.dataset_root is None:
+                raise ValueError("--dataset-root is required when --garment-count > 0")
+            episodes.extend(
+                _build_garment_rollout_episodes(
+                    dev,
+                    dataset_root=args.dataset_root,
+                    count=args.garment_count,
+                    horizon=args.garment_horizon,
+                    family_slots=args.garment_family_slots,
+                    seed=rank_seed,
+                )
             )
-        )
-    pool = EpisodePool(episodes, seed=args.seed)
+        if args.tet_untangle_count > 0:
+            episodes.extend(
+                _build_tet_untangle_episodes(
+                    dev,
+                    count=args.tet_untangle_count,
+                    horizon=args.horizon,
+                    seed=rank_seed,
+                )
+            )
+        pool = EpisodePool(episodes, seed=rank_seed)
 
-    if args.init_checkpoint is not None:
-        model, loaded_cfg, meta = load_npco_v2_checkpoint(
-            args.init_checkpoint,
-            device=dev,
-            use_ema=True,
-            eval_mode=False,
-        )
-        solver_cfg = replace(
-            loaded_cfg,
-            w_d=(loaded_cfg.w_d if args.w_d is None else float(args.w_d)),
-            w_c=(loaded_cfg.w_c if args.w_c is None else float(args.w_c)),
-            bptt_window=1,
-            amg_refresh_interval=1,
-            amg_frame_refresh=1,
-            use_core_cuda_graph=False,
-            use_fused_kernels=(dev.type == "cuda"),
-        )
-        print(
-            f"[npco-v2] warm-started from {args.init_checkpoint} "
-            f"(step={meta.get('step', '?')}, width={solver_cfg.width}, w_d={solver_cfg.w_d}, w_c={solver_cfg.w_c})",
-            flush=True,
-        )
-    else:
-        default_cfg = NPCOv2Config()
-        solver_cfg = NPCOv2Config(
-            width=args.width,
-            latent_dim=args.latent_dim,
-            use_learned_vcycle=True,
-            w_d=(default_cfg.w_d if args.w_d is None else float(args.w_d)),
-            w_c=(default_cfg.w_c if args.w_c is None else float(args.w_c)),
-            bptt_window=1,
-            use_fused_kernels=(dev.type == "cuda"),
-        )
-        model = NPCOv2Net(
-            use_learned_vcycle=solver_cfg.use_learned_vcycle,
-            width=solver_cfg.width,
-            latent_dim=solver_cfg.latent_dim,
-        ).to(dev)
-    print(
-        f"[npco-v2] params={count_parameters(model):,} | total_episodes={len(episodes)} "
-        f"| families={pool.families} | steps={args.steps} | K={k_choices} "
-        f"| w_d={solver_cfg.w_d} w_c={solver_cfg.w_c}",
-        flush=True,
-    )
+        if args.init_checkpoint is not None:
+            model, loaded_cfg, meta = load_npco_v2_checkpoint(
+                args.init_checkpoint,
+                device=dev,
+                use_ema=True,
+                eval_mode=False,
+            )
+            solver_cfg = replace(
+                loaded_cfg,
+                w_d=(loaded_cfg.w_d if args.w_d is None else float(args.w_d)),
+                w_c=(loaded_cfg.w_c if args.w_c is None else float(args.w_c)),
+                bptt_window=1,
+                amg_refresh_interval=(
+                    loaded_cfg.amg_refresh_interval
+                    if args.amg_refresh_interval is None
+                    else int(args.amg_refresh_interval)
+                ),
+                amg_frame_refresh=(
+                    loaded_cfg.amg_frame_refresh
+                    if args.amg_frame_refresh is None
+                    else int(args.amg_frame_refresh)
+                ),
+                use_core_cuda_graph=False,
+                use_fused_kernels=(dev.type == "cuda"),
+            )
+            if rank == 0:
+                print(
+                    f"[npco-v2] warm-started from {args.init_checkpoint} "
+                    f"(step={meta.get('step', '?')}, width={solver_cfg.width}, "
+                    f"w_d={solver_cfg.w_d}, w_c={solver_cfg.w_c}, "
+                    f"amg_refresh={solver_cfg.amg_refresh_interval})",
+                    flush=True,
+                )
+        else:
+            default_cfg = NPCOv2Config()
+            solver_cfg = NPCOv2Config(
+                width=args.width,
+                latent_dim=args.latent_dim,
+                use_learned_vcycle=True,
+                w_d=(default_cfg.w_d if args.w_d is None else float(args.w_d)),
+                w_c=(default_cfg.w_c if args.w_c is None else float(args.w_c)),
+                amg_refresh_interval=(
+                    default_cfg.amg_refresh_interval
+                    if args.amg_refresh_interval is None
+                    else int(args.amg_refresh_interval)
+                ),
+                amg_frame_refresh=(
+                    default_cfg.amg_frame_refresh
+                    if args.amg_frame_refresh is None
+                    else int(args.amg_frame_refresh)
+                ),
+                bptt_window=1,
+                use_fused_kernels=(dev.type == "cuda"),
+            )
+            torch.manual_seed(args.seed)
+            model = NPCOv2Net(
+                use_learned_vcycle=solver_cfg.use_learned_vcycle,
+                width=solver_cfg.width,
+                latent_dim=solver_cfg.latent_dim,
+            ).to(dev)
 
-    trainer = NPCOv2Trainer(model, solver_cfg, train_cfg, pool)
+        # Ensure all DDP ranks start with bit-identical initial parameters
+        if world_size > 1 and dist.is_initialized():
+            for p in model.parameters():
+                dist.broadcast(p.data, src=0)
+            for b in model.buffers():
+                dist.broadcast(b.data, src=0)
 
-    def _log(m: TrainStepMetrics) -> None:
-        if m.step == 1 or m.step % train_cfg.log_interval == 0 or m.step == args.steps:
-            fam_str = " ".join(f"{k}={v:.3f}" for k, v in sorted(m.family_losses.items()))
+        if rank == 0:
             print(
-                f"[step {m.step:04d}/{args.steps}] loss={m.loss_total:.4f} "
-                f"(acc={m.loss_acc:.4f} prop={m.loss_prop:.4f} feas={m.loss_feas:.4f}) "
-                f"| gnorm={m.grad_norm:.3f} | t0_acc={m.tier0_accept_rate * 100:.1f}% "
-                f"| lr={m.lr:.2e} | {m.wall_ms:.0f}ms | {fam_str}",
+                f"[npco-v2] params={count_parameters(model):,} | world_size={world_size} "
+                f"| total_episodes={len(episodes)} | families={pool.families} | steps={args.steps} "
+                f"| K={k_choices} | w_d={solver_cfg.w_d} w_c={solver_cfg.w_c} "
+                f"| amg_refresh={solver_cfg.amg_refresh_interval}",
                 flush=True,
             )
 
-    trainer.train(args.steps, out_dir=args.out_dir, on_step=_log)
-    return 0
+        trainer = NPCOv2Trainer(model, solver_cfg, train_cfg, pool, rank=rank, world_size=world_size)
+
+        def _log(m: TrainStepMetrics) -> None:
+            if m.step == 1 or m.step % train_cfg.log_interval == 0 or m.step == args.steps:
+                fam_str = " ".join(f"{k}={v:.3f}" for k, v in sorted(m.family_losses.items()))
+                print(
+                    f"[step {m.step:04d}/{args.steps}] loss={m.loss_total:.4f} "
+                    f"(acc={m.loss_acc:.4f} prop={m.loss_prop:.4f} feas={m.loss_feas:.4f}) "
+                    f"| gnorm={m.grad_norm:.3f} | t0_acc={m.tier0_accept_rate * 100:.1f}% "
+                    f"| lr={m.lr:.2e} | {m.wall_ms:.0f}ms | {fam_str}",
+                    flush=True,
+                )
+
+        trainer.train(args.steps, out_dir=args.out_dir, on_step=_log)
+        return 0
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 __all__ = ["build_parser", "main"]
