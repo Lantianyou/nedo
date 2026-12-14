@@ -1328,8 +1328,18 @@ class EquivOptV4(EquivOptV3):
             return True
         return False
 
-    def _modulate(self, direction: torch.Tensor, rms: torch.Tensor, previous_scale: torch.Tensor) -> torch.Tensor:
-        return direction
+    def _modulate(
+        self, direction: torch.Tensor, rms: torch.Tensor, previous_scale: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return direction, None
+
+    def _history_log_scale(
+        self,
+        log_scale: torch.Tensor,
+        gate: torch.Tensor | None,
+        lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return log_scale
 
     def _encode_v4(
         self,
@@ -1400,13 +1410,13 @@ class EquivOptV4(EquivOptV3):
         pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
         fb = self._feedback_single(raw_g[0], lg[0], lu[0]).to(pooled.dtype)
         controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
-        scaled_dir = self._modulate(scaled_dir.unsqueeze(0), g_rms, u_scale)
+        scaled_dir, gate = self._modulate(scaled_dir.unsqueeze(0), g_rms, u_scale)
         if normalize_backward:
             scaled_dir = _NormalizeBackward.apply(scaled_dir)
             controller = _NormalizeBackward.apply(controller)
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp() * scaled_dir
-        return update, log_scale, raw_g
+        return update, self._history_log_scale(log_scale, gate), raw_g
 
     def forward(
         self,
@@ -1464,14 +1474,14 @@ class EquivOptV4(EquivOptV3):
         u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
         scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_scale)
         ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
-        scaled_dir = self._modulate(scaled_dir, g_rms, u_scale)
+        scaled_dir, gate = self._modulate(scaled_dir, g_rms, u_scale)
         scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
         pooled = _pool_mean(ns, lengths, node_ids)[:, None]
         fb = self._feedback_packed(raw_g, lg, lu, lengths, node_ids).to(pooled.dtype)
         controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
-        return update, log_scale, raw_g
+        return update, self._history_log_scale(log_scale, gate, lengths), raw_g
 
 
 # ---------------------------------------------------------------------------
@@ -1647,11 +1657,42 @@ class EquivOptV5Gated(EquivOptV5Plain):
         super().__init__(**kwargs)
         self.log_gain = nn.Parameter(torch.zeros(()))
 
-    def _modulate(self, direction: torch.Tensor, rms: torch.Tensor, previous_scale: torch.Tensor) -> torch.Tensor:
+    def _modulate(
+        self, direction: torch.Tensor, rms: torch.Tensor, previous_scale: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Share the direction head's per-mesh backward normalization, including for log_gain.
         log_ratio = rms.log() - previous_scale.log().mean(dim=-1, keepdim=True)
         gate = torch.sigmoid(log_ratio + self.log_gain)
-        return direction * torch.where(rms > torch.finfo(rms.dtype).tiny, gate, 0.0)
+        gate = torch.where(rms > torch.finfo(rms.dtype).tiny, gate, 0.0)
+        return direction * gate, gate
+
+
+class EquivOptV5Feedback(EquivOptV5Gated):
+    """Feed the small-gradient gate into the stored next-step nominal log-scale.
+
+    The current-step update is bit-for-bit identical to EquivOptV5Gated. Only
+    the returned next History.log_scale changes to ``(log_scale + log(gate))``
+    clamped at ``MIN_LOG_SCALE`` (-20.0), or ``-20.0`` when gradient RMS is zero
+    while keeping the applied displacement strictly zero. The stored value is a
+    gated nominal amplitude, not the true displacement RMS.
+    """
+
+    def _history_log_scale(
+        self,
+        log_scale: torch.Tensor,
+        gate: torch.Tensor | None,
+        lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if gate is None:
+            return log_scale
+        if lengths is not None:
+            starts = (lengths.cumsum(0) - lengths).clamp_max(gate.shape[0] - 1)
+            gate = torch.where(lengths[:, None] > 0, gate[starts], 0.0).unsqueeze(1)
+        gate_f = gate.to(log_scale.dtype)
+        active = gate_f > torch.finfo(log_scale.dtype).tiny
+        safe_gate = torch.where(active, gate_f, 1.0)
+        gated = (log_scale + safe_gate.log()).clamp_min(MIN_LOG_SCALE)
+        return torch.where(active, gated, MIN_LOG_SCALE)
 
 
 # ---------------------------------------------------------------------------
@@ -1680,6 +1721,8 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV5Plain(**kwargs)
     if arch == "equiv_v5_gated":
         return EquivOptV5Gated(**kwargs)
+    if arch == "equiv_v5_feedback":
+        return EquivOptV5Feedback(**kwargs)
     if arch == "equiv_v5":
         return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")

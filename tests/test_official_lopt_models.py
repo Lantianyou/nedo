@@ -12,6 +12,7 @@ from research.official_lopt.models import (
     EquivOptV3,
     EquivOptV4,
     EquivOptV5,
+    EquivOptV5Feedback,
     EquivOptV5Gated,
     EquivOptV5Plain,
     EquivVectorScalarOpt,
@@ -269,7 +270,7 @@ def test_equiv_v4_post_rms_equivariance_and_packed_parity() -> None:
     assert float((ls_r - ls_p).abs().max()) < 1e-5
 
 
-@pytest.mark.parametrize("cls", [EquivOptV5, EquivOptV5Plain, EquivOptV5Gated])
+@pytest.mark.parametrize("cls", [EquivOptV5, EquivOptV5Plain, EquivOptV5Gated, EquivOptV5Feedback])
 def test_equiv_v5_equivariance_overflow_and_step0_grads(cls) -> None:
     """Verify EquivOptV5 exact O(3) equivariance, 1e30 overflow immunity, and step-0 gradients."""
     torch.manual_seed(11)
@@ -392,7 +393,7 @@ def test_extreme_radial_clip_and_backward_normalization(device) -> None:
         assert x.grad[sl].norm().item() == pytest.approx(0 if i == 1 else 1, abs=2e-6)
 
 
-@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5, EquivOptV5Plain, EquivOptV5Gated])
+@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5, EquivOptV5Plain, EquivOptV5Gated, EquivOptV5Feedback])
 @pytest.mark.parametrize("post_rms", [False, True])
 def test_history_extremes_single_packed_and_inference(cls, post_rms, device) -> None:
     from nedo.state import History
@@ -428,7 +429,7 @@ def test_history_extremes_single_packed_and_inference(cls, post_rms, device) -> 
         net.zero_grad(set_to_none=True)
 
 
-@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5, EquivOptV5Plain, EquivOptV5Gated])
+@pytest.mark.parametrize("cls", [EquivOptV4, EquivOptV5, EquivOptV5Plain, EquivOptV5Gated, EquivOptV5Feedback])
 def test_feedback_history_threshold_invariant_under_rotation(cls):
     # Same norm on both sides of the rotation, but no rotated component exceeds 1e-12.
     aligned = torch.tensor([[1.2e-12, 0.0, 0.0]])
@@ -473,17 +474,20 @@ def test_v5_plain_keeps_shared_initialization_and_rng() -> None:
     from research.official_lopt.models import build_model
 
     states = {}
-    for arch in ("equiv_v5", "equiv_v5_plain", "equiv_v5_gated"):
+    for arch in ("equiv_v5", "equiv_v5_plain", "equiv_v5_gated", "equiv_v5_feedback"):
         torch.manual_seed(13)
         net = build_model(arch, **recipe.model(dict(arch=arch, post_rms=True)))
         states[arch] = net.state_dict(), torch.get_rng_state()
     ref, rng = states["equiv_v5"]
-    for arch in ("equiv_v5_plain", "equiv_v5_gated"):
+    for arch in ("equiv_v5_plain", "equiv_v5_gated", "equiv_v5_feedback"):
         current, actual_rng = states[arch]
         assert torch.equal(rng, actual_rng)
         for key, tensor in ref.items():
             expected = tensor[:, [0, 1, 2, 3, 6]] if key == "vec_in.weight" else tensor
             assert torch.equal(current[key], expected), key
+    assert set(states["equiv_v5_gated"][0]) == set(states["equiv_v5_feedback"][0])
+    for key, tensor in states["equiv_v5_gated"][0].items():
+        assert torch.equal(states["equiv_v5_feedback"][0][key], tensor), key
 
 
 def test_v5_gated_vanishing_gradient_and_mesh_isolation() -> None:
@@ -518,3 +522,97 @@ def test_v5_gated_vanishing_gradient_and_mesh_isolation() -> None:
     (packed * gradients.masked_fill(mask[:, None], 0)).sum().backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net.parameters())
     assert net.log_gain.grad is not None and net.log_gain.grad.abs() > 0
+
+
+def test_v5_feedback_history_zero_grad_and_gated_parity() -> None:
+    from research.official_lopt.models import MIN_LOG_SCALE, _free_rms_single
+
+    from nedo.state import History
+
+    torch.manual_seed(41)
+    gated = EquivOptV5Gated(width=32, n_vecs=6, depth=1, two_hop=False, post_rms=True)
+    _randomize_last_layers(gated, seed=42)
+    with torch.no_grad():
+        gated.log_gain.fill_(0.35)
+    feedback = EquivOptV5Feedback(width=32, n_vecs=6, depth=1, two_hop=False, post_rms=True)
+    feedback.load_state_dict(gated.state_dict())
+
+    graph = _DummyGraph.grid(3, 4)
+    joined = _join_graphs([graph] * 3)
+    torch.manual_seed(43)
+    g = torch.randn(12, 3)
+    gradients = torch.cat([g * x for x in (0.0, 1e-9, 1e-4)])
+    mask = torch.zeros(len(gradients), dtype=torch.bool)
+    mask[::12] = True
+    gradients[mask] = 1e30
+    last_g = torch.zeros_like(gradients)
+    last_u = torch.zeros_like(gradients)
+    last_g[:12] = g
+    last_u[:12] = g * 1e-4
+    # Mesh 0: zero grad with large nominal log_scale; mesh 1: tiny grad clamps to -20;
+    # mesh 2: moderate gate stays strictly above -20 and below nominal log_scale.
+    ls = torch.stack(
+        [
+            torch.full((1, 3), 5.0),
+            torch.full((1, 3), math.log(1e-4)),
+            torch.full((1, 3), math.log(1e-4)),
+        ]
+    )
+    lengths = torch.tensor([12, 12, 12])
+    ids = torch.arange(3).repeat_interleave(lengths)
+
+    u_g, ls_g, _ = gated.forward_packed_raw(gradients, last_g, last_u, ls, mask, lengths, ids, joined)
+    u_f, ls_f, _ = feedback.forward_packed_raw(gradients, last_g, last_u, ls, mask, lengths, ids, joined)
+
+    # Current-step update must be bit-for-bit identical; zero-grad update strictly zero.
+    assert torch.equal(u_f, u_g)
+    assert not u_f[:12].any() and not u_f[mask].any()
+    assert torch.isfinite(ls_f).all() and torch.isfinite(ls_g).all()
+
+    # Zero-grad mesh: history log_scale strictly -20 for feedback, unchanged nominal for gated.
+    assert torch.equal(ls_f[0], torch.full((1, 3), MIN_LOG_SCALE))
+    assert float(ls_g[0].min()) > 0.0
+
+    # Tiny-grad mesh: gated log_scale clamps to -20 while nominal stays well above -20.
+    assert torch.equal(ls_f[1], torch.full((1, 3), MIN_LOG_SCALE))
+    assert float(ls_g[1].min()) > MIN_LOG_SCALE + 5.0
+
+    # Moderate-grad mesh: exact (nominal + log(gate)).clamp_min(-20), distinct from true update RMS.
+    m2 = ids == 2
+    rms2 = _free_rms_single(gradients[m2][None].masked_fill(mask[m2][None, :, None], 0), mask[m2])
+    u_scale2 = ls[2:3].exp().clamp_min(torch.finfo(torch.float32).tiny)
+    gate2 = torch.sigmoid(rms2.log() - u_scale2.log().mean(dim=-1, keepdim=True) + gated.log_gain)
+    expected_ls2 = (ls_g[2:3] + gate2.log()).clamp_min(MIN_LOG_SCALE)
+    torch.testing.assert_close(ls_f[2:3], expected_ls2)
+    assert float(ls_f[2].max()) < float(ls_g[2].min()) - 1e-2
+    assert float(ls_f[2].min()) > MIN_LOG_SCALE + 1.0
+    free_u2 = u_f[m2][~mask[m2]]
+    true_rms2 = float(free_u2.square().mean().sqrt())
+    assert abs(float(ls_f[2].exp().mean()) - true_rms2) > 1e-5 * true_rms2
+
+    # Single, packed, and infer parity + bit-for-bit update parity with EquivOptV5Gated.
+    for i in range(3):
+        m = ids == i
+        gi = gradients[m][None]
+        lgi, lui, lsi, mi = last_g[m][None], last_u[m][None], ls[i : i + 1], mask[m]
+        ug_s, hg_s = gated(gradient=gi, history=History(lgi, lui, lsi), pinned=mi, graph=graph)
+        uf_s, hf_s = feedback(gradient=gi, history=History(lgi, lui, lsi), pinned=mi, graph=graph)
+        uf_i, lsf_i, _ = feedback._single_step(gi, lgi, lui, lsi, mi, graph, normalize_backward=False)
+        assert torch.equal(uf_s, ug_s)
+        assert torch.equal(uf_i, uf_s)
+        assert torch.equal(lsf_i, hf_s.log_scale)
+        torch.testing.assert_close(u_f[m], uf_s[0], atol=1e-12, rtol=1e-4)
+        torch.testing.assert_close(ls_f[i], hf_s.log_scale[0])
+
+    # First step from History.zeros produces bit-for-bit identical displacement.
+    h0 = History.zeros(torch.zeros((1, 12, 3)), 1e-4)
+    u0_g, h1_g = gated(gradient=gradients[24:36][None], history=h0, pinned=mask[24:36], graph=graph)
+    u0_f, h1_f = feedback(gradient=gradients[24:36][None], history=h0, pinned=mask[24:36], graph=graph)
+    assert torch.equal(u0_f, u0_g)
+    assert float(h1_f.log_scale.max()) < float(h1_g.log_scale.min())
+
+    # Finite gradients through both update and returned history log_scale (including zero-grad/clamped).
+    loss = (u_f * gradients.masked_fill(mask[:, None], 0)).sum() + ls_f.sum() * 1e-3
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in feedback.parameters())
+    assert feedback.log_gain.grad is not None and feedback.log_gain.grad.abs() > 0
