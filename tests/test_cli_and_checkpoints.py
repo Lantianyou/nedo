@@ -152,3 +152,22 @@ def test_typer_cli_help_and_retired_multiphysics_removed() -> None:
 def test_locked_exam_load_optimizer_stub_raises_not_implemented(tmp_path: Path) -> None:
     with pytest.raises(NotImplementedError, match="load_npco_v2_checkpoint"):
         load_optimizer(tmp_path / "legacy.pt", device="cpu")
+
+
+def test_bundled_npco_v2_checkpoint_loads_and_inspects() -> None:
+    ckpt = REPO_ROOT / "checkpoints" / "npco_v2.pt"
+    assert ckpt.is_file(), f"Missing bundled NPCO v2 checkpoint at {ckpt}"
+    model, cfg, meta = load_npco_v2_checkpoint(ckpt, device="cpu", use_ema=True, eval_mode=True)
+    assert isinstance(model, NPCOv2Net)
+    assert cfg.width == 64
+    assert cfg.latent_dim == 16
+    assert cfg.w_d == pytest.approx(0.35)
+    assert cfg.w_c == pytest.approx(0.15)
+    assert int(meta["step"]) > 0
+
+    res = runner.invoke(app, ["inspect", str(ckpt)])
+    assert res.exit_code == 0, res.output
+    info = json.loads(res.stdout)
+    assert info["arch"] == "npco_v2"
+    assert info["schema_version"] == NPCO_V2_SCHEMA_VERSION
+    assert info["parameters"] == count_parameters(model)
