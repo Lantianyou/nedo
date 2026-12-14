@@ -14,7 +14,27 @@ just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- python -m scripts.research
 just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- python -m scripts.research.official_perturbation --vertex 19484 --field positions --inject-step 2 --steps 60 --ulps 1 4 16 --out "$OUT/local"
 ```
 
-输入固定为发布版 `5f9e94f` 的 `basketball`、原始资产和在线权重。使用[确定性回放](DETERMINISM.md)的 PyTorch 严格模式、Warp 确定性归约和官方 FusedOptimizer，关闭 CUDA Graph。前缀长度、注入时点、字段、顶点、步幅和方向种子均写入 `inputs.json`。
+对自训检查点（如官方架构重训、V4、V5）运行同样的 `basketball` 诊断时，必须同时显式传入绝对路径、64 位小写十六进制 SHA-256、权重分支（`online` 或 `ema`）和训练步号。
+
+```bash
+just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- \
+  python -m scripts.research.official_perturbation \
+  --out "$OUT/candidate" \
+  --weights /absolute/path/to/weights_500000.pt \
+  --sha256 "$SHA256" \
+  --kind ema \
+  --step 500000 \
+  --steps 10
+```
+
+省略这四个参数时加载发布版 `5f9e94f` 的 `basketball`、原始资产和在线权重。使用[确定性回放](DETERMINISM.md)的 PyTorch 严格模式、Warp 确定性归约和对应架构的推理后端，关闭 CUDA Graph。前缀长度、注入时点、字段、顶点、步幅、方向种子和已核验的实际检查点身份均写入 `inputs.json` 与 `report.json`。
+
+### 检查点校验与推理后端
+
+- `--weights`、`--sha256`、`--kind`、`--step` 要么全部省略（默认发布权重），要么同时提供。单次读入原始字节后立即校验 SHA-256，并用同一份字节反序列化，运行结束前复核磁盘文件及 `models.py` 未被改写。
+- 非发布检查点必须具备正整数 `step`、与 `--kind` 对应的非空有限权重张量（`online` -> `network`，`ema` -> `ema_state_dict`），以及内置 `provenance`。其中 `provenance.source_sha256` 须匹配锁定的官方 `5f9e94f` 源码摘要，`provenance.model_source_sha256` 对官方架构须为 `null`，对 V4/V5 等自定义架构须严格匹配当前 `research/official_lopt/models.py` 的 SHA-256。缺少 `provenance` 的旧版 v1 检查点（或与同目录 `meta.json` / `metadata.json` 冲突的检查点）会在创建输出目录前直接拒绝。
+- 官方架构 `width=96, depth=1` 走官方 `FusedOptimizer`（其他官方宽高走 `LearnedOptimizer`）。V4/V5 等自定义架构通过 `build_model` 走各自的 eager `EquivOptV4` / `EquivOptV5` 后端，不启用 `FusedEquivV4` 或 `torch.compile`，并拒绝 `width=96, depth=1` 的非官方歧义配置。求解器初始化后逐张量核对加载参数与选定分支完全一致。
+- 报告延续原有 `report.json` 结构（`inputs`、`zero_reproduced`、`trials`），在 `inputs` 中记录实际身份（`weights`、`weights_path`、`weights_kind`、`step`、`arch`、`backend`、`release_checkpoint`、`native_unmodified_path=false`、`model`）及每个 trial 的 `rollout.runtime.model` 和 `rollout.runtime.backend`。该诊断运行在 `cuda_graph=false` 的确定性插桩路径上，不能据此宣称原生 CUDA Graph 路径逐位确定或物理安全，也不替代正式 `study.py` 验收。
 
 - `baseline` 完全不写回。随后 `zero` 经过扰动代码并写回 0 ULP，验证每一步和注入后第一步全部迭代的记录一致，也核对官方保存帧和除耗时外的物理量。各组注入前的状态摘要覆盖位置、速度、上次速度、网络历史、碰撞快照、固定点和网格排列。
 - `division` 只在全网格速度测试中运行。仅在注入步骤将速度改成位移除以 FP32 时间步张量，用于重放已定位的图内除法差异。下一步恢复原始算术。它与持续开启 CUDA Graph 的实验不同。
@@ -49,3 +69,11 @@ just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- python -m scripts.research
 本次七份完整报告共 38 条轨迹，含重复基线和零扰动。零扰动均逐位通过，全部逐步坏边率为零。这些观测没有覆盖历史事件所在的第 5100 步附近。
 
 集群证据目录为 `/data/shared/runs/unified/perturbation-5ab6d3d8/`。快照 `45f5bbedfe` 的完整实验为 `v2-317`、`v2-318`、`v2-319`、`v2-local-10646`、`v2-local-4206`、`v2-velocity-local` 和 `v2-position-local`，最后两组的顶点编号均为 19484。早期没有最终报告的目录未进入结果。
+
+## 自训检查点扩展实测 · 2026-12-15
+
+三组旧的 500k 权重缺少来源记录。两份自定义权重还使用了不同版本的模型代码。入口在创建输出目录前拒绝了这三份检查点。
+
+在集群上另用短训的官方架构（32 步）、V4 和 V5（各 4 步）检查点做 10 步篮球诊断。每组的在线和 EMA 两种分支都通过零对照，两种分支的注入前状态不同。实际推理后端依次是 `FusedOptimizer`、`EquivOptV4` 和 `EquivOptV5`。更早的 4 步官方架构 EMA 检查点在 `division` 中没有改变任何速度分量，此次诊断被拒绝，不能把无效注入计为鲁棒。
+
+对应集群目录为 `/data/shared/runs/unified/p03-smoke-{official,v4,v5}-20261215/`。这些短程诊断无法证明完整轨迹稳定。

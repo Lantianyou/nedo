@@ -92,16 +92,18 @@ def trial(folder: Path, plan: Path, steps: int, mode="native", eager=False) -> d
         return inspect_rollout(folder, work, plan, steps, runtime)
 
 
-def inspect_rollout(folder, work, plan, steps, runtime):
+def inspect_rollout(folder, work, plan, steps, runtime, weights=WEIGHTS):
     """Validate official JSON and saved tensors, also for in-process diagnostic runs."""
     result = parse((folder / "result.json").read_bytes())
     rows = [parse(line) for line in (folder / "metrics.jsonl").read_bytes().splitlines()]
     metrics, terms = telemetry(CASE)
+    expected_weights = str(Path(weights).resolve())
     if (
         result["status"] != "complete"
         or result["case"] != CASE
         or result["failure"]
-        or result["weights"] != str(WEIGHTS.resolve())
+        or result["weights"] != expected_weights
+        or (runtime is not None and "model" in runtime and runtime["model"]["weights"] != expected_weights)
         or result["steps"] != steps
         or result["total_steps"] != steps
         or sha(folder / "plan.yaml") != sha(plan)

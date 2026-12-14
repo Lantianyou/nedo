@@ -12,6 +12,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from research.official_lopt.protocol import PINS, ROOT, plan_for, sha, validate_source
+from scripts.research.official_checkpoint import (
+    CheckpointSpec,
+    add_checkpoint_args,
+    has_custom_checkpoint_args,
+    load_verified_checkpoint,
+    parse_checkpoint_args,
+    release_spec,
+    verify_checkpoint_unchanged,
+)
 
 # Per logical thread, per target array. See 5f9e94f nedo/energy/{kernels,stitch}.py.
 # Elasticity has 3 face + 4 hinge updates. Stitch has 3 seam + 1 attachment.
@@ -162,7 +171,7 @@ def prepared():
     )
 
 
-def rollout(mode, plan, output, eager):
+def rollout(mode, plan, output, eager, checkpoint: CheckpointSpec | None = None):
     import infer
     import torch
     from research.official_lopt.reference import _hash
@@ -170,6 +179,13 @@ def rollout(mode, plan, output, eager):
     from nedo.nn.fused import FusedOptimizer
     from nedo.solver.graph import IterationGraph
     from nedo.solver.solver import Solver
+
+    spec = release_spec() if checkpoint is None else checkpoint
+    state, model_meta = load_verified_checkpoint(spec)
+    official = model_meta["arch"] == "official"
+    expected = model_meta["expected_backend"]
+    expected_network_cls = "LearnedOptimizer" if official else expected
+    use_fused_official = expected == "FusedOptimizer"
 
     strict = mode in ("torch", "both")
     warp = mode in ("warp", "both")
@@ -182,37 +198,75 @@ def rollout(mode, plan, output, eager):
         masses.append(_hash(self.model.vertex_mass))
         if self.config.cuda_graph == eager or self.config.iterations != 20:
             raise ValueError("unexpected solver configuration")
+        if type(self.network).__name__ != expected_network_cls:
+            raise ValueError(
+                f"unexpected network class: expected {expected_network_cls}, got {type(self.network).__name__}"
+            )
+        if getattr(self.network, "_use_fused", False) or getattr(self.network, "_compiled_infer", None) is not None:
+            raise ValueError("unexpected diagnostic fusion or compilation enabled on solver network")
+        actual = self.network.state_dict()
+        if actual.keys() != state.keys() or any(not torch.equal(actual[k].cpu(), t) for k, t in state.items()):
+            raise ValueError("solver parameters differ from selected checkpoint")
 
     def record_backend(self):
         net = network(self)
-        networks.add(type(net).__name__)
-        if not isinstance(net, FusedOptimizer):
-            raise ValueError("expected fused inference")
+        backend_name = type(net).__name__
+        networks.add(backend_name)
+        if backend_name != expected or isinstance(net, FusedOptimizer) != use_fused_official:
+            raise ValueError(f"unexpected inference backend: expected {expected}, got {backend_name}")
+        if not use_fused_official and net is not self.network:
+            raise ValueError(f"expected direct model backend {expected}, got {backend_name}")
         return net
 
     def record_capture(self, *args, **kwargs):
         capture(self, *args, **kwargs)
         captures.append(True)
 
+    checkpoint_path = Path(model_meta["weights"])
     with ExitStack() as stack:
         stack.enter_context(patch.object(Solver, "__init__", record_mass))
         stack.enter_context(patch.object(Solver, "inference_network", record_backend))
         stack.enter_context(patch.object(IterationGraph, "__init__", record_capture))
+        if not model_meta["is_release"]:
+
+            def verified_load(path):
+                if Path(path).resolve() != checkpoint_path:
+                    raise ValueError(f"unexpected checkpoint path passed to infer: {path}")
+                return None
+
+            stack.enter_context(patch.object(infer, "load_checkpoint", verified_load))
+            stack.enter_context(
+                patch.object(
+                    infer,
+                    "inference_weights",
+                    lambda _: {"network": state, "config": {"network": model_meta["model_config"]}},
+                )
+            )
+        if not official:
+            from research.official_lopt.models import build_model
+
+            stack.enter_context(
+                patch.object(infer, "LearnedOptimizer", lambda **cfg: build_model(model_meta["arch"], **cfg))
+            )
         if warp:
             stack.enter_context(warp_reductions(seen))
-        infer.run_rollout(plan, ROOT / "checkpoints/2026-12-08.pt", output)
-    if len(masses) != 1 or not networks or bool(captures) == eager or (warp and seen != RECORDS.keys()):
+        infer.run_rollout(plan, checkpoint_path, output)
+    verify_checkpoint_unchanged(model_meta)
+    if len(masses) != 1 or networks != {expected} or bool(captures) == eager or (warp and seen != RECORDS.keys()):
         raise RuntimeError(f"incomplete backend coverage: {masses}, {networks}, {len(captures)}, {seen}")
     if torch.are_deterministic_algorithms_enabled() != strict:
         raise RuntimeError("PyTorch determinism changed during rollout")
     return dict(
         mass=masses[0],
         backend=sorted(networks),
+        expected_backend=expected,
+        model=model_meta,
         captures=len(captures),
         torch_deterministic=strict,
         warp_run_to_run=sorted(seen),
         plan_sha256=sha(plan),
         cuda_graph=not eager,
+        native_unmodified_path=False,
     )
 
 
@@ -222,10 +276,14 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
+    add_checkpoint_args(parser)
     args = parser.parse_args()
     probe = args.mode in ("geometry", "prepared")
     if probe != (args.config is None) or (probe and args.eager):
         parser.error("only rollout modes require --config and accept --eager")
+    if probe and has_custom_checkpoint_args(args):
+        parser.error("custom checkpoint flags apply only to rollout modes")
+    spec = release_spec() if probe else parse_checkpoint_args(args, parser)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     sys.path.insert(0, str(ROOT))
     import torch
@@ -242,7 +300,7 @@ def main():
         warp=wp.__version__,
         cuda=torch.version.cuda,
         source=PINS["source_sha256"],
-        release=PINS["release_sha256"],
+        release=PINS["release_sha256"] if spec.is_release else None,
         seed=317,
         worker_sha256=sha(Path(__file__)),
         cublas=os.environ["CUBLAS_WORKSPACE_CONFIG"],
@@ -251,7 +309,7 @@ def main():
         args.out.mkdir(parents=True, exist_ok=True)
         report.update(geometry() if args.mode == "geometry" else prepared())
     else:
-        report.update(rollout(args.mode, args.config, args.out, args.eager))
+        report.update(rollout(args.mode, args.config, args.out, args.eager, checkpoint=spec))
     validate_source()
     with (args.out / "determinism.json").open("x") as stream:
         json.dump(report, stream, allow_nan=False, indent=2)

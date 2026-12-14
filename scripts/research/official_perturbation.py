@@ -15,7 +15,14 @@ from unittest.mock import patch
 import numpy as np
 from research.official_lopt.perturbation import difference, shift_ulps, summarize
 from research.official_lopt.protocol import PINS, ROOT, plan_for, sha, validate_source
-from scripts.research import official_cli_control, official_determinism
+from scripts.research import official_checkpoint, official_cli_control, official_determinism
+from scripts.research.official_checkpoint import (
+    add_checkpoint_args,
+    load_verified_checkpoint,
+    parse_checkpoint_args,
+    release_spec,
+    verify_checkpoint_unchanged,
+)
 from scripts.research.official_cli_control import CASE, SPEC, compare, diagnostic_plan, inspect_rollout
 
 
@@ -50,13 +57,14 @@ def verify_pair(base, trial, *, zero):
         raise ValueError("ineffective injection")
 
 
-def run_trial(args, plan, name, ulps, reference):
+def run_trial(args, plan, name, ulps, reference, checkpoint=None):
     import infer
     import torch
     from research.official_lopt.reference import _hash
 
     from nedo.solver.solver import Solver
 
+    spec = release_spec() if checkpoint is None else checkpoint
     torch.manual_seed(317)
     folder = args.out / name
     folder.mkdir()
@@ -174,12 +182,12 @@ def run_trial(args, plan, name, ulps, reference):
     ):
         work = Path(tmp) / "rollout"
         try:
-            runtime = official_determinism.rollout("both", plan, work, eager=True)
+            runtime = official_determinism.rollout("both", plan, work, eager=True, checkpoint=spec)
         finally:
             for item in ("result.json", "metrics.jsonl", "plan.yaml"):
                 if (work / item).exists():
                     shutil.copyfile(work / item, folder / item)
-        evidence = inspect_rollout(folder, work, plan, args.steps, runtime)
+        evidence = inspect_rollout(folder, work, plan, args.steps, runtime, weights=spec.weights)
     summary = summarize(
         frames,
         iterations,
@@ -211,6 +219,7 @@ def main():
     parser.add_argument("--ulps", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--direction-seed", type=int, default=317)
     parser.add_argument("--vertex", type=int, help="restrict to one original, zero-based, free vertex")
+    add_checkpoint_args(parser)
     args = parser.parse_args()
     if not 1 <= args.inject_step < args.steps <= SPEC["total_steps"]:
         parser.error("require 1 <= inject-step < steps <= scene length")
@@ -218,6 +227,7 @@ def main():
         parser.error("vertex outside the original mesh")
     if len(set(args.ulps)) != len(args.ulps) or not all(1 <= n <= 1024 for n in args.ulps) or args.direction_seed < 0:
         parser.error("use distinct 1..1024 ULP counts and a nonnegative direction seed")
+    spec = parse_checkpoint_args(args, parser)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     sys.path.insert(0, str(ROOT))
     import torch
@@ -226,14 +236,25 @@ def main():
 
     validate_source()
     original = plan_for(CASE)
+    _, model_meta = load_verified_checkpoint(spec)
     args.out.mkdir(parents=True)
     plan = diagnostic_plan(original, args.out, args.steps, True)
     arms = {"baseline": None, "zero": 0}
     if args.field == "velocity" and args.vertex is None:
         arms["division"] = None
     arms.update({f"ulp-{n}": n for n in args.ulps})
+    code_files = [
+        __file__,
+        perturbation.__file__,
+        official_checkpoint.__file__,
+        official_determinism.__file__,
+        official_cli_control.__file__,
+    ]
+    if model_meta["arch"] != "official":
+        code_files.append(str(official_checkpoint.MODELS_PATH))
     inputs = dict(
         diagnostic_only=True,
+        native_unmodified_path=False,
         scene=CASE,
         steps=args.steps,
         inject_step=args.inject_step,
@@ -244,16 +265,18 @@ def main():
         arms=arms,
         cuda_graph=False,
         source=PINS["source_sha256"],
-        weights=PINS["release_sha256"],
+        weights=model_meta["checkpoint_sha256"],
+        weights_path=model_meta["weights"],
+        weights_kind=model_meta["weights_kind"],
+        step=model_meta["step"],
+        arch=model_meta["arch"],
+        backend=model_meta["expected_backend"],
+        release_checkpoint=model_meta["is_release"],
+        model=model_meta,
         assets=SPEC["assets"],
         original_sha256=sha(original),
         plan_sha256=sha(plan),
-        code={
-            f.name: sha(f)
-            for f in map(
-                Path, (__file__, perturbation.__file__, official_determinism.__file__, official_cli_control.__file__)
-            )
-        },
+        code={f.name: sha(f) for f in map(Path, code_files)},
         torch=torch.__version__,
         warp=wp.__version__,
         numpy=np.__version__,
@@ -266,7 +289,7 @@ def main():
     for name, ulps in arms.items():
         print(f"Starting {name}", flush=True)
         try:
-            trial = run_trial(args, plan, name, ulps, reference)
+            trial = run_trial(args, plan, name, ulps, reference, checkpoint=spec)
             write(args.out / name / "trial.json", trial)
             if name != "baseline":
                 verify_pair(trials["baseline"], trial, zero=name == "zero")
@@ -276,8 +299,15 @@ def main():
         trials[name] = trial
         print(name, json.dumps(trial["summary"]), flush=True)
     validate_source()
+    verify_checkpoint_unchanged(model_meta)
     if sha(plan_for(CASE)) != inputs["original_sha256"] or sha(plan) != inputs["plan_sha256"]:
         raise ValueError("plan changed during probe")
+    if any(
+        t["rollout"]["runtime"]["model"] != model_meta
+        or t["rollout"]["runtime"]["backend"] != [model_meta["expected_backend"]]
+        for t in trials.values()
+    ):
+        raise ValueError("trial runtime identity disagrees with verified checkpoint")
     write(args.out / "report.json", dict(inputs=inputs, zero_reproduced=True, trials=trials))
 
 
