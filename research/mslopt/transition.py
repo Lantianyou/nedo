@@ -34,7 +34,7 @@ def get_grad(o, state, x):
 
 
 @torch.no_grad()
-def collect(cases, net, first_weights):
+def collect(cases, net, first_weights, *, radius=None, constant=False):
     rows = []
     for case in cases:
         o = case.oracle
@@ -42,8 +42,11 @@ def collect(cases, net, first_weights):
         x = state.x
         g = get_grad(o, state, x)
         zero = torch.zeros_like(g, dtype=torch.float32)
-        log = zero.new_full((1, 3), math.log(net.initial_scale))
+        log = zero.new_full((1, 3), math.log(net.initial_scale if radius is None else radius))
         d, log = net(g.float(), zero, zero, log, o.pinned, o.direct_graph, 0)
+        if constant:
+            rows.append((o, state, x, d.double(), g.new_zeros(1)))
+            continue
         z = features(g, d.double(), get_grad(o, state, x + d.double()) - g)[:3]
         if first_weights is not None:
             s = (z @ first_weights[:-1] + first_weights[-1]).float()
@@ -94,6 +97,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--train-seed", type=int, default=75317)
     p.add_argument("--epochs", type=int, default=64)
+    p.add_argument("--learn-radius", action="store_true")
     a = p.parse_args()
     device = torch.device("cuda")
     spec = ue.build_solver(variant="1208", device=device, inputs_dir=a.inputs)
@@ -105,8 +109,14 @@ def main():
         cases.extend(
             ue.build_eval_cases(device, count=32, seed=seed, families=("proc_cloth",), no_ls=True, prefer_direct=True)
         )
-    cold, err1 = fit(collect(cases, net, None), a.epochs, a.train_seed)
-    memory, err2 = fit(collect(cases, net, cold), a.epochs, a.train_seed)
+    radius = None
+    if a.learn_radius:
+        # Fit the shared log radius before fitting conditional feedback.
+        # Start at unit scale. No imported initial distance or teacher label.
+        param, _ = fit(collect(cases, net, None, radius=1.0, constant=True), a.epochs, a.train_seed)
+        radius = math.exp(float(param[-1]))
+    cold, err1 = fit(collect(cases, net, None, radius=radius), a.epochs, a.train_seed)
+    memory, err2 = fit(collect(cases, net, cold, radius=radius), a.epochs, a.train_seed)
     result = dict(
         train_seeds=seeds,
         n=len(cases),
@@ -117,6 +127,8 @@ def main():
         second=memory.tolist(),
         mean_abs_cosine=[[err1[0], err1[-1]], [err2[0], err2[-1]]],
     )
+    if radius is not None:
+        result["radius"] = radius
     a.out.write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
     print(result)
 

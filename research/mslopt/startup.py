@@ -130,7 +130,10 @@ def main(argv=None):
         choices=("ls", "plain", "probe", "minres", "energy", "history", "learned", "online", "transition"),
         required=True,
     )
-    p.add_argument("--scale", type=float, default=1e-4)
+    p.add_argument("--scale", type=float)
+    p.add_argument(
+        "--learned-radius", action="store_true", help="Load the cloth-trained reference scale; omit --scale."
+    )
     p.add_argument("--damping", type=float, default=1.0)
     p.add_argument("--steps", type=int, default=1)
     p.add_argument("--no-sync", action="store_true")
@@ -140,6 +143,13 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=873190)
     p.add_argument("--families", default="proc_cloth,tet")
     args = p.parse_args(argv)
+    if args.learned_radius:
+        if args.scale is not None or args.method not in ("plain", "online", "transition"):
+            p.error("Use --learned-radius with plain, online or transition and no --scale")
+        trained = json.loads(Path(__file__).with_name("radius.json").read_text())
+        args.scale = trained["radius"]
+    elif args.scale is None:
+        args.scale = 1e-4
     if not (args.scale > 0 and args.damping > 0 and args.steps >= 1 and args.frames >= 1 and args.count >= 1):
         p.error("Scales, steps, frames and count must be positive")
     device = torch.device("cuda")
@@ -155,6 +165,8 @@ def main(argv=None):
         variant=args.variant, device=device, inputs_dir=args.inputs, checkpoint=args.checkpoint, **saved
     )
     net = spec.solver.direct_model
+    if args.learned_radius and (spec.checkpoint_sha256 != trained["sha256"] or args.seed in trained["train_seeds"]):
+        p.error("Wrong backbone or overlapping seed for the learned reference scale")
     weights = None
     if args.method in ("learned", "online", "transition"):
         if args.no_sync or args.damping != 1.0:
@@ -163,7 +175,9 @@ def main(argv=None):
             head = json.loads(Path(__file__).with_name("response.json").read_text())
             values = head["weights"]
         else:
-            head = json.loads(Path(__file__).with_name("transition.json").read_text())
+            head = (
+                trained if args.learned_radius else json.loads(Path(__file__).with_name("transition.json").read_text())
+            )
             if spec.checkpoint_sha256 != head["sha256"] or args.seed in head["train_seeds"]:
                 p.error("Wrong backbone or overlapping seed for the online study")
             values = head["first"]
@@ -192,7 +206,7 @@ def main(argv=None):
     args.out.mkdir(parents=True, exist_ok=True)
     meta = dict(
         git_sha=ue._git_head_short(),
-        params=spec.num_params + (weights.numel() if weights is not None else 0),
+        params=spec.num_params + int(args.learned_radius) + (weights.numel() if weights is not None else 0),
         sha256=spec.checkpoint_sha256,
         args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         ks=list(ks),
