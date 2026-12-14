@@ -296,6 +296,11 @@ preflight *args:
 sweep +args:
     {{py}} scripts/cluster/sweep.py "$@"
 
+# Run any manifest-defined GPU batch on leased free slots with dynamic work stealing
+[positional-arguments]
+batch-run +args:
+    {{py}} scripts/cluster/batch_run.py "$@"
+
 sweep-status job:
     {{py}} scripts/cluster/sweep.py stage status {{quote(job)}}
 
