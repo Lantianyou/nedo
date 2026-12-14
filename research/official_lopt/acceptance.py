@@ -29,6 +29,8 @@ ENGINES = {
     "equiv_v5_plain": "EquivOptV5Plain",
     "equiv_v5_gated": "EquivOptV5Gated",
     "equiv_v5_feedback": "EquivOptV5Feedback",
+    "equiv_v5_feedback_response_zero": "EquivOptV5FeedbackResponseZero",
+    "equiv_v5_feedback_response": "EquivOptV5FeedbackResponse",
     "equiv_v3": "EquivOptV3",
     "equiv_v2": "EquivOptV2",
     "equiv_opt": "EquivVectorScalarOpt",

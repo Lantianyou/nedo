@@ -1695,6 +1695,154 @@ class EquivOptV5Feedback(EquivOptV5Gated):
         return torch.where(active, gated, MIN_LOG_SCALE)
 
 
+def _global_feedback_v5_response_zero_single(
+    raw_g: torch.Tensor,
+    last_g: torch.Tensor,
+    last_u: torch.Tensor,
+) -> torch.Tensor:
+    """7-scalar paired control feedback: exact V5 6 scalars plus an identically zero 7th column (1, 1, 7)."""
+    fb = _global_feedback_v5_single(raw_g, last_g, last_u)
+    return torch.cat((fb, torch.zeros_like(fb[..., :1])), dim=-1)
+
+
+def _global_feedback_v5_response_zero_packed(
+    raw_g: torch.Tensor,
+    last_g: torch.Tensor,
+    last_u: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Per-mesh 7-scalar paired control feedback: exact V5 6 scalars plus an identically zero 7th column (B, 1, 7)."""
+    fb = _global_feedback_v5_packed(raw_g, last_g, last_u, lengths, node_ids)
+    return torch.cat((fb, torch.zeros_like(fb[..., :1])), dim=-1)
+
+
+def _global_feedback_v5_response_single(
+    raw_g: torch.Tensor,
+    last_g: torch.Tensor,
+    last_u: torch.Tensor,
+) -> torch.Tensor:
+    """7-scalar global feedback adding ``has_hist * tanh((log||g - last_g||_F - log||last_u||_F) / 12)`` (1, 1, 7).
+
+    Uses V5's peak-normalized overflow-safe log Frobenius norms on free vertices (pinned vertices
+    are already zeroed before calling) and returns exact ``0`` without history and ``-1`` when
+    ``g == last_g`` with history.
+    """
+    g_p = raw_g.abs().amax().clamp_min(1e-30)
+    lg_p = last_g.abs().amax().clamp_min(1e-30)
+    lu_p = last_u.abs().amax().clamp_min(1e-30)
+
+    g_s = raw_g / g_p
+    lg_s = last_g / lg_p
+    lu_s = last_u / lu_p
+
+    g_n_s = g_s.square().sum().add(1e-24).sqrt()
+    lg_n_s = lg_s.square().sum().add(1e-24).sqrt()
+    lu_n_s = lu_s.square().sum().add(1e-24).sqrt()
+
+    has_hist = ((lu_n_s > 1e-12 / lu_p) & (lg_n_s > 1e-30 / lg_p)).to(raw_g.dtype)
+    log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    cos_g_lg = has_hist * ((g_s * lg_s).sum() / (g_n_s * lg_n_s))
+    cos_g_lu = has_hist * ((g_s * lu_s).sum() / (g_n_s * lu_n_s))
+
+    ref_p = torch.maximum(g_p, lg_p)
+    dg_r = (raw_g / ref_p) - (last_g / ref_p)
+    dg_raw_rp = dg_r.abs().amax()
+    dg_rp = dg_raw_rp.clamp_min(1e-30)
+    dg_s = dg_r / dg_rp
+    dg_n_s = dg_s.square().sum().add(1e-24).sqrt()
+    log_dg_norm = ref_p.log() + dg_rp.log() + dg_n_s.log()
+    log_dg_ratio = has_hist * _soft_clip(log_dg_norm - (lg_p.log() + lg_n_s.log()), 6.0)
+    cos_dg_lu = has_hist * ((dg_s * lu_s).sum() / (dg_n_s * lu_n_s))
+    log_response = log_dg_norm - (lu_p.log() + lu_n_s.log())
+    response = has_hist * torch.where(dg_raw_rp > 0, torch.tanh(log_response / 12.0), -1.0)
+
+    return torch.stack((has_hist, log_g_ratio, log_dg_ratio, cos_g_lg, cos_dg_lu, cos_g_lu, response)).view(1, 1, 7)
+
+
+def _global_feedback_v5_response_packed(
+    raw_g: torch.Tensor,
+    last_g: torch.Tensor,
+    last_u: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Per-mesh 7-scalar global feedback adding ``has_hist * tanh((log||g - last_g||_F - log||last_u||_F) / 12)``."""
+    g_raw_p = torch.segment_reduce(raw_g.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    lg_raw_p = torch.segment_reduce(last_g.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    lu_raw_p = torch.segment_reduce(last_u.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+
+    g_p = g_raw_p.clamp_min(1e-30)
+    lg_p = lg_raw_p.clamp_min(1e-30)
+    lu_p = lu_raw_p.clamp_min(1e-30)
+
+    g_s = raw_g / g_p[node_ids, None]
+    lg_s = last_g / lg_p[node_ids, None]
+    lu_s = last_u / lu_p[node_ids, None]
+
+    g_n_s = torch.segment_reduce(g_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+    lg_n_s = torch.segment_reduce(lg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+    lu_n_s = torch.segment_reduce(lu_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+
+    has_hist = ((lu_n_s > 1e-12 / lu_p) & (lg_n_s > 1e-30 / lg_p)).to(raw_g.dtype)
+    log_g_ratio = has_hist * _soft_clip((g_p.log() + g_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    dot_g_lg = torch.segment_reduce((g_s * lg_s).sum(-1), "sum", lengths=lengths, unsafe=True)
+    cos_g_lg = has_hist * (dot_g_lg / (g_n_s * lg_n_s))
+    dot_g_lu = torch.segment_reduce((g_s * lu_s).sum(-1), "sum", lengths=lengths, unsafe=True)
+    cos_g_lu = has_hist * (dot_g_lu / (g_n_s * lu_n_s))
+
+    ref_p = torch.maximum(g_p, lg_p)
+    dg_r = (raw_g / ref_p[node_ids, None]) - (last_g / ref_p[node_ids, None])
+    dg_raw_rp = torch.segment_reduce(dg_r.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    dg_rp = dg_raw_rp.clamp_min(1e-30)
+    dg_s = dg_r / dg_rp[node_ids, None]
+    dg_n_s = torch.segment_reduce(dg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
+    log_dg_norm = ref_p.log() + dg_rp.log() + dg_n_s.log()
+    log_dg_ratio = has_hist * _soft_clip(log_dg_norm - (lg_p.log() + lg_n_s.log()), 6.0)
+    dot_dg_lu = torch.segment_reduce((dg_s * lu_s).sum(-1), "sum", lengths=lengths, unsafe=True)
+    cos_dg_lu = has_hist * (dot_dg_lu / (dg_n_s * lu_n_s))
+    log_response = log_dg_norm - (lu_p.log() + lu_n_s.log())
+    response = has_hist * torch.where(dg_raw_rp > 0, torch.tanh(log_response / 12.0), -1.0)
+
+    return torch.stack(
+        (has_hist, log_g_ratio, log_dg_ratio, cos_g_lg, cos_dg_lu, cos_g_lu, response), dim=-1
+    ).unsqueeze(1)
+
+
+class EquivOptV5FeedbackResponseZero(EquivOptV5Feedback):
+    """Paired zero-input control for the absolute gradient-response scalar in scale_head.
+
+    Initialized identically to EquivOptV5Feedback (preserving every shared initial weight and
+    the exact RNG stream) with one zero-initialized extra input column on ``scale_head[0]``
+    whose input is identically zero.
+    """
+
+    _feedback_single = staticmethod(_global_feedback_v5_response_zero_single)
+    _feedback_packed = staticmethod(_global_feedback_v5_response_zero_packed)
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        first = self.scale_head[0]
+        assert isinstance(first, nn.Linear)
+        w = first.weight.detach()
+        extra = torch.zeros((w.shape[0], 1), dtype=w.dtype, device=w.device)
+        first.weight = nn.Parameter(torch.cat((w, extra), dim=1))
+        first.in_features = int(w.shape[1]) + 1
+
+
+class EquivOptV5FeedbackResponse(EquivOptV5FeedbackResponseZero):
+    """EquivOptV5Feedback with one extra absolute gradient-response scalar fed into scale_head.
+
+    Feeds ``has_hist * tanh((log||g - last_g||_F - log||last_u||_F) / 12)`` into the
+    zero-initialized extra column of ``scale_head[0]`` while leaving all other inputs,
+    initial weights, parameter count, optimizer groups, gating, and history write-back
+    identical to ``EquivOptV5FeedbackResponseZero``.
+    """
+
+    _feedback_single = staticmethod(_global_feedback_v5_response_single)
+    _feedback_packed = staticmethod(_global_feedback_v5_response_packed)
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -1723,6 +1871,10 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV5Gated(**kwargs)
     if arch == "equiv_v5_feedback":
         return EquivOptV5Feedback(**kwargs)
+    if arch == "equiv_v5_feedback_response_zero":
+        return EquivOptV5FeedbackResponseZero(**kwargs)
+    if arch == "equiv_v5_feedback_response":
+        return EquivOptV5FeedbackResponse(**kwargs)
     if arch == "equiv_v5":
         return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")
