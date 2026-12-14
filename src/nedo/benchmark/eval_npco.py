@@ -43,6 +43,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--w-d", type=float, default=None, help="Optional override for unified subspace trust weight w_d")
     parser.add_argument("--w-c", type=float, default=None, help="Optional override for unified subspace trust weight w_c")
+    parser.add_argument(
+        "--amg-refresh-interval",
+        type=int,
+        default=None,
+        help="Optional explicit override for AMG refresh interval (defaults to checkpoint config)",
+    )
     parser.add_argument("--include-pure-tier0", action="store_true", help="Also evaluate Pure Tier-0 (max_escalations=0)")
     parser.add_argument(
         "--include-no-gnn",
@@ -63,6 +69,10 @@ def main(argv: list[str] | None = None) -> int:
         trust_overrides["w_d"] = float(args.w_d)
     if args.w_c is not None:
         trust_overrides["w_c"] = float(args.w_c)
+    if args.amg_refresh_interval is not None:
+        if args.amg_refresh_interval < 1:
+            raise ValueError(f"--amg-refresh-interval must be >= 1, got {args.amg_refresh_interval}")
+        trust_overrides["amg_refresh_interval"] = int(args.amg_refresh_interval)
     if trust_overrides:
         base_cfg = dataclasses.replace(base_cfg, **trust_overrides)
 

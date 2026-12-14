@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .rollout import (
     RolloutRecorder,
+    build_rollout_solver_config,
     compute_metrics,
     hold_final_pose,
     load_plan_and_scene,
@@ -13,6 +14,7 @@ from .rollout import (
 
 __all__ = [
     "RolloutRecorder",
+    "build_rollout_solver_config",
     "compute_metrics",
     "hold_final_pose",
     "load_plan_and_scene",

@@ -1638,7 +1638,7 @@ class SceneOracle:
         x_next, v_next, terms = self.finalize_frame(
             res.phys,
             iters_run=res.telemetry.iters_run,
-            compute_energy=compute_energy,
+            compute_energy=(compute_energy and not res.telemetry.exploded),
         )
         return x_next, v_next, terms, res
 

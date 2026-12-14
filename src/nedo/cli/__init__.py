@@ -37,11 +37,24 @@ def infer_cmd(
         Path | None,
         typer.Option("--profile-trace", help="Optional output directory for PyTorch profiler trace and summary."),
     ] = None,
+    amg_refresh_interval: Annotated[
+        int | None,
+        typer.Option(
+            "--amg-refresh-interval",
+            help="Explicit AMG refresh interval override (defaults to the checkpoint's trained value).",
+        ),
+    ] = None,
 ) -> None:
     """Run a physics simulation rollout from a scene config and NPCO v2 checkpoint."""
     from ..inference import run_rollout
 
-    run_rollout(config, weights, output, profile_trace=profile_trace)
+    run_rollout(
+        config,
+        weights,
+        output,
+        profile_trace=profile_trace,
+        amg_refresh_interval=amg_refresh_interval,
+    )
 
 
 @app.command(

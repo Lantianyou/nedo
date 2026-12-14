@@ -284,8 +284,68 @@ class UnifiedSolver:
                         self._secant_b0s.clear()
 
         g_norm = float(g_f64.norm().item())
+        body_pending = (
+            phys.body_pos is not None
+            and phys.body_target is not None
+            and float((phys.body_target.detach() - phys.body_pos.detach()).abs().max().item()) > 1e-9
+        )
         if g_norm < cfg.stall_grad_abs_floor:
-            return True, None
+            if not body_pending:
+                return True, None
+            # Equilibrium cloth with an unreached moving-body boundary: still execute feasible
+            # projection so JointBody / moving-body targets advance safely before checking convergence.
+            t_bp0 = time.perf_counter()
+            x_prop_zero = phys.x.detach()
+            proj_bp = oracle.project_feasible(phys, phys.x, x_prop_zero, advance_body=True)
+            if telemetry is not None:
+                telemetry.physics_dat_ms += (time.perf_counter() - t_bp0) * 1000.0
+                clip_frac = float(proj_bp.clipped_mask[free].float().sum().item()) / n_free
+                prev_n = telemetry.iters_run
+                telemetry.dat_clip_frac_mean = (telemetry.dat_clip_frac_mean * prev_n + clip_frac) / float(prev_n + 1)
+                if proj_bp.needs_refresh:
+                    telemetry.dat_refreshes += 1
+                telemetry.tier0_accepts += 1
+                telemetry.tier0_first_try_accepts += 1
+                telemetry.iters_run = iter_idx + 1
+            x_new_bp = proj_bp.x_dat_f64.detach()
+            b_new_bp = proj_bp.body_positions
+            actual_step_bp = (x_new_bp - phys.x).detach().double().masked_fill(pin_m, 0.0)
+            if tracker is not None and oracle.dat_enabled:
+                nrm_bp = pick_dat_normals(proj_bp, cfg.dat_normal_mode)
+                tracker.record(
+                    phys.x.float(),
+                    x_prop_zero.float(),
+                    x_new_bp.float(),
+                    proj_bp.clipped_mask,
+                    nrm_bp.float(),
+                    proj_bp.needs_refresh,
+                    e_before,
+                    e_before,
+                )
+            opt.commit_step(
+                accepted=True,
+                actual_step_f64=actual_step_bp,
+                grad_before_f64=g_f64,
+                next_latent=opt.latent,
+                pinned=pinned,
+                keep_latent_grad=(record_trace and cfg.bptt_window > 1),
+            )
+            phys.x = x_new_bp
+            phys.body_pos = b_new_bp
+            phys.cached_energy = None
+            if proj_bp.needs_refresh or (
+                b_new_bp is not None
+                and phys.body_target is not None
+                and float((b_new_bp.detach() - phys.body_target.detach()).abs().max().item()) > 1e-9
+            ):
+                self._cached_bundle = None
+                self._core_graph = None
+                self._secant_b0s.clear()
+            if (not bool(torch.isfinite(phys.x).all())) or float(phys.x.abs().max().item()) > 1e3:
+                if telemetry is not None:
+                    telemetry.exploded = True
+                return True, None
+            return False, None
 
         # 2. Build or reuse honest 2-level 6-DOF AMG bundle (shared by Tier-0 V-cycle, Secant B_0, and Tier-1!)
         t_v0 = time.perf_counter()
@@ -890,11 +950,9 @@ class UnifiedSolver:
                 and telemetry.time_to_eps_ms is None
             ):
                 denom = max(b.e_init_ref - b.e_star_ref, 1e-6)
-                e_now = (
-                    phys.cached_energy
-                    if phys.cached_energy is not None
-                    else oracle.evaluate_lagged_energy(phys, phys.x, x_lag=phys.x)
-                )
+                # Always evaluate unlagged energy at (phys.x, x_lag=phys.x); phys.cached_energy came
+                # from the lagged line-search objective anchored at the previous iterate.
+                e_now = oracle.evaluate_lagged_energy(phys, phys.x, x_lag=phys.x)
                 if math.isfinite(e_now) and (e_now - b.e_star_ref) / denom <= b.target_eps:
                     _sync(dev)
                     telemetry.time_to_eps_ms = (time.perf_counter() - t_frame0) * 1000.0

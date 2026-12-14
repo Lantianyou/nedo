@@ -19,7 +19,7 @@ from ..energy import Energy, StitchEnergy, TetEnergy
 from ..model import ModelBuilder, TetModelBuilder
 from ..network.checkpoint import load_npco_v2_checkpoint
 from ..scene import Scene
-from ..solver.config import SolverBudget
+from ..solver.config import NPCOv2Config, SolverBudget
 from ..solver.oracle import SceneOracle
 from ..solver.state import OptimizerState
 from ..solver.unified import UnifiedSolver
@@ -213,6 +213,34 @@ class RolloutRecorder:
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
+def build_rollout_solver_config(
+    ckpt_cfg: NPCOv2Config,
+    *,
+    device: torch.device,
+    cuda_graph_enabled: bool = True,
+    amg_refresh_interval: int | None = None,
+    amg_frame_refresh: int | None = None,
+) -> NPCOv2Config:
+    """Resolve rollout ``NPCOv2Config`` from checkpoint config without silent algorithm overrides.
+
+    The checkpoint's trained refresh cadence (``amg_refresh_interval``, ``amg_frame_refresh``)
+    is preserved verbatim unless explicitly overridden by the caller.
+    """
+    eff_refresh = ckpt_cfg.amg_refresh_interval if amg_refresh_interval is None else int(amg_refresh_interval)
+    eff_frame_refresh = ckpt_cfg.amg_frame_refresh if amg_frame_refresh is None else int(amg_frame_refresh)
+    if eff_refresh < 1:
+        raise ValueError(f"amg_refresh_interval must be >= 1, got {eff_refresh}")
+    if eff_frame_refresh < 1:
+        raise ValueError(f"amg_frame_refresh must be >= 1, got {eff_frame_refresh}")
+    return replace(
+        ckpt_cfg,
+        amg_refresh_interval=eff_refresh,
+        amg_frame_refresh=eff_frame_refresh,
+        use_core_cuda_graph=(device.type == "cuda" and cuda_graph_enabled and eff_refresh > 1),
+        use_fused_kernels=(device.type == "cuda" and ckpt_cfg.use_fused_kernels),
+    )
+
+
 def run_rollout(
     config_path: Path,
     checkpoint_path: Path,
@@ -220,6 +248,8 @@ def run_rollout(
     *,
     profile_trace: str | Path | None = None,
     device: torch.device | str | None = None,
+    amg_refresh_interval: int | None = None,
+    amg_frame_refresh: int | None = None,
 ) -> None:
     """Execute a full NPCO v2 physics rollout via ``UnifiedSolver`` + ``SceneOracle``."""
     path = config_path.resolve()
@@ -227,17 +257,18 @@ def run_rollout(
     dev = resolve_device() if device is None else torch.device(device)
     plan, config, scene = load_plan_and_scene(path, dev)
 
-    net, vnext_cfg, _ = load_npco_v2_checkpoint(
+    net, ckpt_cfg, _ = load_npco_v2_checkpoint(
         checkpoint_path,
         device=dev,
         use_ema=True,
         eval_mode=True,
     )
-    solver_cfg = replace(
-        vnext_cfg,
-        amg_refresh_interval=15,
-        use_core_cuda_graph=(dev.type == "cuda" and config.solver.cuda_graph),
-        use_fused_kernels=(dev.type == "cuda" and vnext_cfg.use_fused_kernels),
+    solver_cfg = build_rollout_solver_config(
+        ckpt_cfg,
+        device=dev,
+        cuda_graph_enabled=config.solver.cuda_graph,
+        amg_refresh_interval=amg_refresh_interval,
+        amg_frame_refresh=amg_frame_refresh,
     )
     unified_solver = UnifiedSolver(net, solver_cfg)
 
@@ -341,7 +372,7 @@ def run_rollout(
                     _rs_cm.__enter__()
                 try:
                     with torch.no_grad():
-                        positions, velocity, terms, _ = oracle.step_frame(
+                        next_positions, next_velocity, terms, res = oracle.step_frame(
                             unified_solver,
                             opt,
                             positions,
@@ -358,6 +389,15 @@ def run_rollout(
                     if _rs_cm is not None:
                         _rs_cm.__exit__(None, None, None)
 
+                if res.telemetry.exploded or (not bool(torch.isfinite(next_positions).all())):
+                    raise RuntimeError(
+                        f"Solver exploded at frame {next_frame}/{steps} "
+                        f"(iters_run={res.telemetry.iters_run}, "
+                        f"positions_finite={bool(torch.isfinite(next_positions).all())})"
+                    )
+
+                positions = next_positions
+                velocity = next_velocity
                 frame = next_frame
                 previous_body = body_target
                 actual_body = oracle.body_positions if oracle.joint is not None else body_target
@@ -404,6 +444,7 @@ def run_rollout(
 
 __all__ = [
     "RolloutRecorder",
+    "build_rollout_solver_config",
     "compute_metrics",
     "hold_final_pose",
     "load_plan_and_scene",
