@@ -10,6 +10,6 @@
 ## Verification and research
 
 - Keep `src/nedo/eval/`, `src/nedo/bench_v2/` and both `.auto/*_lock.sha256` files locked. Upgrades require explicit human approval and a dedicated commit with `NEDO_ALLOW_EXAM_EDIT=1`. Run `just verify-diff` before cluster sync because jj skips Git hooks.
-- Use `just --list` for commands, `just check-fast` for preflight and `just leaderboard` for results. Ingest script-generated metrics via `just log-exp --metrics-json`. Promote models only beyond the calibrated noise floor (±5.23%) with zero guard regressions and zero explosions.
-- Use checkpoint events, lane leases, `just sweep`, and Vercel Board (`just board`). Never poll GPUs or delegates. See [checkpoint screening](docs/CHECKPOINT_SCREENING.md) and [playbooks](research/PLAYBOOKS.md).
+- Use `just --list` for commands, `just check-changed`/`check-fast` for dev loops (`just check` to promote), and `just leaderboard`. Log metrics via `just log-exp --metrics-json`. Promote only beyond ±5.23% noise with zero regressions or explosions.
+- Use checkpoint events, lane leases, `just sweep`, `just batch-run`, `/data/shared/assets/`, and `just board` (`--kind running`). Never poll GPUs or delegates. See [checkpoint screening](docs/CHECKPOINT_SCREENING.md) and [playbooks](research/PLAYBOOKS.md).
 - Initialize mutable Warp kernel loop scalars with `float(0.0)` or `int(0)`. Keep hardware, drivers, BIOS, Tailscale, Grafana and NFS maintenance in `cluster-ops`.

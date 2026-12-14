@@ -14,6 +14,7 @@ if [ "${1:-}" = "--resolve-only" ]; then
 fi
 REF="${1:-HEAD}"
 HOST="${NEDO_SYNC_HOST:-gpu-130}"
+CLUSTER_HOSTS="${NEDO_CLUSTER_HOSTS:-gpu-130 gpu-131 gpu-133}"
 MIRROR="/data/shared/nedo-mirror.git"
 CHECKOUT_BASE="/data/shared/checkouts"
 
@@ -93,5 +94,44 @@ git --git-dir="$MIRROR" archive "$FULL_SHA" | tar -x -C "$TMP"
 printf '%s\n' "$FULL_SHA" > "$TMP/.nedo_sha"
 mv "$TMP" "$DEST"
 REMOTE
+
+# Revalidate NFS directory caches on peer worker nodes so immediate launches
+# on gpu-131/gpu-133 never hit negative dentry cache ENOENT for a brand-new checkout.
+if [ "${NEDO_SKIP_NFS_WARM:-0}" != "1" ]; then
+  WARM_PIDS=()
+  WARM_HOSTS=()
+  for PEER in $CLUSTER_HOSTS; do
+    if [ "$PEER" = "$HOST" ]; then
+      continue
+    fi
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$PEER" bash -s -- "$CHECKOUT_BASE" "$DEST" "$FULL_SHA" <<'WARM' >&2 &
+set -euo pipefail
+BASE="$1"
+DEST="$2"
+FULL_SHA="$3"
+for _attempt in 1 2 3 4 5; do
+  ls -A "$BASE" >/dev/null 2>&1 || true
+  if [ "$(cat "$DEST/.nedo_sha" 2>/dev/null || true)" = "$FULL_SHA" ]; then
+    exit 0
+  fi
+  sleep 0.5
+done
+echo "ERROR: checkout $DEST not visible on $(hostname) after NFS refresh" >&2
+exit 1
+WARM
+    WARM_PIDS+=("$!")
+    WARM_HOSTS+=("$PEER")
+  done
+  WARM_FAIL=0
+  for idx in "${!WARM_PIDS[@]}"; do
+    if ! wait "${WARM_PIDS[$idx]}"; then
+      echo "ERROR: NFS checkout visibility check failed on ${WARM_HOSTS[$idx]} for $DEST" >&2
+      WARM_FAIL=1
+    fi
+  done
+  if [ "$WARM_FAIL" -ne 0 ]; then
+    exit 1
+  fi
+fi
 
 echo "$DEST"

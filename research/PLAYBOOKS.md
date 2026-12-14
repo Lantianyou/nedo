@@ -16,7 +16,29 @@ just board tasks claim "$task_id" --as solver-a
 - 列出待办与全部任务：`just board tasks nedo` / `just board tasks nedo --state all`。打开官方 Web Inspector：`just board inspect`。
 - 依赖与去重：独立验证用 `just board tasks create nedo "Compare capture with eager" --needs "$task_id" --idempotency-key graph-parity`；多个依赖可重复传 `--needs`。
 - 租约与结案：Vercel 托管 Board 单次认领租约上限 5 分钟，token 由 `vb` 自动保存在 `~/.config/board/claims/`，不会打印到终端。续租用 `just board tasks renew "$task_id" --as solver-a`，让出用 `release`，等待人工介入用 `block "$task_id" "reason"`，结案用 `complete "$task_id" "decision and evidence"`。
-- 关联集群作业：提交 Sweep 时传 `--task "$task_id"`，执行器会在 `nedo` 频道幂等登记并持有对应的集群执行任务（`--kind running` 避免 5 分钟租约过期），并在父任务线程中回复派发与完成证据，同时创建带 `--needs` 依赖的 `kind=review` 复核任务。集群的训练意图、运行目录和 GPU 租约仍独立保存在 NFS，禁止因 Board 认领到期而重发训练。
+- 关联集群作业：提交 Sweep 或 Batch 时传 `--task "$task_id"`，执行器会在 `nedo` 频道幂等登记并持有对应的集群执行任务（`--kind running` 避免 5 分钟租约过期），并在父任务线程中回复派发与完成证据，同时创建带 `--needs` 依赖的 `kind=review` 复核任务。研究主线自身的长期任务也建议用 `--kind running` 登记，避免每 5 分钟手工 `renew`。集群的训练意图、运行目录和 GPU 租约仍独立保存在 NFS，禁止因 Board 认领到期而重发训练。
+
+## 通用多卡批量实验（`just batch-run`）与共享资产
+
+当实验不是 `UnifiedSolver` 单超参 Sweep（例如多架构/多种子训练、批量评测或自定义研究脚本）时，直接使用仓库内置的动态工作池调度器，不要手写全量占位脚本：
+
+```bash
+just batch-run research/demo/manifest.json --plan
+just verify-diff
+just batch-run research/demo/manifest.json --task "$task_id" --max-gpus 22 --collect-dir ~/.local/share/nedo/reviews/demo
+```
+
+- **动态工作窃取（work stealing）**：不必把点数凑成与空卡数相等。40 个点遇到 12 张空卡会立即起 12 个 worker，任一卡跑完立刻接下一个点；遇并发占卡（`busy`）自动归队重派；重跑同一 manifest 自动跳过 `rc == 0` 的已完成点（`--force` 或 `--replicate` 强制重跑）。
+- **Manifest 格式**：支持点数组，或带公共默认字段的对象（`name`、`script` 或 `module`、`common_args`、`out_flag`、`env`、`timeout`、`points`）。参数支持 `{out}`、`{name}`、`{slot}` 占位符；默认自动追加 `--out <nfs_point_dir>`（设 `"out_flag": null` 可关闭）。
+- **自动同步与汇总**：默认调用 `sync_sha.sh`（同步并在 `gpu-130`/`gpu-131`/`gpu-133` 并行刷新 NFS 目录缓存，避免新 checkout 的跨节点负缓存 `ENOENT`）；结束后原子写入 `/data/shared/runs/unified/batch/<job>/summary.json` 与 `results.jsonl`，传 `--collect-dir` 自动流式拉回轻量日志与结果（跳过 `*.pt`）。
+- **共享参考资产**：跨会话复用的只读权重、基线代码和固定评测清单统一放在 `/data/shared/assets/`（附 `inputs.sha256` 与索引 `README.md`，例如 `/data/shared/assets/tiny_nedo_ref/`），禁止跨会话依赖 `/tmp/`。
+
+## 迭代节奏与多 Agent 并行约定
+
+- **分层验证门禁**：开发迭代用 `just check-changed` + 定向 `pytest`（约 15 秒）；集群同步前跑 `just verify-diff`（含锁校验与 `check-fast`）；阶段晋级或开 PR 前再跑完整 `just check`（CPU 阶段已开启 xdist 并行）。
+- **消除空卡期与主线程瓶颈**：规划或第一波编码期间即可先派发零代码改动的强基线占满集群；给实现/审计子 agent 分配独立 `worktree` 或只读分析目录，让其直接产出结构化摘要与短结论，避免主 agent 单线吞吐全部日志。
+- **训练框架上卡前必带三项 CPU 不变量单测**：(1) 发散/NaN 样本 reset 后梯度与状态历史逐比特清零；(2) warm-start 零初始化分支与原模型输出恒等；(3) 单步反传所有可训练分支梯度有限且非零。
+- **外部简化模拟器切换门槛**：快速外部模拟器仅用于排错和架构初筛；一旦候选在简化器上连续两轮满足目标且零样本不退化，应尽早切回 `UnifiedSolver` 原生训练与评测闭环。
 
 ## 单变量筛查薄壳锁死
 
