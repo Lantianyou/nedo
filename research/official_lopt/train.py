@@ -263,6 +263,7 @@ def _save_payload(
     ema_net: torch.nn.Module,
     optimizers: dict[str, torch.optim.Optimizer],
     pool: Any,
+    batch: Any,
     generator: torch.Generator,
     provenance: dict,
     cfg: Any,
@@ -294,6 +295,7 @@ def _save_payload(
         "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
         "pool": pool.checkpoint(),
         "prepared": prepared.snapshot(pool),
+        "bucket_keys": list(batch._buckets),
         "sampler_rng": generator.get_state(),
     }
     save_checkpoint(out / "checkpoint.pt", full_payload)
@@ -428,6 +430,8 @@ def main() -> None:
     pool = EpisodePool(cfg, network, device, generator, saved=saved_pool, step=start)
     restored = prepared.restore(pool, ckpt["prepared"]) if args.resume else None
     batch = _build_training_batch(network)
+    if args.resume:
+        prepared.restore_buckets(batch, ckpt["bucket_keys"], device)
 
     ema_params = list(ema_net.parameters())
     src_params = list(network.parameters())
@@ -543,6 +547,7 @@ def main() -> None:
                     ema_net=ema_net,
                     optimizers=optimizers,
                     pool=pool,
+                    batch=batch,
                     generator=generator,
                     provenance=provenance,
                     cfg=cfg,

@@ -97,9 +97,16 @@ def worker(folder, steps, mode, arch=None, cut=0, resume=None, requery_body=Fals
             candidate=_hash(*(episodes[i].state.candidate for i in selected)),
             resets=[],
         )
+        if arch:
+            row["body"] = _hash(*(t for i in selected for t in vars(episodes[i].state.body_contact).values()))
+            row["cloth"] = _hash(
+                *(t for i in selected for t in episodes[i].state.collision_snapshot.contacts.tensors())
+            )
         if mode == "both":
             energy.step = row["step"]
         completed, losses, finite = iterate(self, episodes, selected, **kwargs)
+        if arch:
+            row["buckets"] = list(self._buckets)
         if not finite or not completed or losses is None:
             raise ValueError(f"nonfinite or skipped step {row['step']}")
         row.update(accepted=[i for i, _ in completed], losses=_hash(losses))
@@ -214,6 +221,7 @@ def first_difference(left, right, steps, *, start=0):
             "weights",
             "mass",
             "candidate",
+            *(("body", "cloth", "buckets") if left["info"].get("arch") else ()),
             "accepted",
             "losses",
             "gradients",

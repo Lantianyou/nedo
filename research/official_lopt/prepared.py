@@ -52,6 +52,7 @@ def restore(pool, rows):
         ]
         if fields:
             changes[str(slot)] = fields
+        restore_query(ep)
         state.body_contact, state.collision_snapshot = body, snapshot
         cache_episode_trajectory(ep)
         if (row["grad"] is None) != (row["grad_key"] is None):
@@ -60,3 +61,29 @@ def restore(pool, rows):
             cache.grad = row["grad"].to(device)
             cache.grad_key = row["grad_key"]
     return changes
+
+
+def restore_query(ep):
+    """The initial pose, not the current frame, determines the topology of the refitted mesh."""
+    import warp as wp
+
+    from nedo.warp_utils import warp_stream
+
+    if ep.state.frame:
+        query = ep.solver.body_query
+        device = ep.state.positions.device
+        with wp.ScopedStream(warp_stream(device), sync_enter=False, sync_exit=False):
+            query.reset_mesh()
+            query.refit(ep.sequence.body_at(1).to(device), update_bounds=False)
+            query.refit(ep.control.body_next, update_bounds=False)
+
+
+def restore_buckets(batch, keys, device):
+    """Replay the pinned allocation decisions, including the point at which fallback becomes mandatory."""
+    for size, n_cap, e_cap in keys:
+        # Both 5f9e94f and RawFeatureTrainingBatch reserve 64 padding vertices.
+        bucket = batch._get_bucket(size, n_cap - 64, e_cap, device)
+        if bucket is None or (bucket.batch_size, bucket.n_cap, bucket.e_cap) != (size, n_cap, e_cap):
+            raise ValueError("training bucket layout changed")
+    if list(batch._buckets) != keys:
+        raise ValueError("training bucket order changed")
