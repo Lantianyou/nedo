@@ -703,3 +703,25 @@ def test_frozen_early_residual_has_identical_late_mapping(fusion: str) -> None:
     late_dx, late_scale = model(*args, 5)
     assert not torch.equal(dx, fine_dx)
     assert torch.equal(fine_dx, late_dx) and torch.equal(fine_scale, late_scale)
+
+
+def test_early_direction_and_scale_are_independently_ablatable() -> None:
+    graph = MeshGraph.build(_grid2d_edges(10, 10), 100)
+    full = MultiScaleOptimizer(24, 3, "early_all")
+    local = MultiScaleOptimizer(24)
+    weights = _make_synthetic_original_backbone(width=24, seed=56)
+    full.load_backbone(weights)
+    local.load_backbone(weights)
+    _randomize_coarse_branches(full)
+    args = (torch.randn(100, 3), torch.randn(100, 3), torch.randn(100, 3) * 1e-4,
+            torch.full((1, 3), math.log(1e-4)), torch.zeros(100, dtype=torch.bool), graph)
+    base_dx, base_ls = local(*args)
+    both_dx, both_ls = full(*args)
+    for mode in ("early_scale", "early_direction"):
+        single = MultiScaleOptimizer(24, 3, mode)
+        single.load_state_dict(full.state_dict())
+        dx, ls = single(*args, 0)
+        assert torch.equal(ls, both_ls if mode == "early_scale" else base_ls)
+        expected = (base_dx / base_ls.exp()) if mode == "early_scale" else (both_dx / both_ls.exp())
+        torch.testing.assert_close(dx / ls.exp(), expected)
+        assert torch.equal(single(*args, 5)[0], base_dx)

@@ -53,7 +53,7 @@ from nedo.solver.state import FrameTelemetry, OptimizerState
 from nedo.solver.unified import UnifiedSolver
 
 VARIANTS: tuple[str, ...] = ("numeric", "npco", "1205", "1208", "ms")
-FUSIONS: tuple[str, ...] = ("always", "early", "gated", "early_all", "early_fine")
+FUSIONS: tuple[str, ...] = ("always", "early", "gated", "early_all", "early_fine", "early_direction", "early_scale")
 RESIDUAL_THRESHOLDS: tuple[tuple[str, float], ...] = (
     ("1e-1", 1e-1),
     ("1e-2", 1e-2),
@@ -737,7 +737,12 @@ def _evaluate_single_frame(
         "wall_ms": _finite_or_none(eval_wall_ms),
         "solver_wall_ms": solver_wall_ms,
         "ms_per_iter": _finite_or_none(eval_wall_ms / max(iters_run, 1)),
+        # Legacy field counts multigrid / PCG / FD, not acceptance or caps.
         "numerical_solver_used": numerical_solver_used,
+        "line_search_enabled": bool(case.oracle.step_policy.use_line_search),
+        "global_cap_enabled": not case.oracle.step_policy.disable_global_cap,
+        "energy_increased": not failed and not energy_decreased,
+        "residual_grew": rel_grad is not None and rel_grad > 1.0,
         "tier0_accept_rate": (float(t0_acc) / float(t0_trials)) if t0_trials > 0 else None,
         "tier0_first_try_accept_rate": (float(t0_first) / float(t0_trials)) if t0_trials > 0 else None,
         "tier0_reject_rate": (float(t0_rej) / float(t0_trials)) if t0_trials > 0 else None,
@@ -994,6 +999,8 @@ def _summarize_group(group_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "n_no_progress": n_no_progress,
         "no_progress_rate": (float(n_no_progress) / float(n_total)) if n_total > 0 else None,
         "n_energy_decreased": n_energy_dec,
+        "n_energy_increased": sum(bool(r.get("energy_increased")) for r in group_rows),
+        "n_residual_grew": sum(bool(r.get("residual_grew")) for r in group_rows),
         "energy_decrease_rate": (float(n_energy_dec) / float(n_total)) if n_total > 0 else None,
         "pass_rates": pass_rates,
         "rel_grad_ok": _robust_stats(rel_grads_ok, include_geom_mean=True),
@@ -1279,6 +1286,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Output directory for per-row JSONL and summary JSON",
     )
+    parser.add_argument("--cap-only", action="store_true", help="Remove search but retain global cap")
     parser.add_argument("--device", type=str, default="cuda", help="Evaluation device (e.g. cuda, cpu)")
     parser.add_argument("--count", type=int, default=6, help="Procedural samples per family")
     parser.add_argument("--seed", type=int, default=13731, help="Base deterministic sampler seed")
@@ -1356,6 +1364,8 @@ def main(argv: list[str] | None = None) -> int:
         fusion=str(args.fusion),
     )
 
+    # Sampling must be independent of model initialization.
+    torch.manual_seed(int(args.seed))
     cases = build_eval_cases(
         device,
         count=int(args.count),
@@ -1363,11 +1373,31 @@ def main(argv: list[str] | None = None) -> int:
         families=families,
         no_ls=bool(args.no_ls),
     )
+    if args.cap_only:
+        if args.no_ls:
+            raise ValueError("--cap-only and --no-ls are mutually exclusive")
+        for case in cases:
+            case.oracle._step_policy = dataclasses.replace(case.oracle.step_policy, use_line_search=False, enable_tier1=False)
     effective_policy = (
         dataclasses.asdict(cases[0].oracle.step_policy)
         if cases
         else dataclasses.asdict(StepPolicy())
     )
+
+    if solver_spec.solver.direct_model is not None:
+        effective_policy["enable_tier1"] = False
+
+    # Warm each family separately. The measured solve still starts at the
+    # original initial state with a fresh optimizer and graph-local caches.
+    if device.type == "cuda":
+        for family in families:
+            warm = evaluate_cases(
+                solver=solver_spec.solver, variant=args.variant,
+                cases=[next(c for c in cases if c.family == family)], ks=(2,),
+                frames=1, device=device, no_ls=not effective_policy["use_line_search"],
+            )
+            if warm[0]["failed"]:
+                raise RuntimeError(f"Warmup failed: {warm[0]['failure_reason']}")
 
     rows = evaluate_cases(
         solver=solver_spec.solver,
@@ -1376,7 +1406,7 @@ def main(argv: list[str] | None = None) -> int:
         ks=ks,
         frames=int(args.frames),
         device=device,
-        no_ls=bool(args.no_ls),
+        no_ls=not effective_policy["use_line_search"],
     )
 
     stats = summarize_rows(rows)
@@ -1388,7 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
             **compare_runs(rows, base_rows),
         }
 
-    run_tag = args.run_tag or f"{args.variant}{'_no_ls' if args.no_ls else ''}"
+    run_tag = args.run_tag or (f"{args.variant}_cap" if args.cap_only else f"{args.variant}{'_no_ls' if args.no_ls else ''}")
     summary: dict[str, Any] = {
         "schema_version": 1,
         "timestamp_utc": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -1400,7 +1430,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "run_tag": run_tag,
         "variant": args.variant,
-        "no_ls": bool(args.no_ls),
+        "no_ls": not effective_policy["use_line_search"],
+        "cap_only": bool(args.cap_only),
         "step_policy": effective_policy,
         "seed": int(args.seed),
         "count_per_family": int(args.count),
@@ -1424,7 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
         summary=summary,
     )
 
-    print(f"[mslopt-eval] variant={args.variant} no_ls={args.no_ls} rows={len(rows)}", flush=True)
+    print(f"[mslopt-eval] variant={args.variant} no_ls={not effective_policy['use_line_search']} rows={len(rows)}", flush=True)
     for fam in stats["families"]:
         parts: list[str] = []
         for k in stats["ks"]:

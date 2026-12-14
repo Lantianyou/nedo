@@ -136,7 +136,7 @@ def resolve_variant_model(
     initial_scale: float,
     seed: int,
 ) -> tuple[nn.Module, VariantModelSpec]:
-    """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a7``."""
+    """Instantiate a trainable ``MultiScaleOptimizer`` for ``variant`` in ``a0..a9``."""
     MultiScaleOptimizer = _import_multiscale_optimizer()
     torch.manual_seed(int(seed))
     random.seed(int(seed))
@@ -154,6 +154,8 @@ def resolve_variant_model(
         levels, fusion, actual_width, target_params = 3, "gated", width, None
     elif variant in ("a6", "a7"):
         levels, fusion, actual_width, target_params = 3, ("early_all" if variant == "a6" else "early_fine"), width, None
+    elif variant in ("a8", "a9"):
+        levels, fusion, actual_width, target_params = 3, ("early_direction" if variant == "a8" else "early_scale"), width, None
     elif variant == "a5":
         levels, fusion = 1, "always"
         ref_a4 = MultiScaleOptimizer(
@@ -744,6 +746,14 @@ def train_variant(
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return model(grad, last_grad, last_step, log_scale, pinned, mesh_graph, iteration)
 
+    if run_metadata.get("residual_loss"):
+        from functools import partial
+
+        from residual_loss import compute_residual_loss
+
+        loss_fn = partial(compute_residual_loss, pool=pool)
+    else:
+        loss_fn = compute_w1_projected_grad_loss
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     warmup_steps = min(25, max(0, steps // 10))
     horizon_rng = random.Random(bdata.TRAIN_SEED_BASE + int(seed) * 997 + 17)
@@ -822,7 +832,7 @@ def train_variant(
                 with_grad=True,
             )
 
-            loss, valid_mask = compute_w1_projected_grad_loss(
+            loss, valid_mask = loss_fn(
                 dx_free=out.dx_free,
                 next_log_scale=out.next_log_scale,
                 g_next=out.g_next,
@@ -1326,8 +1336,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--variant",
         type=str,
         required=True,
-        choices=["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "references"],
-        help="Variant to train+eval (a0..a7) or frozen external reference suite (references)",
+        choices=["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "references"],
+        help="Variant to train+eval (a0..a9) or frozen external reference suite (references)",
     )
     p.add_argument("--width", type=int, default=96, help="Base hidden width (default: 96)")
     p.add_argument("--depth", type=int, default=1, help="Graph block depth (default: 1)")
@@ -1357,6 +1367,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["standard", "fast", "smoke"],
         help="Held-out evaluation suite size (standard=144, fast=72, smoke=6 samples)",
     )
+    p.add_argument("--residual-loss", action="store_true", help="Use two extra training probes for residual descent")
     p.add_argument("--freeze-backbone", action="store_true", help="Train only new residual and gate weights")
     p.add_argument("--first-five", action="store_true", help="Train only the first five steps of each frame")
     p.add_argument("--eval-only", action="store_true", help="Skip training and evaluate model/checkpoint directly")
@@ -1475,12 +1486,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.freeze_backbone:
             if spec.levels == 1 or not warm_info["warm_started"]:
                 raise ValueError("Freezing requires an initialized backbone and new branches")
-            if spec.fusion in ("early_all", "early_fine") and not (args.first_five or args.eval_only):
+            if spec.fusion.startswith("early_") and not (args.first_five or args.eval_only):
                 raise ValueError("Frozen early-only branches require --first-five")
             keys = model.backbone_keys()
             for name, param in model.named_parameters():
                 param.requires_grad_(name not in keys)
-        run_meta.update(freeze_backbone=args.freeze_backbone, first_five=args.first_five,
+        run_meta.update(residual_loss=args.residual_loss, freeze_backbone=args.freeze_backbone, first_five=args.first_five,
                         trainable=sum(p.numel() for p in model.parameters() if p.requires_grad))
         model = model.to(device=device)
         effective_lr = (

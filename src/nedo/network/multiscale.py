@@ -35,7 +35,7 @@ from ..numerics.coarsening import COARSEN_PASSES, MeshGraph, MultigridMeshGraph
 MIN_LOG_SCALE = -20.0
 EARLY_LEVEL2_ITERS = 5
 VALID_LEVELS = (1, 2, 3)
-VALID_FUSIONS = ("always", "early", "gated", "early_all", "early_fine")
+VALID_FUSIONS = ("always", "early", "gated", "early_all", "early_fine", "early_direction", "early_scale")
 _HIERARCHY_CACHE_MAXSIZE = 128
 
 
@@ -472,6 +472,7 @@ class MultiScaleOptimizer(nn.Module):
             - ``"early"``: disables only the coarsest (level-2) branch of a 3-level model after the first
               5 iterations (active for ``iteration < 5``, disabled for ``iteration >= 5``).
             - ``"early_all"``: disable both residual branches after the first five proposals.
+            - ``"early_direction"``, ``"early_scale"``: isolate the coarse residual to one readout.
             - ``"early_fine"``: same schedule and weights, but both branches use fine neighbors.
             - ``"gated"``: per-state sigmoid gates predicted from normalized gradient, gradient change,
               actual displacement, and intra-cluster coherence (zero scene/material IDs).
@@ -859,7 +860,8 @@ class MultiScaleOptimizer(nn.Module):
 
             early = iteration < EARLY_LEVEL2_ITERS
             fine_control = self.fusion == "early_fine" and early
-            use_coarse = self.fusion != "early_fine" and (self.fusion != "early_all" or early)
+            split_head = early and self.fusion in ("early_direction", "early_scale")
+            use_coarse = self.fusion != "early_fine" and (not self.fusion.startswith("early_") or early)
             hierarchy = get_topology_hierarchy(graph, self.levels) if self.levels >= 2 and use_coarse else None
             use_level2 = not (self.fusion == "early" and self.levels == 3 and iteration >= EARLY_LEVEL2_ITERS)
 
@@ -872,7 +874,10 @@ class MultiScaleOptimizer(nn.Module):
                 gates = torch.sigmoid(self.gate_net(gate_feats)).reshape(batch, self.depth, num_coarse)
 
             hidden = self.input_encoder(features)
+            local_hidden = hidden
             for idx, block in enumerate(self.blocks):
+                if split_head:
+                    local_hidden = block(local_hidden, graph)
                 g1 = gates[:, idx, 0].view(batch, 1, 1) if gates is not None else None
                 g2 = gates[:, idx, 1].view(batch, 1, 1) if (gates is not None and self.levels >= 3) else None
                 hidden = block(
@@ -880,8 +885,14 @@ class MultiScaleOptimizer(nn.Module):
                 )
 
             normalized = self.output_norm(hidden)
-            direction = _normalize_backward(torch.tanh(self.direction_head(normalized)))
-            controller = _normalize_backward(self.scale_controller(normalized.mean(dim=1, keepdim=True)))
+            dir_features = scale_features = normalized
+            if split_head:
+                if self.fusion == "early_direction":
+                    scale_features = self.output_norm(local_hidden)
+                else:
+                    dir_features = self.output_norm(local_hidden)
+            direction = _normalize_backward(torch.tanh(self.direction_head(dir_features)))
+            controller = _normalize_backward(self.scale_controller(scale_features.mean(dim=1, keepdim=True)))
             next_log_scale_f = (log_scale_f + controller).clamp_min(MIN_LOG_SCALE)
             dx_f = (next_log_scale_f.exp() * direction).masked_fill(mask3, 0.0)
 

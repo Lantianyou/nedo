@@ -101,10 +101,12 @@ def worker(request):
             raise SystemExit(rc)
 
 
-def dispatch(manifest, parent):
+def dispatch(manifest, parent, ref="HEAD"):
     points = json.loads(manifest.read_text())
     validate(points)
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    sha = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], text=True
+    ).strip()
     checkout = f"/data/shared/checkouts/{sha[:10]}"
     plan = dict(points=points, sha=sha, inputs=INPUT_SHA)
     job = digest(plan)
@@ -112,6 +114,7 @@ def dispatch(manifest, parent):
     slots = sweep.free_slots(dict(max_gpus=count, pool="auto"), count)
     if len(slots) < count:
         raise RuntimeError(f"Insufficient slots for simultaneous dispatch ({len(slots)}/{count})")
+    subprocess.run(["ssh", submit.LOCK_HOST, f'test "$(cat {checkout}/.nedo_sha)" = {sha}'], check=True)
     task = board.register(job, manifest.stem, parent, prefix="mslopt")
     print(f"Board {task} · {STORE / job}", flush=True)
 
@@ -140,5 +143,6 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("manifest", type=Path)
         parser.add_argument("--task", required=True)
+        parser.add_argument("--ref", default="HEAD", help="Already verified and synchronized revision")
         cli = parser.parse_args()
-        dispatch(cli.manifest, cli.task)
+        dispatch(cli.manifest, cli.task, cli.ref)

@@ -35,9 +35,9 @@ def study(group):
                             "0.0003",
                         ],
                     )
-    elif group in ("frozen", "residual"):
+    elif group in ("frozen", "residual", "heads"):
         for seed in SEEDS:
-            for arm in (2, 4, 6, 7):
+            for arm in ((8, 9) if group == "heads" else (2, 4, 6, 7)):
                 yield dict(
                     name=f"a{arm}_s{seed}",
                     script="batched",
@@ -67,7 +67,7 @@ def study(group):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("group", choices=("scale", "frozen", "residual", "warm", "scratch"))
+    parser.add_argument("group", choices=("scale", "frozen", "residual", "heads", "warm", "scratch"))
     parser.add_argument("--batch-size", type=int, default=12)
     parser.add_argument("--out", type=Path, required=True)
     cli = parser.parse_args()
