@@ -27,7 +27,7 @@ just gpu-run --timeout 420 -- python -m scripts.research.official_training_repla
 - `geometry` 使用 [PyTorch DebugMode](https://docs.pytorch.org/tutorials/recipes/debug_mode_tutorial.html) 重建三次几何，各跑默认和严格两组。每次绕过构造器的几何缓存，对已记录的张量同时散列形状、类型和原始字节。读取 `determinism.json` 的 `first_difference`。下标从零开始，只计有张量哈希的 PyTorch 算子。DebugMode 会同步张量，不能用于计时，也看不到 Warp 外部内核的内部运算。
 - `prepared` 只做一次准备，复制同一个冻结状态，固定 FP32 和普通网络。用 Warp 并行确定性实现和独立的单线程参考各重放 3 次、每次 20 轮。文件中 `replay.traces.parallel` 表示开启确定性归约的并行内核。逐轮比较输入、梯度、更新、位置与历史。参考路径每轮还会在同一候选位置上重新计算并检查梯度误差。
 - 推理对照用 `official_cli_control`。默认 `native` 启动未经插桩的官方 CLI。`torch`、`warp`、`both` 使用同一套诊断插桩、种子 317、cuBLAS 工作区和官方 `run_rollout`，分别打开对应机制。`--eager` 关闭 CUDA Graph 与跨帧批处理，仍要求 `FusedOptimizer`，单独成组。读取 `control.json` 的 `comparison` 和两份原始指标。检查所有保存帧、所有指标及能量分项，仅忽略墙钟字段 `seconds`。帧间隔 10，指标间隔 60，另含终点。`first_different_frames` 是首个已保存的不同帧，不能精确到两个观测点之间的哪一步。
-- 训练对照用 `official_training_replay`，可选 `--mode native` 或 `both`。直接调用锁定版本的 `nedo.train.runner.train(config, ..., steps=N)`，由官方代码负责采样、学习率、课程、反向传播、优化器和重置。前缀长度只决定何时结束，保留 500k 日程、96 宽度和 1 层网络。每步记录槽位、样本指纹、质量、候选位置、接受集合、损失、参数梯度、更新前后权重及重置槽位。最后核对实际落盘的网络参数。临时检查点自动清理，保留两份逐步证据及 `comparison.json`。结果只覆盖这次训练前缀，未测试恢复、V5 或完整优化器状态逐位一致。
+- 训练对照用 `official_training_replay`，可选 `--mode native` 或 `both`。直接调用锁定版本的 `nedo.train.runner.train(config, ..., steps=N)`，由官方代码负责采样、学习率、课程、反向传播、优化器和重置。前缀长度只决定何时结束，保留 500k 日程、96 宽度和 1 层网络。每步记录槽位、样本指纹、质量、候选位置、接受集合、损失、参数梯度、更新前后权重及重置槽位。最后核对实际落盘的网络参数。临时检查点自动清理，保留两份逐步证据及 `comparison.json`。这个默认入口只覆盖官方训练前缀。研究训练器的重置和断点恢复使用下文的独立选项。
 
 `both` 的重复失败会以非零状态退出。缺失记录、配置冲突和数值核对失败也会中止。对照组允许观测到分歧。即使退出码为零，也要分别查看 `reproduced` 和 `edge_limits_passed`，后者只检查既有边长限制。正式评估还需检查完整场景的接触、翻转和其他指标。
 
@@ -67,3 +67,22 @@ just gpu-run --timeout 420 -- python -m scripts.research.official_training_repla
 - 早期诊断版本遗漏官方训练模块的 `fuse_fp=False`。第 142 步提案梯度的最大残差出现在批次下标 2 的 `shorts`、第 0 帧。同一份输入上，允许融合的相对误差为 `5.79e-5`，继承官方算术选项后为 `1.50e-7`，修正值对串行参考为 `3.45e-7`。保留了原来的 `1e-5` 门槛。这个问题来自诊断实现，不能用来解释早期原版推理的坏边峰值。
 
 原始配对证据存于集群 `/data/shared/runs/unified/determinism-5ab6d3d8/`。推理和固定帧使用 `v4`（快照 `86c8c29d4a`），训练用修正后的 `v5`（快照 `3d83e8e067`）。`v4/train-both` 是触发算术核对失败的旧版，未计作有效训练。跨卡无图长跑和乘加融合定位是单独的诊断探针。
+
+
+## 研究训练的断点恢复
+
+2026-12-15 对研究训练器的官方架构、V4、V5 做了同卡跨进程对照。使用固定的研究配方、种子 317、`split-v1` 采样、严格 PyTorch 和已校验的 Warp 归约。这里的 `--steps` 决定研究配方的总长度，与默认官方训练前缀的停止语义不同。
+
+```bash
+just check-main-sync
+just verify-diff
+OUT=/data/shared/runs/unified/resume-v5-$(date +%s)
+just gpu-run --timeout 840 --env OMP_NUM_THREADS=2 -- python -m scripts.research.official_training_replay \
+  --research-arch equiv_v5 --steps 64 --resume-after 40 --compare-body-requery --out "$OUT"
+```
+
+- 前两个进程都从头训练，在同样的步号保存检查点。第三个进程读取第一个进程的完整断点。可选的第四个进程复用同一断点，仅把保存的人体接触换成恢复时重新查询的值。额外对照只用于定位。严格回放本身有任一记录不同都会非零退出。
+- 每步比较槽位、暴露、权重、质量、候选位置、接受集合、损失、梯度、更新后的权重与重置，另外核对最终 EMA 和采样器状态。重置数必须与断点前的逐步记录一致。保留各进程的 JSON 和断点摘要，临时大文件在正常运行后清理。
+- 三种网络从头独立执行 64 步都完全一致。第 40 步已有 9 次重置。旧路径恢复后的首个差异都在第 41 步损失，最终权重不同。12 个槽位都观察到重新查询的人体接触面编号变化。按保存的接触状态恢复后，3 组各 24 步的逐步记录、最终权重、EMA 和采样器状态均相同。只换回重算的人体接触，3 组再次从第 41 步分叉，整个 24 步后缀的记录与各自旧路径故障一致。
+- 原因可定位到官方 `EpisodePool.checkpoint` 省略了已准备的接触，恢复调用逐件查询，正常训练走批量查询。这两条路径得到的接触数据不等价。实验未分离内核编译选项、几何查询与并列最近面各自的贡献。该结果不能解释历史篮球评测峰值。
+- 研究训练器只在完整 `checkpoint.pt` 中补存这些状态，编号权重不含训练池。恢复后按新张量重建 Warp 描述符，不保存原指针。原版没有这些数据的续训记录无法追补逐位一致证据。未对默认非确定性训练、任意步数、跨设备或完整优化器内部状态逐位一致作保证。

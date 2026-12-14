@@ -129,6 +129,17 @@ def runtime():
     )
 
 
+def check_runtime(env):
+    if (
+        not all(env[k] for k in ("python", "torch", "cuda", "warp", "triton", "numpy", "driver"))
+        or env["gpu"] != "NVIDIA GeForce RTX 4090"
+        or env["capability"] != [8, 9]
+        or env["omp"] != "2"
+        or env["tf32_override"] not in (None, "0")
+    ):
+        raise ValueError("unexpected runtime")
+
+
 def _metadata(meta, reg, point, job, path):
     if (
         meta["job"] != job
@@ -217,14 +228,7 @@ def _read_point(folder, reg, point, job, trial, scene, event):
     ):
         raise ValueError("unsealed, changed or additional data")
     env = receipt["runtime"]
-    if (
-        not all(env[k] for k in ("python", "torch", "cuda", "warp", "triton", "numpy", "driver"))
-        or env["gpu"] != "NVIDIA GeForce RTX 4090"
-        or env["capability"] != [8, 9]
-        or env["omp"] != "2"
-        or env["tf32_override"] not in (None, "0")
-    ):
-        raise ValueError("unexpected runtime")
+    check_runtime(env)
     target = (reg["checkpoint"], reg["kind"], reg["step"])
     models = {}
     maxima = {}

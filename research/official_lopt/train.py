@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 
+from research.official_lopt import prepared
 from research.official_lopt.models import build_model, count_params
 from research.official_lopt.protocol import PINS, validate_source
 from research.official_lopt.sampling import OFFICIAL, SPLIT, Exposure, scheduled_slots, training_inputs
@@ -292,6 +293,7 @@ def _save_payload(
         **weights_payload,
         "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
         "pool": pool.checkpoint(),
+        "prepared": prepared.snapshot(pool),
         "sampler_rng": generator.get_state(),
     }
     save_checkpoint(out / "checkpoint.pt", full_payload)
@@ -308,6 +310,7 @@ def main() -> None:
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
+    p.add_argument("--registered-recipe", action="store_true", help="check the paired recipe before the first update")
     p.add_argument("--sampling", choices=(SPLIT, OFFICIAL), default=SPLIT)
     p.add_argument("--seed", type=int, default=317)
     p.add_argument("--curriculum", type=str, default="official", choices=("official", "rich"))
@@ -387,6 +390,7 @@ def main() -> None:
     provenance = {
         "sampling": args.sampling, "source_sha256": PINS["source_sha256"],
         "sampler_sha256": digest(Path(__file__).with_name("sampling.py")),
+        "prepared_sha256": digest(Path(prepared.__file__)),
         "trainer_sha256": digest(Path(__file__)),
         "model_source_sha256": digest(Path(__file__).with_name("models.py")) if args.arch != "official" else None,
         "data_sha256": training_inputs(cfg.data), "train_yaml_sha256": PINS["train_yaml_sha256"],
@@ -422,6 +426,7 @@ def main() -> None:
 
     optim = GraphedOptimizers(optimizers, network, device, cfg.train.batch_size)
     pool = EpisodePool(cfg, network, device, generator, saved=saved_pool, step=start)
+    restored = prepared.restore(pool, ckpt["prepared"]) if args.resume else None
     batch = _build_training_batch(network)
 
     ema_params = list(ema_net.parameters())
@@ -442,6 +447,7 @@ def main() -> None:
         "pool_size": cfg.train.pool_size,
         "start_resets": pool.resets,
         "resume_sha256": resume_digest,
+        "reconstructed_contact_differences": restored,
         "optimizer_parameters": {
             kind: [names[id(t)] for group in opt.param_groups for t in group["params"]]
             for kind, opt in optimizers.items()
@@ -456,6 +462,12 @@ def main() -> None:
         "step": start,
         "total_steps": args.steps,
     }
+    if args.registered_recipe:
+        from research.official_lopt import recipe, study
+
+        meta["runtime"] = study.runtime()
+        study.check_runtime(meta["runtime"])
+        recipe.check_meta(json.loads(json.dumps(meta)), dict(arch=args.arch, post_rms=args.post_rms), args.seed, args.steps)
     print(json.dumps(meta, allow_nan=False), flush=True)
     with (out / "meta.json").open("x") as f:
         json.dump(meta, f, indent=2, allow_nan=False)
