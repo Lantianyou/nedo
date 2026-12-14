@@ -611,8 +611,13 @@ def test_v5_feedback_history_zero_grad_and_gated_parity() -> None:
     assert torch.equal(u0_f, u0_g)
     assert float(h1_f.log_scale.max()) < float(h1_g.log_scale.min())
 
-    # Finite gradients through both update and returned history log_scale (including zero-grad/clamped).
-    loss = (u_f * gradients.masked_fill(mask[:, None], 0)).sum() + ls_f.sum() * 1e-3
-    loss.backward()
+    # Finite gradients identical to EquivOptV5Gated on current-step update (including zero-grad/clamped).
+    loss_f = (u_f * gradients.masked_fill(mask[:, None], 0)).sum()
+    loss_f.backward()
+    loss_g = (u_g * gradients.masked_fill(mask[:, None], 0)).sum()
+    loss_g.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in feedback.parameters())
     assert feedback.log_gain.grad is not None and feedback.log_gain.grad.abs() > 0
+    for (name, pf), (_, pg) in zip(feedback.named_parameters(), gated.named_parameters(), strict=True):
+        assert pg.grad is not None and pf.grad is not None
+        assert torch.equal(pf.grad, pg.grad), name

@@ -1664,7 +1664,7 @@ class EquivOptV5Gated(EquivOptV5Plain):
         log_ratio = rms.log() - previous_scale.log().mean(dim=-1, keepdim=True)
         gate = torch.sigmoid(log_ratio + self.log_gain)
         gate = torch.where(rms > torch.finfo(rms.dtype).tiny, gate, 0.0)
-        return direction * gate, gate
+        return direction * gate, gate.detach()
 
 
 class EquivOptV5Feedback(EquivOptV5Gated):
@@ -1688,10 +1688,10 @@ class EquivOptV5Feedback(EquivOptV5Gated):
         if lengths is not None:
             starts = (lengths.cumsum(0) - lengths).clamp_max(gate.shape[0] - 1)
             gate = torch.where(lengths[:, None] > 0, gate[starts], 0.0).unsqueeze(1)
-        gate_f = gate.to(log_scale.dtype)
+        gate_f = gate.detach().to(log_scale.dtype)
         active = gate_f > torch.finfo(log_scale.dtype).tiny
         safe_gate = torch.where(active, gate_f, 1.0)
-        gated = (log_scale + safe_gate.log()).clamp_min(MIN_LOG_SCALE)
+        gated = (log_scale.detach() + safe_gate.log()).clamp_min(MIN_LOG_SCALE)
         return torch.where(active, gated, MIN_LOG_SCALE)
 
 
