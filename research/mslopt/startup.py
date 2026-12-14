@@ -111,7 +111,7 @@ class PrefixSolver(UnifiedSolver):
             model.oracle = model.phys = None
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--inputs", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
@@ -129,7 +129,7 @@ def main():
     p.add_argument("--count", type=int, default=20)
     p.add_argument("--seed", type=int, default=873190)
     p.add_argument("--families", default="proc_cloth,tet")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if not (args.scale > 0 and args.damping > 0 and args.steps >= 1 and args.frames >= 1 and args.count >= 1):
         p.error("Scales, steps, frames and count must be positive")
     device = torch.device("cuda")

@@ -85,3 +85,36 @@ def test_response_rotation_and_common_force_scale_invariance(startup):
     pred = startup.predict_log_gain(g, d, y, w)
     other = startup.predict_log_gain(g.flip(-1) * 13, d.flip(-1), y.flip(-1) * 13, w)
     torch.testing.assert_close(pred, other)
+
+
+def test_fit_affine_response_rejects_bad_labels(startup):
+    response = importlib.import_module("response")
+    generator = torch.Generator().manual_seed(8981)
+    x = torch.randn(500, 4, dtype=torch.float64, generator=generator)
+    x[:, -1] = 1.0
+    w = torch.tensor([1.0, 2.0, -2.0, 0.1], dtype=x.dtype)
+    y = x @ w
+    y[0] += 500
+    torch.testing.assert_close(response.fit(x, y), w, rtol=0, atol=0.001)
+
+
+def test_real_teacher_batch_can_supervise_multiscale_student(startup):
+    student = importlib.import_module("student")
+    compress = importlib.import_module("compress")
+    graph = compress.make_grid2d_graph(4, 5)
+    pin = torch.zeros(20, dtype=torch.bool)
+    pin[2] = True
+    inputs = tuple(torch.randn(6, n, 3) for n in (20, 20, 20, 1))
+    teacher = compress.build_student(width=32)
+    with torch.no_grad():
+        for param in teacher.parameters():
+            param.add_(torch.randn_like(param) * 0.01)
+        out = compress.extract_normalized_prediction(teacher, *inputs, pin, graph)
+    batch = (inputs, pin, graph, out.direction, out.scale_delta)
+    assert student.teach(teacher, batch, "relative").item() == 0
+    net = compress.build_student(width=32, levels=3)
+    loss = student.teach(net, batch, "relative")
+    loss.backward()
+    assert loss.item() > 0 and torch.isfinite(loss)
+    assert net.direction_head[-1].weight.grad.abs().sum() > 0
+    assert net.scale_head[-1].weight.grad.abs().sum() > 0
