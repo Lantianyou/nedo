@@ -118,3 +118,21 @@ def test_real_teacher_batch_can_supervise_multiscale_student(startup):
     assert loss.item() > 0 and torch.isfinite(loss)
     assert net.direction_head[-1].weight.grad.abs().sum() > 0
     assert net.scale_head[-1].weight.grad.abs().sum() > 0
+
+
+def test_paired_bootstrap_preserves_failures_and_bans_dependent_rollouts(startup):
+    report = importlib.import_module("startup_report")
+    baseline = dict(frame_idx=0, failed=False, rel_grad=0.009, energy_decreased=True, wall_ms=2)
+    ref = [baseline] * 4
+    cand = [
+        dict(baseline, wall_ms=1),
+        dict(baseline, energy_decreased=False),
+        dict(baseline, failed=True, rel_grad=None),
+        dict(baseline, rel_grad=0.02),
+    ]
+    out = report.paired_effect(cand, ref)
+    assert out["n"] == 4 and out["passes"] == 1 and out["lost"] == 3
+    assert out["faster_and_passed"] == 1
+    cand[0]["frame_idx"] = 1
+    with pytest.raises(ValueError, match="independent"):
+        report.paired_effect(cand, ref)

@@ -114,8 +114,60 @@ def compare(data, configs, baseline):
     return results
 
 
+def paired_effect(rows, ref):
+    """One paired resample per independent initial scene. No frame-level bootstrap."""
+    if any(r["frame_idx"] for r in rows + ref):
+        raise ValueError("Use independent frames")
+
+    def pass_flags(r):
+        return not r["failed"] and r["energy_decreased"] and score(r) <= 0.01
+
+    a = np.array([pass_flags(r) for r in rows], dtype=int)
+    b = np.array([pass_flags(r) for r in ref], dtype=int)
+    t = np.array([r["wall_ms"] for r in rows])
+    base = np.array([r["wall_ms"] for r in ref])
+    rng = np.random.default_rng(62025)
+    ids = rng.integers(len(a), size=(5000, len(a)))
+    v = np.array(list(map(score, rows))) / np.array(list(map(score, ref)))
+    diff = np.mean((a - b)[ids], axis=1)
+    return dict(
+        n=len(a),
+        passes=int(a.sum()),
+        baseline_passes=int(b.sum()),
+        gained=int((a > b).sum()),
+        lost=int((a < b).sum()),
+        delta_pass_rate=float((a - b).mean()),
+        delta_pass_ci95=np.quantile(diff, [0.025, 0.975]).tolist(),
+        median_ratio=float(np.median(v)),
+        ratio_ci95=np.quantile(np.median(v[ids], axis=1), [0.025, 0.975]).tolist(),
+        speedup=float(np.median(base / t)),
+        ms=float(np.median(t)),
+        base_ms=float(np.median(base)),
+        faster=int((t < base).sum()),
+        faster_and_passed=int(((t < base) & (a > 0)).sum()),
+    )
+
+
+def contrasts(data, baseline):
+    ref = data[baseline]
+    output = {}
+    for arm, rows in data.items():
+        group = {}
+        for k in (8, 15, 28, 30, 60):
+            kb = 30 if k in (28, 60) else k
+            for f in ("all", "proc_cloth", "tet"):
+                keys = [key for key in ref if key[3] == k and (key[0] == f or f == "all")]
+                if keys and all((*key[:-1], kb) in ref for key in keys):
+                    group[f"{f}_{k}_vs_{kb}"] = paired_effect(
+                        [rows[key] for key in keys], [ref[(*key[:-1], kb)] for key in keys]
+                    )
+        output[arm] = group
+    return output
+
+
 def analyze(root, baseline="ls", split=False):
     data, configs, report = read(root)
+    effects = {}
     if split:
         blocks = {}
         for name, rows in data.items():
@@ -125,6 +177,8 @@ def analyze(root, baseline="ls", split=False):
             d.setdefault(arm, {}).update({(f, (tag, i), j, k): v for (f, i, j, k), v in rows.items()})
             c.setdefault(arm, configs[name])
         results = {b: compare(d, c, baseline) for b, (d, c) in blocks.items()}
+        if "single" in blocks:
+            effects = contrasts(blocks["single"][0], baseline)
     else:
         results = compare(data, configs, baseline)
     return dict(
@@ -134,6 +188,8 @@ def analyze(root, baseline="ls", split=False):
         configs=configs,
         explosions=sum(r["exploded"] for rows in data.values() for r in rows.values()),
         results=results,
+        effects=effects,
+        wall_s=report["wall_s"],
     )
 
 
