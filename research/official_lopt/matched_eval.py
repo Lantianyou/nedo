@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
-"""Frozen Matched-State & Paired Same-GPU Iso-Time Official NeDO Benchmark.
+"""Independent paired FP32 cold solves on frozen inputs. Use native.py for live dynamics.
 
-Eliminates BOTH trajectory-drift confounding AND cross-GPU timing noise:
-  1. Collects frozen physical states + exact Official rollout ``History(last_gradient,
-     last_update, log_scale)`` along Official NeDO's rollout across all 15 official
-     scenes (including ``kick`` with its recorded joint-body poses).
-  2. Evaluates Official NeDO (2026-12-08.pt) and any candidate model from the EXACT
-     SAME warm-started frozen snapshots (and optionally cold-start ``history=None``
-     as a separate diagnostic), measuring K in {5, 10, 15, 30, K_def, K_iso}.
-  3. Measures steady-state GPU ms/frame using **interleaved back-to-back paired timing
-     on the SAME idle RTX 4090** (Official -> Candidate -> Official -> Candidate,
-     median across repeats, with trained weights inside Official IterationGraph CUDA
-     Graphs) so ``K_iso = max(1, round(K_def * ms_official / ms_candidate))`` is
-     100% immune to cross-GPU or warmup drift.
+The legacy eval subcommand measures transfer from a donor's history and estimates
+iso-time K. It is a diagnostic only. Joint kick dynamics require native.py.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import math
 import sys
@@ -24,6 +16,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -42,6 +35,16 @@ from research.official_lopt.eval_official import (  # noqa: E402
     ALL_OFFICIAL_SCENES,
     _load_model,
     _probe_frame_convergence,
+)
+from research.official_lopt.protocol import (  # noqa: E402
+    COLD_SCENES,
+    PINS,
+    REFERENCE,
+    SCENES,
+    budgets,
+    cold_checks,
+    plan_for,
+    validate_source,
 )
 
 
@@ -285,7 +288,7 @@ def _probe_snapshots(
     device: torch.device,
     *,
     use_warm_history: bool,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     from nedo.energy import StitchEnergy
     from nedo.state import Control, History, State
 
@@ -316,6 +319,10 @@ def _probe_snapshots(
         ctrl = Control(b_cur, b_nxt, pins_nxt, att_nxt)
         probes.append(_probe_frame_convergence(probe_solver, st, ctrl, ks))
 
+    return probes
+
+
+def _donor_summary(probes, ks):
     by_k: dict[str, Any] = {}
     for k in ks:
         ks_s = str(k)
@@ -338,20 +345,23 @@ def eval_matched_scene(
     weights_path: Path,
     ref_dir: Path,
     *,
+    weights_kind: str = "online",
     compile_model: bool = True,
     use_fused: bool = False,
     repeats: int = 2,
 ) -> dict[str, Any]:
     """Evaluate Official vs Candidate on the SAME frozen snapshots + paired same-GPU Iso-Time."""
+    if scene_name not in COLD_SCENES:
+        raise ValueError("joint kick requires native.py")
     device = torch.device("cuda")
-    ref = torch.load(ref_dir / f"{scene_name}.pt", map_location="cpu", weights_only=False)
-    is_official_self = Path(weights_path).resolve() == OFFICIAL_CKPT.resolve()
+    ref = torch.load(ref_dir / f"{scene_name}.pt", map_location="cpu", weights_only=True)
+    is_official_self = Path(weights_path).resolve() == OFFICIAL_CKPT.resolve() and weights_kind == "online"
 
     off_net, off_meta = _load_model(OFFICIAL_CKPT, device)
     if is_official_self:
         cand_net, cand_meta = off_net, off_meta
     else:
-        cand_net, cand_meta = _load_model(weights_path, device)
+        cand_net, cand_meta = _load_model(weights_path, device, weights_kind)
         if use_fused and cand_meta["arch"] != "official" and hasattr(cand_net, "enable_fused_inference"):
             if not cand_net.enable_fused_inference():
                 raise ValueError(f"--fused requested, but FusedEquivV4 does not support {cand_meta['arch']}")
@@ -373,7 +383,7 @@ def eval_matched_scene(
     k_iso = max(1, min(60, round(k_def * (off_ms / max(cand_ms, 1e-6)))))
     ks = tuple(sorted({5, 10, 15, 30, k_def, k_iso}))
 
-    # Warm-started matched states (primary metric: matches live rollout with exact saved History)
+    # Diagnostic only. The saved History belongs to the donor model.
     cand_warm = _probe_snapshots(cand_solver, scene, config, ref["snapshots"], ks, device, use_warm_history=True)
     # Also evaluate Official on the exact same snapshots & K_def for 100% self-contained paired comparison
     if is_official_self:
@@ -382,7 +392,10 @@ def eval_matched_scene(
         _, _, _, _, off_solver, _, _ = _build_scene_solver(scene_name, off_net, device, use_cuda_graph=False)
         off_warm = _probe_snapshots(off_solver, scene, config, ref["snapshots"], (5, 10, 15, 30, k_def), device, use_warm_history=True)
 
+    cand_warm = _donor_summary(cand_warm, ks)
+    off_warm = _donor_summary(off_warm, sorted({5, 10, 15, 30, k_def}))
     return {
+        "protocol": "diagnostic-donor-history",
         "scene": scene_name,
         "family": "tet" if is_tet else "cloth",
         "iterations": k_def,
@@ -399,6 +412,52 @@ def eval_matched_scene(
     }
 
 
+@torch.no_grad()
+def cold_scene(name: str, weights: Path, kind: str, step: int, out: Path, ref_dir: Path):
+    from nedo.nn.fused import FusedOptimizer
+
+    if name not in COLD_SCENES:
+        raise ValueError("joint kick requires native.py")
+    plan_for(name)
+    spec = SCENES[name]
+    raw = (ref_dir / f"{name}.pt").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != spec["ref_sha256"]:
+        raise ValueError("wrong reference bytes")
+    ref = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    if ref["scene"] != name or any(ref[k] != spec[k] for k in ("family", "iterations", "total_steps")):
+        raise ValueError("wrong reference metadata")
+    device = torch.device("cuda")
+    ks = tuple(budgets(name))
+
+    def solve(path, selected, expected):
+        net, meta = _load_model(path, device, selected, expected)
+        plan, cfg, scene, model, solver, tet, _ = _build_scene_solver(name, net, device, use_cuda_graph=False)
+        if ("body_motion" in plan or ("tet" if tet else "cloth") != spec["family"]
+                or len(model.rest) != spec["verts"] or cfg.solver.iterations != spec["iterations"]
+                or cfg.solver.dat != spec["dat"] or solver.inference_network() is not net
+                or any(p.dtype != torch.float32 for p in net.parameters())):
+            raise ValueError("solver or FP32 backend mismatch")
+        probes = _probe_snapshots(solver, scene, cfg, ref["snapshots"], ks, device, use_warm_history=False)
+        return probes, meta
+
+    # Rebuild both solvers, even for A/A. No donor state, timing loop, or timing-derived K.
+    with patch.object(FusedOptimizer, "supports", return_value=False):
+        release, base = solve(OFFICIAL_CKPT, "online", -1)
+        candidate, model = solve(weights, kind, step)
+    data = {
+        "protocol": "cold-rebuilt-fp32-v1", "scene": name, "source_sha256": PINS["source_sha256"],
+        **{k: spec[k] for k in ("plan_sha256", "ref_sha256", "iterations", "total_steps", "family")},
+        "baseline": base, "model": model, "release": release, "candidate": candidate,
+    }
+    try:
+        cold_checks(name, data)
+    except Exception:
+        (out / f"{name}.invalid.json").write_text(json.dumps(data, indent=2) + "\n")
+        raise
+    (out / f"{name}.cold.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    print(name, len(candidate), "paired probes", flush=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -408,8 +467,17 @@ def main() -> None:
     pc.add_argument("--out", type=Path, required=True)
     pc.add_argument("--max-probes", type=int, default=8)
 
-    pe = sub.add_parser("eval")
-    pe.add_argument("--scene", type=str, default="all", choices=[*ALL_OFFICIAL_SCENES, "all"])
+    cold = sub.add_parser("cold")
+    cold.add_argument("--scene", default="all", choices=[*COLD_SCENES, "all"])
+    cold.add_argument("--weights", type=Path, default=OFFICIAL_CKPT)
+    cold.add_argument("--weights-kind", choices=["online", "ema"], required=True)
+    cold.add_argument("--step", type=int, required=True)
+    cold.add_argument("--ref-dir", type=Path, default=REFERENCE)
+    cold.add_argument("--out", type=Path, required=True)
+
+    pe = sub.add_parser("eval", help="diagnostic only, uses donor History")
+    pe.add_argument("--weights-kind", choices=["online", "ema"], default="online")
+    pe.add_argument("--scene", type=str, default="all", choices=[*COLD_SCENES, "all"])
     pe.add_argument("--weights", type=Path, default=OFFICIAL_CKPT)
     pe.add_argument("--ref-dir", type=Path, required=True)
     pe.add_argument("--out", type=Path, required=True)
@@ -427,12 +495,23 @@ def main() -> None:
             print(f"[collect] {sc:22s} -> {rp}", flush=True)
         return
 
+    if args.scene == "all":
+        scenes = list(COLD_SCENES)
+    if args.cmd == "cold":
+        validate_source()
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        for sc in scenes:
+            cold_scene(sc, args.weights, args.weights_kind, args.step, args.out, args.ref_dir)
+        return
+
     rows = []
     for sc in scenes:
         res = eval_matched_scene(
             sc,
             args.weights,
             args.ref_dir,
+            weights_kind=args.weights_kind,
             compile_model=not args.no_compile,
             use_fused=args.fused,
             repeats=args.repeats,

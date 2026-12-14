@@ -78,3 +78,33 @@ def native_checks(name: str, result: dict, rows: list[dict], saved: list[int]) -
             raise ValueError("missing joint-body metrics")
         if spec["family"] == "tet" and "inverted_fraction" not in r:
             raise ValueError("missing tet diagnostics")
+
+
+def budgets(name: str) -> list[int]:
+    return sorted({1, 2, 5, 10, 15, 30, SCENES[name]["iterations"]})
+
+
+def cold_checks(name: str, data: dict):
+    spec = SCENES[name]
+    if (name not in COLD_SCENES or data["scene"] != name or data["protocol"] != "cold-rebuilt-fp32-v1"
+            or data["source_sha256"] != PINS["source_sha256"] or data["ref_sha256"] != spec["ref_sha256"]
+            or data["baseline"]["checkpoint_sha256"] != PINS["release_sha256"]
+            or data["baseline"]["state_key"] != "network" or data["plan_sha256"] != spec["plan_sha256"]
+            or any(data[k] != spec[k] for k in ("iterations", "total_steps", "family"))):
+        raise ValueError(f"{name}: protocol mismatch")
+    frames = frame_ids(spec["total_steps"])
+    for key in ("release", "candidate"):
+        if [p["frame"] for p in data[key]] != frames:
+            raise ValueError(f"{name}: incomplete frames")
+        for p in data[key]:
+            if not finite_tree(p) or p["g0"] < 0 or set(p["by_k"]) != set(map(str, budgets(name))):
+                raise ValueError(f"{name}: invalid probe or K")
+            for k, v in p["by_k"].items():
+                if (v["finite"] is not True or v["grad_norm"] < 0
+                        or v["stationary_start"] != (p["g0"] <= 1e-12)
+                        or not math.isclose(v["rel_grad"], v["grad_norm"] / max(p["g0"], 1e-12))
+                        or v["endpoint_nonincrease"] != (v["energy"] <= p["e0"] + 1e-12 * max(1.0, abs(p["e0"])))):
+                    raise ValueError(f"{name} frame {p['frame']} K={k}: inconsistent metrics")
+    for a, b in zip(data["release"], data["candidate"], strict=True):
+        if any(not math.isclose(a[key], b[key], rel_tol=1e-5, abs_tol=1e-7) for key in ("g0", "e0")):
+            raise ValueError(f"{name} frame {a['frame']}: unequal initial conditions")
