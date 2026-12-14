@@ -52,10 +52,34 @@ def _build_training_batch(network: torch.nn.Module) -> Any:
         join_graphs,
     )
 
-    if not hasattr(network, "forward_packed_raw"):
-        return TrainingBatch(network)
+    class _StaticGradTrainingBatch(TrainingBatch):
+        def _dynamic_iterate_and_backward(
+            self,
+            episodes,
+            selected,
+            *,
+            body_stiffness,
+            cloth_stiffness,
+            static_grads=None,
+        ):
+            # Keep persistent p.grad buffers across bucket-miss dynamic fallbacks so
+            # GraphedOptimizers never re-captures on new CUDA streams and wraps around
+            # PyTorch's 32-stream pool onto batch._capture_stream (invalidating cuBLAS
+            # workspaces baked into _StaticGraphBucket.bwd_graph).
+            if static_grads is None and self.network.training:
+                static_grads = self._ensure_static_grads()
+            return super()._dynamic_iterate_and_backward(
+                episodes,
+                selected,
+                body_stiffness=body_stiffness,
+                cloth_stiffness=cloth_stiffness,
+                static_grads=static_grads,
+            )
 
-    class RawFeatureTrainingBatch(TrainingBatch):
+    if not hasattr(network, "forward_packed_raw"):
+        return _StaticGradTrainingBatch(network)
+
+    class RawFeatureTrainingBatch(_StaticGradTrainingBatch):
         def _get_bucket(self, batch_size: int, n_verts: int, n_edges: int, device: torch.device):
             if device.type != "cuda" or not self.network.training:
                 return None
