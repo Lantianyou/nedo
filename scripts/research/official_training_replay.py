@@ -261,22 +261,30 @@ def main():
     p.add_argument(
         "--compare-body-requery", action="store_true", help="also resume with only the recomputed body contacts"
     )
+    p.add_argument(
+        "--compare-mesh-origin", action="store_true", help="also resume without recreating the original BVH build pose"
+    )
     p.add_argument("--restore", type=Path, help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.resume_after and (not args.research_arch or not 0 < args.resume_after < args.steps):
         p.error("resume-after requires a research architecture and a step inside the run")
-    if args.compare_body_requery and not args.resume_after:
-        p.error("compare-body-requery requires resume-after")
+    if (args.compare_body_requery or args.compare_mesh_origin) and not args.resume_after:
+        p.error("restore controls require resume-after")
     if args.worker:
-        worker(
-            args.out,
-            args.steps,
-            args.mode,
-            args.research_arch,
-            args.resume_after,
-            args.restore,
-            args.compare_body_requery,
-        )
+        from research.official_lopt import prepared
+
+        with patch.object(
+            prepared, "restore_query", (lambda ep: None) if args.compare_mesh_origin else prepared.restore_query
+        ):
+            worker(
+                args.out,
+                args.steps,
+                args.mode,
+                args.research_arch,
+                args.resume_after,
+                args.restore,
+                args.compare_body_requery,
+            )
         return
     args.out.mkdir(parents=True, exist_ok=False)
 
@@ -317,6 +325,9 @@ def main():
         if args.compare_body_requery:
             altered = run("requery", "--restore", str(saved), "--compare-body-requery")
             resume["requery_body"] = resume_comparison(runs[0], altered, args.steps, args.resume_after)
+        if args.compare_mesh_origin:
+            altered = run("current-pose", "--restore", str(saved), "--compare-mesh-origin")
+            resume["current_pose"] = resume_comparison(runs[0], altered, args.steps, args.resume_after)
         saved.unlink()
     result = dict(
         diagnostic_only=True,

@@ -28,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from research.official_lopt import prepared
 from research.official_lopt.controlled_stream import (  # noqa: E402
     PROTOCOL,
     SAMPLING_MODE,
@@ -156,7 +157,9 @@ def build_model_config(
     }
 
 
-def _check_bad_edges(episode: Any, proposal: torch.Tensor, *, max_edge_ratio: float, max_bad_edge_fraction: float) -> bool:
+def _check_bad_edges(
+    episode: Any, proposal: torch.Tensor, *, max_edge_ratio: float, max_bad_edge_fraction: float
+) -> bool:
     ratios = episode.solver.model.edge_ratios(proposal[None])
     bad_fraction = float((ratios > max_edge_ratio).float().mean().item())
     return bad_fraction > max_bad_edge_fraction
@@ -369,7 +372,9 @@ def record_stream(
                 vel = _cpu_clone(state.velocity)
                 prev_vel = _cpu_clone_optional(state.previous_velocity)
                 inertial = _cpu_clone(state.inertial)
+                physics = prepared.freeze_frame(ep)
                 fr_sha = frame_digest(
+                    physics=physics,
                     episode_sha256=ep_sha,
                     frame=frame_idx,
                     positions=pos,
@@ -385,6 +390,7 @@ def record_stream(
                     "previous_velocity": prev_vel,
                     "inertial": inertial,
                     "frame_sha256": fr_sha,
+                    "physics": physics,
                 }
             else:
                 fr_sha = frames_store[frame_key]["frame_sha256"]
@@ -630,6 +636,7 @@ class FrozenStreamReplayer:
             replace(self.cfg.physics, dt=seq.dt),
             filter_rings=self.cfg.solver.filter_rings,
         )
+        model.vertex_mass = self.payload["frames"][f"{ep_id}:0"]["physics"]["mass"].to(self.device).clone()
         solver_cfg = replace(self.cfg.solver, iterations=int(ep_data["iterations"]))
         cached_graph = self._graph_cache.get(key)
         cached_pins = self._pin_cache.get(key)
@@ -650,22 +657,21 @@ class FrozenStreamReplayer:
         self.episode_digest_cache[id(seq)] = (seq, ep_data["episode_sha256"])
         return seq, solver, bool(ep_data["cloth_contact"])
 
-    def _get_frame_contacts(self, ep_id: int, frame: int, seq: Any, solver: Any) -> tuple[Any, Any, Any]:
+    def _get_frame_contacts(self, ep_id: int, frame: int, seq: Any) -> tuple[Any, Any, Any]:
         frame_key = f"{ep_id}:{frame}"
         cached = self._frame_contact_cache.get(frame_key)
         if cached is not None:
             return cached
         fr = self.payload["frames"][frame_key]
         control = self._control_at(seq, frame, self.device)
-        positions = fr["positions"].to(self.device)
-        inertial = fr["inertial"].to(self.device)
-        body_contact = solver.body_query.query(positions, control.body_next, control.body_current)
-        collision_snapshot = solver.detect(inertial)
+        body_contact, collision_snapshot = prepared.unpack_contacts(fr["physics"], self.device)
         cached = (control, body_contact, collision_snapshot)
         self._frame_contact_cache[frame_key] = cached
         return cached
 
-    def materialize_step(self, step: int) -> tuple[list[Any], list[int], dict[int, tuple[Any, int, int]], dict[str, Any]]:
+    def materialize_step(
+        self, step: int
+    ) -> tuple[list[Any], list[int], dict[int, tuple[Any, int, int]], dict[str, Any]]:
         """Build fresh live Episode instances for a single step without retaining any prior step state."""
         step_row = self.payload["step_items"][step - 1]
         if step_row["step"] != step:
@@ -679,7 +685,7 @@ class FrozenStreamReplayer:
             frame = int(item["frame"])
             iteration = int(item["iteration"])
             seq, solver, cloth_contact = self._get_sequence_and_solver(ep_id)
-            control, body_contact, collision_snapshot = self._get_frame_contacts(ep_id, frame, seq, solver)
+            control, body_contact, collision_snapshot = self._get_frame_contacts(ep_id, frame, seq)
             fr = self.payload["frames"][f"{ep_id}:{frame}"]
             history = self._History(
                 item["last_gradient"].to(self.device).clone(),
@@ -803,9 +809,10 @@ def run_controlled_loop(
 
     book = ControlledAccounting(meta)
     ep_cache = getattr(replayer, "episode_digest_cache", None)
-    with (out / "attempts.jsonl").open("x", encoding="utf-8") as attempts, (out / "train.jsonl").open(
-        "x", encoding="utf-8"
-    ) as windows:
+    with (
+        (out / "attempts.jsonl").open("x", encoding="utf-8") as attempts,
+        (out / "train.jsonl").open("x", encoding="utf-8") as windows,
+    ):
         for step in range(1, total_steps + 1):
             rate = float(lr_fn(step))
             optim.set_lr(rate)
@@ -868,7 +875,10 @@ def run_controlled_loop(
                 with torch.no_grad():
                     param_delta_l2 = float(
                         torch.stack(
-                            [(p.detach() - q).double().square().sum() for p, q in zip(src_params, prev_params, strict=True)]
+                            [
+                                (p.detach() - q).double().square().sum()
+                                for p, q in zip(src_params, prev_params, strict=True)
+                            ]
                         )
                         .sum()
                         .sqrt()
@@ -1221,9 +1231,7 @@ def main(argv: list[str] | None = None) -> None:
             result["review_reasons"] or not result["all_weights_verified"] or not result["all_weights_changed"]
         )
     else:
-        needs_review = bool(
-            result["review_reasons"] or not result["weights_verified"] or not result["weights_changed"]
-        )
+        needs_review = bool(result["review_reasons"] or not result["weights_verified"] or not result["weights_changed"])
     raise SystemExit(1 if needs_review else 0)
 
 

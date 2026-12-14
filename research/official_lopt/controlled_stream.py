@@ -17,14 +17,15 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from research.official_lopt import prepared
 from research.official_lopt.protocol import number, parse, sha
 from research.official_lopt.training_log import check_job
 
-STREAM_SCHEMA = "official-controlled-stream-v1"
-TRAINING_SCHEMA = "official-controlled-training-v1"
-PROTOCOL = "controlled-fixed-stream-v1"
+STREAM_SCHEMA = "official-controlled-stream-v2"
+TRAINING_SCHEMA = "official-controlled-training-v2"
+PROTOCOL = "controlled-fixed-stream-v2"
 TRAINING_MODE = "controlled_replay_mechanistic"
-SAMPLING_MODE = "fixed-stream-v1"
+SAMPLING_MODE = "fixed-stream-v2"
 STREAM_SOURCES = ("donor", "cold")
 RESET_REASONS = ("invalid_proposal", "nonfinite_gradient", "bad_edges")
 
@@ -125,18 +126,24 @@ def frame_digest(
     velocity: torch.Tensor,
     previous_velocity: torch.Tensor | None,
     inertial: torch.Tensor,
+    physics: dict[str, Any],
 ) -> str:
     """Hash the frozen per-frame base state tensors."""
     h = hashlib.sha256()
-    h.update(b"nedo/controlled/frame/v1\0")
+    h.update(b"nedo/controlled/frame/v2\0")
     h.update(_canonical_json({"episode_sha256": episode_sha256, "frame": int(frame)}))
     for name, tensor in (
         ("positions", positions),
         ("velocity", velocity),
         ("previous_velocity", previous_velocity),
         ("inertial", inertial),
+        ("vertex_mass", physics["mass"]),
+        ("reference", physics["cloth"]["reference"]),
     ):
         _update_tensor(h, name, tensor)
+    for label, tensors in (("body", physics["body"]), ("cloth", physics["cloth"]["contacts"])):
+        for key in sorted(tensors):
+            _update_tensor(h, f"{label}.{key}", tensors[key])
     return h.hexdigest()
 
 
@@ -272,6 +279,7 @@ def live_episode_fingerprints(
             velocity=state.velocity,
             previous_velocity=state.previous_velocity,
             inertial=state.inertial,
+            physics=prepared.frame_fields(episode),
         )
         prob_sha = problem_digest(
             episode_sha256=ep_sha,
@@ -403,7 +411,17 @@ def verify_stream_payload(payload: dict[str, Any], manifest: dict[str, Any]) -> 
     """Recompute every episode, frame, problem, and step digest from tensors in stream.pt."""
     if payload.get("schema") != STREAM_SCHEMA:
         raise ValueError("unexpected stream payload schema")
-    for key in ("source", "seed", "curriculum", "steps", "schedule_steps", "pool_size", "batch_size", "provenance"):
+    for key in (
+        "source",
+        "seed",
+        "curriculum",
+        "steps",
+        "schedule_steps",
+        "pool_size",
+        "batch_size",
+        "provenance",
+        "config",
+    ):
         if payload.get(key) != manifest.get(key):
             raise ValueError(f"stream payload disagrees with manifest on {key}")
     garments = payload["garments"]
@@ -444,11 +462,13 @@ def verify_stream_payload(payload: dict[str, Any], manifest: dict[str, Any]) -> 
             velocity=fr["velocity"],
             previous_velocity=fr["previous_velocity"],
             inertial=fr["inertial"],
+            physics=fr["physics"],
         )
         if fr_sha != fr["frame_sha256"]:
             raise ValueError(f"frame {frame_key}: digest mismatch in stream payload")
         verified_frames[frame_key] = fr_sha
 
+    nonzero_history = 0
     for step_row, manifest_row in zip(step_items, manifest["steps_index"], strict=True):
         step = step_row["step"]
         if step != manifest_row["step"] or step_row["selected"] != manifest_row["selected"]:
@@ -460,6 +480,8 @@ def verify_stream_payload(payload: dict[str, Any], manifest: dict[str, Any]) -> 
         for slot, item in zip(step_row["selected"], step_row["items"], strict=True):
             if item["slot"] != slot:
                 raise ValueError(f"step {step}: item slot order mismatch")
+            if item["last_update"].count_nonzero() and item["last_gradient"].count_nonzero():
+                nonzero_history += 1
             ep_id = item["episode_id"]
             ep_sha = verified_episodes[ep_id]
             frame_key = f"{ep_id}:{item['frame']}"
@@ -497,6 +519,11 @@ def verify_stream_payload(payload: dict[str, Any], manifest: dict[str, Any]) -> 
             or step_exp != step_row["exposure_sha256"]
         ):
             raise ValueError(f"step {step}: payload exposure disagrees with manifest")
+    if (
+        nonzero_history != manifest["nonzero_history_items"]
+        or manifest["total_items"] != len(step_items) * manifest["batch_size"]
+    ):
+        raise ValueError("inconsistent stream history counts")
 
 
 class ControlledAccounting:

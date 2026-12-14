@@ -55,7 +55,9 @@ class _MiniGraph:
 
 
 class _MiniModel:
-    def __init__(self, rest: torch.Tensor, edges: torch.Tensor, pinned: torch.Tensor, material: dict[str, float]) -> None:
+    def __init__(
+        self, rest: torch.Tensor, edges: torch.Tensor, pinned: torch.Tensor, material: dict[str, float]
+    ) -> None:
         self.rest = rest
         self.edges = edges
         self.pinned = pinned
@@ -131,7 +133,13 @@ def _make_synthetic_stream(
         vel = 0.01 * torch.randn(rest.shape, generator=g)
         inertial = init_pos + (1.0 / 300.0) * vel
         inertial[0] = rest[0]
+        physics = dict(
+            mass=torch.ones(len(rest)),
+            body={"face_ids": torch.arange(len(rest))},
+            cloth=dict(reference=init_pos.clone(), contacts={"edge_a": torch.tensor([0])}),
+        )
         fr_sha = frame_digest(
+            physics=physics,
             episode_sha256=ep_sha,
             frame=0,
             positions=init_pos,
@@ -147,6 +155,7 @@ def _make_synthetic_stream(
             "previous_velocity": None,
             "inertial": inertial,
             "frame_sha256": fr_sha,
+            "physics": physics,
         }
 
     step_items = []
@@ -344,7 +353,13 @@ class _SynthReplayer:
                 inertial=fr["inertial"].clone(),
                 history=history,
             )
+            physics = fr["physics"]
+            state.body_contact = SimpleNamespace(**physics["body"])
+            state.collision_snapshot = SimpleNamespace(
+                reference=physics["cloth"]["reference"], contacts=SimpleNamespace(**physics["cloth"]["contacts"])
+            )
             model = _MiniModel(g["rest"], self.edges, g["pin_mask"], ep_data["material"])
+            model.vertex_mass = physics["mass"]
             solver = SimpleNamespace(
                 model=model,
                 config=SimpleNamespace(iterations=ep_data["iterations"]),
@@ -426,7 +441,9 @@ class _SynthBatch:
                 last_update=upd_slices[row][None],
                 log_scale=log_scales.detach()[row : row + 1],
             )
-            completed.append((selected[row], SimpleNamespace(positions=pos, history=hist, energy=energies[row].detach())))
+            completed.append(
+                (selected[row], SimpleNamespace(positions=pos, history=hist, energy=energies[row].detach()))
+            )
         return completed, losses.detach(), finite
 
 
@@ -466,6 +483,15 @@ def test_controlled_stream_manifest_and_payload_tampering(tmp_path: Path) -> Non
     bad_payload["step_items"][2]["items"][0]["candidate"][1, 0] += 1e-4
     with pytest.raises(ValueError, match="problem digest mismatch"):
         verify_stream_payload(bad_payload, manifest)
+
+    for keys in (("mass",), ("body", "face_ids"), ("cloth", "reference"), ("cloth", "contacts", "edge_a")):
+        bad_payload = copy.deepcopy(payload)
+        tensor = bad_payload["frames"]["0:0"]["physics"]
+        for key in keys:
+            tensor = tensor[key]
+        tensor[0] += 1
+        with pytest.raises(ValueError, match="frame .*digest mismatch"):
+            verify_stream_payload(bad_payload, manifest)
 
     # Altering stream.pt on disk must fail byte digest verification
     (stream_dir / "stream.pt").write_bytes((stream_dir / "stream.pt").read_bytes() + b"\x00")
