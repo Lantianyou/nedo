@@ -780,3 +780,71 @@ def test_foundation_solver_oracle_cloth_and_tet_unified_train_step() -> None:
     res_t = solver.solve_frame(t_oracle, phys_t, opt_t, SolverBudget(K=3), record_trace=True)
     assert not res_t.telemetry.exploded
     assert t_oracle.evaluate_lagged_energy(res_t.phys, res_t.phys.x) <= e_init_t + 1e-6
+
+
+def test_amg_contact_mult_default_and_adapter_contact_pack_contract() -> None:
+    """Verify default amg_contact_mult=50.0 and adapter contact-pack lifecycle on CPU."""
+    from nedo.nn.dynamic_contact_amg import DynamicContactPack
+    from nedo.vnext.inference_adapter import NPCOv2OptimizerAdapter
+
+    cfg = NPCOv2Config()
+    assert cfg.amg_contact_mult == 50.0
+
+    dev = torch.device("cpu")
+    net = NPCOv2Net(use_learned_vcycle=True, width=32, latent_dim=8).to(dev)
+    adapter = NPCOv2OptimizerAdapter(net, NPCOv2Config(width=32, latent_dim=8))
+    assert adapter.needs_contact_pack_refresh() is True
+    assert adapter.use_joint_body_armijo is False
+    dummy = DynamicContactPack()
+    adapter.set_contact_pack(dummy)
+    assert adapter._contact_pack is dummy
+    adapter.invalidate_amg()
+    assert adapter._contact_pack is None
+
+
+@pytest.mark.cuda
+def test_joint_body_cloth_contact_pack_zero_sum_and_external_isolation() -> None:
+    """Verify zero-sum cloth+stitch+external JointBody contact pack on CUDA."""
+    from nedo.config import Material, PhysicsConfig
+    from nedo.energy.cloth_hessian import cloth_block_hessian6
+    from nedo.model import ModelBuilder
+    from nedo.nn.dynamic_contact_amg import extract_joint_body_cloth_contact_pack
+    from nedo.state import ContactPairs
+
+    dev = torch.device("cuda")
+    rest = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.02, 0.02, 0.0005],
+        ],
+        dtype=torch.float32,
+        device=dev,
+    )
+    faces = torch.tensor([[0, 1, 2]], dtype=torch.long, device=dev)
+    model = ModelBuilder(rest, faces).build(
+        Material(),
+        PhysicsConfig(dt=1.0 / 300.0, cloth_contact_radius=0.002, cloth_contact_stiffness=1e4),
+    )
+    pairs = ContactPairs(
+        vertex_ids=torch.tensor([3], dtype=torch.int32, device=dev),
+        face_ids=torch.tensor([0], dtype=torch.int32, device=dev),
+        edge_a=torch.empty(0, dtype=torch.int32, device=dev),
+        edge_b=torch.empty(0, dtype=torch.int32, device=dev),
+    )
+    h6_int, _ = cloth_block_hessian6(
+        model, rest, cloth_pairs=pairs, current=rest, friction_majorizer=True,
+    )
+    h6_tot = h6_int.clone()
+    h6_tot[0, :3] += 500.0  # external contact on vertex 0 only
+    pack = extract_joint_body_cloth_contact_pack(
+        model, rest, h6_tot, pairs, rest, friction_majorizer=True,
+    )
+    assert pack is not None
+    assert pack.stencil_nodes is not None and pack.stencil_weights is not None
+    # Expect 1 external 1-node stencil (vertex 0) + 1 active VT 4-node zero-sum stencil
+    assert pack.stencil_nodes.shape[0] == 2
+    assert int(pack.stencil_nodes[0, 0].item()) == 0
+    assert abs(float(pack.stencil_weights[0].sum().item()) - 1.0) < 1e-12
+    assert abs(float(pack.stencil_weights[1].sum().item())) < 1e-12

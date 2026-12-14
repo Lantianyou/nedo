@@ -3,7 +3,7 @@ import math
 import torch
 
 from ..collision.joint import BodyDAT
-from ..energy import cross_contact, scalar_terms
+from ..energy import StitchEnergy, cross_contact, scalar_terms
 from ..energy.cloth_hessian import add_cross_contact_block_hessian6
 from ..state import History
 
@@ -81,8 +81,21 @@ class JointBody:
             solver.network.on_new_frame(state.positions)
         if state.history is None:
             state.history = solver.network.initial_history(state.positions[None])
+        if hasattr(solver.network, "invalidate_amg"):
+            solver.network.invalidate_amg()
 
         network = solver.inference_network()
+        fric_maj = bool(getattr(solver.network, "use_friction_majorizer", False))
+        stitch_energy = solver.energy if isinstance(solver.energy, StitchEnergy) else None
+        use_jb_armijo = bool(
+            getattr(
+                solver.network,
+                "use_joint_body_armijo",
+                getattr(solver.network, "use_armijo_safeguard", False),
+            )
+        )
+        jb_step_scale = float(getattr(solver.network, "joint_body_step_scale", 1.0))
+        jb_vertex_cap = float(getattr(solver.network, "joint_body_vertex_cap", 0.0))
         body_dirty = True
         for _ in range(solver.config.iterations):
             self._contact(state, frame_body, refit=body_dirty)
@@ -103,12 +116,26 @@ class JointBody:
                         previous=previous,
                         radius=self.config.pair_contact_radius,
                         friction=solver.model.material.friction,
-                        friction_majorizer=bool(getattr(solver.network, "use_friction_majorizer", False)),
+                        friction_majorizer=fric_maj,
                     )
                     inputs["hessian6"] = hess6
+            if (
+                "hessian6" in inputs
+                and state.collision_snapshot is not None
+                and hasattr(solver.network, "refresh_joint_body_contact_pack")
+            ):
+                solver.network.refresh_joint_body_contact_pack(
+                    solver.model,
+                    candidate,
+                    inputs["hessian6"],
+                    state.collision_snapshot.contacts,
+                    state.positions,
+                    stitch_energy=stitch_energy,
+                    edge_epsilon=solver.config.edge_eps,
+                    friction_majorizer=fric_maj,
+                )
             update, history = network(**inputs)
-            proposed = candidate + update[0]
-            if bool(getattr(solver.network, "use_armijo_safeguard", False)) and not solver.network.training:
+            if use_jb_armijo and not solver.network.training:
                 assert state.collision_snapshot is not None
                 e_base_t, _ = solver.energy.evaluate(
                     candidate, state.inertial, state.positions,
@@ -154,6 +181,14 @@ class JointBody:
                             accepted_prop = x_try
                             break
                 proposed = accepted_prop
+            else:
+                dx = update[0]
+                if jb_step_scale != 1.0:
+                    dx = dx * jb_step_scale
+                if jb_vertex_cap > 0.0:
+                    dn = dx.double().norm(dim=-1, keepdim=True).clamp_min(1e-18)
+                    dx = (dx.double() * (jb_vertex_cap / dn).clamp_max(1.0)).to(dtype=dx.dtype)
+                proposed = candidate + dx
             state.candidate, self.positions = self.joint.project(
                 candidate, self.positions, proposed, target, current=combined,
             )

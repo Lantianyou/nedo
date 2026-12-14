@@ -5107,6 +5107,174 @@ def dynamic_contact_amg_train_step(
     return out.to(device=dev, dtype=out_dtype)
 
 
+@torch.no_grad()
+def extract_joint_body_cloth_contact_pack(
+    model: Any,
+    candidate: torch.Tensor,
+    h6_total: torch.Tensor,
+    cloth_pairs: Any,
+    previous_positions: torch.Tensor,
+    *,
+    stitch_energy: Any | None = None,
+    edge_epsilon: float = 1e-12,
+    friction_majorizer: bool = False,
+) -> DynamicContactPack | None:
+    """Build exact 4-node zero-sum VT/EE + 3-node stitch + 1-node external-contact pack for cloth ``JointBody``.
+
+    Subtracts internal cloth + stitch block Hessians (with matching ``friction_majorizer`` so internal
+    cloth-cloth self-friction is never leaked into world-space 1-node anchors) from ``h6_total`` to
+    isolate external body/pair/attachment contacts into 1-node stencils, while representing stitches
+    and active cloth-cloth VT/EE contacts with exact translation-invariant zero-sum stencils.
+    """
+    from ..energy.cloth_hessian import cloth_block_hessian6
+
+    dev = candidate.device
+    h6_int, _ = cloth_block_hessian6(
+        model,
+        candidate,
+        cloth_pairs=cloth_pairs,
+        current=previous_positions,
+        edge_epsilon=edge_epsilon,
+        friction_majorizer=friction_majorizer,
+    )
+    has_stitches = (
+        stitch_energy is not None
+        and getattr(stitch_energy, "indices", None) is not None
+        and int(stitch_energy.indices.numel()) > 0
+        and float(getattr(stitch_energy, "stiffness", 0.0)) > 0.0
+    )
+    if has_stitches:
+        assert stitch_energy is not None
+        ks = float(stitch_energy.stiffness)
+        r = stitch_energy.ratios.to(device=dev, dtype=h6_int.dtype)
+        i0 = stitch_energy.indices[:, 0].long()
+        i1 = stitch_energy.indices[:, 1].long()
+        i2 = stitch_energy.indices[:, 2].long()
+        w0 = torch.full_like(r, ks)
+        w1 = ks * (1.0 - r).square()
+        w2 = ks * r.square()
+        for c in range(3):
+            h6_int[:, c].index_add_(0, i0, w0)
+            h6_int[:, c].index_add_(0, i1, w1)
+            h6_int[:, c].index_add_(0, i2, w2)
+
+    h6_ext = (h6_total - h6_int).double()
+    tr = h6_ext[:, 0] + h6_ext[:, 1] + h6_ext[:, 2]
+    idx = torch.nonzero(tr > 1e-6, as_tuple=False).squeeze(-1)
+
+    nodes_list: list[torch.Tensor] = []
+    weights_list: list[torch.Tensor] = []
+    k33_list: list[torch.Tensor] = []
+
+    if idx.numel() > 0:
+        m1 = int(idx.numel())
+        n1 = torch.zeros((m1, 4), dtype=torch.long, device=dev)
+        n1[:, 0] = idx
+        w1_t = torch.zeros((m1, 4), dtype=torch.float64, device=dev)
+        w1_t[:, 0] = 1.0
+        k1 = torch.zeros((m1, 3, 3), dtype=torch.float64, device=dev)
+        he = h6_ext[idx]
+        k1[:, 0, 0] = he[:, 0].clamp_min(0.0)
+        k1[:, 1, 1] = he[:, 1].clamp_min(0.0)
+        k1[:, 2, 2] = he[:, 2].clamp_min(0.0)
+        k1[:, 0, 1] = k1[:, 1, 0] = he[:, 3]
+        k1[:, 0, 2] = k1[:, 2, 0] = he[:, 4]
+        k1[:, 1, 2] = k1[:, 2, 1] = he[:, 5]
+        nodes_list.append(n1)
+        weights_list.append(w1_t)
+        k33_list.append(k1)
+
+    if has_stitches:
+        assert stitch_energy is not None
+        ms = int(stitch_energy.indices.shape[0])
+        ns = torch.zeros((ms, 4), dtype=torch.long, device=dev)
+        ns[:, :3] = stitch_energy.indices.to(device=dev, dtype=torch.long)
+        ws = torch.zeros((ms, 4), dtype=torch.float64, device=dev)
+        rd = stitch_energy.ratios.to(device=dev, dtype=torch.float64)
+        ws[:, 0] = 1.0
+        ws[:, 1] = -(1.0 - rd)
+        ws[:, 2] = -rd
+        k_st = torch.eye(3, dtype=torch.float64, device=dev)[None].expand(ms, 3, 3) * float(stitch_energy.stiffness)
+        nodes_list.append(ns)
+        weights_list.append(ws)
+        k33_list.append(k_st)
+
+    x = candidate.double()
+    rad = float(model.config.cloth_contact_radius)
+    kc = float(model.config.cloth_contact_stiffness)
+    if cloth_pairs is not None and kc > 0.0:
+        if cloth_pairs.vertex_ids.numel() > 0:
+            v = cloth_pairs.vertex_ids.long()
+            f = model.faces[cloth_pairs.face_ids.long()].long()
+            p = x[v]
+            a, b, c = x[f[:, 0]], x[f[:, 1]], x[f[:, 2]]
+            ab, ac, ap = b - a, c - a, p - a
+            d00 = (ab * ab).sum(-1)
+            d01 = (ab * ac).sum(-1)
+            d11 = (ac * ac).sum(-1)
+            d20 = (ap * ab).sum(-1)
+            d21 = (ap * ac).sum(-1)
+            den = (d00 * d11 - d01 * d01).clamp_min(1e-18)
+            bw1 = ((d11 * d20 - d01 * d21) / den).clamp(0.0, 1.0)
+            bw2 = ((d00 * d21 - d01 * d20) / den).clamp(0.0, 1.0)
+            s12 = (bw1 + bw2).clamp_min(1.0)
+            bw1 = bw1 / s12
+            bw2 = bw2 / s12
+            bw0 = 1.0 - bw1 - bw2
+            q = bw0[:, None] * a + bw1[:, None] * b + bw2[:, None] * c
+            diff = p - q
+            dist = diff.norm(dim=-1)
+            act = (dist < rad) & (dist > 1e-12)
+            if act.any():
+                n_hat = diff[act] / dist[act, None]
+                k_vt = kc * (n_hat[:, :, None] * n_hat[:, None, :])
+                nv = torch.stack((v[act], f[act, 0], f[act, 1], f[act, 2]), dim=-1)
+                wv = torch.stack((torch.ones_like(bw0[act]), -bw0[act], -bw1[act], -bw2[act]), dim=-1)
+                nodes_list.append(nv)
+                weights_list.append(wv)
+                k33_list.append(k_vt)
+
+        if cloth_pairs.edge_a.numel() > 0:
+            ea = model.edges[cloth_pairs.edge_a.long()].long()
+            eb = model.edges[cloth_pairs.edge_b.long()].long()
+            p0, p1 = x[ea[:, 0]], x[ea[:, 1]]
+            q0, q1 = x[eb[:, 0]], x[eb[:, 1]]
+            u, v_e, w0_e = p1 - p0, q1 - q0, p0 - q0
+            a_d = (u * u).sum(-1)
+            b_d = (u * v_e).sum(-1)
+            c_d = (v_e * v_e).sum(-1)
+            d_d = (u * w0_e).sum(-1)
+            e_d = (v_e * w0_e).sum(-1)
+            den = (a_d * c_d - b_d * b_d).clamp_min(1e-18)
+            s_t = ((b_d * e_d - c_d * d_d) / den).clamp(0.0, 1.0)
+            t_t = ((a_d * e_d - b_d * d_d) / den).clamp(0.0, 1.0)
+            diff = (p0 + s_t[:, None] * u) - (q0 + t_t[:, None] * v_e)
+            dist = diff.norm(dim=-1)
+            act = (dist < rad) & (dist > 1e-12)
+            if act.any():
+                n_hat = diff[act] / dist[act, None]
+                k_ee = kc * (n_hat[:, :, None] * n_hat[:, None, :])
+                ne = torch.stack((ea[act, 0], ea[act, 1], eb[act, 0], eb[act, 1]), dim=-1)
+                sa, ta = s_t[act], t_t[act]
+                we = torch.stack((1.0 - sa, sa, -(1.0 - ta), -ta), dim=-1)
+                nodes_list.append(ne)
+                weights_list.append(we)
+                k33_list.append(k_ee)
+
+    if not nodes_list:
+        return None
+    sn = torch.cat(nodes_list, dim=0)
+    sw = torch.cat(weights_list, dim=0)
+    sk = torch.cat(k33_list, dim=0)
+    return DynamicContactPack(
+        stencil_nodes=sn,
+        stencil_weights=sw,
+        stencil_k33=sk,
+        stencil_valid=torch.ones((sn.shape[0],), dtype=torch.bool, device=dev),
+        max_blocks_per_stencil=4,
+    )
+
+
 __all__ = [
     "DynamicContactNeuralRunner",
     "DynamicContactPack",
@@ -5117,6 +5285,7 @@ __all__ = [
     "empty_contact_pack",
     "extract_abd_joint_contact_pack",
     "extract_cloth_ipc_contact_pack",
+    "extract_joint_body_cloth_contact_pack",
     "extract_surface_ipc_contact_pack",
     "merge_contact_packs",
 ]

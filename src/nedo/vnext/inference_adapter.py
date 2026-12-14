@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from ..nn import build_graph as build_foundation_graph
 from ..nn.coarsening import MultigridMeshGraph
+from ..nn.dynamic_contact_amg import DynamicContactPack, extract_joint_body_cloth_contact_pack
 from ..nn.sa_amg import SAAMGStateCache
 from ..state import History
 from .config import NPCOv2Config
@@ -165,6 +166,9 @@ class NPCOv2OptimizerAdapter(nn.Module):
     multigrid: bool = True
     supports_solver_cuda_graph: bool = False
     use_armijo_safeguard: bool = True
+    use_joint_body_armijo: bool = False
+    joint_body_step_scale: float = 0.5
+    joint_body_vertex_cap: float = 0.020
     use_friction_majorizer: bool = True
 
     def __init__(
@@ -193,6 +197,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._opt_state: OptimizerState | None = None
         self._secant_b0s: list[torch.Tensor] = []
         self._cached_bundle: HonestAMGBundle | None = None
+        self._contact_pack: DynamicContactPack | None = None
         self._cached_extreme_cond: bool = False
         self._core_graph: _CapturedCoreGraph | None = None
         self._core_graph_failed: bool = False
@@ -255,6 +260,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
         self._opt_state = OptimizerState.zeros(n_nodes, self.latent_dim, dev)
         self._secant_b0s = []
         self._cached_bundle = None
+        self._contact_pack = None
         self._cached_extreme_cond = False
         self._core_graph = None
         self._core_graph_failed = False
@@ -275,12 +281,50 @@ class NPCOv2OptimizerAdapter(nn.Module):
     def invalidate_amg(self) -> None:
         """Force fresh AMG bundle & clear stale secant pairs after moving-body/contact topology shift."""
         self._cached_bundle = None
+        self._contact_pack = None
         self._core_graph = None
         self._secant_b0s = []
         if self._opt_state is not None:
             self._opt_state.secant_s.clear()
             self._opt_state.secant_y.clear()
             self._opt_state.has_prev_grad = False
+
+    def needs_contact_pack_refresh(self) -> bool:
+        """Whether the upcoming ``forward`` call will rebuild the SA-AMG bundle."""
+        return (
+            self._cached_bundle is None
+            or (self._iter_in_frame > 0 and (self._iter_in_frame % self.amg_refresh_interval == 0))
+        )
+
+    def set_contact_pack(self, contact_pack: DynamicContactPack | None) -> None:
+        """Register an exact multi-node dynamic contact pack for the next AMG bundle build."""
+        self._contact_pack = contact_pack
+
+    def refresh_joint_body_contact_pack(
+        self,
+        model: object,
+        candidate: torch.Tensor,
+        h6_total: torch.Tensor,
+        cloth_pairs: object,
+        previous_positions: torch.Tensor,
+        *,
+        stitch_energy: object | None = None,
+        edge_epsilon: float = 1e-12,
+        friction_majorizer: bool = False,
+    ) -> None:
+        """Rebuild exact cloth+stitch+external contact pack when the SA-AMG bundle is due for refresh."""
+        if not self.needs_contact_pack_refresh():
+            return
+        self._contact_pack = extract_joint_body_cloth_contact_pack(
+            model,
+            candidate,
+            h6_total,
+            cloth_pairs,
+            previous_positions,
+            stitch_energy=stitch_energy,
+            edge_epsilon=edge_epsilon,
+            friction_majorizer=friction_majorizer,
+        )
 
     def on_new_frame(self, positions: torch.Tensor | None = None) -> None:
         del positions
@@ -403,7 +447,7 @@ class NPCOv2OptimizerAdapter(nn.Module):
                 pin_b,
                 sa_state,
                 cand,
-                contact_pack=None,
+                contact_pack=self._contact_pack,
                 contact_mult=cfg.amg_contact_mult,
             )
             self._cached_bundle = amg_bundle
