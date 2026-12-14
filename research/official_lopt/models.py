@@ -29,21 +29,19 @@ def _soft_clip(x: torch.Tensor, limit: float = 10.0) -> torch.Tensor:
 
 def _safe_vec_norm(v: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """Overflow-safe exact O(3)-invariant L2 norm along last dim: (..., 1)."""
-    peak = v.abs().amax(dim=-1, keepdim=True)
-    safe_peak = torch.where(peak > 0, peak, torch.ones_like(peak))
-    scaled = v / safe_peak
-    return peak * scaled.square().sum(dim=-1, keepdim=True).add(eps * eps).sqrt()
+    scale_c = v.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+    scaled = v / scale_c
+    return scale_c * scaled.square().sum(dim=-1, keepdim=True).add(eps * eps).sqrt()
 
 
 def _radial_soft_clip(v: torch.Tensor, limit: float = 10.0) -> torch.Tensor:
-    """Overflow-safe exact O(3)-equivariant soft radial clip on vectors (..., 3)."""
-    peak = v.abs().amax(dim=-1, keepdim=True)
-    safe_peak = torch.where(peak > 0, peak, torch.ones_like(peak))
-    unit_v = v / safe_peak
-    u_norm = unit_v.square().sum(dim=-1, keepdim=True).add(1e-24).sqrt()
-    norm = peak * u_norm
-    scale = (limit * torch.tanh(norm / limit)) / u_norm
-    return torch.where(peak > 0, unit_v * scale, torch.zeros_like(v))
+    """Overflow-safe exact O(3)-equivariant soft radial clip with exact unit gradient at v == 0."""
+    scale_c = v.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+    vs = v / scale_c
+    norm_s = vs.square().sum(dim=-1, keepdim=True).add(1e-24).sqrt()
+    norm = scale_c * norm_s
+    factor = (limit * torch.tanh(norm / limit)) / norm
+    return v * factor
 
 
 class _NormalizeBackward(torch.autograd.Function):

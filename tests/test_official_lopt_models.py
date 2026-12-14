@@ -216,6 +216,28 @@ def test_equiv_v3_overflow_immunity_at_extreme_gradient() -> None:
     assert bool(torch.isfinite(next_ls).all())
 
 
+def test_zero_init_has_nonzero_step0_gradients() -> None:
+    """Verify actual step-0 zero-initialized EquivOptV3 receives non-zero finite gradients."""
+    torch.manual_seed(99)
+    net = EquivOptV3(width=32, n_vecs=6, depth=2, two_hop=True, local_scale_mode="damped").train()
+    g = _DummyGraph.grid(4, 4)
+    n = 16
+    grad = torch.randn(n, 3)
+    last_g = torch.zeros(n, 3)
+    last_u = torch.zeros(n, 3)
+    ls = torch.full((1, 1, 3), math.log(1e-4))
+    pinned = torch.zeros(n, dtype=torch.bool)
+    u, _, _ = net.forward_packed_raw(
+        grad, last_g, last_u, ls, pinned, torch.tensor([n]), torch.zeros(n, dtype=torch.long), g
+    )
+    # Simulate energy backward: linear proxy g^T u
+    loss = (grad * u).sum()
+    loss.backward()
+    cw_grad = net.coeff_head[-1].weight.grad
+    assert cw_grad is not None and bool(torch.isfinite(cw_grad).all())
+    assert float(cw_grad.abs().max()) > 1e-6, "Zero-init coeff_head received dead zero gradient!"
+
+
 def test_report_excludes_crashed_and_exploded_scenes() -> None:
     """Verify report.py never includes crashed or edge-exploded scenes in paired geomeans."""
     from research.official_lopt.report import scene_health, summarize_paired
