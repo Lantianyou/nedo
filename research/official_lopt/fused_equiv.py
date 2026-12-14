@@ -572,7 +572,7 @@ class FusedEquivV4:
         from research.official_lopt.models import EquivOptV4
 
         return (
-            isinstance(network, EquivOptV4)
+            type(network) is EquivOptV4
             and network.depth == 1
             and network.width == 32
             and network.n_vecs in (6, 8)

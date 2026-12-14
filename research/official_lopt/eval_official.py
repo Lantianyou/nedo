@@ -213,6 +213,7 @@ def evaluate_scene(
     max_probes: int = 8,
     use_cuda_graph: bool = True,
     compile_model: bool = False,
+    use_fused: bool = False,
 ) -> dict[str, Any]:
     """Run one official NeDO scene and return structured rollout + convergence metrics."""
     _ensure_official_import()
@@ -234,10 +235,11 @@ def evaluate_scene(
         config = replace(config, solver=replace(config.solver, cuda_graph=False))
 
     network, model_meta = _load_model(weights_path, device)
-    if compile_model and model_meta["arch"] != "official":
-        fused_ok = hasattr(network, "enable_fused_inference") and network.enable_fused_inference()
-        if not fused_ok and hasattr(network, "compile_for_inference"):
-            network.compile_for_inference()
+    if use_fused and model_meta["arch"] != "official" and hasattr(network, "enable_fused_inference"):
+        if not network.enable_fused_inference():
+            raise ValueError(f"--fused requested, but FusedEquivV4 does not support {model_meta['arch']} {model_meta['model_config']}")
+    elif compile_model and model_meta["arch"] != "official" and hasattr(network, "compile_for_inference"):
+        network.compile_for_inference()
     is_tet = scene.tets is not None
     reorder_scene(scene)
     collision_faces = (
@@ -485,6 +487,7 @@ def main() -> None:
     p.add_argument("--max-probes", type=int, default=8)
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--compile", action="store_true")
+    p.add_argument("--fused", action="store_true", help="Opt-in FP16 FusedEquivV4 Triton kernel (never auto-enabled).")
     args = p.parse_args()
 
     device = torch.device("cuda")
@@ -504,6 +507,7 @@ def main() -> None:
             max_probes=args.max_probes,
             use_cuda_graph=not args.no_cuda_graph,
             compile_model=args.compile,
+            use_fused=args.fused,
         )
         results.append(res)
         (args.out / f"{name}.json").write_text(json.dumps(res, indent=2) + "\n")

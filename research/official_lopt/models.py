@@ -1498,11 +1498,15 @@ def _global_feedback_v5_single(
     cos_g_lg = has_hist * ((g_s * lg_s).sum() / (g_n_s * lg_n_s))
     cos_g_lu = has_hist * ((g_s * lu_s).sum() / (g_n_s * lu_n_s))
 
-    dg = raw_g - last_g
-    dg_p = dg.abs().amax().clamp_min(1e-30)
-    dg_s = dg / dg_p
+    # Overflow-safe difference: pre-scale by max(g_p, lg_p) before subtracting (immune to ±2e38!)
+    ref_p = torch.maximum(g_p, lg_p)
+    dg_r = (raw_g / ref_p) - (last_g / ref_p)
+    dg_rp = dg_r.abs().amax().clamp_min(1e-30)
+    dg_s = dg_r / dg_rp
     dg_n_s = dg_s.square().sum().add(1e-24).sqrt()
-    log_dg_ratio = has_hist * _soft_clip((dg_p.log() + dg_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    log_dg_ratio = has_hist * _soft_clip(
+        (ref_p.log() + dg_rp.log() + dg_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0
+    )
     cos_dg_lu = has_hist * ((dg_s * lu_s).sum() / (dg_n_s * lu_n_s))
 
     return torch.stack((has_hist, log_g_ratio, log_dg_ratio, cos_g_lg, cos_dg_lu, cos_g_lu)).view(1, 1, 6)
@@ -1539,11 +1543,15 @@ def _global_feedback_v5_packed(
     dot_g_lu = torch.segment_reduce((g_s * lu_s).sum(-1), "sum", lengths=lengths, unsafe=True)
     cos_g_lu = has_hist * (dot_g_lu / (g_n_s * lu_n_s))
 
-    dg = raw_g - last_g
-    dg_p = torch.segment_reduce(dg.abs().amax(-1), "max", lengths=lengths, unsafe=True).clamp_min(1e-30)
-    dg_s = dg / dg_p[node_ids, None]
+    # Overflow-safe difference: pre-scale by max(g_p, lg_p) before subtracting (immune to ±2e38!)
+    ref_p = torch.maximum(g_p, lg_p)
+    dg_r = (raw_g / ref_p[node_ids, None]) - (last_g / ref_p[node_ids, None])
+    dg_rp = torch.segment_reduce(dg_r.abs().amax(-1), "max", lengths=lengths, unsafe=True).clamp_min(1e-30)
+    dg_s = dg_r / dg_rp[node_ids, None]
     dg_n_s = torch.segment_reduce(dg_s.square().sum(-1), "sum", lengths=lengths, unsafe=True).add(1e-24).sqrt()
-    log_dg_ratio = has_hist * _soft_clip((dg_p.log() + dg_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0)
+    log_dg_ratio = has_hist * _soft_clip(
+        (ref_p.log() + dg_rp.log() + dg_n_s.log()) - (lg_p.log() + lg_n_s.log()), 6.0
+    )
     dot_dg_lu = torch.segment_reduce((dg_s * lu_s).sum(-1), "sum", lengths=lengths, unsafe=True)
     cos_dg_lu = has_hist * (dot_dg_lu / (dg_n_s * lu_n_s))
 

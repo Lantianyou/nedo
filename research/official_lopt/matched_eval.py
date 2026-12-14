@@ -339,6 +339,7 @@ def eval_matched_scene(
     ref_dir: Path,
     *,
     compile_model: bool = True,
+    use_fused: bool = False,
     repeats: int = 2,
 ) -> dict[str, Any]:
     """Evaluate Official vs Candidate on the SAME frozen snapshots + paired same-GPU Iso-Time."""
@@ -351,10 +352,11 @@ def eval_matched_scene(
         cand_net, cand_meta = off_net, off_meta
     else:
         cand_net, cand_meta = _load_model(weights_path, device)
-        if compile_model and cand_meta["arch"] != "official":
-            fused_ok = hasattr(cand_net, "enable_fused_inference") and cand_net.enable_fused_inference()
-            if not fused_ok and hasattr(cand_net, "compile_for_inference"):
-                cand_net.compile_for_inference()
+        if use_fused and cand_meta["arch"] != "official" and hasattr(cand_net, "enable_fused_inference"):
+            if not cand_net.enable_fused_inference():
+                raise ValueError(f"--fused requested, but FusedEquivV4 does not support {cand_meta['arch']}")
+        elif compile_model and cand_meta["arch"] != "official" and hasattr(cand_net, "compile_for_inference"):
+            cand_net.compile_for_inference()
 
     # Paired back-to-back timing on the EXACT SAME GPU!
     if is_official_self:
@@ -413,6 +415,7 @@ def main() -> None:
     pe.add_argument("--out", type=Path, required=True)
     pe.add_argument("--repeats", type=int, default=2)
     pe.add_argument("--no-compile", action="store_true")
+    pe.add_argument("--fused", action="store_true", help="Opt-in FP16 FusedEquivV4 Triton kernel.")
 
     args = p.parse_args()
     scenes = list(ALL_OFFICIAL_SCENES) if args.scene == "all" else [args.scene]
@@ -431,6 +434,7 @@ def main() -> None:
             args.weights,
             args.ref_dir,
             compile_model=not args.no_compile,
+            use_fused=args.fused,
             repeats=args.repeats,
         )
         rows.append(res)

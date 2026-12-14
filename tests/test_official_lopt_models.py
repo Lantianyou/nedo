@@ -301,9 +301,17 @@ def test_equiv_v5_equivariance_overflow_and_step0_grads() -> None:
         assert float((ls_r - ls_p).abs().max()) < 1e-5
 
         grad_big = grad.clone()
-        grad_big[3] *= 1e30
-        u_big, ls_big, _ = net.forward_packed_raw(grad_big, last_g * 1e5, last_u, ls, pinned, lengths, node_ids, g)
+        grad_big[3] = torch.tensor([2e38, -2e38, 1e38])
+        last_g_opp = last_g.clone()
+        last_g_opp[3] = torch.tensor([-2e38, 2e38, -1e38])
+        u_big, ls_big, _ = net.forward_packed_raw(grad_big, last_g_opp, last_u, ls, pinned, lengths, node_ids, g)
         assert bool(torch.isfinite(u_big).all()) and bool(torch.isfinite(ls_big).all())
+
+    # Subclass EquivOptV5 must NEVER match FusedEquivV4.supports
+    from research.official_lopt.fused_equiv import FusedEquivV4
+
+    assert not FusedEquivV4.supports(net)
+    assert FusedEquivV4.supports(EquivOptV4(width=32, n_vecs=6, depth=1, two_hop=False, local_scale_mode="damped"))
 
 
 def test_report_excludes_crashed_and_exploded_scenes() -> None:
