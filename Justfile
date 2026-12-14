@@ -50,7 +50,7 @@ check-fast:
     {{py}} .auto/repo_lint.py --check-docs
     CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 {{pytest}} -n auto --maxprocesses=8 --dist worksteal -q -m "cpu and not slow"
 
-# Ultra-fast incremental pre-flight: lint + ty + locks + only tests touched vs main (or last-failed)
+# Ultra-fast incremental pre-flight: lint + ty + locks + parallel cluster GPU/CPU tests on touched test files
 check-changed base="main":
     {{ruff}} check .
     {{ty}} check
@@ -59,29 +59,37 @@ check-changed base="main":
     @CHANGED="$(git diff --name-only {{base}}...HEAD -- 'tests/test_*.py' 2>/dev/null || true; git diff --name-only -- 'tests/test_*.py' 2>/dev/null || true)"; \
     CHANGED="$(echo "$CHANGED" | sort -u | awk 'NF && system("[ -f \"" $0 "\" ]") == 0')"; \
     if [ -n "$CHANGED" ]; then \
-        echo "[check-changed] running touched test files:"; echo "$CHANGED"; \
-        CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 {{pytest}} -n auto --maxprocesses=8 --dist worksteal -q -m "cpu and not slow" $CHANGED; \
+        echo "[check-changed] running touched test files on cluster GPUs in parallel:"; echo "$CHANGED"; \
+        {{py}} scripts/cluster/gpu_run.py pytest -q -m "not slow" $CHANGED; \
     else \
         CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 {{pytest}} --lf --lfnf=none -q -m "cpu and not slow" || true; \
     fi
 
-# Run CPU unit tests with the GPU hidden (every test not marked `cuda`)
+# Run CPU unit tests with the GPU hidden (mirrors CI `cpu` job; prefer `just test-gpu` / `just test-fast` for dev)
 test-cpu:
     CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 {{pytest}} -n auto --maxprocesses=8 --dist worksteal -q -m "cpu and not slow"
 
-# Run fast GPU tests (`@pytest.mark.cuda` excluding `slow`; auto-skipped when no CUDA device is visible)
-test-gpu *args="":
-    {{pytest}} -q -m "cuda and not slow" {{args}}
+# Run any Python script, module, pytest, or command on 1 leased free cluster RTX 4090 (supports dirty worktree snapshots)
+[positional-arguments]
+gpu-run +args:
+    {{py}} scripts/cluster/gpu_run.py exec "$@"
 
-# Run all GPU tests including slow end-to-end / reference tests (`@pytest.mark.cuda`)
-test-gpu-all *args="":
-    {{pytest}} -q -m cuda {{args}}
+# Run fast GPU tests sharded across free cluster RTX 4090s in parallel (pass --local for local host)
+[positional-arguments]
+test-gpu *args:
+    {{py}} scripts/cluster/gpu_run.py pytest -q -m "cuda and not slow" "$@"
 
-# Run fast test suite on all available devices (excludes >15s end-to-end / reference-generation tests)
-test-fast:
-    {{pytest}} -q -m "not slow"
+# Run all GPU tests including slow tests sharded across free cluster RTX 4090s in parallel
+[positional-arguments]
+test-gpu-all *args:
+    {{py}} scripts/cluster/gpu_run.py pytest -q -m cuda "$@"
 
-# Full verification suite (.auto/checks.sh: lint, ty, SHA256 exam locks, CPU tests, then GPU tests when available)
+# Run full fast suite (GPU + CPU tests together) sharded across free cluster RTX 4090s in parallel
+[positional-arguments]
+test-fast *args:
+    {{py}} scripts/cluster/gpu_run.py pytest -q -m "not slow" "$@"
+
+# Full verification suite (.auto/checks.sh: lint, ty, locks, then CPU + parallel cluster GPU tests concurrently)
 check:
     bash .auto/checks.sh
 
@@ -330,22 +338,27 @@ follow-training name:
 compare-sweeps +jobs:
     {{py}} scripts/cluster/compare_sweeps.py "$@"
 
-# Certify NeDO-HOI L2-MVP Float64 references with 4-check anti-bifurcation protocol
-hoi-certify *args="":
-    {{py}} scripts/bench_hoi.py certify {{args}}
+# Certify NeDO-HOI L2-MVP Float64 references on a free cluster RTX 4090 (use NEDO_GPU_TARGET=local for local)
+[positional-arguments]
+hoi-certify *args:
+    {{py}} scripts/cluster/gpu_run.py exec -- scripts/bench_hoi.py certify "$@"
 
-# Run NeDO-HOI L2-MVP multi-solver Guard Set benchmark (classical + NeDO checkpoints + canary cheater)
-hoi-bench *args="":
-    {{py}} scripts/bench_hoi.py bench {{args}}
+# Run NeDO-HOI L2-MVP multi-solver Guard Set benchmark on a free cluster RTX 4090
+[positional-arguments]
+hoi-bench *args:
+    {{py}} scripts/cluster/gpu_run.py exec -- scripts/bench_hoi.py bench "$@"
 
-# Run NeDO-HOI executable Problem-Set diagnostic probes (PROB-001/003/004/005/007)
-hoi-probes *args="":
-    {{py}} scripts/bench_hoi.py probes {{args}}
+# Run NeDO-HOI executable Problem-Set diagnostic probes on a free cluster RTX 4090
+[positional-arguments]
+hoi-probes *args:
+    {{py}} scripts/cluster/gpu_run.py exec -- scripts/bench_hoi.py probes "$@"
 
-# Generate procedural NeDO-HOI multi-axis dataset (PROB-008)
-hoi-dataset *args="":
-    {{py}} scripts/bench_hoi.py dataset {{args}}
+# Generate procedural NeDO-HOI multi-axis dataset on a free cluster RTX 4090
+[positional-arguments]
+hoi-dataset *args:
+    {{py}} scripts/cluster/gpu_run.py exec -- scripts/bench_hoi.py dataset "$@"
 
-# Run full NeDO-HOI certify + bench + probes + dataset pipeline end-to-end
-hoi-all *args="":
-    {{py}} scripts/bench_hoi.py all {{args}}
+# Run full NeDO-HOI certify + bench + probes + dataset pipeline on a free cluster RTX 4090
+[positional-arguments]
+hoi-all *args:
+    {{py}} scripts/cluster/gpu_run.py exec -- scripts/bench_hoi.py all "$@"

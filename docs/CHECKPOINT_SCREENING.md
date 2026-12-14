@@ -6,10 +6,11 @@
 
 ```bash
 just screen-cluster w8_probe_01 /data/shared/runs/unified/w8_preres4k_k6_15/weights_ema_002000.pt
+# 仅在显式需要本机排查时使用（默认一律优先集群 `just screen-cluster` 或 `just gpu-run`）：
 just screen ./weights_ema_002000.pt ./outputs/w8/screen.json --ref-cache ./refs
 ```
 
-第一行使用集群的一张评测卡，结果在 `/data/shared/runs/unified/screens/w8_probe_01/`。第二行使用本机 GPU。默认场景为 `extreme_stiff_1e8_coupled`，K 为 30。可分别通过集群命令的第 3、4 个位置参数或本机的 `--scene`、`--k` 指定其他场景和预算。筛选要求缓存里有匹配场景哈希和能量约定的已认证参考，缺失或损坏时会报错。命令成功表示生成了有效诊断，是否通过见 `screen.json` 的 `passed` 字段。独立筛选不写正式账本，也不启动全量评测。
+默认使用第一行（集群空闲 RTX 4090 评测卡），结果在 `/data/shared/runs/unified/screens/w8_probe_01/`；第二行仅作为本机显式回退。默认场景为 `extreme_stiff_1e8_coupled`，K 为 30。可分别通过集群命令的第 3、4 个位置参数或本机的 `--scene`、`--k` 指定其他场景和预算。筛选要求缓存里有匹配场景哈希和能量约定的已认证参考，缺失或损坏时会报错。命令成功表示生成了有效诊断，是否通过见 `screen.json` 的 `passed` 字段。独立筛选不写正式账本，也不启动全量评测。
 
 ## 接入训练
 
