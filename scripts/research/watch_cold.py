@@ -6,11 +6,13 @@ import argparse
 import fcntl
 import json
 import re
+import selectors
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from research.official_lopt import experiment, metrics, study
@@ -18,6 +20,18 @@ from research.official_lopt.acceptance import RELEASE, _identity
 from research.official_lopt.protocol import COLD_SCENES, parse
 from scripts.cluster import batch_run
 from scripts.cluster.preflight import digest, valid_name
+
+_SSH = [
+    "ssh",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=20",
+    "-o",
+    "ServerAliveCountMax=3",
+]
 
 # The pinned official save_checkpoint publishes weights_NNNNNN.pt by os.replace.
 # As in batch_evidence, use one NFS reader: remote renames don't deliver inotify.
@@ -55,7 +69,7 @@ while True:
 # Wait for an actual lease release, never a timed loop over GPU state. Leave the
 # device free for the normal batch worker, which rechecks lane and queue policy.
 _WAIT_RELEASE = """
-import fcntl, sys, threading
+import fcntl, os, sys, threading
 released = threading.Event()
 def wait_one(f):
     with f:
@@ -75,6 +89,11 @@ for path in sys.argv[2:]:
     else:
         f.close()
 if waiting:
+    def cancel_on_disconnect():
+        # Local controller closes the SSH input when another host wins.
+        os.read(0, 1)
+        os._exit(2)
+    threading.Thread(target=cancel_on_disconnect, daemon=True).start()
     sys.exit(0 if released.wait(float(sys.argv[1])) else 1)
 sys.exit(3)
 """
@@ -84,23 +103,33 @@ def wait_for_release(seconds):
     slots = {}
     for slot in batch_run.submit.DEFAULT_EVAL_SLOTS:
         host, dev = slot.split(":")
-        slots.setdefault(host, []).append(f"/tmp/nedo-autobench-{dev}.lock")
-    for host, locks in slots.items():
-        cmd = shlex.join([batch_run.submit.REMOTE_PYTHON, "-c", _WAIT_RELEASE, str(seconds), *locks])
-        status = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd], timeout=seconds + 30
-        ).returncode
-        if status == 0:
-            return True
-        if status == 1:
-            return False
+        slots.setdefault(host, []).append(str(batch_run.gpu_lease_path(dev)))
+    with ExitStack() as stack, selectors.DefaultSelector() as done:
+        for host, locks in slots.items():
+            cmd = shlex.join([batch_run.submit.REMOTE_PYTHON, "-c", _WAIT_RELEASE, str(seconds), *locks])
+            child = stack.enter_context(
+                subprocess.Popen(
+                    [*_SSH, host, cmd],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                )
+            )
+            assert child.stdout is not None
+            done.register(child.stdout, selectors.EVENT_READ, child)
+        while done.get_map():
+            for key, _ in done.select():
+                child = key.data
+                if not child.stdout.read(1):
+                    done.unregister(key.fileobj)
+                    if child.wait() == 0:
+                        return True
     return False
 
 
 def ready(paths, wait):
     remote = shlex.join([batch_run.submit.REMOTE_PYTHON, "-c", _READ_READY])
     data = subprocess.check_output(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", batch_run.submit.LOCK_HOST, remote],
+        [*_SSH, batch_run.submit.LOCK_HOST, remote],
         input=json.dumps([paths, wait]),
         text=True,
         timeout=wait + 60,

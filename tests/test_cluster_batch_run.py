@@ -560,6 +560,8 @@ def test_worker_stall_timeout_kills_silent_hung_subprocess(
     hung_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
 
     monkeypatch.setattr(batch_run, "ROOT", fake_root)
+    # A live cluster job may hold the actual device lease, including pytest itself.
+    monkeypatch.setattr(batch_run, "gpu_lease_path", lambda dev: tmp_path / f"gpu-{dev}.lock")
     monkeypatch.setattr(batch_run, "available", lambda dev, lock_dir: True)
     monkeypatch.setattr(batch_run.submit, "_queue_search_buckets_for_lane", lambda lane: [])
     monkeypatch.setattr(batch_run.submit, "_lane_lock_dir", lambda lane: str(tmp_path / "locks"))
@@ -593,6 +595,7 @@ def test_worker_stall_timeout_kills_silent_hung_subprocess(
     t0 = time.monotonic()
     ev = batch_run.worker(req)
     elapsed = time.monotonic() - t0
+    assert (tmp_path / "gpu-1.lock").is_file()
     assert ev["rc"] == 124
     assert ev["timed_out"] is True
     assert ev["stalled"] is True

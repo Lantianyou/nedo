@@ -80,7 +80,8 @@ def test_wait_only_blocks_on_an_existing_exclusive_lease(tmp_path):
     assert not lock.exists()
     with lock.open("a") as writer:
         fcntl.flock(writer, fcntl.LOCK_EX)
-        assert subprocess.run(cmd, timeout=5).returncode == 1
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as child:
+            assert child.wait(timeout=5) == 1
     assert subprocess.run(cmd, timeout=5).returncode == 3
 
 
@@ -248,3 +249,23 @@ def test_cli_refuses_unexpected_job_before_writing_plan(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         wc.main()
     assert exc.value.code == 2 and not out.exists()
+
+
+def test_other_eval_host_wakes_waiter_and_cancels_first_listener(monkeypatch):
+    popen = subprocess.Popen
+    hosts = []
+
+    def local_listener(cmd, **kw):
+        hosts.append(cmd[-2])
+        # The first host keeps a busy lease. Time out the test if the second
+        # release cannot cancel it by closing the input pipe.
+        if len(hosts) == 1:
+            code = "import signal, sys; signal.alarm(3); sys.stdin.read(); sys.exit(2)"
+        else:
+            code = "pass"
+        return popen([sys.executable, "-c", code], **kw)
+
+    monkeypatch.setattr(wc.subprocess, "Popen", local_listener)
+    monkeypatch.setattr(wc.batch_run.submit, "DEFAULT_EVAL_SLOTS", ("one:1", "one:2", "two:1"))
+    assert wc.wait_for_release(30)
+    assert hosts == ["one", "two"]

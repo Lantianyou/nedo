@@ -235,6 +235,11 @@ def _parse_worker_event(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+def gpu_lease_path(dev: str) -> Path:
+    """Shared host-local lease used by workers and release notifications."""
+    return Path(f"/tmp/nedo-autobench-{dev}.lock")
+
+
 def worker(request: dict[str, Any]) -> dict[str, Any]:
     """Execute one manifest point on a leased remote GPU with non-blocking lock hygiene."""
     lane = str(request["lane"])
@@ -265,7 +270,7 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     exit_path = out / "exit.json"
 
-    with (out / "lease").open("a+") as job_lock, Path(f"/tmp/nedo-autobench-{dev}.lock").open("a+") as gpu_lock:
+    with (out / "lease").open("a+") as job_lock, gpu_lease_path(dev).open("a+") as gpu_lock:
         try:
             fcntl.flock(job_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             meta = out / "metadata.json"
