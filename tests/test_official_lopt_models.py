@@ -1,4 +1,5 @@
 """CPU invariant tests for pure-neural official_lopt architectures."""
+
 from __future__ import annotations
 
 import math
@@ -151,8 +152,19 @@ def test_extreme_radial_clip_and_backward_normalization(device) -> None:
         assert x.grad[sl].norm().item() == pytest.approx(0 if i == 1 else 1, abs=2e-6)
 
 
-def test_history_extremes_single_packed_and_inference(device) -> None:
-    from nedo.state import History
+@pytest.fixture
+def history_type(monkeypatch):
+    # Keep CPU tests independent of external NeDO installs. The replay suite
+    # separately exercises History and the actual solver on the cluster.
+    from research.domain_study.synthetic_tet import SyntheticHistory
+    from research.official_lopt import models
+
+    monkeypatch.setattr(models, "_make_history", SyntheticHistory)
+    return SyntheticHistory
+
+
+def test_history_extremes_single_packed_and_inference(device, history_type) -> None:
+    History = history_type
 
     torch.manual_seed(231)
     net = EquivOptMinimal()
@@ -172,8 +184,16 @@ def test_history_extremes_single_packed_and_inference(device) -> None:
         g.fill_(scale)
         lg.fill_(-max(scale, 8.0))
         update, history = net(gradient=g, history=History(lg, lu, ls), pinned=pinned, graph=graph)
-        packed = net.forward_packed_raw(g[0], lg[0], lu[0], ls, pinned, torch.tensor([12], device=device),
-                                        torch.zeros(12, dtype=torch.long, device=device), graph)
+        packed = net.forward_packed_raw(
+            g[0],
+            lg[0],
+            lu[0],
+            ls,
+            pinned,
+            torch.tensor([12], device=device),
+            torch.zeros(12, dtype=torch.long, device=device),
+            graph,
+        )
         with torch.inference_mode():
             infer = net(gradient=g, history=History(lg, lu, ls), pinned=pinned, graph=graph)
         assert torch.isfinite(update).all() and not update[:, pinned].any()
@@ -186,11 +206,11 @@ def test_history_extremes_single_packed_and_inference(device) -> None:
         net.zero_grad(set_to_none=True)
 
 
-def test_minimal_zero_start_packed_o3_and_backward(device) -> None:
+def test_minimal_zero_start_packed_o3_and_backward(device, history_type) -> None:
     from research.official_lopt.acceptance import ENGINES
     from research.official_lopt.recipe import ARCHES
 
-    from nedo.state import History
+    History = history_type
 
     torch.manual_seed(103)
     arch = "equiv_minimal"
@@ -230,10 +250,10 @@ def test_minimal_zero_start_packed_o3_and_backward(device) -> None:
         assert torch.equal(ls, ls[:, :, :1].expand_as(ls))
         for i, graph in enumerate(graphs):
             mask = ids == i
-            hist = History(h[mask][None], u[mask][None], logs[i:i + 1])
+            hist = History(h[mask][None], u[mask][None], logs[i : i + 1])
             delta, next_hist = net(gradient=grad[mask][None], history=hist, pinned=pinned[mask], graph=graph)
             torch.testing.assert_close(delta[0], up[mask], atol=1e-9, rtol=2e-4)
-            torch.testing.assert_close(next_hist.log_scale, ls[i:i + 1])
+            torch.testing.assert_close(next_hist.log_scale, ls[i : i + 1])
             assert next_hist.log_scale.is_contiguous()
             if device.type == "cuda":
                 import warp as wp
@@ -251,13 +271,14 @@ def test_minimal_zero_start_packed_o3_and_backward(device) -> None:
         assert torch.isfinite(silent).all() and torch.isfinite(sls).all() and not silent[:12].any()
 
 
-def test_minimal_preserves_output_amplitude() -> None:
+def test_minimal_preserves_output_amplitude(history_type) -> None:
+    from research.domain_study.synthetic_tet import make_initial_history
 
     graph = _DummyGraph.grid(3, 4)
     grad = torch.full((1, 12, 3), 1e-4)
     pinned = torch.zeros(12, dtype=torch.bool)
     net = build_model("equiv_minimal")
-    hist = net.initial_history(grad)
+    hist = make_initial_history(grad[0], net.initial_scale)
     with torch.no_grad():
         net.coeff_head[-1].bias.fill_(1e-5)
         args = dict(gradient=grad, pinned=pinned, graph=graph, history=hist)
@@ -267,7 +288,41 @@ def test_minimal_preserves_output_amplitude() -> None:
         torch.testing.assert_close(net(**args)[0], 2 * base, atol=1e-12, rtol=1e-5)
 
 
-@pytest.mark.parametrize("arch", ["equiv_v5", "equiv_v5_feedback_response_level", "equiv_minimal_rms", "equiv_minimal_skip"])
+@pytest.mark.parametrize(
+    "arch", ["equiv_v5", "equiv_v5_feedback_response_level", "equiv_minimal_rms", "equiv_minimal_skip"]
+)
 def test_retired_architectures_cannot_silently_load(arch):
     with pytest.raises(ValueError, match="unsupported architecture"):
         build_model(arch)
+
+
+@pytest.mark.cuda
+@torch.inference_mode()
+def test_minimal_replays_packed_updates_in_official_history(cuda_device) -> None:
+    from research.official_lopt.eval_official import OFFICIAL_ROOT, _ensure_official_import
+
+    if not OFFICIAL_ROOT.is_dir():
+        pytest.skip("official history is provisioned on the cluster")
+    _ensure_official_import()
+    from nedo.nn.network import MeshGraph
+
+    torch.manual_seed(709)
+    net = build_model("equiv_minimal").to(cuda_device).eval()
+    for p in net.coeff_head[-1].parameters():
+        p.normal_(0.0, 0.25)
+    grid = _DummyGraph.grid(3, 4)
+    graph = MeshGraph(grid.neighbors.to(cuda_device), grid.row_ptr.to(cuda_device))
+    grad = torch.linspace(-1, 1, 36, device=cuda_device).view(1, 12, 3)
+    pinned = torch.arange(12, device=cuda_device) == 0
+    lengths = torch.tensor([12], device=cuda_device)
+    ids = torch.zeros(12, dtype=torch.long, device=cuda_device)
+    history = net.initial_history(torch.zeros_like(grad))
+    for _ in range(3):
+        packed, scale, _ = net.forward_packed_raw(
+            grad[0], history.last_gradient[0], history.last_update[0], history.log_scale, pinned, lengths, ids, graph
+        )
+        update, history = net(gradient=grad, history=history, graph=graph, pinned=pinned)
+        assert update.count_nonzero() and not update[:, pinned].any() and update.isfinite().all()
+        assert history.log_scale.is_contiguous()
+        torch.testing.assert_close(update[0], packed, rtol=3e-4, atol=2e-9)
+        torch.testing.assert_close(history.log_scale, scale)

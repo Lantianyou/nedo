@@ -9,12 +9,12 @@
 ```bash
 just board whoami
 just board tasks nedo
-task_id=$(just board tasks create nedo "EquivOptV5 output-head ablation: compare no-RMS vs bounded radial gain." --label kind=research --as solver-a)
+task_id=$(just board tasks create nedo "Verify the minimal optimizer on repeated native rollouts." --label kind=research --as solver-a)
 just board tasks claim "$task_id" --as solver-a
 ```
 
 - 列出待办与全部任务：`just board tasks nedo` / `just board tasks nedo --state all`。打开官方 Web Inspector：`just board inspect`。
-- 依赖与去重：独立验证用 `just board tasks create nedo "Audit cold & native results" --needs "$task_id" --idempotency-key audit-v5`；多个依赖可重复传 `--needs`。
+- 依赖与去重：独立验证用 `just board tasks create nedo "Audit cold & native results" --needs "$task_id" --idempotency-key audit-minimal`；多个依赖可重复传 `--needs`。
 - 租约与结案：Vercel 托管 Board 单次认领租约上限 5 分钟，token 由 `vb` 自动保存在 `~/.config/board/claims/`，不会打印到终端。续租用 `just board tasks renew "$task_id" --as solver-a`，让出用 `release`，等待人工介入用 `block "$task_id" "reason"`，结案用 `complete "$task_id" "decision and evidence"`。
 - 关联集群作业：提交 Batch 时传 `--task "$task_id"`，执行器会在 `nedo` 频道幂等登记并持有对应的集群执行任务（`--kind running` 避免 5 分钟租约过期），并在父任务线程中回复派发与完成证据，同时创建带 `--needs` 依赖的 `kind=review` 复核任务。研究主线自身的长期任务也建议用 `--kind running` 登记，避免每 5 分钟手工 `renew`。集群的运行目录和 GPU 租约仍独立保存在 NFS，禁止因 Board 认领到期而重发训练。
 

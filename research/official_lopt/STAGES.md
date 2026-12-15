@@ -2,7 +2,7 @@
 
 仅用于开发。分批运行会改变 job ID，不能把两批结果合成原预注册任务的回执，也不能替代冷启动、完整评测或晋级审查。
 
-从本分支仓库根目录运行。设 `A` 为本轮实验目录，其中已有完整的 `native.json`、由训练审计导出的 `checkpoints.json` 和 `registration.lock.json`。设 `EVAL` 为对应评测提交的干净工作树绝对路径。同一提交时可用 `EVAL=$PWD`。对于 V5 Feedback 等新架构，用该工作树的验收器和脚本绝对路径，保留官方引擎检查。
+从本分支仓库根目录运行。设 `A` 为本轮实验目录，其中已有完整的 `native.json`、由训练审计导出的 `checkpoints.json` 和 `registration.lock.json`。设 `EVAL` 为对应评测提交的干净工作树绝对路径。同一提交时可用 `EVAL=$PWD`。对于极简基线，用该工作树的验收器和脚本绝对路径，保留官方引擎检查。
 
 ```bash
 set -e

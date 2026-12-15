@@ -1,5 +1,7 @@
 # Official NeDO 实验可信度
 
+主线研究架构为 `equiv_minimal`（11,667 参数，单层 O(3) 等变，去输出 RMS，全局共享步长，定义于 `research/official_lopt/models.py`）。官方网络用于配对对照。历史实验中的退役架构需在对应提交上复现。
+
 [2026-12-14 的同权重 A/A 验证](VALIDATION.md) 发现官方发布基线存在物理越限。
 [确定性回放与分歧定位](DETERMINISM.md) 提供建模、固定帧、独立进程推理和官方训练前缀的检查。
 [单次数值扰动测试](PERTURBATION.md) 按原始顶点编号追踪帧间误差和下一步的逐轮响应。
