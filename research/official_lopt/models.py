@@ -875,6 +875,10 @@ class EquivOptV2(EquivVectorScalarOpt):
         if self.local_scale_mode == "damped":
             # Start near 0 damping: -cap * sigmoid(-3.0) ~= -0.05 * cap
             nn.init.constant_(self.local_scale_head[-1].bias, -3.0)
+        elif self.local_scale_mode == "peak_zero":
+            # Break exact-zero tie so max_raw - raw has clean non-zero gradients from step 0
+            nn.init.normal_(self.local_scale_head[-1].weight, std=1e-2)
+            nn.init.zeros_(self.local_scale_head[-1].bias)
         elif self.local_scale_mode == "none":
             self.local_scale_head = None  # type: ignore[assignment]
         self._compiled_infer: Any = None
@@ -895,9 +899,12 @@ class EquivOptV2(EquivVectorScalarOpt):
         if self.local_scale_mode == "damped":
             return -cap * torch.sigmoid(raw)
         if self.local_scale_mode == "peak_zero":
-            # Smooth shift-invariant peak-zero damping in [-cap, 0], == 0 at peak free vertex
+            # Smooth shift-invariant peak-zero damping in [-cap, 0], == 0 at peak free vertex.
+            # Avoid clamp_min(0.0) on delta (which zeroes autograd at ties); mask pinned vertices to 0.
             max_raw = _free_max_scalar(raw, pinned, lengths, node_ids)
-            delta = (max_raw - raw).clamp_min(0.0)
+            delta = max_raw - raw
+            if pinned is not None:
+                delta = delta.masked_fill(pinned[:, None], 0.0)
             return -cap * torch.tanh(delta / cap)
         # centered: zero-mean per mesh, bounded in [-cap, +cap]
         bounded = cap * torch.tanh(raw / cap)
