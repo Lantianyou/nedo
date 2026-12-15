@@ -8,10 +8,10 @@ Development and pull requests target [Lantianyou/nedo](https://github.com/Lantia
 
 ## Mainline optimizer
 
-`equiv_minimal` (`research/official_lopt/models.py`) is the single active research model. It uses one O(3)-equivariant message-passing layer, 32 scalar channels, 6 vector channels, and 11,667 trainable parameters. Each free vertex predicts an unnormalized displacement vector with smooth radial `tanh` saturation, sharing one scalar log-scale across the mesh. The pinned official NeDO release remains the evaluation control.
+[progress.md](progress.md) is the source of truth for model selection, comparisons with the pinned official release, and validation limits.
 
-- Train via `research.official_lopt.train` or `research.domain_study.train_domain` with `--arch equiv_minimal`.
-- `build_model("equiv_minimal")` initializes with zero output; no trained checkpoint is checked into the repository yet while long-horizon physical stability and late-iteration tail convergence are under active study.
+- Train the [base optimizer](research/official_lopt/models.py) via `research.official_lopt.train` or `research.domain_study.train_domain` with `--arch equiv_minimal`.
+- To evaluate `BoundaryMinimal` on an existing checkpoint, follow the [step-by-step inference and reproduction guide](research/official_lopt/step_study/RECOVERY.md).
 
 ## Repository Layout
 
