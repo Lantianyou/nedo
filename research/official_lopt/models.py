@@ -128,6 +128,54 @@ def _free_peak_packed(
     return (peak * max_n).clamp_min(tiny)[node_ids, None]
 
 
+def _free_lp_single(value: torch.Tensor, pinned: torch.Tensor, p: int) -> torch.Tensor:
+    """Overflow-safe exact O(3)-invariant free-vertex L_p mean norm: (B, 1, 1)."""
+    tiny = torch.finfo(value.dtype).tiny
+    v = value.masked_fill(pinned[None, :, None], 0)
+    peak = v.detach().abs().amax(dim=(1, 2), keepdim=True)
+    scaled = v / torch.where(peak > 0, peak, torch.ones_like(peak))
+    vn2 = scaled.square().sum(dim=-1)
+    if p == 4:
+        vnp = vn2 * vn2
+    elif p == 6:
+        vnp = vn2 * vn2 * vn2
+    elif p == 8:
+        vn4 = vn2 * vn2
+        vnp = vn4 * vn4
+    else:
+        raise ValueError(f"unsupported even L_p order: {p}")
+    count = (~pinned).sum().clamp_min(1)
+    mp = vnp.sum(dim=1, keepdim=True).unsqueeze(-1) / count
+    return (peak * mp.clamp_min(tiny).pow(1.0 / p)).clamp_min(tiny)
+
+
+def _free_lp_packed(
+    value: torch.Tensor,
+    pinned: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+    p: int,
+) -> torch.Tensor:
+    """Overflow-safe exact O(3)-invariant free-vertex L_p mean norm per packed mesh: (N_total, 1)."""
+    tiny = torch.finfo(value.dtype).tiny
+    v = value.masked_fill(pinned[:, None], 0)
+    peak = torch.segment_reduce(v.detach().abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    scaled = v / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+    vn2 = scaled.square().sum(-1)
+    if p == 4:
+        vnp = vn2 * vn2
+    elif p == 6:
+        vnp = vn2 * vn2 * vn2
+    elif p == 8:
+        vn4 = vn2 * vn2
+        vnp = vn4 * vn4
+    else:
+        raise ValueError(f"unsupported even L_p order: {p}")
+    free_count = torch.segment_reduce((~pinned).to(value.dtype), "sum", lengths=lengths, unsafe=True).clamp_min(1)
+    mp = torch.segment_reduce(vnp, "sum", lengths=lengths, unsafe=True) / free_count
+    return (peak * mp.clamp_min(tiny).pow(1.0 / p)).clamp_min(tiny)[node_ids, None]
+
+
 def _free_max_scalar(
     value: torch.Tensor,
     pinned: torch.Tensor | None,
@@ -1372,7 +1420,7 @@ class EquivOptV4(EquivOptV3):
             dir_cap=dir_cap,
             initial_scale=initial_scale,
         )
-        if dir_norm not in ("rms", "peak", "rms_peak_guard"):
+        if dir_norm not in ("rms", "peak", "rms_peak_guard", "lp4", "lp6", "lp8"):
             raise ValueError(f"unsupported dir_norm: {dir_norm}")
         self.post_rms = bool(post_rms)
         self.dir_rms = bool(dir_rms)
@@ -1448,6 +1496,16 @@ class EquivOptV4(EquivOptV3):
         raw_dir = (coeffs[..., None] * v).sum(dim=1) + self.grad_skip.to(dtype) * vr
         raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
         local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids, pinned=pinned)
+
+        if self.dir_norm in ("lp4", "lp6", "lp8"):
+            p = int(self.dir_norm[2:])
+            pre_dir = raw_dir if local_ls is None else (local_ls.exp() * raw_dir)
+            if lengths is None or node_ids is None:
+                d_p = _free_lp_single(pre_dir.unsqueeze(0), pinned, p)[0].clamp_min(1e-6)
+            else:
+                d_p = _free_lp_packed(pre_dir, pinned, lengths, node_ids, p).clamp_min(1e-6)
+            scaled_dir = _radial_soft_clip(pre_dir / d_p, self.dir_cap)
+            return ns, scaled_dir
 
         if self.dir_norm in ("peak", "rms_peak_guard"):
             pre_dir = raw_dir if local_ls is None else (local_ls.exp() * raw_dir)

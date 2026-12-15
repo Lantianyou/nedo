@@ -968,7 +968,12 @@ def main() -> None:
     p.add_argument("--dir-cap", type=float, default=1.0)
     p.add_argument("--post-rms", action="store_true")
     p.add_argument("--no-dir-rms", action="store_true")
-    p.add_argument("--dir-norm", type=str, default="rms", choices=("rms", "peak", "rms_peak_guard"))
+    p.add_argument(
+        "--dir-norm",
+        type=str,
+        default="rms",
+        choices=("rms", "peak", "rms_peak_guard", "lp4", "lp6", "lp8"),
+    )
     p.add_argument("--lu-rms-norm", action="store_true")
     p.add_argument("--sdir-rms-fb", action="store_true")
     p.add_argument("--lr", type=float, default=1.0e-4)
