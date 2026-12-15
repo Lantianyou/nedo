@@ -1301,6 +1301,7 @@ class EquivOptV4(EquivOptV3):
         dir_cap: float = 1.0,
         initial_scale: float = 1e-4,
         post_rms: bool = False,
+        dir_rms: bool = True,
     ) -> None:
         super().__init__(
             width=width,
@@ -1313,8 +1314,9 @@ class EquivOptV4(EquivOptV3):
             initial_scale=initial_scale,
         )
         self.post_rms = bool(post_rms)
-        # Learnable descent anchor so step-0 starts as a clean unit-RMS descent direction
-        self.grad_skip = nn.Parameter(torch.tensor(-0.1, dtype=torch.float32))
+        self.dir_rms = bool(dir_rms)
+        # Learnable descent anchor so step-0 starts as a clean descent direction
+        self.grad_skip = nn.Parameter(torch.tensor(-0.1 if self.dir_rms else -0.5, dtype=torch.float32))
         self._use_fused: bool = False
         self._fused_cache: dict[tuple[int, int], Any] = {}
 
@@ -1382,6 +1384,11 @@ class EquivOptV4(EquivOptV3):
         raw_dir = (coeffs[..., None] * v).sum(dim=1) + self.grad_skip.to(dtype) * vr
         raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
         local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+
+        if not self.dir_rms:
+            direction = _radial_soft_clip(raw_dir, self.dir_cap)
+            scaled_dir = direction if local_ls is None else (local_ls.exp() * direction)
+            return ns, scaled_dir
 
         if self.post_rms and local_ls is not None:
             pre_dir = local_ls.exp() * raw_dir
@@ -1621,6 +1628,7 @@ class EquivOptV5(EquivOptV4):
         dir_cap: float = 1.0,
         initial_scale: float = 1e-4,
         post_rms: bool = False,
+        dir_rms: bool = True,
     ) -> None:
         super().__init__(
             width=width,
@@ -1632,6 +1640,7 @@ class EquivOptV5(EquivOptV4):
             dir_cap=dir_cap,
             initial_scale=initial_scale,
             post_rms=post_rms,
+            dir_rms=dir_rms,
         )
         # 7 input vectors -> n_vecs (no bias -> exact O(3) equivariant)
         self.vec_in = nn.Linear(7, n_vecs, bias=False)

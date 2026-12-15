@@ -967,6 +967,7 @@ def main() -> None:
     p.add_argument("--local-scale-cap", type=float, default=2.5)
     p.add_argument("--dir-cap", type=float, default=1.0)
     p.add_argument("--post-rms", action="store_true")
+    p.add_argument("--no-dir-rms", action="store_true")
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--min-lr", type=float, default=1.0e-7)
     p.add_argument("--ema-decay", type=float, default=0.998)
@@ -1007,8 +1008,10 @@ def main() -> None:
     )
     args = p.parse_args()
 
-    if not args.post_rms or args.local_scale_mode == "none":
-        p.error("domain study requires --post-rms with active local scaling")
+    if args.post_rms and args.local_scale_mode == "none":
+        p.error("--post-rms requires active local scaling")
+    if args.no_dir_rms and args.post_rms:
+        p.error("--no-dir-rms and --post-rms are mutually exclusive")
     if (
         min(args.log_every, args.save_every, args.steps) <= 0
         or not (math.isfinite(args.ema_decay) and 0.0 <= args.ema_decay < 1.0)
@@ -1078,7 +1081,8 @@ def main() -> None:
         "local_scale_cap": args.local_scale_cap,
         "dir_cap": args.dir_cap,
         "initial_scale": 1e-4,
-        "post_rms": True,
+        "post_rms": bool(args.post_rms),
+        **({"dir_rms": False} if args.no_dir_rms else {}),
     }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
