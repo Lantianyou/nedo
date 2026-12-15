@@ -71,14 +71,14 @@ just gpu-run --timeout 420 -- python -m scripts.research.official_training_repla
 
 ## 研究训练的断点恢复
 
-2026-12-15 对研究训练器的官方架构、V4、V5 做了同卡跨进程对照。使用固定的研究配方、种子 317、`split-v1` 采样、严格 PyTorch 和已校验的 Warp 归约。这里的 `--steps` 决定研究配方的总长度，与默认官方训练前缀的停止语义不同。
+2026-12-15 对研究训练器的官方架构、V4、V5 做了同卡跨进程对照。使用固定的研究配方、种子 317、`split-v1` 采样、严格 PyTorch 和已校验的 Warp 归约。以下命令已更新为当前极简基线，旧结果需要在原提交上复现。这里的 `--steps` 决定研究配方的总长度，与默认官方训练前缀的停止语义不同。
 
 ```bash
 just check-main-sync
 just verify-diff
-OUT=/data/shared/runs/unified/resume-v5-$(date +%s)
+OUT=/data/shared/runs/unified/resume-minimal-$(date +%s)
 just gpu-run --timeout 840 --env OMP_NUM_THREADS=2 -- python -m scripts.research.official_training_replay \
-  --research-arch equiv_v5 --steps 64 --resume-after 40 --compare-body-requery --out "$OUT"
+  --research-arch equiv_minimal --steps 64 --resume-after 40 --compare-body-requery --out "$OUT"
 ```
 
 - 前两个进程都从头训练，在同样的步号保存检查点。第三个进程读取第一个进程的完整断点。可选的第四个进程复用同一断点，仅把保存的人体接触换成恢复时重新查询的值。额外对照只用于定位。严格回放本身有任一记录不同都会非零退出。
@@ -89,7 +89,7 @@ just gpu-run --timeout 840 --env OMP_NUM_THREADS=2 -- python -m scripts.research
 
 ### 1,280 步回放发现的第二个断点问题
 
-使用上面的命令，把参数换为 `--steps 1280 --resume-after 1100 --compare-mesh-origin`，分别选用 `official`、`equiv_v4` 和 `equiv_v5`。每种架构有两个独立的完整进程和一个读取首进程断点的进程。第四个进程故意只撤去初始网格姿态的恢复。判断恢复是否正确时只使用前三个进程。
+历史试验在原提交上使用相同的回放入口，把参数换为 `--steps 1280 --resume-after 1100 --compare-mesh-origin`，分别选用 `official`、`equiv_v4` 和 `equiv_v5`。每种架构有两个独立的完整进程和一个读取首进程断点的进程。第四个进程故意只撤去初始网格姿态的恢复。判断恢复是否正确时只使用前三个进程。
 
 人体碰撞查询在片段开始时根据下一帧姿态构建 BVH，后续帧更新其包围盒。直接在断点当前姿态重新建树可以得到不同的遍历结构。即使覆盖当前帧的接触记录，后续查询仍可能改变。研究训练器从片段初始姿态建树，再更新到当前姿态。恢复时同时重建训练图的分桶顺序，并在重建描述符前恢复顶点质量、接触和梯度缓存。
 

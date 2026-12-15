@@ -46,21 +46,15 @@ def register(spec, revision, nonce):
         raise ValueError("invalid training plan")
     for role in ROLES:
         arm = spec[role]
-        if (
-            set(arm) != {"arch", "post_rms"}
-            or arm["arch"] not in recipe.ARCHES
-            or type(arm["post_rms"]) is not bool
-            or (arm["arch"] == "official" and arm["post_rms"])
-        ):
+        if not isinstance(arm, dict) or set(arm) != {"arch"} or arm["arch"] not in recipe.ARCHES:
             raise ValueError(f"invalid {role}")
-    changes = [k for k in ("arch", "post_rms") if spec["baseline"][k] != spec["candidate"][k]]
-    if len(changes) != 1:
-        raise ValueError("declare exactly one change, arch or post_rms")
+    if spec["baseline"] == spec["candidate"]:
+        raise ValueError("declare two distinct architectures")
     suite = spec["evaluation"] == "suite"
     return dict(
         schema="official-experiment-v1",
         spec=spec,
-        change=changes[0],
+        change="arch",
         revision=revision,
         nonce=nonce,
         code=study._code(),

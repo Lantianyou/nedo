@@ -31,7 +31,7 @@ from research.official_lopt.incident import (
 )
 from research.official_lopt.models import build_model, count_params
 from research.official_lopt.protocol import PINS, validate_source
-from research.official_lopt.recipe import POST_RMS_ARCHES
+from research.official_lopt.recipe import ARCHES, DEFAULT_ARCH, build_model_config
 from research.official_lopt.sampling import OFFICIAL, SPLIT, Exposure, scheduled_slots, training_inputs
 from research.official_lopt.training_log import SCHEMA, Accounting, capture_slots, digest, step_record
 
@@ -186,7 +186,7 @@ def _build_training_batch(network: torch.nn.Module) -> Any:
 def _build_optimizers(network: torch.nn.Module, train_cfg: Any, lr: float) -> dict[str, torch.optim.Optimizer]:
     """Research models also exclude narrow matrices and the final vector gates from Muon."""
     output_ids: set[int] = set()
-    for head_name in ("direction_head", "coeff_head", "local_scale_head", "scale_head"):
+    for head_name in ("coeff_head", "scale_head"):
         head = getattr(network, head_name, None)
         if head is not None and isinstance(head, torch.nn.Sequential):
             for p in head[-1].parameters():
@@ -334,32 +334,20 @@ def _save_payload(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        "--arch",
-        type=str,
-        required=True,
-        choices=("official", "local_scale_gnn", "equiv_opt", "equiv_multihop", "equiv_v2", "equiv_v3", *POST_RMS_ARCHES),
-    )
+    p.add_argument("--arch", default=DEFAULT_ARCH, choices=ARCHES)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
     p.add_argument("--registered-recipe", action="store_true", help="check the paired recipe before the first update")
     p.add_argument("--sampling", choices=(SPLIT, OFFICIAL), default=SPLIT)
     p.add_argument("--seed", type=int, default=317)
     p.add_argument("--curriculum", type=str, default="official", choices=("official", "rich"))
-    p.add_argument("--width", type=int, default=48)
-    p.add_argument("--depth", type=int, default=2)
-    p.add_argument("--n-vecs", type=int, default=8)
-    p.add_argument("--mlp-mult", type=int, default=3)
-    p.add_argument("--local-scale-mode", type=str, default="centered", choices=("centered", "damped", "none"))
-    p.add_argument("--no-two-hop", action="store_true")
-    p.add_argument("--local-scale-cap", type=float, default=2.0)
-    p.add_argument("--dir-cap", type=float, default=1.0)
-    p.add_argument("--post-rms", action="store_true")
-    p.add_argument("--lr", type=float, default=1.5e-4)
-    p.add_argument("--min-lr", type=float, default=5e-6)
+    p.add_argument("--width", type=int)
+    p.add_argument("--depth", type=int)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--min-lr", type=float, default=1e-7)
     p.add_argument("--ema-decay", type=float, default=0.998)
     p.add_argument("--log-every", type=int, default=500)
-    p.add_argument("--save-every", type=int, default=20000)
+    p.add_argument("--save-every", type=int, default=10000)
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument(
         "--capture-first-incident",
@@ -367,8 +355,7 @@ def main() -> None:
         help="Capture pre-step state on the first abnormal reset (invalid_proposal/nonfinite_gradient/bad_edges) for offline replay.",
     )
     args = p.parse_args()
-    if args.post_rms and (args.arch not in POST_RMS_ARCHES or args.local_scale_mode == "none"):
-        p.error("--post-rms requires a supported equivariant model with local scaling")
+    model_cfg = build_model_config(args.arch, width=args.width, depth=args.depth)
     if min(args.log_every, args.save_every, args.steps) <= 0 or not 0 <= args.ema_decay < 1:
         p.error("expected positive steps and intervals, and 0 <= ema-decay < 1")
     out = args.out
@@ -396,39 +383,7 @@ def main() -> None:
     cfg = _configure_curriculum(cfg, args.curriculum, args.steps, args.lr, args.min_lr)
 
     if args.arch == "official":
-        model_cfg: dict[str, Any] = {"width": args.width, "depth": args.depth, "initial_scale": 1e-4}
         cfg = replace(cfg, network=replace(cfg.network, **model_cfg))
-    elif args.arch == "local_scale_gnn":
-        model_cfg = {
-            "width": args.width,
-            "depth": args.depth,
-            "mlp_mult": args.mlp_mult,
-            "local_scale_cap": args.local_scale_cap,
-            "dir_cap": args.dir_cap,
-            "initial_scale": 1e-4,
-        }
-    elif args.arch in ("equiv_v2", "equiv_v3", *POST_RMS_ARCHES):
-        model_cfg = {
-            "width": args.width,
-            "n_vecs": args.n_vecs,
-            "depth": args.depth,
-            "two_hop": not args.no_two_hop,
-            "local_scale_mode": args.local_scale_mode,
-            "local_scale_cap": args.local_scale_cap,
-            "dir_cap": args.dir_cap,
-            "initial_scale": 1e-4,
-        }
-        if args.arch in POST_RMS_ARCHES and args.post_rms:
-            model_cfg["post_rms"] = True
-    else:
-        model_cfg = {
-            "width": args.width,
-            "n_vecs": args.n_vecs,
-            "depth": args.depth,
-            "local_scale_cap": args.local_scale_cap,
-            "dir_cap": args.dir_cap,
-            "initial_scale": 1e-4,
-        }
 
     provenance = {
         "sampling": args.sampling, "source_sha256": PINS["source_sha256"],
@@ -513,7 +468,7 @@ def main() -> None:
 
         meta["runtime"] = study.runtime()
         study.check_runtime(meta["runtime"])
-        recipe.check_meta(json.loads(json.dumps(meta)), dict(arch=args.arch, post_rms=args.post_rms), args.seed, args.steps)
+        recipe.check_meta(json.loads(json.dumps(meta)), dict(arch=args.arch), args.seed, args.steps)
     print(json.dumps(meta, allow_nan=False), flush=True)
     with (out / "meta.json").open("x") as f:
         json.dump(meta, f, indent=2, allow_nan=False)

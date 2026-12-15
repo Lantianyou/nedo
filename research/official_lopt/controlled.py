@@ -3,7 +3,7 @@
 
 Records an immutable training problem stream (from a pinned donor or cold-start
 prepared frames) and replays it identically across candidate architectures
-(official, equiv_v4, equiv_v5, etc.). Resets and model differences NEVER mutate
+(official and equiv_minimal). Resets and model differences NEVER mutate
 subsequent external samples.
 
 This protocol is strictly a short-range mechanistic controlled replay mode.
@@ -52,7 +52,7 @@ from research.official_lopt.controlled_stream import (  # noqa: E402
 )
 from research.official_lopt.models import build_model, count_params  # noqa: E402
 from research.official_lopt.protocol import PINS, ROOT, parse, sha, validate_source  # noqa: E402
-from research.official_lopt.recipe import POST_RMS_ARCHES
+from research.official_lopt.recipe import ARCHES, DEFAULT_ARCH, build_model_config
 from research.official_lopt.sampling import scheduled_slots, training_inputs  # noqa: E402
 from research.official_lopt.train import (  # noqa: E402
     _build_optimizers,
@@ -64,15 +64,6 @@ from research.official_lopt.train import (  # noqa: E402
 
 OFFICIAL_ROOT = ROOT
 OFFICIAL_CKPT = OFFICIAL_ROOT / "checkpoints" / "2026-12-08.pt"
-SUPPORTED_ARCHES = (
-    "official",
-    "local_scale_gnn",
-    "equiv_opt",
-    "equiv_multihop",
-    "equiv_v2",
-    "equiv_v3",
-    *POST_RMS_ARCHES,
-)
 
 
 def _ensure_official_import() -> None:
@@ -102,59 +93,6 @@ def _check_fresh_out(out: Path, names: tuple[str, ...]) -> None:
     out.mkdir(parents=True, exist_ok=True)
     if any((out / name).exists() for name in names) or any(out.glob("weights_*.pt")):
         raise ValueError(f"output directory must be fresh: {out}")
-
-
-def build_model_config(
-    arch: str,
-    *,
-    width: int = 48,
-    depth: int = 2,
-    n_vecs: int = 8,
-    mlp_mult: int = 3,
-    local_scale_mode: str = "centered",
-    no_two_hop: bool = False,
-    local_scale_cap: float = 2.0,
-    dir_cap: float = 1.0,
-    post_rms: bool = False,
-) -> dict[str, Any]:
-    """Construct model_config matching research.official_lopt.train conventions."""
-    if arch not in SUPPORTED_ARCHES:
-        raise ValueError(f"unsupported architecture: {arch!r}")
-    if post_rms and (arch not in POST_RMS_ARCHES or local_scale_mode == "none"):
-        raise ValueError("--post-rms requires a supported equivariant model with local scaling")
-    if arch == "official":
-        return {"width": width, "depth": depth, "initial_scale": 1e-4}
-    if arch == "local_scale_gnn":
-        return {
-            "width": width,
-            "depth": depth,
-            "mlp_mult": mlp_mult,
-            "local_scale_cap": local_scale_cap,
-            "dir_cap": dir_cap,
-            "initial_scale": 1e-4,
-        }
-    if arch in ("equiv_v2", "equiv_v3", *POST_RMS_ARCHES):
-        cfg: dict[str, Any] = {
-            "width": width,
-            "n_vecs": n_vecs,
-            "depth": depth,
-            "two_hop": not no_two_hop,
-            "local_scale_mode": local_scale_mode,
-            "local_scale_cap": local_scale_cap,
-            "dir_cap": dir_cap,
-            "initial_scale": 1e-4,
-        }
-        if arch in POST_RMS_ARCHES and post_rms:
-            cfg["post_rms"] = True
-        return cfg
-    return {
-        "width": width,
-        "n_vecs": n_vecs,
-        "depth": depth,
-        "local_scale_cap": local_scale_cap,
-        "dir_cap": dir_cap,
-        "initial_scale": 1e-4,
-    }
 
 
 def _check_bad_edges(
@@ -802,7 +740,7 @@ def run_controlled_loop(
 
         meta["runtime"] = study.runtime()
         study.check_runtime(meta["runtime"])
-        arm = dict(arch=arch, post_rms=model_config.get("post_rms", False))
+        arm = dict(arch=arch)
         recipe.check_meta(json.loads(json.dumps(meta)), arm, seed, total_steps, meta)
     print(json.dumps(meta, allow_nan=False), flush=True)
     _write_json_exclusive(out / "meta.json", meta)
@@ -986,15 +924,8 @@ def run_controlled_train(
     out: Path,
     steps: int | None = None,
     seed: int = 317,
-    width: int = 48,
-    depth: int = 2,
-    n_vecs: int = 8,
-    mlp_mult: int = 3,
-    local_scale_mode: str = "centered",
-    no_two_hop: bool = False,
-    local_scale_cap: float = 2.0,
-    dir_cap: float = 1.0,
-    post_rms: bool = False,
+    width: int | None = None,
+    depth: int | None = None,
     lr: float = 1.5e-4,
     min_lr: float = 5e-6,
     ema_decay: float = 0.998,
@@ -1049,13 +980,6 @@ def run_controlled_train(
         arch,
         width=width,
         depth=depth,
-        n_vecs=n_vecs,
-        mlp_mult=mlp_mult,
-        local_scale_mode=local_scale_mode,
-        no_two_hop=no_two_hop,
-        local_scale_cap=local_scale_cap,
-        dir_cap=dir_cap,
-        post_rms=post_rms,
     )
     if arch == "official":
         cfg = replace(cfg, network=replace(cfg.network, **model_cfg))
@@ -1141,19 +1065,12 @@ def _build_parser() -> argparse.ArgumentParser:
     tr = sub.add_parser("train", help="Run controlled fixed-external-sample replay training on a frozen stream.")
     tr.add_argument("--stream", type=Path, required=True)
     tr.add_argument("--registered-stream", help="Require this frozen manifest SHA and the registered research recipe")
-    tr.add_argument("--arch", type=str, required=True, choices=SUPPORTED_ARCHES)
+    tr.add_argument("--arch", default=DEFAULT_ARCH, choices=ARCHES)
     tr.add_argument("--out", type=Path, required=True)
     tr.add_argument("--steps", type=int, default=None)
     tr.add_argument("--seed", type=int, default=317)
-    tr.add_argument("--width", type=int, default=48)
-    tr.add_argument("--depth", type=int, default=2)
-    tr.add_argument("--n-vecs", type=int, default=8)
-    tr.add_argument("--mlp-mult", type=int, default=3)
-    tr.add_argument("--local-scale-mode", type=str, default="centered", choices=("centered", "damped", "none"))
-    tr.add_argument("--no-two-hop", action="store_true")
-    tr.add_argument("--local-scale-cap", type=float, default=2.0)
-    tr.add_argument("--dir-cap", type=float, default=1.0)
-    tr.add_argument("--post-rms", action="store_true")
+    tr.add_argument("--width", type=int)
+    tr.add_argument("--depth", type=int)
     tr.add_argument("--lr", type=float, default=1.5e-4)
     tr.add_argument("--min-lr", type=float, default=5e-6)
     tr.add_argument("--ema-decay", type=float, default=0.998)
@@ -1198,13 +1115,6 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             width=args.width,
             depth=args.depth,
-            n_vecs=args.n_vecs,
-            mlp_mult=args.mlp_mult,
-            local_scale_mode=args.local_scale_mode,
-            no_two_hop=args.no_two_hop,
-            local_scale_cap=args.local_scale_cap,
-            dir_cap=args.dir_cap,
-            post_rms=args.post_rms,
             lr=args.lr,
             min_lr=args.min_lr,
             ema_decay=args.ema_decay,

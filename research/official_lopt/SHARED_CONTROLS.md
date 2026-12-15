@@ -7,7 +7,7 @@
 ```sh
 set -eu
 REV=$(git rev-parse HEAD)
-RUN="$HOME/.local/share/nedo/reviews/v5-shared-$(date +%Y%m%d-%H%M%S)"
+RUN="$HOME/.local/share/nedo/reviews/minimal-shared-$(date +%Y%m%d-%H%M%S)"
 MOD=scripts.research.shared_controls
 LOCK=$(.venv/bin/python -m "$MOD" plan --spec research/official_lopt/shared_controls.json --ref "$REV" --out "$RUN")
 printf '%s\n' "$LOCK" > "$RUN.lock"

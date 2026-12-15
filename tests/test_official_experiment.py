@@ -26,9 +26,9 @@ def plan(**changes):
         dict(seeds=[317, 317]),
         dict(seeds=[True]),
         dict(evaluation="best"),
-        dict(candidate=dict(arch="equiv_v5", post_rms=False)),
+        dict(candidate=dict(arch="official")),
         dict(candidate=dict(arch="official", post_rms=True)),
-        dict(candidate=dict(arch="equiv_v4", post_rms=True)),
+        dict(candidate=dict(arch="equiv_minimal", post_rms=True)),
         dict(kind="latest"),
         dict(resume="some.pt"),
     ],
@@ -45,7 +45,9 @@ def test_locked_pair_and_followups(tmp_path):
     ex.study.write(path, manifest)
     assert ex.batch_run.load_manifest(path) == manifest
     a, b, c, d = manifest["points"]
-    assert b["args"] == [*a["args"][:-2], "--post-rms", *a["args"][-2:]]
+    assert a["args"][:2] == ["--arch", "official"]
+    assert b["args"][:2] == ["--arch", "equiv_minimal"]
+    assert b["args"][2:] == ["32" if arg == "96" else arg for arg in a["args"][2:]]
     assert a["name"] == "s41-baseline" and d["name"] == "s42-candidate"
     assert c["args"] == ["42" if v == "41" else v for v in a["args"]]
     job = ex.study.job_id(reg, manifest)
@@ -80,7 +82,7 @@ def test_pilot_and_disagreement_never_promote():
 
 
 def test_recipe_validates_resolved_config_optimizer_and_sampler():
-    arm = spec()["baseline"]
+    arm = spec()["candidate"]
     cfg = recipe.config(317, 500000)
     assert cfg["train"]["horizon_unlock_steps"] == 5000 and cfg["train"]["contact_ramp_steps"] == 100000
     meta = dict(
@@ -254,7 +256,7 @@ def test_research_training_after_reset_matches_uninterrupted(tmp_path):
             "-m",
             "scripts.research.official_training_replay",
             "--research-arch",
-            "equiv_v5",
+            "equiv_minimal",
             "--steps",
             "44",
             "--resume-after",
@@ -301,36 +303,19 @@ def test_registration_requires_first_incident_evidence(tmp_path):
         ex.incident_evidence(tmp_path, None, dict(review_reasons=[]), collect=False)
 
 
-@pytest.mark.parametrize(
-    "arch",
-    [
-        "equiv_v5",
-        "equiv_v5_plain",
-        "equiv_v5_gated",
-        "equiv_v5_feedback",
-        "equiv_v5_feedback_response_zero",
-        "equiv_v5_feedback_response",
-        "equiv_v5_feedback_response_level_zero",
-        "equiv_v5_feedback_response_level",
-        "equiv_v5_feedback_response_level_slow_gain",
-        "equiv_v5_feedback_response_level_adaptive_gain",
-        "equiv_v5_feedback_response_level_neutral_slow_gain",
-        "equiv_v5_feedback_response_level_neutral_adaptive_gain",
-    ],
-)
-def test_registered_optimizer_groups_match_training(arch):
+def test_registered_optimizer_groups_match_training():
     from types import SimpleNamespace
 
     from research.official_lopt import acceptance, controlled
     from research.official_lopt.models import build_model
     from research.official_lopt.train import _build_optimizers
 
-    arm = dict(arch=arch, post_rms=True)
+    arch = "equiv_minimal"
+    arm = dict(arch=arch)
     expected_cfg = recipe.model(arm)
     net = build_model(arch, **expected_cfg)
     assert acceptance.ENGINES[arch] == type(net).__name__
-    ctrl_kwargs = {k: v for k, v in expected_cfg.items() if k not in ("initial_scale", "two_hop")}
-    assert controlled.build_model_config(arch, no_two_hop=not expected_cfg["two_hop"], **ctrl_kwargs) == expected_cfg
+    assert controlled.build_model_config(arch) == expected_cfg
     opts = _build_optimizers(net, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-4)
     names = {id(p): name for name, p in net.named_parameters()}
     actual = {
@@ -338,18 +323,4 @@ def test_registered_optimizer_groups_match_training(arch):
         for kind, opt in opts.items()
     }
     assert actual == recipe.optimizer_parameters(arch)
-    assert ("log_gain" in actual["adamw"]) == (
-        arch
-        in (
-            "equiv_v5_gated",
-            "equiv_v5_feedback",
-            "equiv_v5_feedback_response_zero",
-            "equiv_v5_feedback_response",
-            "equiv_v5_feedback_response_level_zero",
-            "equiv_v5_feedback_response_level",
-            "equiv_v5_feedback_response_level_slow_gain",
-            "equiv_v5_feedback_response_level_adaptive_gain",
-            "equiv_v5_feedback_response_level_neutral_slow_gain",
-            "equiv_v5_feedback_response_level_neutral_adaptive_gain",
-        )
-    )
+    assert set(names.values()) == set(actual["adamw"] + actual["muon"])

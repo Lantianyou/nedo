@@ -10,7 +10,7 @@ If those attempts already fill the cap, dispatch returns pending without startin
 
 Manifest formats (JSON):
   1. Array of point specs:
-       [{"name": "v5_s41", "module": "research.official_lopt.train", "args": ["--seed", "41"]}]
+       [{"name": "minimal_s41", "module": "research.official_lopt.train", "args": ["--seed", "41"]}]
   2. Object with shared defaults:
        {
          "name": "lopt_ablation",
@@ -19,7 +19,7 @@ Manifest formats (JSON):
          "out_flag": "--out",
          "env": {"OMP_NUM_THREADS": "2"},
          "timeout": 3600,
-         "points": [{"name": "v5_s41", "args": ["--seed", "41"]}]
+         "points": [{"name": "minimal_s41", "args": ["--seed", "41"]}]
        }
 
 Each point may set ``script`` (repo-relative ``.py``) or ``module`` (dotted Python module).

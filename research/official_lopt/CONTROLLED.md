@@ -31,14 +31,14 @@ EXP=/data/shared/runs/unified/controlled-$(date +%s)
 MODULE=research.official_lopt.controlled
 just gpu-run --timeout 300 -- python -m "$MODULE" record \
   --out "$EXP/stream" --steps 16 --source donor --seed 317
-for ARCH in equiv_v4 equiv_v5
+for ARCH in official equiv_minimal
 do
   just gpu-run --timeout 420 -- python -m "$MODULE" train \
-    --stream "$EXP/stream" --arch "$ARCH" --width 32 --depth 1 \
+    --stream "$EXP/stream" --arch "$ARCH" \
     --out "$EXP/$ARCH" --log-every 4 --save-every 16
 done
 just gpu-run --timeout 180 -- python -m "$MODULE" audit \
-  "$EXP/equiv_v4" "$EXP/equiv_v5" --stream-manifest "$EXP/stream" --verify-stream-bytes
+  "$EXP/official" "$EXP/equiv_minimal" --stream-manifest "$EXP/stream" --verify-stream-bytes
 ```
 
 已取回完整目录时可用本地 `.venv/bin/python` 运行同一条 `audit` 命令。若要在 Python 中复核，可调用 `controlled_stream.audit_runs`。检查 `all_same_exposure`、`all_weights_changed`、`all_weights_verified`、`stream_manifest_verified` 和各组 `review_reasons`。结果保留首次差异及计数。退出码 0 表示所请求的检查通过，1 表示需要复查，2 表示证据无效。单独运行未提供流文件时无法验证原流，登记入口要求流文件和编号权重均在场。

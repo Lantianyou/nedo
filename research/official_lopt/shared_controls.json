@@ -1,9 +1,9 @@
 {
-  "protocol": "v5-learning-rate-and-ema-dev-v1",
+  "protocol": "minimal-learning-rate-and-ema-dev-v1",
   "module": "research.official_lopt.train",
   "seeds": [11027, 22051, 33071],
   "control": {
-    "arch": "equiv_v5",
+    "arch": "equiv_minimal",
     "steps": 40000,
     "save-every": 10000,
     "log-every": 500,
@@ -11,12 +11,6 @@
     "curriculum": "official",
     "width": 32,
     "depth": 1,
-    "n-vecs": 6,
-    "no-two-hop": true,
-    "local-scale-mode": "damped",
-    "local-scale-cap": 2.5,
-    "dir-cap": 1.0,
-    "post-rms": true,
     "lr": 0.0001,
     "min-lr": 0.0000001,
     "ema-decay": 0.998

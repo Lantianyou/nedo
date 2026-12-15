@@ -4,6 +4,6 @@
   "seeds": [317],
   "steps": 64,
   "kind": "ema",
-  "baseline": {"arch": "equiv_v5", "post_rms": false},
-  "candidate": {"arch": "equiv_v5", "post_rms": true}
+  "baseline": {"arch": "official"},
+  "candidate": {"arch": "equiv_minimal"}
 }

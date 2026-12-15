@@ -13,22 +13,8 @@ from scripts.cluster.preflight import digest
 
 HERE = Path(__file__).resolve().parent
 RECIPE = parse((HERE / "recipe.json").read_bytes())
-POST_RMS_ARCHES = (
-    "equiv_v4",
-    "equiv_v5",
-    "equiv_v5_plain",
-    "equiv_v5_gated",
-    "equiv_v5_feedback",
-    "equiv_v5_feedback_response_zero",
-    "equiv_v5_feedback_response",
-    "equiv_v5_feedback_response_level_zero",
-    "equiv_v5_feedback_response_level",
-    "equiv_v5_feedback_response_level_slow_gain",
-    "equiv_v5_feedback_response_level_adaptive_gain",
-    "equiv_v5_feedback_response_level_neutral_slow_gain",
-    "equiv_v5_feedback_response_level_neutral_adaptive_gain",
-)
-ARCHES = ("official", *POST_RMS_ARCHES)
+DEFAULT_ARCH = "equiv_minimal"
+ARCHES = ("official", DEFAULT_ARCH)
 
 
 def family(arch):
@@ -38,9 +24,19 @@ def family(arch):
 
 
 def model(arm):
-    cfg = dict(RECIPE[family(arm["arch"])])
-    if arm["post_rms"]:
-        cfg["post_rms"] = True
+    if set(arm) != {"arch"}:
+        raise ValueError("expected only an architecture name")
+    return dict(RECIPE[family(arm["arch"])])
+
+
+def build_model_config(arch: str, *, width: int | None = None, depth: int | None = None) -> dict:
+    """Use the same fixed research baseline across all training entry points."""
+    cfg = model({"arch": arch})
+    for key, value in (("width", width), ("depth", depth)):
+        if value is not None:
+            if arch == DEFAULT_ARCH and value != cfg[key]:
+                raise ValueError(f"{arch} requires {key}={cfg[key]}")
+            cfg[key] = value
     return cfg
 
 
@@ -80,20 +76,6 @@ def train_args(arm, seed, steps, *, controlled=False):
         "--save-every",
         str(min(steps, 10000)),
     ]
-    if arm["arch"] != "official":
-        args += [
-            "--n-vecs",
-            str(net["n_vecs"]),
-            "--no-two-hop",
-            "--local-scale-mode",
-            net["local_scale_mode"],
-            "--local-scale-cap",
-            str(net["local_scale_cap"]),
-            "--dir-cap",
-            str(net["dir_cap"]),
-        ]
-    if arm["post_rms"]:
-        args.append("--post-rms")
     return args
 
 
@@ -144,28 +126,7 @@ def controlled_provenance(arm, stream):
 
 
 def optimizer_parameters(arch):
-    groups = deepcopy(RECIPE["optimizer_parameters"][family(arch)])
-    if arch in (
-        "equiv_v5_gated",
-        "equiv_v5_feedback",
-        "equiv_v5_feedback_response_zero",
-        "equiv_v5_feedback_response",
-        "equiv_v5_feedback_response_level_zero",
-        "equiv_v5_feedback_response_level",
-        "equiv_v5_feedback_response_level_slow_gain",
-        "equiv_v5_feedback_response_level_adaptive_gain",
-        "equiv_v5_feedback_response_level_neutral_slow_gain",
-        "equiv_v5_feedback_response_level_neutral_adaptive_gain",
-    ):
-        groups["adamw"].insert(groups["adamw"].index("grad_skip") + 1, "log_gain")
-    if arch in (
-        "equiv_v5_feedback_response_level_slow_gain",
-        "equiv_v5_feedback_response_level_adaptive_gain",
-        "equiv_v5_feedback_response_level_neutral_slow_gain",
-        "equiv_v5_feedback_response_level_neutral_adaptive_gain",
-    ):
-        groups["adamw"].extend(("clip_gain_head.weight", "clip_gain_head.bias"))
-    return groups
+    return deepcopy(RECIPE["optimizer_parameters"][family(arch)])
 
 
 def check_meta(meta, arm, seed, steps, stream=None):

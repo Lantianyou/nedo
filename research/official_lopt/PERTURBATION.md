@@ -14,7 +14,7 @@ just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- python -m scripts.research
 just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- python -m scripts.research.official_perturbation --vertex 19484 --field positions --inject-step 2 --steps 60 --ulps 1 4 16 --out "$OUT/local"
 ```
 
-对自训检查点（如官方架构重训、V4、V5）运行同样的 `basketball` 诊断时，必须同时显式传入绝对路径、64 位小写十六进制 SHA-256、权重分支（`online` 或 `ema`）和训练步号。
+对自训检查点（官方架构重训或极简基线）运行同样的 `basketball` 诊断时，必须同时显式传入绝对路径、64 位小写十六进制 SHA-256、权重分支（`online` 或 `ema`）和训练步号。
 
 ```bash
 just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- \
@@ -32,8 +32,8 @@ just gpu-run --timeout 420 --env OMP_NUM_THREADS=2 -- \
 ### 检查点校验与推理后端
 
 - `--weights`、`--sha256`、`--kind`、`--step` 要么全部省略（默认发布权重），要么同时提供。单次读入原始字节后立即校验 SHA-256，并用同一份字节反序列化，运行结束前复核磁盘文件及 `models.py` 未被改写。
-- 非发布检查点必须具备正整数 `step`、与 `--kind` 对应的非空有限权重张量（`online` -> `network`，`ema` -> `ema_state_dict`），以及内置 `provenance`。其中 `provenance.source_sha256` 须匹配锁定的官方 `5f9e94f` 源码摘要，`provenance.model_source_sha256` 对官方架构须为 `null`，对 V4/V5 等自定义架构须严格匹配当前 `research/official_lopt/models.py` 的 SHA-256。缺少 `provenance` 的旧版 v1 检查点（或与同目录 `meta.json` / `metadata.json` 冲突的检查点）会在创建输出目录前直接拒绝。
-- 官方架构 `width=96, depth=1` 走官方 `FusedOptimizer`（其他官方宽高走 `LearnedOptimizer`）。V4/V5 等自定义架构通过 `build_model` 走各自的 eager `EquivOptV4` / `EquivOptV5` 后端，不启用 `FusedEquivV4` 或 `torch.compile`，并拒绝 `width=96, depth=1` 的非官方歧义配置。求解器初始化后逐张量核对加载参数与选定分支完全一致。
+- 非发布检查点必须具备正整数 `step`、与 `--kind` 对应的非空有限权重张量（`online` -> `network`，`ema` -> `ema_state_dict`），以及内置 `provenance`。其中 `provenance.source_sha256` 须匹配锁定的官方 `5f9e94f` 源码摘要，`provenance.model_source_sha256` 对官方架构须为 `null`，对极简基线须严格匹配当前 `research/official_lopt/models.py` 的 SHA-256。缺少 `provenance` 的旧版 v1 检查点（或与同目录 `meta.json` / `metadata.json` 冲突的检查点）会在创建输出目录前直接拒绝。
+- 官方架构 `width=96, depth=1` 走官方 `FusedOptimizer`（其他官方宽高走 `LearnedOptimizer`）。极简基线通过 `build_model` 走 eager `EquivOptMinimal` 后端，不启用 `torch.compile`，并拒绝 `width=96, depth=1` 的非官方歧义配置。求解器初始化后逐张量核对加载参数与选定分支完全一致。
 - 报告延续原有 `report.json` 结构（`inputs`、`zero_reproduced`、`trials`），在 `inputs` 中记录实际身份（`weights`、`weights_path`、`weights_kind`、`step`、`arch`、`backend`、`release_checkpoint`、`native_unmodified_path=false`、`model`）及每个 trial 的 `rollout.runtime.model` 和 `rollout.runtime.backend`。该诊断运行在 `cuda_graph=false` 的确定性插桩路径上，不能据此宣称原生 CUDA Graph 路径逐位确定或物理安全，也不替代正式 `study.py` 验收。
 
 - `baseline` 完全不写回。随后 `zero` 经过扰动代码并写回 0 ULP，验证每一步和注入后第一步全部迭代的记录一致，也核对官方保存帧和除耗时外的物理量。各组注入前的状态摘要覆盖位置、速度、上次速度、网络历史、碰撞快照、固定点和网格排列。

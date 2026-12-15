@@ -856,7 +856,7 @@ def test_real_train_capture_and_offline_incident_replay_on_cluster(tmp_path: Pat
             "-m",
             "research.official_lopt.train",
             "--arch",
-            "equiv_v5",
+            "equiv_minimal",
             "--width",
             "32",
             "--depth",

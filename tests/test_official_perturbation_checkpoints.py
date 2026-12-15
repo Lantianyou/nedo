@@ -40,7 +40,7 @@ def _provenance(arch: str) -> dict[str, object]:
 def _save_trained(
     path: Path,
     *,
-    arch: str = "equiv_v4",
+    arch: str = "equiv_minimal",
     model_config: dict[str, object] | None = None,
     step: int = 10,
     online: dict[str, torch.Tensor] | None = None,
@@ -107,43 +107,22 @@ def test_resolve_checkpoint_spec_release_and_strict_flags(tmp_path):
 def test_expected_backend_resolution_and_ambiguous_guard():
     assert expected_backend("official", {"width": 96, "depth": 1}) == "FusedOptimizer"
     assert expected_backend("official", {"width": 48, "depth": 2}) == "LearnedOptimizer"
-    assert expected_backend("equiv_v4", {"width": 32, "depth": 1}) == "EquivOptV4"
-    assert expected_backend("equiv_v5", {"width": 32, "depth": 1}) == "EquivOptV5"
-    assert expected_backend("equiv_v5_feedback_response_zero", {"width": 32, "depth": 1}) == "EquivOptV5FeedbackResponseZero"
-    assert expected_backend("equiv_v5_feedback_response", {"width": 32, "depth": 1}) == "EquivOptV5FeedbackResponse"
-    assert (
-        expected_backend("equiv_v5_feedback_response_level_zero", {"width": 32, "depth": 1})
-        == "EquivOptV5FeedbackResponseLevelZero"
-    )
-    assert (
-        expected_backend("equiv_v5_feedback_response_level", {"width": 32, "depth": 1})
-        == "EquivOptV5FeedbackResponseLevel"
-    )
-    assert (
-        expected_backend("equiv_v5_feedback_response_level_slow_gain", {"width": 32, "depth": 1})
-        == "EquivOptV5FeedbackResponseLevelSlowGain"
-    )
-    assert (
-        expected_backend("equiv_v5_feedback_response_level_adaptive_gain", {"width": 32, "depth": 1})
-        == "EquivOptV5FeedbackResponseLevelAdaptiveGain"
-    )
+    assert expected_backend("equiv_minimal", {"width": 32, "depth": 1}) == "EquivOptMinimal"
     with pytest.raises(ValueError, match="ambiguous dispatch"):
-        expected_backend("equiv_v4", {"width": 96, "depth": 1})
-    with pytest.raises(ValueError, match="ambiguous dispatch"):
-        expected_backend("equiv_v5", {"width": 96, "depth": 1})
+        expected_backend("equiv_minimal", {"width": 96, "depth": 1})
     with pytest.raises(ValueError, match="unsupported architecture"):
         expected_backend("unknown_arch", {"width": 32, "depth": 1})
 
 
 def test_load_verified_checkpoint_checks_sha_kind_step_provenance_and_siblings(tmp_path):
     w = tmp_path / "weights_000010.pt"
-    digest = _save_trained(w, arch="equiv_v5", step=10)
+    digest = _save_trained(w, arch="equiv_minimal", step=10)
 
     state_ema, meta_ema = load_verified_checkpoint(resolve_checkpoint_spec(w, digest, "ema", 10))
     state_on, meta_on = load_verified_checkpoint(resolve_checkpoint_spec(w, digest, "online", 10))
     assert torch.equal(state_ema["w"], torch.tensor([1.5, 2.5]))
     assert torch.equal(state_on["w"], torch.tensor([1.0, 2.0]))
-    assert meta_ema["expected_backend"] == "EquivOptV5"
+    assert meta_ema["expected_backend"] == "EquivOptMinimal"
     assert meta_ema["weights_kind"] == "ema" and meta_ema["state_key"] == "ema_state_dict"
     assert meta_ema["model_source_sha256"] == sha(MODELS_PATH)
     assert meta_ema["is_release"] is False
@@ -169,7 +148,7 @@ def test_load_verified_checkpoint_checks_sha_kind_step_provenance_and_siblings(t
     legacy_dir = tmp_path / "legacy"
     legacy_dir.mkdir()
     legacy = legacy_dir / "weights_500000.pt"
-    leg_sha = _save_trained(legacy, arch="equiv_v4", step=500000, include_provenance=False)
+    leg_sha = _save_trained(legacy, arch="equiv_minimal", step=500000, include_provenance=False)
     with pytest.raises(ValueError, match="missing provenance"):
         load_verified_checkpoint(resolve_checkpoint_spec(legacy, leg_sha, "ema", 500000))
     (legacy_dir / "meta.json").write_text(
@@ -186,7 +165,9 @@ def test_load_verified_checkpoint_checks_sha_kind_step_provenance_and_siblings(t
 
     bad_model = tmp_path / "bad_model.pt"
     bm_sha = _save_trained(
-        bad_model, arch="equiv_v4", provenance={"source_sha256": PINS["source_sha256"], "model_source_sha256": "d" * 64}
+        bad_model,
+        arch="equiv_minimal",
+        provenance={"source_sha256": PINS["source_sha256"], "model_source_sha256": "d" * 64},
     )
     with pytest.raises(ValueError, match="model implementation differs"):
         load_verified_checkpoint(resolve_checkpoint_spec(bad_model, bm_sha, "ema", 10))
@@ -211,8 +192,8 @@ def test_load_verified_checkpoint_checks_sha_kind_step_provenance_and_siblings(t
     sib_dir = tmp_path / "sib"
     sib_dir.mkdir()
     sib_w = sib_dir / "weights_000010.pt"
-    sib_sha = _save_trained(sib_w, arch="equiv_v4", step=10)
-    (sib_dir / "meta.json").write_text(json.dumps({"arch": "equiv_v5"}))
+    sib_sha = _save_trained(sib_w, arch="equiv_minimal", step=10)
+    (sib_dir / "meta.json").write_text(json.dumps({"arch": "official"}))
     with pytest.raises(ValueError, match="sibling meta.json arch"):
         load_verified_checkpoint(resolve_checkpoint_spec(sib_w, sib_sha, "ema", 10))
     (sib_dir / "meta.json").unlink()
@@ -254,7 +235,7 @@ def test_inspect_rollout_and_verify_pair_enforce_checkpoint_identity(tmp_path):
     frames = np.zeros((2, 4, 3), dtype=np.float32)
     np.savez(work / "rollout.npz", saved_steps=np.array([0, 10]), positions=frames, body_positions=frames)
 
-    runtime = {"mass": "m", "backend": ["EquivOptV4"], "model": {"weights": str(weights.resolve())}}
+    runtime = {"mass": "m", "backend": ["EquivOptMinimal"], "model": {"weights": str(weights.resolve())}}
     out = inspect_rollout(folder, work, plan, 10, runtime, weights=weights)
     assert out["runtime"] == runtime
 
@@ -283,6 +264,10 @@ def _make_synthetic_checkpoint(path: Path, arch: str, model_config: dict[str, ob
     ema_net = build_model(arch, **model_config).eval()
     # Perturb EMA weights slightly so online and ema produce distinct rollouts while staying finite and small.
     with torch.no_grad():
+        # The minimal model has a zero-initialized output. Use a nonzero head
+        # so that both branches move vertices before the velocity injection.
+        if arch == "equiv_minimal":
+            online_net.coeff_head[-1].weight.normal_(0, 0.08)
         for p_ema, p_on in zip(ema_net.parameters(), online_net.parameters(), strict=True):
             p_ema.copy_(p_on)
             p_ema.add_(torch.full_like(p_ema, 1e-3))
@@ -331,7 +316,8 @@ def test_rejects_incompatible_legacy_shared_checkpoints(tmp_path):
             timeout=120,
         )
         assert proc.returncode != 0
-        assert "missing provenance" in proc.stderr
+        expected = "missing provenance" if subdir.startswith("official") else "unsupported arch"
+        assert expected in proc.stderr
         assert not out.exists()
 
 
@@ -341,34 +327,9 @@ def test_rejects_incompatible_legacy_shared_checkpoints(tmp_path):
     [
         ("official", {"width": 96, "depth": 1, "initial_scale": 1e-4}, "FusedOptimizer"),
         (
-            "equiv_v4",
-            {
-                "width": 32,
-                "n_vecs": 6,
-                "depth": 1,
-                "two_hop": False,
-                "local_scale_mode": "damped",
-                "local_scale_cap": 2.5,
-                "dir_cap": 1.0,
-                "initial_scale": 1e-4,
-                "post_rms": True,
-            },
-            "EquivOptV4",
-        ),
-        (
-            "equiv_v5",
-            {
-                "width": 32,
-                "n_vecs": 6,
-                "depth": 1,
-                "two_hop": False,
-                "local_scale_mode": "damped",
-                "local_scale_cap": 2.5,
-                "dir_cap": 1.0,
-                "initial_scale": 1e-4,
-                "post_rms": True,
-            },
-            "EquivOptV5",
+            "equiv_minimal",
+            {"width": 32, "depth": 1, "n_vecs": 6, "dir_cap": 1.0, "initial_scale": 1e-4},
+            "EquivOptMinimal",
         ),
     ],
 )
@@ -447,8 +408,8 @@ def test_custom_checkpoint_perturbation_zero_control_and_backend(tmp_path, arch,
         assert trial["rollout"]["runtime"]["native_unmodified_path"] is False
         assert trial["rollout"]["runtime"]["model"]["weights_kind"] == "ema"
 
-    # Verify online vs ema branch actually changes the loaded weights and trajectory for equiv_v5.
-    if arch == "equiv_v5":
+    # Verify online vs ema branch actually changes the loaded weights and trajectory for equiv_minimal.
+    if arch == "equiv_minimal":
         out_online = tmp_path / f"{arch}_online"
         proc_on = subprocess.run(
             [

@@ -372,7 +372,7 @@ class _SynthReplayer:
 
 
 class _SynthBatch:
-    """Differentiable quadratic-energy batch runner for real EquivOptV4/V5 CPU training tests."""
+    """Differentiable quadratic-energy batch runner for real EquivOptMinimal CPU training tests."""
 
     def __init__(self, network: torch.nn.Module, *, sabotage: bool = False) -> None:
         self.network = network
@@ -504,14 +504,14 @@ def test_controlled_stream_manifest_and_payload_tampering(tmp_path: Path) -> Non
         validate_stream_manifest(manifest, manifest_dir=stream_dir, verify_stream_bytes=True)
 
 
-def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp_path: Path) -> None:
+def test_controlled_training_real_updates_and_reset_invariance_across_initializations(tmp_path: Path) -> None:
     stream_dir, manifest, payload = _make_synthetic_stream(tmp_path, steps=6, pool_size=4, batch_size=2)
     manifest_path = stream_dir / "stream_manifest.json"
     manifest_sha = sha(manifest_path)
 
-    def _run(name: str, arch: str, *, post_rms: bool = False, sabotage: bool = False) -> Path:
-        torch.manual_seed(317)
-        mcfg = build_model_config(arch, width=16, depth=1, n_vecs=4, post_rms=post_rms)
+    def _run(name: str, arch: str, *, init_seed: int = 317, sabotage: bool = False) -> Path:
+        torch.manual_seed(init_seed)
+        mcfg = build_model_config(arch)
         net = build_model(arch, **mcfg).train()
         ema = copy.deepcopy(net).eval()
         opt = torch.optim.AdamW(net.parameters(), lr=1e-2)
@@ -554,23 +554,23 @@ def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp
         )
         return out
 
-    run_v4 = _run("run_v4", "equiv_v4")
-    run_v5 = _run("run_v5", "equiv_v5", post_rms=True)
-    run_bad = _run("run_sabotaged", "equiv_v4", sabotage=True)
+    run_base = _run("run_base", "equiv_minimal")
+    run_other = _run("run_other", "equiv_minimal", init_seed=318)
+    run_bad = _run("run_sabotaged", "equiv_minimal", sabotage=True)
 
-    rep_v4 = audit_run(run_v4, stream_manifest=stream_dir, verify_stream_bytes=True)
-    assert rep_v4["schema"] == TRAINING_SCHEMA
-    assert rep_v4["protocol"] == PROTOCOL
-    assert rep_v4["training_mode"] == TRAINING_MODE
-    assert rep_v4["closed_loop"] is False
-    assert rep_v4["official_closed_loop_equivalent"] is False
-    assert rep_v4["sampling"] == SAMPLING_MODE
-    assert rep_v4["optimizer_steps"] == 6
-    assert rep_v4["nonzero_update_steps"] == 6
-    assert rep_v4["weights_changed"] is True
-    assert rep_v4["weights_verified"] is True
-    assert rep_v4["stream_manifest_verified"] is True
-    assert rep_v4["training_status"] == "no_recorded_rejections"
+    rep_base = audit_run(run_base, stream_manifest=stream_dir, verify_stream_bytes=True)
+    assert rep_base["schema"] == TRAINING_SCHEMA
+    assert rep_base["protocol"] == PROTOCOL
+    assert rep_base["training_mode"] == TRAINING_MODE
+    assert rep_base["closed_loop"] is False
+    assert rep_base["official_closed_loop_equivalent"] is False
+    assert rep_base["sampling"] == SAMPLING_MODE
+    assert rep_base["optimizer_steps"] == 6
+    assert rep_base["nonzero_update_steps"] == 6
+    assert rep_base["weights_changed"] is True
+    assert rep_base["weights_verified"] is True
+    assert rep_base["stream_manifest_verified"] is True
+    assert rep_base["training_status"] == "no_recorded_rejections"
 
     rep_bad = audit_run(run_bad, stream_manifest=stream_dir, verify_stream_bytes=True)
     assert rep_bad["segment_resets"] == {"invalid_proposal": 1, "nonfinite_gradient": 2, "bad_edges": 1}
@@ -580,14 +580,14 @@ def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp
     assert rep_bad["weights_changed"] is True
     assert rep_bad["training_status"] == "review_required"
 
-    # Compare all three runs: V4, V5, and Sabotaged V4 (with resets on steps 2, 3, 4)
-    group = audit_runs([run_v4, run_v5, run_bad], stream_manifest=stream_dir, verify_stream_bytes=True)
+    # Compare all three runs: two initializations and a sabotaged copy (with resets on steps 2, 3, 4)
+    group = audit_runs([run_base, run_other, run_bad], stream_manifest=stream_dir, verify_stream_bytes=True)
     assert group["all_same_exposure"] is True
     assert group["all_weights_changed"] is True
     assert group["all_weights_verified"] is True
-    comp_v5, comp_bad = group["comparisons"]
-    assert comp_v5["same_exposure"] is True
-    assert comp_v5["different_steps"]["reset"] == 0
+    comp_other, comp_bad = group["comparisons"]
+    assert comp_other["same_exposure"] is True
+    assert comp_other["different_steps"]["reset"] == 0
     assert comp_bad["same_exposure"] is True
     assert comp_bad["different_steps"]["selected"] == 0
     assert comp_bad["different_steps"]["exposure_sha256"] == 0
@@ -598,7 +598,7 @@ def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp
     # CLI audit exit codes: 0 for clean pair, 1 for valid pair with review_required, 2 for tampered artifact
     cli = [sys.executable, "-m", "research.official_lopt.controlled", "audit"]
     p_clean = subprocess.run(
-        [*cli, str(run_v4), "--pair", str(run_v5), "--stream-manifest", str(stream_dir), "--verify-stream-bytes"],
+        [*cli, str(run_base), "--pair", str(run_other), "--stream-manifest", str(stream_dir), "--verify-stream-bytes"],
         capture_output=True,
         text=True,
     )
@@ -606,7 +606,7 @@ def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp
     assert json.loads(p_clean.stdout)["all_same_exposure"] is True
 
     p_review = subprocess.run(
-        [*cli, str(run_v4), "--pair", str(run_bad), "--stream-manifest", str(stream_dir)],
+        [*cli, str(run_base), "--pair", str(run_bad), "--stream-manifest", str(stream_dir)],
         capture_output=True,
         text=True,
     )
@@ -614,9 +614,9 @@ def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp
     assert json.loads(p_review.stdout)["all_same_exposure"] is True
 
     # Tamper with weights artifact -> exit 2
-    (run_v5 / "weights_000006.pt").write_bytes(b"corrupted")
+    (run_other / "weights_000006.pt").write_bytes(b"corrupted")
     p_bad = subprocess.run(
-        [*cli, str(run_v5), "--stream-manifest", str(stream_dir)],
+        [*cli, str(run_other), "--stream-manifest", str(stream_dir)],
         capture_output=True,
         text=True,
     )
@@ -626,15 +626,15 @@ def test_controlled_training_real_updates_and_reset_invariance_across_arches(tmp
 def test_controlled_live_drift_detection_aborts_before_step(tmp_path: Path) -> None:
     stream_dir, manifest, payload = _make_synthetic_stream(tmp_path, steps=4, pool_size=4, batch_size=2)
     manifest_path = stream_dir / "stream_manifest.json"
-    mcfg = build_model_config("equiv_v4", width=16, depth=1, n_vecs=4)
-    net = build_model("equiv_v4", **mcfg).train()
+    mcfg = build_model_config("equiv_minimal")
+    net = build_model("equiv_minimal", **mcfg).train()
     ema = copy.deepcopy(net).eval()
     opt = torch.optim.AdamW(net.parameters(), lr=1e-2)
 
     with pytest.raises(ValueError, match="live materialized batch diverged"):
         run_controlled_loop(
             out=tmp_path / "drift",
-            arch="equiv_v4",
+            arch="equiv_minimal",
             model_config=mcfg,
             curriculum="official",
             seed=317,
@@ -672,16 +672,15 @@ def test_controlled_live_drift_detection_aborts_before_step(tmp_path: Path) -> N
 
 def test_build_model_config_validation() -> None:
     assert build_model_config("official", width=96, depth=1) == {"width": 96, "depth": 1, "initial_scale": 1e-4}
-    assert build_model_config("equiv_v4", post_rms=True)["post_rms"] is True
-    assert build_model_config("equiv_v5", post_rms=True)["post_rms"] is True
-    with pytest.raises(ValueError, match="post-rms"):
-        build_model_config("official", post_rms=True)
-    with pytest.raises(ValueError, match="post-rms"):
-        build_model_config("equiv_v5", local_scale_mode="none", post_rms=True)
+    assert build_model_config("equiv_minimal") == {
+        "width": 32, "depth": 1, "n_vecs": 6, "initial_scale": 1e-4, "dir_cap": 1.0,
+    }
+    with pytest.raises(ValueError, match="width"):
+        build_model_config("equiv_minimal", width=104)
 
 
 @pytest.mark.cuda
-def test_controlled_cluster_record_train_audit_official_v4_v5(tmp_path: Path) -> None:
+def test_controlled_cluster_record_train_audit_official_minimal(tmp_path: Path) -> None:
     if not ROOT.is_dir():
         pytest.skip("pinned official assets are provisioned on the cluster")
     stream_dir = tmp_path / "stream"
@@ -714,8 +713,7 @@ def test_controlled_cluster_record_train_audit_official_v4_v5(tmp_path: Path) ->
     runs = []
     for name, extra in (
         ("official", ["--arch", "official", "--width", "48", "--depth", "1"]),
-        ("v4", ["--arch", "equiv_v4", "--width", "32", "--depth", "1", "--n-vecs", "4"]),
-        ("v5", ["--arch", "equiv_v5", "--width", "32", "--depth", "1", "--n-vecs", "4", "--post-rms"]),
+        ("minimal", []),
     ):
         run_dir = tmp_path / f"train_{name}"
         proc = subprocess.run(
@@ -766,4 +764,4 @@ def test_controlled_cluster_record_train_audit_official_v4_v5(tmp_path: Path) ->
     assert report["all_weights_changed"] is True
     assert report["all_weights_verified"] is True
     assert report["stream_manifest_verified"] is True
-    assert len(report["comparisons"]) == 2
+    assert len(report["comparisons"]) == 1

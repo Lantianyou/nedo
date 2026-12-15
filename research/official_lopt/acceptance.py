@@ -24,24 +24,7 @@ from research.official_lopt.training_log import audit, check_job, digest
 
 ENGINES = {
     "official": "FusedOptimizer",
-    "equiv_v4": "EquivOptV4",
-    "equiv_v5": "EquivOptV5",
-    "equiv_v5_plain": "EquivOptV5Plain",
-    "equiv_v5_gated": "EquivOptV5Gated",
-    "equiv_v5_feedback": "EquivOptV5Feedback",
-    "equiv_v5_feedback_response_zero": "EquivOptV5FeedbackResponseZero",
-    "equiv_v5_feedback_response": "EquivOptV5FeedbackResponse",
-    "equiv_v5_feedback_response_level_zero": "EquivOptV5FeedbackResponseLevelZero",
-    "equiv_v5_feedback_response_level": "EquivOptV5FeedbackResponseLevel",
-    "equiv_v5_feedback_response_level_slow_gain": "EquivOptV5FeedbackResponseLevelSlowGain",
-    "equiv_v5_feedback_response_level_adaptive_gain": "EquivOptV5FeedbackResponseLevelAdaptiveGain",
-    "equiv_v5_feedback_response_level_neutral_slow_gain": "EquivOptV5FeedbackResponseLevelNeutralSlowGain",
-    "equiv_v5_feedback_response_level_neutral_adaptive_gain": "EquivOptV5FeedbackResponseLevelNeutralAdaptiveGain",
-    "equiv_v3": "EquivOptV3",
-    "equiv_v2": "EquivOptV2",
-    "equiv_opt": "EquivVectorScalarOpt",
-    "equiv_multihop": "EquivMultiHopOpt",
-    "local_scale_gnn": "LocalScaleGlobalGNN",
+    "equiv_minimal": "EquivOptMinimal",
 }
 RELEASE = (PINS["release_sha256"], "online", -1)
 

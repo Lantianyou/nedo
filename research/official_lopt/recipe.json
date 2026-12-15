@@ -150,9 +150,6 @@
     "width": 32,
     "n_vecs": 6,
     "depth": 1,
-    "two_hop": false,
-    "local_scale_mode": "damped",
-    "local_scale_cap": 2.5,
     "dir_cap": 1.0,
     "initial_scale": 0.0001
   },
@@ -189,7 +186,7 @@
     },
     "equiv": {
       "adamw": [
-        "grad_skip",
+        "vec_in.weight",
         "scalar_in.0.bias",
         "scalar_in.2.bias",
         "blocks.0.s_norm.weight",
@@ -210,15 +207,11 @@
         "coeff_head.0.bias",
         "coeff_head.2.weight",
         "coeff_head.2.bias",
-        "local_scale_head.0.bias",
-        "local_scale_head.2.weight",
-        "local_scale_head.2.bias",
         "scale_head.0.bias",
         "scale_head.2.weight",
         "scale_head.2.bias"
       ],
       "muon": [
-        "vec_in.weight",
         "scalar_in.0.weight",
         "scalar_in.2.weight",
         "blocks.0.vec_self.weight",
@@ -229,7 +222,6 @@
         "blocks.0.s_mlp.1.weight",
         "blocks.0.s_mlp.3.weight",
         "coeff_head.0.weight",
-        "local_scale_head.0.weight",
         "scale_head.0.weight"
       ]
     }
