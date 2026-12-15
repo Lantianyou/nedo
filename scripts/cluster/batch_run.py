@@ -4,7 +4,10 @@ Unlike ``sweep.py`` (single-factor UnifiedSolver diagnostics), ``batch_run.py`` 
 any repo-relative Python script or module across up to 22 free GPUs using event-driven
 work stealing (``FIRST_COMPLETED``). It never requires all points to fit in one gang wave:
 if 12 GPUs are free for 40 points, 12 launch immediately and each finished GPU pulls the next
-point until drained.
+point until drained. With `--refill-on-completion`, a worker exit can also bring newly
+available slots into the batch while existing workers keep taking points. A resumed
+batch reserves capacity for prior attempts until their exits are verified. If those
+attempts already fill the cap, dispatch returns pending without starting more work.
 
 Manifest formats (JSON):
   1. Array of point specs:
@@ -59,6 +62,7 @@ from preflight import digest, valid_name  # noqa: E402
 
 STORE = Path("/data/shared/runs/unified/batch")
 EVENT_PREFIX = "NEDO_BATCH_EVENT "
+_REFILL_COOLDOWN_S = 5.0
 _MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_ENV_KEYS = frozenset({"CUDA_VISIBLE_DEVICES", "PYTHONPATH"})
@@ -673,6 +677,7 @@ def dispatch(
     allow_dirty_head: bool = False,
     force: bool = False,
     fail_fast: bool = False,
+    refill_on_completion: bool = False,
     dry_run: bool = False,
     reconcile: bool = False,
     wait_exit: int = 0,
@@ -739,6 +744,7 @@ def dispatch(
             "planned": len(points),
             "max_gpus": max_gpus,
             "pool": pool,
+            "refill_on_completion": refill_on_completion,
             "points": [p["name"] for p in points],
         }
 
@@ -768,7 +774,8 @@ def dispatch(
         raise ValueError("existing batch evidence cannot be overwritten; use a new --replicate")
     missing = set(before["missing"])
     todo = deque(i for i, pt in enumerate(points) if pt["name"] in missing)
-    if not todo or (fail_fast and before["failed"]):
+    inherited = set(before["pending"]) - missing if refill_on_completion else set()
+    if not todo or (fail_fast and before["failed"]) or len(inherited) >= max_gpus:
         if collect_dir is not None:
             collect_artifacts(plan, before, collect_dir)
         return before
@@ -809,10 +816,11 @@ def dispatch(
     try:
         if todo:
             slot_spec = {"max_gpus": max_gpus, "pool": pool}
-            free = sweep.free_slots(slot_spec, min(len(todo), max_gpus))
+            budget = max_gpus - len(inherited)
+            free = sweep.free_slots(slot_spec, min(len(todo), budget))
             if not free:
                 raise RuntimeError("No free unlocked GPU slots available; retry once a slot releases")
-            choices: deque[tuple[str, str]] = deque(free[:max_gpus])
+            choices: deque[tuple[str, str]] = deque(free[:budget])
             running: dict[futures.Future[dict[str, Any]], tuple[int, tuple[str, str]]] = {}
             aborted = False
 
@@ -828,16 +836,41 @@ def dispatch(
                 }
                 return _run_remote_worker(host, checkout, req, int(points[idx]["timeout"]))
 
-            with futures.ThreadPoolExecutor(max_workers=len(choices)) as executor:
-                while running or (todo and choices and not aborted):
+            def discover(capacity: int, queued: int) -> tuple[set[str], list[tuple[str, str]], bool]:
+                # Refresh prior attempts only on completion events, never from a timer.
+                pending = inherited
+                if pending:
+                    latest = observe(plan, job_dir)
+                    if latest["status"] in {"unknown", "invalid"}:
+                        raise RuntimeError("cannot verify prior worker exits")
+                    if fail_fast and latest["failed"]:
+                        return pending, [], True
+                    pending = pending.difference(row["name"] for row in latest["results"])
+                # Preserve auto pool's whole-lane rule for the incremental budget.
+                need = min(capacity - len(pending), queued)
+                return pending, sweep.free_slots(slot_spec, need) if need > 0 else [], False
+
+            # Discovery gets one extra thread so it cannot stall a free slot's next launch.
+            # A disconnected worker might still be running. Keep its slot in the budget.
+            admitted = set(choices)
+            busy: set[tuple[str, str]] = set()
+            discovery = None
+            next_refill = 0.0
+            workers = max_gpus + 1 if refill_on_completion else len(choices)
+            with futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                while running or (todo and not aborted and (choices or discovery is not None)):
                     while choices and todo and not aborted:
                         idx = todo.popleft()
                         slot = choices.popleft()
                         running[executor.submit(launch_one, idx, slot)] = (idx, slot)
-                    if not running:
-                        break
-                    done, _ = futures.wait(running, return_when=futures.FIRST_COMPLETED)
+                    waiting: list[futures.Future[Any]] = list(running)
+                    if discovery is not None:
+                        waiting.append(discovery)
+                    done, _ = futures.wait(waiting, return_when=futures.FIRST_COMPLETED)
+                    completed = False
                     for fut in done:
+                        if fut is discovery:
+                            continue
                         idx, slot = running.pop(fut)
                         pt_name = points[idx]["name"]
                         try:
@@ -861,12 +894,34 @@ def dispatch(
                         if event.get("busy"):
                             # Slot became busy concurrently: requeue point and retire busy slot.
                             todo.appendleft(idx)
+                            admitted.remove(slot)
+                            busy.add(slot)
                             continue
 
                         print(json.dumps(event), flush=True)
                         choices.append(slot)
+                        completed = True
                         if event.get("rc", 1) != 0 and fail_fast:
                             aborted = True
+                    if discovery is not None and discovery in done:
+                        try:
+                            inherited, candidates, failed = discovery.result()
+                            aborted |= failed
+                            for candidate in candidates:
+                                if len(admitted) + len(inherited) >= max_gpus or len(choices) >= len(todo):
+                                    break
+                                if candidate not in admitted and candidate not in busy:
+                                    admitted.add(candidate)
+                                    choices.append(candidate)
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                            print(f"[batch-run] slot refill failed: {exc}", file=sys.stderr, flush=True)
+                        discovery = None
+                        next_refill = time.monotonic() + _REFILL_COOLDOWN_S
+                    if refill_on_completion and completed and not aborted and discovery is None:
+                        room = max_gpus - len(admitted)
+                        queued = len(todo) - len(choices)
+                        if room > 0 and queued > 0 and time.monotonic() >= next_refill:
+                            discovery = executor.submit(discover, room, queued)
     except Exception as exc:
         run_error = str(exc)
     finally:
@@ -934,6 +989,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task", help="Optional parent Vercel Board task ID")
     ap.add_argument("--ref", default="HEAD", help="Git/jj revision to sync and run (default: HEAD)")
     ap.add_argument("--max-gpus", type=int, default=22, help="Max concurrent GPUs to use (1..22, default: 22)")
+    ap.add_argument(
+        "--refill-on-completion",
+        action="store_true",
+        help="On worker exits, admit newly free slots up to --max-gpus while work remains (5s cooldown)",
+    )
     ap.add_argument("--pool", choices=["auto", "ddp", "eval"], default="auto", help="GPU pool preference")
     ap.add_argument("--timeout", type=int, default=600, help="Default per-point timeout in seconds")
     ap.add_argument(
@@ -982,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_dirty_head=args.allow_dirty_head,
         force=args.force,
         fail_fast=args.fail_fast,
+        refill_on_completion=args.refill_on_completion,
         dry_run=args.plan,
         reconcile=args.reconcile,
         wait_exit=args.wait_exit,

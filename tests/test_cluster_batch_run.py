@@ -229,6 +229,160 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
     assert kicked == [True]
 
 
+def test_refill_grows_during_active_dispatch_without_delaying_slot_reuse(tmp_path, monkeypatch, local_records):
+    manifest = tmp_path / "refill.json"
+    manifest.write_text(json.dumps([dict(name=f"p{i}", module="demo") for i in range(5)]))
+    plan = batch_run.dispatch(manifest, dry_run=True, store=local_records)
+    root = Path(plan["store"])
+    write_attempt(root / "p0", batch_run.load_manifest(manifest)["points"][0], plan["sha"])
+    reused = threading.Event()
+    joined = threading.Event()
+    searches = []
+
+    def discover(spec, count):
+        searches.append((spec["pool"], count))
+        if len(searches) == 1:
+            return [("scout0", "1")]
+        # The original slot must start another point before discovery finishes.
+        assert reused.wait(3)
+        return [("scout0", "1"), ("scout0", "2"), ("scout0", "2"), ("scout1", "1")]
+
+    def run(host, checkout, req, timeout):
+        if req["index"] == 2:
+            reused.set()
+            assert joined.wait(3)
+        if req["dev"] == "2":
+            joined.set()
+        return write_worker(req, f"{host}:{req['dev']}")
+
+    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "_run_remote_worker", run)
+    report = batch_run.dispatch(
+        manifest, store=local_records, max_gpus=2, pool="eval", refill_on_completion=True, no_board=True
+    )
+    assert report["job"] == plan["job"] and report["reused"] == ["p0"]
+    assert report["status"] == "complete" and not report["transport_errors"] and not report["dispatch_error"]
+    assert [r["slot"] for r in report["results"][1:4]] == ["gpu-131:1", "gpu-131:1", "gpu-131:2"]
+    assert {r["slot"] for r in report["results"][1:]} == {"gpu-131:1", "gpu-131:2"}
+    assert searches == [("eval", 2), ("eval", 1)]
+
+
+@pytest.mark.parametrize(
+    "enabled,points,mode,expected_searches",
+    [
+        (False, 8, "empty", 1),
+        (True, 2, "empty", 1),
+        (True, 8, "error", 2),
+        (True, 8, "empty", 2),
+        (True, 8, "fail_fast", 1),
+        (True, 8, "busy", 1),
+    ],
+)
+def test_refill_only_discovers_on_demand(tmp_path, local_records, monkeypatch, enabled, points, mode, expected_searches):
+    manifest = tmp_path / "wave.json"
+    manifest.write_text(json.dumps([dict(name=f"p{i}", module="demo") for i in range(points)]))
+    searches = []
+
+    def discover(spec, count):
+        searches.append(count)
+        if len(searches) == 1:
+            return [("scout0", "1")]
+        if mode == "error":
+            raise OSError("unreachable host")
+        return []
+
+    def run(host, checkout, req, timeout):
+        if mode == "busy":
+            return {"busy": True}
+        return write_worker(req, f"{host}:{req['dev']}", rc=int(mode == "fail_fast"))
+
+    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "_run_remote_worker", run)
+    report = batch_run.dispatch(
+        manifest, store=local_records, refill_on_completion=enabled, fail_fast=mode == "fail_fast", no_board=True
+    )
+    assert len(searches) == expected_searches and not report["dispatch_error"]
+    assert report["completed"] == {"busy": 0, "fail_fast": 1}.get(mode, points)
+
+
+def test_refill_preserves_disconnected_slot_and_requeues_raced_work(tmp_path, local_records, monkeypatch):
+    manifest = tmp_path / "races.json"
+    manifest.write_text(json.dumps([dict(name=f"p{i}", module="demo") for i in range(6)]))
+    raced = threading.Event()
+    searches = []
+
+    def discover(spec, count):
+        searches.append(count)
+        original = [("scout0", "1"), ("scout0", "2")]
+        return original if len(searches) == 1 else [*original, ("scout0", "6"), ("scout1", "1")]
+
+    def run(host, checkout, req, timeout):
+        slot = f"{host}:{req['dev']}"
+        if req["index"] == 0:
+            write_worker(req, slot, rc=None)
+            raise subprocess.TimeoutExpired("ssh", 10)
+        if req["index"] == 2:
+            assert raced.wait(3)
+        if req["dev"] == "6":
+            raced.set()
+            return {"busy": True}
+        return write_worker(req, slot)
+
+    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "_run_remote_worker", run)
+    report = batch_run.dispatch(manifest, max_gpus=3, store=local_records, refill_on_completion=True, no_board=True)
+    assert report["pending"] == ["p0"] and not report["missing"] and not report["dispatch_error"]
+    assert list(report["transport_errors"]) == ["p0"] and report["succeeded"] == 5
+    assert {r["slot"] for r in report["results"]} == {"gpu-131:2"}
+    assert searches == [3, 1]
+
+
+@pytest.mark.parametrize("old_exit", [True, False])
+def test_refill_reserves_prior_attempt_until_verified_exit(tmp_path, local_records, monkeypatch, old_exit):
+    manifest = tmp_path / "resume.json"
+    manifest.write_text(json.dumps([dict(name=f"p{i}", module="demo") for i in range(4)]))
+    options = dict(store=local_records, no_board=True, refill_on_completion=True)
+    plan = batch_run.dispatch(manifest, dry_run=True, **options)
+    old = Path(plan["store"]) / "p0"
+    point = batch_run.load_manifest(manifest)["points"][0]
+    event = write_attempt(old, point, plan["sha"], slot="gpu-131:2", rc=None)
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    assert batch_run.dispatch(manifest, max_gpus=1, **options)["missing"] == ["p1", "p2", "p3"]
+    searches = []
+    joined = threading.Event()
+
+    def discover(spec, count):
+        searches.append(count)
+        return [("scout0", "1"), ("scout0", "2")]
+
+    def run(host, checkout, req, timeout):
+        if old_exit and req["index"] == 1:
+            (old / "exit.json").write_text(json.dumps({**event, "rc": 0}))
+        if old_exit and req["index"] == 2:
+            assert joined.wait(3)
+        if req["dev"] == "2":
+            joined.set()
+        return write_worker(req, f"{host}:{req['dev']}")
+
+    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "_run_remote_worker", run)
+    report = batch_run.dispatch(manifest, max_gpus=2, **options)
+    assert not report["transport_errors"] and not report["dispatch_error"] and not report["missing"]
+    assert report["pending"] == ([] if old_exit else ["p0"])
+    assert joined.is_set() == old_exit
+    assert searches == ([1, 1] if old_exit else [1])
+
+
+def test_cli_refill_is_opt_in_and_keeps_plan_identity(batch, tmp_path, capsys):
+    manifest = str(tmp_path / "run.json")
+    assert batch_run.main([manifest, "--plan"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    assert batch_run.main([manifest, "--plan", "--refill-on-completion"]) == 0
+    refill = json.loads(capsys.readouterr().out)
+    assert not original["refill_on_completion"] and refill["refill_on_completion"]
+    assert original["job"] == refill["job"]
+
+
 def test_dispatch_resumes_cached_points_and_reports_partial_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_records
 ) -> None:
