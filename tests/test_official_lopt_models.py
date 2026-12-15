@@ -15,6 +15,8 @@ from research.official_lopt.models import (
     EquivOptV5Feedback,
     EquivOptV5FeedbackResponse,
     EquivOptV5FeedbackResponseLevel,
+    EquivOptV5FeedbackResponseLevelAdaptiveGain,
+    EquivOptV5FeedbackResponseLevelSlowGain,
     EquivOptV5FeedbackResponseLevelZero,
     EquivOptV5FeedbackResponseZero,
     EquivOptV5Gated,
@@ -525,6 +527,8 @@ def test_v5_plain_keeps_shared_initialization_and_rng() -> None:
         "equiv_v5_feedback_response",
         "equiv_v5_feedback_response_level_zero",
         "equiv_v5_feedback_response_level",
+        "equiv_v5_feedback_response_level_slow_gain",
+        "equiv_v5_feedback_response_level_adaptive_gain",
     ):
         torch.manual_seed(13)
         net = build_model(arch, **recipe.model(dict(arch=arch, post_rms=True)))
@@ -573,6 +577,24 @@ def test_v5_plain_keeps_shared_initialization_and_rng() -> None:
     lvl_state = states["equiv_v5_feedback_response_level"][0]
     for key, tensor in lvl_zero_state.items():
         assert torch.equal(lvl_state[key], tensor), key
+
+    for arch in (
+        "equiv_v5_feedback_response_level_slow_gain",
+        "equiv_v5_feedback_response_level_adaptive_gain",
+    ):
+        current, actual_rng = states[arch]
+        assert torch.equal(rng, actual_rng)
+        assert set(current) == set(lvl_state) | {"clip_gain_head.weight", "clip_gain_head.bias"}
+        for key, tensor in lvl_state.items():
+            assert torch.equal(current[key], tensor), key
+        assert current["clip_gain_head.weight"].shape == (1, 32)
+        assert current["clip_gain_head.bias"].shape == (1,)
+        assert not current["clip_gain_head.weight"].any()
+        assert not current["clip_gain_head.bias"].any()
+    slow_state = states["equiv_v5_feedback_response_level_slow_gain"][0]
+    adap_state = states["equiv_v5_feedback_response_level_adaptive_gain"][0]
+    for key, tensor in slow_state.items():
+        assert torch.equal(adap_state[key], tensor), key
 
 
 def test_v5_gated_vanishing_gradient_and_mesh_isolation() -> None:
@@ -1214,3 +1236,246 @@ def test_v5_feedback_response_level_pair_parity_signal_extremes_and_learnability
             assert float(w_lvl.norm()) > 1e-6
         else:
             assert float(w_lvl.abs().max()) == 0.0
+
+
+def test_v5_feedback_response_level_clip_gain_slow_and_adaptive() -> None:
+    """Verify slow (a=0.25) and adaptive (per-graph a in [1/16, 1]) post_rms clip-gain arms."""
+    from types import SimpleNamespace
+
+    from research.official_lopt import recipe
+    from research.official_lopt.models import (
+        _free_rms_packed,
+        _free_rms_single,
+        _pool_mean,
+        _radial_soft_clip,
+        build_model,
+        count_params,
+    )
+    from research.official_lopt.train import _build_optimizers
+
+    from nedo.state import History
+
+    device = torch.device("cpu")
+    cfg = recipe.model(dict(arch="equiv_v5_feedback_response_level", post_rms=True))
+
+    torch.manual_seed(2026)
+    base = build_model("equiv_v5_feedback_response_level", **cfg).to(device)
+    base_rng = torch.get_rng_state()
+    torch.manual_seed(2026)
+    slow = build_model("equiv_v5_feedback_response_level_slow_gain", **cfg).to(device)
+    slow_rng = torch.get_rng_state()
+    torch.manual_seed(2026)
+    adap = build_model("equiv_v5_feedback_response_level_adaptive_gain", **cfg).to(device)
+    adap_rng = torch.get_rng_state()
+
+    assert isinstance(slow, EquivOptV5FeedbackResponseLevelSlowGain)
+    assert isinstance(adap, EquivOptV5FeedbackResponseLevelAdaptiveGain)
+    assert torch.equal(base_rng, slow_rng)
+    assert torch.equal(base_rng, adap_rng)
+    assert count_params(slow) == count_params(adap) == count_params(base) + 33
+
+    # Non-trivial backbone weights so direction & local scale vary across vertices
+    _randomize_last_layers(base, seed=2027)
+    base_sd = base.state_dict()
+    for net in (slow, adap):
+        sd = net.state_dict()
+        for k, v in base_sd.items():
+            sd[k] = v.clone()
+        sd["clip_gain_head.weight"].zero_()
+        sd["clip_gain_head.bias"].zero_()
+        net.load_state_dict(sd, strict=True)
+        net.eval()
+    base.eval()
+
+    g1 = _DummyGraph.grid(3, 4)
+    g2 = _DummyGraph.grid(2, 5)
+    g3 = _DummyGraph.grid(4, 3)
+    n1, n2, n3 = 12, 10, 12
+    gen = torch.Generator().manual_seed(2028)
+    grad1 = torch.randn(n1, 3, generator=gen) * 1.5
+    lg1 = torch.randn(n1, 3, generator=gen) * 1.2
+    lu1 = torch.randn(n1, 3, generator=gen) * 2e-3
+    pin1 = torch.zeros(n1, dtype=torch.bool)
+    pin1[0] = True
+    ls1 = torch.full((1, 1, 3), math.log(3e-3))
+
+    grad2 = torch.randn(n2, 3, generator=gen) * 0.25
+    lg2 = torch.zeros(n2, 3)
+    lu2 = torch.zeros(n2, 3)
+    pin2 = torch.zeros(n2, dtype=torch.bool)
+    pin2[-1] = True
+    ls2 = torch.full((1, 1, 3), math.log(1e-4))
+
+    grad3 = torch.randn(n3, 3, generator=gen) * 10.0
+    lg3 = torch.randn(n3, 3, generator=gen) * 8.0
+    lu3 = torch.randn(n3, 3, generator=gen) * 5e-2
+    pin3 = torch.zeros(n3, dtype=torch.bool)
+    pin3[5] = True
+    ls3 = torch.full((1, 1, 3), math.log(2e-2))
+
+    joined = _join_graphs([g1, g2, g3])
+    lengths = torch.tensor([n1, n2, n3], dtype=torch.long)
+    node_ids = torch.arange(3).repeat_interleave(lengths)
+    grad_p = torch.cat((grad1, grad2, grad3), dim=0)
+    lg_p = torch.cat((lg1, lg2, lg3), dim=0)
+    lu_p = torch.cat((lu1, lu2, lu3), dim=0)
+    pin_p = torch.cat((pin1, pin2, pin3), dim=0)
+    ls_p = torch.cat((ls1, ls2, ls3), dim=0)
+
+    # 1. At init: slow == adaptive bit-for-bit, strictly differs from baseline, and matches analytical a=0.25
+    with torch.no_grad():
+        u_base_s, ls_base_s, _ = base._single_step(grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False)
+        u_slow_s, ls_slow_s, _ = slow._single_step(grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False)
+        u_adap_s, ls_adap_s, _ = adap._single_step(grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False)
+        torch.testing.assert_close(u_slow_s, u_adap_s, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(ls_slow_s, ls_adap_s, atol=0.0, rtol=0.0)
+        assert float((u_slow_s - u_base_s).abs().max()) > 1e-4
+
+        # Analytical check of _encode_v4 for single & packed at a = 0.25
+        raw_g1 = grad1.masked_fill(pin1[:, None], 0)
+        g_rms1 = _free_rms_single(raw_g1[None], pin1)[0]
+        u_sc1 = ls1.exp().clamp_min(torch.finfo(lu1.dtype).tiny)[0]
+        sc1, vc1, vr1 = base._build_inputs(raw_g1, lg1.masked_fill(pin1[:, None], 0), lu1.masked_fill(pin1[:, None], 0), g_rms1, u_sc1)
+        ns_b, dir_b = base._encode_v4(sc1, vc1, vr1, pin1, g1)
+        ns_s, dir_s = slow._encode_v4(sc1, vc1, vr1, pin1, g1)
+        torch.testing.assert_close(ns_s, ns_b, atol=0.0, rtol=0.0)
+        # Recompute z directly from baseline internals
+        dtype = base.scalar_in[0].weight.dtype
+        s_h = base.scalar_in(sc1.to(dtype))
+        v_h = base.vec_in(vc1.to(dtype).transpose(1, 2)).transpose(1, 2)
+        for blk in base.blocks:
+            s_h, v_h = blk(s_h, v_h, vr1.to(dtype), g1)
+        ns_chk = base.out_norm(s_h)
+        raw_dir = (base.coeff_head(ns_chk)[..., None] * v_h).sum(dim=1) + base.grad_skip.to(dtype) * vr1.to(dtype)
+        raw_dir = raw_dir.masked_fill(pin1[:, None], 0)
+        pre_dir = base._compute_local_scale(ns_chk).exp() * raw_dir
+        d_rms = _free_rms_single(pre_dir.unsqueeze(0), pin1)[0].clamp_min(1e-6)
+        z = pre_dir / d_rms
+        torch.testing.assert_close(dir_b, _radial_soft_clip(z, base.dir_cap), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(dir_s, _radial_soft_clip(0.25 * z, slow.dir_cap), atol=1e-6, rtol=1e-6)
+
+        u_slow_p, ls_slow_p, _ = slow.forward_packed_raw(grad_p, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+        u_adap_p, ls_adap_p, _ = adap.forward_packed_raw(grad_p, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+        torch.testing.assert_close(u_slow_p, u_adap_p, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(ls_slow_p, ls_adap_p, atol=0.0, rtol=0.0)
+
+    # 2. With non-zero clip_gain_head weights: slow stays fixed at a=0.25, adaptive varies per graph in [1/16, 1]
+    with torch.no_grad():
+        w_gen = torch.Generator().manual_seed(2029)
+        w_rand = torch.randn(1, 32, generator=w_gen) * 1.5
+        b_rand = torch.tensor([0.35])
+        slow.clip_gain_head.weight.copy_(w_rand)
+        slow.clip_gain_head.bias.copy_(b_rand)
+        adap.clip_gain_head.weight.copy_(w_rand)
+        adap.clip_gain_head.bias.copy_(b_rand)
+
+        u_slow_s2, _, _ = slow._single_step(grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False)
+        torch.testing.assert_close(u_slow_s2, u_slow_s, atol=0.0, rtol=0.0)
+
+        # Packed vs single parity for BOTH slow and adaptive with non-zero clip_gain_head
+        for net in (slow, adap):
+            u_pk, ls_pk, _ = net.forward_packed_raw(grad_p, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+            offset = 0
+            for idx, (gr, lg, lu, ls, pn, g_i, ni) in enumerate(
+                (
+                    (grad1, lg1, lu1, ls1, pin1, g1, n1),
+                    (grad2, lg2, lu2, ls2, pin2, g2, n2),
+                    (grad3, lg3, lu3, ls3, pin3, g3, n3),
+                )
+            ):
+                u_i, h_i = net(gradient=gr[None], history=History(lg[None], lu[None], ls), pinned=pn, graph=g_i)
+                torch.testing.assert_close(u_pk[offset : offset + ni], u_i[0], atol=1e-5, rtol=1e-4)
+                torch.testing.assert_close(ls_pk[idx : idx + 1], h_i.log_scale, atol=1e-5, rtol=1e-4)
+                offset += ni
+
+        # Independent per-graph gain in packed adaptive: gains differ across graphs and perturbing mesh 1 does not change mesh 0
+        raw_gp = grad_p.masked_fill(pin_p[:, None], 0)
+        g_rmsp = _free_rms_packed(raw_gp, pin_p, lengths, node_ids)
+        u_scp = ls_p.exp().clamp_min(torch.finfo(lu_p.dtype).tiny).squeeze(1)[node_ids]
+        scp, vcp, vrp = adap._build_inputs(raw_gp, lg_p.masked_fill(pin_p[:, None], 0), lu_p.masked_fill(pin_p[:, None], 0), g_rmsp, u_scp)
+        ns_p, _ = adap._encode_v4(scp, vcp, vrp, pin_p, joined, lengths=lengths, node_ids=node_ids)
+        gains_node = adap._post_rms_clip_gain(ns_p, lengths=lengths, node_ids=node_ids)
+        g_per_mesh = [float(gains_node[0, 0]), float(gains_node[n1, 0]), float(gains_node[n1 + n2, 0])]
+        # Constant within each graph, distinct across graphs, strictly inside (1/16, 1)
+        assert torch.all(gains_node[:n1] == gains_node[0])
+        assert torch.all(gains_node[n1 : n1 + n2] == gains_node[n1])
+        assert torch.all(gains_node[n1 + n2 :] == gains_node[n1 + n2])
+        assert all((1.0 / 16.0) <= gv <= 1.0 for gv in g_per_mesh)
+        assert abs(g_per_mesh[0] - g_per_mesh[1]) > 1e-4 or abs(g_per_mesh[0] - g_per_mesh[2]) > 1e-4
+
+        # Perturb mesh 1 massively and confirm mesh 0 & mesh 2 outputs are bit-for-bit identical
+        grad_p_pert = grad_p.clone()
+        grad_p_pert[n1 : n1 + n2] = grad2 * -50.0 + 7.0
+        u_pk_orig, ls_pk_orig, _ = adap.forward_packed_raw(grad_p, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+        u_pk_pert, ls_pk_pert, _ = adap.forward_packed_raw(grad_p_pert, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+        torch.testing.assert_close(u_pk_pert[:n1], u_pk_orig[:n1], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(u_pk_pert[n1 + n2 :], u_pk_orig[n1 + n2 :], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(ls_pk_pert[0:1], ls_pk_orig[0:1], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(ls_pk_pert[2:3], ls_pk_orig[2:3], atol=0.0, rtol=0.0)
+
+        # Range bounds at extreme logits (±1000)
+        adap.clip_gain_head.weight.zero_()
+        adap.clip_gain_head.bias.fill_(1000.0)
+        g_hi = adap._post_rms_clip_gain(ns_p, lengths=lengths, node_ids=node_ids)
+        assert torch.isfinite(g_hi).all()
+        torch.testing.assert_close(g_hi, torch.ones_like(g_hi), atol=1e-6, rtol=1e-6)
+        adap.clip_gain_head.bias.fill_(-1000.0)
+        g_lo = adap._post_rms_clip_gain(ns_p, lengths=lengths, node_ids=node_ids)
+        assert torch.isfinite(g_lo).all()
+        torch.testing.assert_close(g_lo, torch.full_like(g_lo, 1.0 / 16.0), atol=1e-6, rtol=1e-6)
+
+        # Zero-length padded segment safety in packed mode
+        adap.clip_gain_head.weight.copy_(w_rand)
+        adap.clip_gain_head.bias.copy_(b_rand)
+        lengths_pad = torch.tensor([n1, 0, n2], dtype=torch.long)
+        ids_pad = torch.cat((torch.zeros(n1, dtype=torch.long), torch.full((n2,), 2, dtype=torch.long)))
+        pooled_pad = _pool_mean(ns_p[: n1 + n2], lengths_pad, ids_pad)
+        assert torch.isfinite(pooled_pad).all()
+        g_pad = adap._post_rms_clip_gain(ns_p[: n1 + n2], lengths=lengths_pad, node_ids=ids_pad)
+        assert torch.isfinite(g_pad).all() and g_pad.shape == (n1 + n2, 1)
+
+        # Exact O(3) equivariance (rotation + reflection) for adaptive with non-zero clip_gain_head
+        q_rot = _random_o3_matrix(seed=2030)
+        q_ref = q_rot.clone()
+        q_ref[0].neg_()
+        u0, ls0, _ = adap._single_step(grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False)
+        for q in (q_rot, q_ref):
+            uq, lsq, _ = adap._single_step(
+                (grad1 @ q.T)[None], (lg1 @ q.T)[None], (lu1 @ q.T)[None], ls1, pin1, g1, normalize_backward=False
+            )
+            torch.testing.assert_close(uq, u0 @ q.T, atol=1e-5, rtol=1e-4)
+            torch.testing.assert_close(lsq, ls0, atol=1e-5, rtol=1e-4)
+
+    # 3. Finite gradients on ALL params + optimizer step parity (slow stays zero, adaptive learns)
+    for arch, expect_gain_grad in (
+        ("equiv_v5_feedback_response_level_slow_gain", False),
+        ("equiv_v5_feedback_response_level_adaptive_gain", True),
+    ):
+        torch.manual_seed(2031)
+        net = build_model(arch, **cfg).train()
+        _randomize_last_layers(net, seed=2032)
+        with torch.no_grad():
+            net.clip_gain_head.weight.zero_()
+            net.clip_gain_head.bias.zero_()
+        opts = _build_optimizers(net, SimpleNamespace(optimizer="muon", weight_decay=1e-6), 1e-3)
+        net.zero_grad(set_to_none=True)
+        u_pk, _, _ = net.forward_packed_raw(grad_p, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+        (u_pk * grad_p.masked_fill(pin_p[:, None], 0.0)).sum().backward()
+        for name, param in net.named_parameters():
+            assert param.grad is not None, f"{arch}: missing grad for {name}"
+            assert torch.isfinite(param.grad).all(), f"{arch}: nonfinite grad for {name}"
+        gw = net.clip_gain_head.weight.grad
+        gb = net.clip_gain_head.bias.grad
+        assert gw is not None and gb is not None
+        if expect_gain_grad:
+            assert float(gw.norm()) > 1e-6 and float(gb.abs().max()) > 1e-6
+        else:
+            assert float(gw.abs().max()) == 0.0 and float(gb.abs().max()) == 0.0
+        for opt in opts.values():
+            opt.step()
+        if expect_gain_grad:
+            assert float(net.clip_gain_head.weight.detach().norm()) > 1e-6
+            assert float(net.clip_gain_head.bias.detach().abs().max()) > 1e-6
+        else:
+            assert float(net.clip_gain_head.weight.detach().abs().max()) == 0.0
+            assert float(net.clip_gain_head.bias.detach().abs().max()) == 0.0

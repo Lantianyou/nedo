@@ -312,6 +312,8 @@ def test_registration_requires_first_incident_evidence(tmp_path):
         "equiv_v5_feedback_response",
         "equiv_v5_feedback_response_level_zero",
         "equiv_v5_feedback_response_level",
+        "equiv_v5_feedback_response_level_slow_gain",
+        "equiv_v5_feedback_response_level_adaptive_gain",
     ],
 )
 def test_registered_optimizer_groups_match_training(arch):
@@ -343,5 +345,7 @@ def test_registered_optimizer_groups_match_training(arch):
             "equiv_v5_feedback_response",
             "equiv_v5_feedback_response_level_zero",
             "equiv_v5_feedback_response_level",
+            "equiv_v5_feedback_response_level_slow_gain",
+            "equiv_v5_feedback_response_level_adaptive_gain",
         )
     )

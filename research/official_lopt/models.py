@@ -1361,6 +1361,14 @@ class EquivOptV4(EquivOptV3):
     ) -> torch.Tensor:
         return self._feedback_packed(raw_g, last_g, last_u, lengths, node_ids)
 
+    def _post_rms_clip_gain(
+        self,
+        ns: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        return None
+
     def _encode_v4(
         self,
         scalars: torch.Tensor,
@@ -1389,7 +1397,11 @@ class EquivOptV4(EquivOptV3):
                 d_rms = _free_rms_single(pre_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
             else:
                 d_rms = _free_rms_packed(pre_dir, pinned, lengths, node_ids).clamp_min(1e-6)
-            scaled_dir = _radial_soft_clip(pre_dir / d_rms, self.dir_cap)
+            z = pre_dir / d_rms
+            clip_gain = self._post_rms_clip_gain(ns, lengths=lengths, node_ids=node_ids)
+            if clip_gain is not None:
+                z = clip_gain.to(z.dtype) * z
+            scaled_dir = _radial_soft_clip(z, self.dir_cap)
             return ns, scaled_dir
 
         if lengths is None or node_ids is None:
@@ -1961,6 +1973,62 @@ class EquivOptV5FeedbackResponseLevel(EquivOptV5FeedbackResponseLevelZero):
         return torch.cat((fb, _gradient_level_packed(g_rms, lengths)), dim=-1)
 
 
+_CLIP_GAIN_BASE: float = 0.25
+_CLIP_GAIN_LOG_SPAN: float = math.log(4.0)
+
+
+class EquivOptV5FeedbackResponseLevelSlowGain(EquivOptV5FeedbackResponseLevel):
+    """EquivOptV5FeedbackResponseLevel with fixed 0.25 pre-clip gain inside post_rms.
+
+    Replaces ``_radial_soft_clip(z, dir_cap)`` with ``_radial_soft_clip(a * z, dir_cap)``
+    where ``a = 0.25``. Adds the same zero-initialized ``clip_gain_head`` linear layer as
+    ``EquivOptV5FeedbackResponseLevelAdaptiveGain`` (multiplied by zero here) while
+    preserving identical shared initial weights, parameter count, optimizer groups, and
+    post-construction RNG state.
+    """
+
+    _CLIP_GAIN_ACTIVE: float = 0.0
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        cpu_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state() if torch.cuda.is_initialized() else None
+        self.clip_gain_head = nn.Linear(self.width, 1)
+        nn.init.zeros_(self.clip_gain_head.weight)
+        nn.init.zeros_(self.clip_gain_head.bias)
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state(cuda_rng)
+
+    def _post_rms_clip_gain(
+        self,
+        ns: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if lengths is None or node_ids is None:
+            pooled = ns.mean(dim=0, keepdim=True)
+            logit = self.clip_gain_head(pooled) * self._CLIP_GAIN_ACTIVE
+            return _CLIP_GAIN_BASE * torch.exp(_CLIP_GAIN_LOG_SPAN * torch.tanh(logit))
+        pooled = _pool_mean(ns, lengths, node_ids)
+        logit = self.clip_gain_head(pooled) * self._CLIP_GAIN_ACTIVE
+        gain = _CLIP_GAIN_BASE * torch.exp(_CLIP_GAIN_LOG_SPAN * torch.tanh(logit))
+        return gain[node_ids]
+
+
+class EquivOptV5FeedbackResponseLevelAdaptiveGain(EquivOptV5FeedbackResponseLevelSlowGain):
+    """EquivOptV5FeedbackResponseLevel with per-graph learnable pre-clip gain in [1/16, 1].
+
+    Computes per-graph ``a = 0.25 * exp(log(4) * tanh(clip_gain_head(mean(ns))))`` starting
+    from ``0.25`` at initialization, and replaces ``_radial_soft_clip(z, dir_cap)`` with
+    ``_radial_soft_clip(a * z, dir_cap)`` while preserving parameter count, initial weights,
+    optimizer groups, and post-construction RNG state identical to
+    ``EquivOptV5FeedbackResponseLevelSlowGain``.
+    """
+
+    _CLIP_GAIN_ACTIVE: float = 1.0
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -1997,6 +2065,10 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV5FeedbackResponseLevelZero(**kwargs)
     if arch == "equiv_v5_feedback_response_level":
         return EquivOptV5FeedbackResponseLevel(**kwargs)
+    if arch == "equiv_v5_feedback_response_level_slow_gain":
+        return EquivOptV5FeedbackResponseLevelSlowGain(**kwargs)
+    if arch == "equiv_v5_feedback_response_level_adaptive_gain":
+        return EquivOptV5FeedbackResponseLevelAdaptiveGain(**kwargs)
     if arch == "equiv_v5":
         return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")
