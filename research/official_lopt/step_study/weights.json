@@ -1,0 +1,35 @@
+{
+  "revision": "b0b76ebae03eae9b1f819ff43fb0ee2404356089",
+  "weights": {
+    "s810137-mini": {
+      "store": "/data/shared/runs/unified/batch/92f78820539f785506f380922833653a70057f149d6031dfcb80e036b7ae7432/s810137-mini/weights_200000.pt",
+      "sha": "698ee003ed76c4eb8dcaeb0e0cf5e85c19f93c924ef402b6512d84efb2604f68",
+      "step": 200000
+    },
+    "s821149-mini": {
+      "store": "/data/shared/runs/unified/batch/92f78820539f785506f380922833653a70057f149d6031dfcb80e036b7ae7432/s821149-mini/weights_200000.pt",
+      "sha": "c8ac2874b88dacc6943b720d2b6d3671fe1b2106762b99399cac88ce53dc9557",
+      "step": 200000
+    },
+    "s832157-mini": {
+      "store": "/data/shared/runs/unified/batch/92f78820539f785506f380922833653a70057f149d6031dfcb80e036b7ae7432/s832157-mini/weights_200000.pt",
+      "sha": "ad867298a806b4db7bcb168c3acea6c11a0b4f584c50f2e8a9f3c257527d3cc7",
+      "step": 200000
+    },
+    "s711101-mini": {
+      "store": "/data/shared/runs/unified/batch/92f78820539f785506f380922833653a70057f149d6031dfcb80e036b7ae7432/s711101-mini/weights_200000.pt",
+      "sha": "e5ab184cb2b7bf1f491538d1d76e584517b7b49b3d9a24e8c33954b8eaec685b",
+      "step": 200000
+    },
+    "s722103-mini": {
+      "store": "/data/shared/runs/unified/batch/92f78820539f785506f380922833653a70057f149d6031dfcb80e036b7ae7432/s722103-mini/weights_200000.pt",
+      "sha": "3cad552efbd7535b5464b771144f1791b9ccdf654a3dedff539865f8c3e84f97",
+      "step": 200000
+    },
+    "s733107-mini": {
+      "store": "/data/shared/runs/unified/batch/92f78820539f785506f380922833653a70057f149d6031dfcb80e036b7ae7432/s733107-mini/weights_200000.pt",
+      "sha": "94071e9fbb99699caeca8ed9f6a0b483ea62cee5f7d647b4145661a59077b49a",
+      "step": 200000
+    }
+  }
+}

@@ -1,0 +1,412 @@
+{
+  "name": "history-staged-be080aa4",
+  "script": "research/official_lopt/step_study/staged_eval.py",
+  "timeout": 600,
+  "points": [
+    {
+      "name": "development-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "development"
+      ]
+    },
+    {
+      "name": "mass-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "mass"
+      ]
+    },
+    {
+      "name": "stiffness-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "stiffness"
+      ]
+    },
+    {
+      "name": "development-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "development"
+      ]
+    },
+    {
+      "name": "mass-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "mass"
+      ]
+    },
+    {
+      "name": "stiffness-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "stiffness"
+      ]
+    },
+    {
+      "name": "development-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "development"
+      ]
+    },
+    {
+      "name": "mass-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "mass"
+      ]
+    },
+    {
+      "name": "stiffness-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "stiffness"
+      ]
+    },
+    {
+      "name": "development-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "development"
+      ]
+    },
+    {
+      "name": "mass-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "mass"
+      ]
+    },
+    {
+      "name": "stiffness-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "stiffness"
+      ]
+    },
+    {
+      "name": "development-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "development"
+      ]
+    },
+    {
+      "name": "mass-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "mass"
+      ]
+    },
+    {
+      "name": "stiffness-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "stiffness"
+      ]
+    },
+    {
+      "name": "development-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "development"
+      ]
+    },
+    {
+      "name": "mass-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "mass"
+      ]
+    },
+    {
+      "name": "stiffness-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "stiffness"
+      ]
+    },
+    {
+      "name": "sparse-s910127-mini",
+      "args": [
+        "--key",
+        "s910127-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s921137-mini",
+      "args": [
+        "--key",
+        "s921137-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s932141-mini",
+      "args": [
+        "--key",
+        "s932141-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s943151-mini",
+      "args": [
+        "--key",
+        "s943151-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s954157-mini",
+      "args": [
+        "--key",
+        "s954157-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s965167-mini",
+      "args": [
+        "--key",
+        "s965167-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s976177-mini",
+      "args": [
+        "--key",
+        "s976177-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s987191-mini",
+      "args": [
+        "--key",
+        "s987191-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "sparse-s998197-mini",
+      "args": [
+        "--key",
+        "s998197-mini",
+        "--part",
+        "sparse"
+      ]
+    },
+    {
+      "name": "short-s600211-mini",
+      "args": [
+        "--key",
+        "s600211-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s601224-mini",
+      "args": [
+        "--key",
+        "s601224-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s602237-mini",
+      "args": [
+        "--key",
+        "s602237-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s603250-mini",
+      "args": [
+        "--key",
+        "s603250-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s604263-mini",
+      "args": [
+        "--key",
+        "s604263-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s605276-mini",
+      "args": [
+        "--key",
+        "s605276-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s606289-mini",
+      "args": [
+        "--key",
+        "s606289-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s607302-mini",
+      "args": [
+        "--key",
+        "s607302-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s608315-mini",
+      "args": [
+        "--key",
+        "s608315-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s609328-mini",
+      "args": [
+        "--key",
+        "s609328-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s610341-mini",
+      "args": [
+        "--key",
+        "s610341-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s611354-mini",
+      "args": [
+        "--key",
+        "s611354-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s612367-mini",
+      "args": [
+        "--key",
+        "s612367-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s613380-mini",
+      "args": [
+        "--key",
+        "s613380-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s614393-mini",
+      "args": [
+        "--key",
+        "s614393-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s615406-mini",
+      "args": [
+        "--key",
+        "s615406-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s616419-mini",
+      "args": [
+        "--key",
+        "s616419-mini",
+        "--part",
+        "short"
+      ]
+    },
+    {
+      "name": "short-s617432-mini",
+      "args": [
+        "--key",
+        "s617432-mini",
+        "--part",
+        "short"
+      ]
+    }
+  ]
+}
