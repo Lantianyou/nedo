@@ -128,6 +128,23 @@ def _free_peak_packed(
     return (peak * max_n).clamp_min(tiny)[node_ids, None]
 
 
+def _free_max_scalar(
+    value: torch.Tensor,
+    pinned: torch.Tensor | None,
+    lengths: torch.Tensor | None,
+    node_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    """Per-mesh max of scalar node tensor (N, 1) over free vertices -> (N, 1) or (1, 1)."""
+    neg_inf = torch.finfo(value.dtype).min
+    v = value if pinned is None else value.masked_fill(pinned[:, None], neg_inf)
+    if lengths is None or node_ids is None:
+        m = v.amax(dim=0, keepdim=True)
+        return torch.where(m > neg_inf * 0.5, m, torch.zeros_like(m))
+    m_mesh = torch.segment_reduce(v.squeeze(-1), "max", lengths=lengths, unsafe=True)
+    m_mesh = torch.where(m_mesh > neg_inf * 0.5, m_mesh, torch.zeros_like(m_mesh))
+    return m_mesh[node_ids, None]
+
+
 def _pool_mean(x: torch.Tensor, lengths: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
     """Per-mesh mean pool of packed node tensor (N_total, C) -> (B, C)."""
     pooled = x.new_zeros(lengths.shape[0], x.shape[1]).index_add(0, node_ids, x)
@@ -842,7 +859,7 @@ class EquivOptV2(EquivVectorScalarOpt):
         dir_cap: float = 1.0,
         initial_scale: float = 1e-4,
     ) -> None:
-        if local_scale_mode not in ("centered", "damped", "none"):
+        if local_scale_mode not in ("centered", "damped", "peak_zero", "none"):
             raise ValueError(f"Invalid local_scale_mode: {local_scale_mode!r}")
         super().__init__(
             width=width,
@@ -869,6 +886,7 @@ class EquivOptV2(EquivVectorScalarOpt):
         ns: torch.Tensor,
         lengths: torch.Tensor | None = None,
         node_ids: torch.Tensor | None = None,
+        pinned: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if self.local_scale_mode == "none" or self.local_scale_head is None:
             return None
@@ -876,6 +894,11 @@ class EquivOptV2(EquivVectorScalarOpt):
         cap = self.local_scale_cap
         if self.local_scale_mode == "damped":
             return -cap * torch.sigmoid(raw)
+        if self.local_scale_mode == "peak_zero":
+            # Smooth shift-invariant peak-zero damping in [-cap, 0], == 0 at peak free vertex
+            max_raw = _free_max_scalar(raw, pinned, lengths, node_ids)
+            delta = (max_raw - raw).clamp_min(0.0)
+            return -cap * torch.tanh(delta / cap)
         # centered: zero-mean per mesh, bounded in [-cap, +cap]
         bounded = cap * torch.tanh(raw / cap)
         if lengths is None or node_ids is None:
@@ -1329,6 +1352,8 @@ class EquivOptV4(EquivOptV3):
         post_rms: bool = False,
         dir_rms: bool = True,
         dir_norm: str = "rms",
+        lu_rms_norm: bool = False,
+        sdir_rms_fb: bool = False,
     ) -> None:
         super().__init__(
             width=width,
@@ -1345,6 +1370,8 @@ class EquivOptV4(EquivOptV3):
         self.post_rms = bool(post_rms)
         self.dir_rms = bool(dir_rms)
         self.dir_norm = str(dir_norm)
+        self.lu_rms_norm = bool(lu_rms_norm)
+        self.sdir_rms_fb = bool(sdir_rms_fb)
         # Learnable descent anchor so step-0 starts as a clean descent direction
         self.grad_skip = nn.Parameter(torch.tensor(-0.1 if self.dir_rms else -0.5, dtype=torch.float32))
         self._use_fused: bool = False
@@ -1413,7 +1440,7 @@ class EquivOptV4(EquivOptV3):
         coeffs = self.coeff_head(ns)
         raw_dir = (coeffs[..., None] * v).sum(dim=1) + self.grad_skip.to(dtype) * vr
         raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
-        local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+        local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids, pinned=pinned)
 
         if self.dir_norm in ("peak", "rms_peak_guard"):
             pre_dir = raw_dir if local_ls is None else (local_ls.exp() * raw_dir)
@@ -1479,10 +1506,15 @@ class EquivOptV4(EquivOptV3):
         g_rms = _free_rms_single(raw_g, pinned)
         tiny = torch.finfo(last_update.dtype).tiny
         u_scale = previous_log_scale.exp().clamp_min(tiny)
-        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_scale[0])
+        u_in_scale = _free_rms_single(lu, pinned)[0] if self.lu_rms_norm else u_scale[0]
+        scalars, vecs, v_ref = self._build_inputs(raw_g[0], lg[0], lu[0], g_rms[0], u_in_scale)
         ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph)
         pooled = ns.mean(dim=0, keepdim=True).unsqueeze(0)
         fb = self._scale_feedback_single(raw_g[0], lg[0], lu[0], g_rms).to(pooled.dtype)
+        if self.sdir_rms_fb:
+            sdir_rms = _free_rms_single(scaled_dir.detach().unsqueeze(0), pinned)
+            sdir_lvl = torch.tanh(sdir_rms.clamp_min(1e-6).log() / 4.0).to(pooled.dtype)
+            fb = torch.cat((fb, sdir_lvl), dim=-1)
         controller = self.scale_controller(torch.cat((pooled, fb), dim=-1))
         scaled_dir, gate = self._modulate(scaled_dir.unsqueeze(0), g_rms, u_scale)
         if normalize_backward:
@@ -1546,12 +1578,20 @@ class EquivOptV4(EquivOptV3):
         g_rms = _free_rms_packed(raw_g, pinned, lengths, node_ids)
         tiny = torch.finfo(last_update.dtype).tiny
         u_scale = previous_log_scale.exp().clamp_min(tiny).squeeze(1)[node_ids]
-        scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_scale)
+        u_in_scale = _free_rms_packed(lu, pinned, lengths, node_ids) if self.lu_rms_norm else u_scale
+        scalars, vecs, v_ref = self._build_inputs(raw_g, lg, lu, g_rms, u_in_scale)
         ns, scaled_dir = self._encode_v4(scalars, vecs, v_ref, pinned, graph, lengths=lengths, node_ids=node_ids)
+        if self.sdir_rms_fb:
+            sdir_rms_node = _free_rms_packed(scaled_dir.detach(), pinned, lengths, node_ids)
+            starts = (lengths.cumsum(0) - lengths).clamp_max(sdir_rms_node.shape[0] - 1)
+            mesh_sdir = torch.where(lengths > 0, sdir_rms_node[starts, 0], 1.0)
+            sdir_lvl = torch.tanh(mesh_sdir.clamp_min(1e-6).log() / 4.0).view(-1, 1, 1)
         scaled_dir, gate = self._modulate(scaled_dir, g_rms, u_scale)
         scaled_dir = _NormalizePackedBackward.apply(scaled_dir, lengths, node_ids)
         pooled = _pool_mean(ns, lengths, node_ids)[:, None]
         fb = self._scale_feedback_packed(raw_g, lg, lu, g_rms, lengths, node_ids).to(pooled.dtype)
+        if self.sdir_rms_fb:
+            fb = torch.cat((fb, sdir_lvl.to(pooled.dtype)), dim=-1)
         controller = _NormalizeBackward.apply(self.scale_controller(torch.cat((pooled, fb), dim=-1)))
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
         update = log_scale.exp().squeeze(1)[node_ids] * scaled_dir
@@ -1677,6 +1717,8 @@ class EquivOptV5(EquivOptV4):
         post_rms: bool = False,
         dir_rms: bool = True,
         dir_norm: str = "rms",
+        lu_rms_norm: bool = False,
+        sdir_rms_fb: bool = False,
     ) -> None:
         super().__init__(
             width=width,
@@ -1690,6 +1732,8 @@ class EquivOptV5(EquivOptV4):
             post_rms=post_rms,
             dir_rms=dir_rms,
             dir_norm=dir_norm,
+            lu_rms_norm=lu_rms_norm,
+            sdir_rms_fb=sdir_rms_fb,
         )
         # 7 input vectors -> n_vecs (no bias -> exact O(3) equivariant)
         self.vec_in = nn.Linear(7, n_vecs, bias=False)
@@ -1995,6 +2039,16 @@ class EquivOptV5FeedbackResponseLevel(EquivOptV5FeedbackResponseLevelZero):
     column, direction, gating, step bounds, History rules, parameter count, initial weights,
     RNG stream, and optimizer groups identical to ``EquivOptV5FeedbackResponseLevelZero``.
     """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        if self.sdir_rms_fb:
+            first = self.scale_head[0]
+            assert isinstance(first, nn.Linear)
+            w = first.weight.detach()
+            extra = torch.zeros((w.shape[0], 1), dtype=w.dtype, device=w.device)
+            first.weight = nn.Parameter(torch.cat((w, extra), dim=1))
+            first.in_features = int(w.shape[1]) + 1
 
     def _scale_feedback_single(
         self,

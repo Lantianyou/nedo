@@ -962,13 +962,15 @@ def main() -> None:
     p.add_argument("--width", type=int, default=32)
     p.add_argument("--depth", type=int, default=1)
     p.add_argument("--n-vecs", type=int, default=6)
-    p.add_argument("--local-scale-mode", type=str, default="damped", choices=("centered", "damped", "none"))
+    p.add_argument("--local-scale-mode", type=str, default="damped", choices=("centered", "damped", "peak_zero", "none"))
     p.add_argument("--no-two-hop", action="store_true")
     p.add_argument("--local-scale-cap", type=float, default=2.5)
     p.add_argument("--dir-cap", type=float, default=1.0)
     p.add_argument("--post-rms", action="store_true")
     p.add_argument("--no-dir-rms", action="store_true")
     p.add_argument("--dir-norm", type=str, default="rms", choices=("rms", "peak", "rms_peak_guard"))
+    p.add_argument("--lu-rms-norm", action="store_true")
+    p.add_argument("--sdir-rms-fb", action="store_true")
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--min-lr", type=float, default=1.0e-7)
     p.add_argument("--ema-decay", type=float, default=0.998)
@@ -1085,6 +1087,8 @@ def main() -> None:
         "post_rms": bool(args.post_rms),
         **({"dir_rms": False} if args.no_dir_rms else {}),
         **({"dir_norm": args.dir_norm} if args.dir_norm != "rms" else {}),
+        **({"lu_rms_norm": True} if args.lu_rms_norm else {}),
+        **({"sdir_rms_fb": True} if args.sdir_rms_fb else {}),
     }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
