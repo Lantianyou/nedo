@@ -1450,6 +1450,8 @@ def test_v5_feedback_response_level_clip_gain_slow_and_adaptive() -> None:
     for arch, expect_gain_grad in (
         ("equiv_v5_feedback_response_level_slow_gain", False),
         ("equiv_v5_feedback_response_level_adaptive_gain", True),
+        ("equiv_v5_feedback_response_level_neutral_slow_gain", False),
+        ("equiv_v5_feedback_response_level_neutral_adaptive_gain", True),
     ):
         torch.manual_seed(2031)
         net = build_model(arch, **cfg).train()
@@ -1464,6 +1466,17 @@ def test_v5_feedback_response_level_clip_gain_slow_and_adaptive() -> None:
         for name, param in net.named_parameters():
             assert param.grad is not None, f"{arch}: missing grad for {name}"
             assert torch.isfinite(param.grad).all(), f"{arch}: nonfinite grad for {name}"
+        if "_neutral_" in arch:
+            assert all(torch.count_nonzero(p.grad) == 0 for p in net.local_scale_head.parameters())
+            with torch.no_grad():
+                for p in net.local_scale_head.parameters():
+                    p.add_(1.0)
+                again, _, _ = net.forward_packed_raw(grad_p, lg_p, lu_p, ls_p, pin_p, lengths, node_ids, joined)
+                torch.testing.assert_close(again, u_pk, atol=0, rtol=0)
+                single, _, _ = net._single_step(
+                    grad1[None], lg1[None], lu1[None], ls1, pin1, g1, normalize_backward=False
+                )
+                torch.testing.assert_close(single[0], u_pk[: len(grad1)], rtol=1e-4, atol=1e-5)
         gw = net.clip_gain_head.weight.grad
         gb = net.clip_gain_head.bias.grad
         assert gw is not None and gb is not None

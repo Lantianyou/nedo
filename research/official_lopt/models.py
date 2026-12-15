@@ -2029,6 +2029,26 @@ class EquivOptV5FeedbackResponseLevelAdaptiveGain(EquivOptV5FeedbackResponseLeve
     _CLIP_GAIN_ACTIVE: float = 1.0
 
 
+class EquivOptV5FeedbackResponseLevelNeutralSlowGain(EquivOptV5FeedbackResponseLevelSlowGain):
+    """Factorial control with unit damping and the same trainable parameter layout."""
+
+    def _compute_local_scale(
+        self,
+        ns: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        node_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        # Keep the local head connected to the training graph with exactly zero gradient.
+        local = super()._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+        return None if local is None else 0.0 * local
+
+
+class EquivOptV5FeedbackResponseLevelNeutralAdaptiveGain(EquivOptV5FeedbackResponseLevelNeutralSlowGain):
+    """Unit damping with the same per-mesh learned gain and initialization as AdaptiveGain."""
+
+    _CLIP_GAIN_ACTIVE: float = 1.0
+
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -2069,6 +2089,10 @@ def build_model(arch: str, **kwargs: Any) -> nn.Module:
         return EquivOptV5FeedbackResponseLevelSlowGain(**kwargs)
     if arch == "equiv_v5_feedback_response_level_adaptive_gain":
         return EquivOptV5FeedbackResponseLevelAdaptiveGain(**kwargs)
+    if arch == "equiv_v5_feedback_response_level_neutral_slow_gain":
+        return EquivOptV5FeedbackResponseLevelNeutralSlowGain(**kwargs)
+    if arch == "equiv_v5_feedback_response_level_neutral_adaptive_gain":
+        return EquivOptV5FeedbackResponseLevelNeutralAdaptiveGain(**kwargs)
     if arch == "equiv_v5":
         return EquivOptV5(**kwargs)
     raise ValueError(f"Unknown architecture: {arch!r}")

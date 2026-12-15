@@ -25,6 +25,8 @@ POST_RMS_ARCHES = (
     "equiv_v5_feedback_response_level",
     "equiv_v5_feedback_response_level_slow_gain",
     "equiv_v5_feedback_response_level_adaptive_gain",
+    "equiv_v5_feedback_response_level_neutral_slow_gain",
+    "equiv_v5_feedback_response_level_neutral_adaptive_gain",
 )
 ARCHES = ("official", *POST_RMS_ARCHES)
 
@@ -152,11 +154,15 @@ def optimizer_parameters(arch):
         "equiv_v5_feedback_response_level",
         "equiv_v5_feedback_response_level_slow_gain",
         "equiv_v5_feedback_response_level_adaptive_gain",
+        "equiv_v5_feedback_response_level_neutral_slow_gain",
+        "equiv_v5_feedback_response_level_neutral_adaptive_gain",
     ):
         groups["adamw"].insert(groups["adamw"].index("grad_skip") + 1, "log_gain")
     if arch in (
         "equiv_v5_feedback_response_level_slow_gain",
         "equiv_v5_feedback_response_level_adaptive_gain",
+        "equiv_v5_feedback_response_level_neutral_slow_gain",
+        "equiv_v5_feedback_response_level_neutral_adaptive_gain",
     ):
         groups["adamw"].extend(("clip_gain_head.weight", "clip_gain_head.bias"))
     return groups

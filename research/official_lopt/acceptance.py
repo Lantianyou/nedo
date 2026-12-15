@@ -35,6 +35,8 @@ ENGINES = {
     "equiv_v5_feedback_response_level": "EquivOptV5FeedbackResponseLevel",
     "equiv_v5_feedback_response_level_slow_gain": "EquivOptV5FeedbackResponseLevelSlowGain",
     "equiv_v5_feedback_response_level_adaptive_gain": "EquivOptV5FeedbackResponseLevelAdaptiveGain",
+    "equiv_v5_feedback_response_level_neutral_slow_gain": "EquivOptV5FeedbackResponseLevelNeutralSlowGain",
+    "equiv_v5_feedback_response_level_neutral_adaptive_gain": "EquivOptV5FeedbackResponseLevelNeutralAdaptiveGain",
     "equiv_v3": "EquivOptV3",
     "equiv_v2": "EquivOptV2",
     "equiv_opt": "EquivVectorScalarOpt",
