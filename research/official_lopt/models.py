@@ -1420,7 +1420,7 @@ class EquivOptV4(EquivOptV3):
             dir_cap=dir_cap,
             initial_scale=initial_scale,
         )
-        if dir_norm not in ("rms", "peak", "rms_peak_guard", "lp4", "lp6", "lp8"):
+        if dir_norm not in ("rms", "peak", "rms_peak_guard", "lp4", "lp6", "lp8", "lp4_iso", "lp6_iso"):
             raise ValueError(f"unsupported dir_norm: {dir_norm}")
         self.post_rms = bool(post_rms)
         self.dir_rms = bool(dir_rms)
@@ -1497,13 +1497,17 @@ class EquivOptV4(EquivOptV3):
         raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
         local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids, pinned=pinned)
 
-        if self.dir_norm in ("lp4", "lp6", "lp8"):
-            p = int(self.dir_norm[2:])
+        if self.dir_norm in ("lp4", "lp6", "lp8", "lp4_iso", "lp6_iso"):
+            iso = self.dir_norm.endswith("_iso")
+            p = int(self.dir_norm.split("_")[0][2:])
             pre_dir = raw_dir if local_ls is None else (local_ls.exp() * raw_dir)
             if lengths is None or node_ids is None:
-                d_p = _free_lp_single(pre_dir.unsqueeze(0), pinned, p)[0].clamp_min(1e-6)
+                d_p = _free_lp_single(pre_dir.unsqueeze(0), pinned, p)[0]
             else:
-                d_p = _free_lp_packed(pre_dir, pinned, lengths, node_ids, p).clamp_min(1e-6)
+                d_p = _free_lp_packed(pre_dir, pinned, lengths, node_ids, p)
+            if iso:
+                d_p = d_p * (1.0 / math.sqrt(3.0))
+            d_p = d_p.clamp_min(1e-6)
             scaled_dir = _radial_soft_clip(pre_dir / d_p, self.dir_cap)
             return ns, scaled_dir
 

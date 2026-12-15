@@ -972,7 +972,7 @@ def main() -> None:
         "--dir-norm",
         type=str,
         default="rms",
-        choices=("rms", "peak", "rms_peak_guard", "lp4", "lp6", "lp8"),
+        choices=("rms", "peak", "rms_peak_guard", "lp4", "lp6", "lp8", "lp4_iso", "lp6_iso"),
     )
     p.add_argument("--lu-rms-norm", action="store_true")
     p.add_argument("--sdir-rms-fb", action="store_true")
