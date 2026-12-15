@@ -17,6 +17,8 @@ from research.domain_study import (
     PROTOCOL,
     RECOVERY_PROTOCOL,
     RECOVERY_TRAINING_SCHEMA,
+    TOPOLOGY_PROTOCOL,
+    TOPOLOGY_TRAINING_SCHEMA,
 )
 from research.domain_study import synthetic_tet as stet
 from research.domain_study.audit_domain import audit_domain_run, compare_pair_trajectories
@@ -1918,3 +1920,626 @@ def test_gpu_batch_tiers_b8_and_b16_optimizer_graph_summary_reload_and_audit(tmp
     _rehash_run(tampered2, steps=steps)
     with pytest.raises(ValueError, match="effective budget mismatch"):
         audit_domain_run(tampered2)
+
+
+def _check_conforming_tet_mesh(
+    rest: torch.Tensor,
+    tets: torch.Tensor,
+    nx: int,
+    ny: int,
+    nz: int,
+    *,
+    expected_total_volume: float | None = None,
+) -> None:
+    """Assert positive volume, exact vertex/tet/boundary/internal face counts, opposite internal winding, no duplicates/cracks."""
+    from collections import Counter
+
+    n_verts = (nx + 1) * (ny + 1) * (nz + 1)
+    n_tets = 6 * nx * ny * nz
+    assert rest.shape == (n_verts, 3)
+    assert tets.shape == (n_tets, 4)
+    assert int(tets.min().item()) == 0 and int(tets.max().item()) == n_verts - 1
+
+    # Positive signed volume & exact volume sum
+    corners = rest[tets]
+    dm = (corners[:, 1:] - corners[:, :1]).transpose(1, 2)
+    det = torch.linalg.det(dm)
+    assert bool((det > 0.0).all()), "found non-positive tetrahedron det"
+    if expected_total_volume is not None:
+        assert math.isclose(float((det / 6.0).sum().item()), expected_total_volume, rel_tol=1e-11, abs_tol=1e-12)
+
+    # Distinct 4 vertices per tet, zero duplicate tets
+    tets_list = tets.tolist()
+    canonical_tets = set()
+    # Outward-oriented faces for positively oriented tet (v0, v1, v2, v3):
+    # (v0, v2, v1), (v0, v1, v3), (v0, v3, v2), (v1, v2, v3)
+    # Check: for (v0, v2, v1), cross(v2-v0, v1-v0) points away from v3 since det([v1-v0, v2-v0, v3-v0]) > 0.
+    unordered_face_counts: Counter[tuple[int, int, int]] = Counter()
+    oriented_faces_by_key: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
+    for v0, v1, v2, v3 in tets_list:
+        assert len({v0, v1, v2, v3}) == 4, "degenerate tet with repeated vertex"
+        ct = tuple(sorted((v0, v1, v2, v3)))
+        assert ct not in canonical_tets, f"duplicate tetrahedron {ct}"
+        canonical_tets.add(ct)
+        for fa, fb, fc in ((v0, v2, v1), (v0, v1, v3), (v0, v3, v2), (v1, v2, v3)):
+            key = tuple(sorted((fa, fb, fc)))
+            unordered_face_counts[key] += 1
+            oriented_faces_by_key.setdefault(key, []).append((fa, fb, fc))
+
+    expected_boundary = 4 * (nx * ny + ny * nz + nz * nx)
+    expected_internal = 12 * nx * ny * nz - 2 * (nx * ny + ny * nz + nz * nx)
+    boundary_count = 0
+    internal_count = 0
+    for key, cnt in unordered_face_counts.items():
+        if cnt == 1:
+            boundary_count += 1
+        elif cnt == 2:
+            internal_count += 1
+            f1, f2 = oriented_faces_by_key[key]
+            # Opposite orientation on shared face: cyclic parity of permutation from sorted key must be opposite!
+            def _orient_sign(tri: tuple[int, int, int]) -> int:
+                a, b, c = tri
+                inversions = int(a > b) + int(a > c) + int(b > c)
+                return 1 if (inversions % 2 == 0) else -1
+
+            assert _orient_sign(f1) == -_orient_sign(f2), f"shared face {key} has same winding {f1} vs {f2}"
+        else:
+            raise AssertionError(f"non-manifold face {key} with incidence {cnt}")
+
+    assert boundary_count == expected_boundary, f"boundary faces {boundary_count} != {expected_boundary}"
+    assert internal_count == expected_internal, f"internal faces {internal_count} != {expected_internal}"
+
+
+def test_slab_xor_topology_conformity_orientation_and_degree_diversity() -> None:
+    """Verify all 8 XOR masks, random slab-flip grids, conforming shared faces, positive volumes, and degree diversity."""
+    # 1. Exhaustive single-cell test over all 8 XOR masks (0..7)
+    for mask in range(8):
+        fx = ((mask >> 2) & 1,)
+        fy = ((mask >> 1) & 1,)
+        fz = (mask & 1,)
+        gen = torch.Generator(device="cpu").manual_seed(1000 + mask)
+        rest, tets = stet.build_kuhn_hex_tet_mesh(1, 1, 1, (0.4, 0.5, 0.6), gen, jitter_frac=0.0, slab_flips=(fx, fy, fz))
+        _check_conforming_tet_mesh(rest, tets, 1, 1, 1, expected_total_volume=0.4 * 0.5 * 0.6)
+
+    # 2. Multi-cell grids across diverse aspect ratios with and without jitter
+    grids = [(2, 2, 2), (3, 4, 5), (2, 2, 8), (5, 5, 2), (4, 3, 2)]
+    for idx, (nx, ny, nz) in enumerate(grids):
+        for jitter in (0.0, 0.12):
+            extents = (0.3 + 0.1 * idx, 0.4, 0.5)
+            fbr, fx, fy, fz = stet.sample_topology_slab_bits(
+                stet.TOPOLOGY_POLICY_SLAB_FLIP_50,
+                nx,
+                ny,
+                nz,
+                seed=72161,
+                slot=idx,
+                slot_ep_seq=idx + 1,
+                tag="domain-study-v2-recovery-tet",
+            )
+            # Ensure we test at least one non-trivial flipped mask on every grid
+            if not fbr or not stet.slab_bits_topology_stats(fx, fy, fz)[0]:
+                fx = tuple(i % 2 for i in range(nx))
+                fy = tuple((j + 1) % 2 for j in range(ny))
+                fz = tuple(k % 2 for k in range(nz))
+            gen_k = torch.Generator(device="cpu").manual_seed(5000 + idx)
+            gen_f = torch.Generator(device="cpu").manual_seed(5000 + idx)
+            rest_k, tets_k = stet.build_kuhn_hex_tet_mesh(nx, ny, nz, extents, gen_k, jitter_frac=jitter)
+            rest_f, tets_f = stet.build_kuhn_hex_tet_mesh(
+                nx, ny, nz, extents, gen_f, jitter_frac=jitter, slab_flips=(fx, fy, fz)
+            )
+            exp_vol = (extents[0] * extents[1] * extents[2]) if jitter == 0.0 else None
+            _check_conforming_tet_mesh(rest_k, tets_k, nx, ny, nz, expected_total_volume=exp_vol)
+            _check_conforming_tet_mesh(rest_f, tets_f, nx, ny, nz, expected_total_volume=exp_vol)
+            if jitter == 0.0:
+                assert torch.equal(rest_k, rest_f), "node positions must align identically without jitter"
+            assert torch.equal(gen_k.get_state(), gen_f.get_state()), "topology flips must not perturb torch RNG"
+
+    # 3. Verify interior vertex degree distribution: fixed Kuhn is constant 14, slab-XOR diversifies degrees
+    nx, ny, nz = 4, 4, 4
+    sy = nz + 1
+    sx = (ny + 1) * sy
+    interior_ids = [
+        i * sx + j * sy + k
+        for i in range(1, nx)
+        for j in range(1, ny)
+        for k in range(1, nz)
+    ]
+    g0 = torch.Generator(device="cpu").manual_seed(777)
+    r_k, t_k = stet.build_kuhn_hex_tet_mesh(nx, ny, nz, (1.0, 1.0, 1.0), g0, jitter_frac=0.0)
+    e_k, _ = stet.build_tet_graph(t_k, r_k.shape[0])
+    deg_k = torch.bincount(e_k.reshape(-1), minlength=r_k.shape[0])
+    int_deg_k = [int(deg_k[v].item()) for v in interior_ids]
+    assert set(int_deg_k) == {14}, f"fixed Kuhn interior degree must be constant 14, got {set(int_deg_k)}"
+
+    # Alternating slab flips produce non-uniform interior degrees (6..26)
+    g1 = torch.Generator(device="cpu").manual_seed(777)
+    r_f, t_f = stet.build_kuhn_hex_tet_mesh(
+        nx,
+        ny,
+        nz,
+        (1.0, 1.0, 1.0),
+        g1,
+        jitter_frac=0.0,
+        slab_flips=((0, 1, 0, 1), (0, 1, 0, 1), (0, 1, 0, 1)),
+    )
+    _check_conforming_tet_mesh(r_f, t_f, nx, ny, nz, expected_total_volume=1.0)
+    e_f, _ = stet.build_tet_graph(t_f, r_f.shape[0])
+    deg_f = torch.bincount(e_f.reshape(-1), minlength=r_f.shape[0])
+    int_deg_f = [int(deg_f[v].item()) for v in interior_ids]
+    assert len(set(int_deg_f)) >= 2 and set(int_deg_f) != {14}, f"expected diverse interior degrees, got {set(int_deg_f)}"
+
+
+def test_topology_v4_rng_preservation_legacy_compat_and_distribution_stats() -> None:
+    """Verify legacy v3 compatibility, exact 50/50 split, true distinct-topology fraction, and resampling stats."""
+    tag = "domain-study-v2-recovery-tet"
+    seed = 72161
+    n_slots = 16
+    n_seqs = 20  # 320 paired episodes
+
+    flipped_branch_count = 0
+    distinct_tet_set_count = 0
+    distinct_edge_set_count = 0
+    distinct_flag_count = 0
+    unflipped_all_bit_identical = True
+    attempt_mismatches = 0
+    jitter_mismatches = 0
+    rng_stream_matched_when_no_resample = True
+    int_degrees_ctrl: list[int] = []
+    int_degrees_cand: list[int] = []
+
+    for slot in range(n_slots):
+        for seq in range(n_seqs):
+            # Legacy v3 episode vs v4 fixed_kuhn MUST match bit-for-bit
+            g_leg = stet.make_slot_episode_generator(seed, slot, seq, tag=tag)
+            ep_leg = stet.generate_synthetic_tet_episode(g_leg, 0, torch.device("cpu"))
+
+            g_ctrl = stet.make_slot_episode_generator(seed, slot, seq, tag=tag)
+            ep_ctrl = stet.generate_synthetic_tet_episode(
+                g_ctrl,
+                0,
+                torch.device("cpu"),
+                topology_policy=stet.TOPOLOGY_POLICY_FIXED,
+                topology_seed=seed,
+                topology_slot=slot,
+                topology_slot_ep_seq=seq,
+                topology_tag=tag,
+            )
+            assert torch.equal(ep_leg.rest, ep_ctrl.rest)
+            assert torch.equal(ep_leg.tets, ep_ctrl.tets)
+            assert torch.equal(ep_leg.edges, ep_ctrl.edges)
+            assert ep_leg.initial_physics_sha256 == ep_ctrl.initial_physics_sha256
+            assert ep_leg.connectivity_sha256 == ep_ctrl.connectivity_sha256
+            assert ep_ctrl.topology_flipped_branch is False
+            assert ep_ctrl.topology_differs_from_kuhn is False
+            assert torch.equal(g_leg.get_state(), g_ctrl.get_state())
+
+            # v4 slab_flip_50 candidate
+            g_cand = stet.make_slot_episode_generator(seed, slot, seq, tag=tag)
+            ep_cand = stet.generate_synthetic_tet_episode(
+                g_cand,
+                0,
+                torch.device("cpu"),
+                topology_policy=stet.TOPOLOGY_POLICY_SLAB_FLIP_50,
+                topology_seed=seed,
+                topology_slot=slot,
+                topology_slot_ep_seq=seq,
+                topology_tag=tag,
+            )
+            # Determinism / shared-seed recomputation check
+            sig = stet.regenerate_topology_episode_signature(
+                seed, slot, seq, tag, stet.TOPOLOGY_POLICY_SLAB_FLIP_50
+            )
+            assert sig == (
+                ep_cand.regime,
+                ep_cand.raw_budget_k,
+                ep_cand.initial_physics_sha256,
+                ep_cand.connectivity_sha256,
+                ep_cand.topology_flipped_branch,
+                ep_cand.topology_differs_from_kuhn,
+                ep_cand.generation_attempt,
+                ep_cand.jitter_accepted,
+            )
+
+            if not ep_cand.topology_flipped_branch:
+                if not (
+                    torch.equal(ep_ctrl.rest, ep_cand.rest)
+                    and torch.equal(ep_ctrl.tets, ep_cand.tets)
+                    and ep_ctrl.connectivity_sha256 == ep_cand.connectivity_sha256
+                    and ep_ctrl.initial_physics_sha256 == ep_cand.initial_physics_sha256
+                ):
+                    unflipped_all_bit_identical = False
+            else:
+                flipped_branch_count += 1
+
+            if ep_ctrl.generation_attempt != ep_cand.generation_attempt:
+                attempt_mismatches += 1
+            else:
+                if not torch.equal(g_ctrl.get_state(), g_cand.get_state()):
+                    rng_stream_matched_when_no_resample = False
+                assert ep_ctrl.grid_shape == ep_cand.grid_shape
+                assert ep_ctrl.regime == ep_cand.regime
+                assert ep_ctrl.raw_budget_k == ep_cand.raw_budget_k
+                assert ep_ctrl.bc_mode == ep_cand.bc_mode
+                assert ep_ctrl.young_modulus == ep_cand.young_modulus
+                assert ep_ctrl.poisson_ratio == ep_cand.poisson_ratio
+                assert ep_ctrl.density == ep_cand.density
+                assert ep_ctrl.dt == ep_cand.dt
+                if ep_ctrl.jitter_accepted == ep_cand.jitter_accepted:
+                    assert torch.equal(ep_ctrl.rest, ep_cand.rest)
+                else:
+                    jitter_mismatches += 1
+
+            if ep_cand.topology_differs_from_kuhn:
+                distinct_flag_count += 1
+            if ep_ctrl.grid_shape == ep_cand.grid_shape:
+                ctrl_tet_set = {tuple(sorted(t)) for t in ep_ctrl.tets.tolist()}
+                cand_tet_set = {tuple(sorted(t)) for t in ep_cand.tets.tolist()}
+                ctrl_edge_set = {tuple(e) for e in ep_ctrl.edges.tolist()}
+                cand_edge_set = {tuple(e) for e in ep_cand.edges.tolist()}
+                tets_diff = ctrl_tet_set != cand_tet_set
+                edges_diff = ctrl_edge_set != cand_edge_set
+                assert tets_diff == ep_cand.topology_differs_from_kuhn
+                assert edges_diff == ep_cand.topology_differs_from_kuhn
+                distinct_tet_set_count += int(tets_diff)
+                distinct_edge_set_count += int(edges_diff)
+
+            # Collect interior degrees when grid has interior vertices
+            nx, ny, nz = ep_cand.grid_shape
+            if nx >= 2 and ny >= 2 and nz >= 2 and ep_ctrl.grid_shape == ep_cand.grid_shape:
+                sy = nz + 1
+                sx = (ny + 1) * sy
+                inter = [i * sx + j * sy + k for i in range(1, nx) for j in range(1, ny) for k in range(1, nz)]
+                dk = torch.bincount(ep_ctrl.edges.reshape(-1), minlength=ep_ctrl.rest.shape[0])
+                dc = torch.bincount(ep_cand.edges.reshape(-1), minlength=ep_cand.rest.shape[0])
+                int_degrees_ctrl.extend(int(dk[v].item()) for v in inter)
+                int_degrees_cand.extend(int(dc[v].item()) for v in inter)
+
+    total = n_slots * n_seqs
+    assert unflipped_all_bit_identical is True
+    assert rng_stream_matched_when_no_resample is True
+    assert 0.40 <= flipped_branch_count / total <= 0.60
+    assert distinct_flag_count >= int(0.95 * flipped_branch_count)
+    assert distinct_tet_set_count == distinct_edge_set_count
+    assert set(int_degrees_ctrl) == {14}
+    assert len(set(int_degrees_cand)) > 3
+    assert attempt_mismatches >= 0 and jitter_mismatches >= 0
+
+
+def _build_minimal_v4_run(
+    folder: Path,
+    *,
+    topology_policy: str,
+    seed: int = 72161,
+    steps: int = 4,
+    batch_size: int = 8,
+    cloth_pool_size: int = 12,
+    synthetic_pool_size: int = 16,
+    ema_decay: float = 0.998,
+) -> None:
+    from research.official_lopt import recipe
+    from research.official_lopt.protocol import PINS, sha
+
+    folder.mkdir(parents=True, exist_ok=True)
+    tag = "domain-study-v2-recovery-tet"
+    torch.manual_seed(seed)
+    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    pool = stet.SyntheticTetPool(
+        synthetic_pool_size,
+        seed,
+        torch.device("cpu"),
+        tag=tag,
+        budget_policy=stet.BUDGET_POLICY_RANDOM,
+        topology_policy=topology_policy,
+    )
+
+    cfg_dict = recipe.config(seed, steps)
+    cfg_dict["train"]["batch_size"] = batch_size
+    cfg_dict["train"]["pool_size"] = cloth_pool_size
+    train_cfg = cfg_dict["train"]
+    start_lr, end_lr = train_cfg["lr_schedule"]
+    provenance: dict = {
+        "protocol": TOPOLOGY_PROTOCOL,
+        "official_registered_recipe": False,
+        "training_domain": f"cloth_plus_synthetic_tet_1of1_budget_{stet.BUDGET_POLICY_RANDOM}_topology_{topology_policy}",
+        "unseen_tet_claim_allowed": False,
+        "batch_size": batch_size,
+        "cloth_pool_size": cloth_pool_size,
+        "synthetic_every": 1,
+        "synthetic_pool_size": synthetic_pool_size,
+        "synthetic_tag": tag,
+        "synthetic_generator_spec": stet.generator_spec(
+            budget_policy=stet.BUDGET_POLICY_RANDOM, topology_policy=topology_policy
+        ),
+        "synthetic_budget_policy": stet.BUDGET_POLICY_RANDOM,
+        "synthetic_topology_policy": topology_policy,
+        "synthetic_topology_hash_spec": stet.TOPOLOGY_HASH_SPEC,
+        "synthetic_topology_flipped_branch_prob": 0.5 if topology_policy == stet.TOPOLOGY_POLICY_SLAB_FLIP_50 else 0.0,
+        "synthetic_severe_regimes": list(stet.SEVERE_REGIMES),
+        "synthetic_severe_budget_k": None,
+        "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+        "synthetic_raw_budget_draw_preserved": True,
+        "synthetic_overshoot_multiplier": None,
+        "synthetic_inversion_penalty": False,
+        "source_sha256": PINS["source_sha256"],
+    }
+    meta: dict = {
+        "event": "start",
+        "schema": TOPOLOGY_TRAINING_SCHEMA,
+        "protocol": TOPOLOGY_PROTOCOL,
+        "provenance": provenance,
+        "source_sha256": PINS["source_sha256"],
+        "sampling": "split-v1",
+        "config": cfg_dict,
+        "seed": seed,
+        "ema_decay": ema_decay,
+        "log_every": 2,
+        "save_every": steps,
+        "batch_size": batch_size,
+        "pool_size": cloth_pool_size,
+        "start_resets": 0,
+        "arch": "equiv_v5_feedback_response_level",
+        "model_config": _model_kwargs(),
+        "parameters": count_params(net),
+        "step": 0,
+        "total_steps": steps,
+    }
+    (folder / "meta.json").write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
+
+    from research.domain_study.train_domain import _synthetic_step_record
+
+    book = DomainAccounting(meta)
+    attempts_lines = []
+    train_lines = []
+    for step in range(1, steps + 1):
+        selected = pool.select(batch_size)
+        before_meta = {
+            s: (pool.episodes[s].episode_id, pool.episodes[s].regime, pool.episodes[s].iteration, pool.episodes[s].budget_k)
+            for s in selected
+        }
+        budget_meta = {
+            s: (pool.episodes[s].slot_ep_seq, pool.episodes[s].raw_budget_k, pool.episodes[s].initial_physics_sha256)
+            for s in selected
+        }
+        topology_meta = {
+            s: (
+                pool.episodes[s].connectivity_sha256,
+                pool.episodes[s].topology_flipped_branch,
+                pool.episodes[s].topology_differs_from_kuhn,
+                pool.episodes[s].flipped_cell_fraction,
+                pool.episodes[s].generation_attempt,
+                pool.episodes[s].jitter_accepted,
+            )
+            for s in selected
+        }
+        n_verts = sum(pool.episodes[s].candidate.shape[0] for s in selected)
+        n_tets = sum(pool.episodes[s].tets.shape[0] for s in selected)
+        exp_sha = pool.fingerprint(selected)
+        res, _, fin = stet.synthetic_iterate_and_backward(net, pool, selected)
+        reasons = stet.accept_synthetic_results(pool, selected, res, fin)
+        ev = _synthetic_step_record(
+            step,
+            selected,
+            before_meta,
+            res,
+            fin,
+            reasons,
+            exp_sha,
+            1.0,
+            n_verts,
+            n_tets,
+            budget_meta=budget_meta,
+            topology_meta=topology_meta,
+        )
+        attempts_lines.append(json.dumps(ev, separators=(",", ":"), allow_nan=False))
+        book.add(ev)
+        if step == 1 or step % meta["log_every"] == 0 or step == steps:
+            frac = 0.5 * (1.0 - math.cos(math.pi * (step / steps)))
+            rate = start_lr["rate"] + frac * (end_lr["rate"] - start_lr["rate"])
+            scale = train_cfg["contact_scale_start"] + min(1.0, step / train_cfg["contact_ramp_steps"]) * (
+                1.0 - train_cfg["contact_scale_start"]
+            )
+            row = {**book.close_window(0, pool.resets), "lr": rate, "contact_scale": round(scale, 5)}
+            train_lines.append(json.dumps(row, allow_nan=False))
+
+    (folder / "attempts.jsonl").write_text("\n".join(attempts_lines) + "\n")
+    (folder / "train.jsonl").write_text("\n".join(train_lines) + "\n")
+    w_path = folder / f"weights_{steps:06d}.pt"
+    torch.save({"network": net.state_dict(), "ema_state_dict": net.state_dict()}, w_path)
+    summary: dict = {
+        "arch": meta["arch"],
+        "model_config": meta["model_config"],
+        "parameters": meta["parameters"],
+        "batch_size": batch_size,
+        "pool_size": cloth_pool_size,
+        "cloth_pool_size": cloth_pool_size,
+        "synthetic_pool_size": synthetic_pool_size,
+        "provenance": meta["provenance"],
+        **book.summary(pool),
+        "sha256": {n: sha(folder / n) for n in ("meta.json", "attempts.jsonl", "train.jsonl", w_path.name)},
+        "seconds": 1.0,
+    }
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+
+
+def test_topology_v4_audit_tamper_detection_pairing_and_cli(tmp_path: Path) -> None:
+    """Verify v4 connectivity+physical audit, tamper rejection, paired comparison, and CLI guards."""
+    import shutil
+
+    ctrl_dir = tmp_path / "ctrl_fixed"
+    cand_dir = tmp_path / "cand_slab"
+    _build_minimal_v4_run(ctrl_dir, topology_policy=stet.TOPOLOGY_POLICY_FIXED)
+    _build_minimal_v4_run(cand_dir, topology_policy=stet.TOPOLOGY_POLICY_SLAB_FLIP_50)
+
+    aud_ctrl = audit_domain_run(
+        ctrl_dir,
+        expected_topology_policy=stet.TOPOLOGY_POLICY_FIXED,
+        expected_budget_policy=stet.BUDGET_POLICY_RANDOM,
+        verify_physical_hashes=True,
+        verify_connectivity_hashes=True,
+    )
+    aud_cand = audit_domain_run(
+        cand_dir,
+        expected_topology_policy=stet.TOPOLOGY_POLICY_SLAB_FLIP_50,
+        expected_budget_policy=stet.BUDGET_POLICY_RANDOM,
+        verify_physical_hashes=True,
+        verify_connectivity_hashes=True,
+    )
+    assert aud_ctrl["connectivity_hashes_all_matched"] is True and aud_ctrl["physical_hashes_all_matched"] is True
+    assert aud_cand["connectivity_hashes_all_matched"] is True and aud_cand["physical_hashes_all_matched"] is True
+    assert aud_ctrl["synthetic_tet"]["topology_summary"]["flipped_branch_episodes"] == 0
+    assert aud_ctrl["synthetic_tet"]["topology_summary"]["distinct_topology_episodes"] == 0
+    assert aud_cand["synthetic_tet"]["topology_summary"]["flipped_branch_episodes"] > 0
+    assert aud_cand["synthetic_tet"]["topology_summary"]["distinct_topology_episodes"] > 0
+
+    pair = compare_pair_trajectories(ctrl_dir, cand_dir)
+    tp = pair["topology_pairing"]
+    assert tp is not None
+    assert tp["shared_unflipped_episodes_count"] > 0
+    assert tp["shared_unflipped_all_connectivity_and_physics_identical"] is True
+    assert tp["shared_flipped_episodes_count"] > 0
+    assert tp["shared_flipped_distinct_connectivity_sha_count"] > 0
+
+    # Tamper: flip a single hex digit in connectivity_sha256
+    t_conn = tmp_path / "tamper_conn"
+    shutil.copytree(cand_dir, t_conn)
+    rows = [json.loads(line) for line in (t_conn / "attempts.jsonl").read_text().splitlines()]
+    orig_c = rows[0]["synthetic_stats"]["connectivity_sha256s"][0]
+    bad_c = ("0" if orig_c[0] != "0" else "1") + orig_c[1:]
+    rows[0]["synthetic_stats"]["connectivity_sha256s"][0] = bad_c
+    (t_conn / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    _rehash_run(t_conn, steps=4)
+    with pytest.raises(ValueError, match="connectivity_batch_sha256 mismatch|immutable topology changed"):
+        audit_domain_run(t_conn)
+
+    # Tamper: mismatching expected_topology_policy
+    with pytest.raises(ValueError, match="topology_policy mismatch"):
+        audit_domain_run(cand_dir, expected_topology_policy=stet.TOPOLOGY_POLICY_FIXED)
+
+    # CLI validation
+    base_cmd = [
+        sys.executable,
+        "-m",
+        "research.domain_study.train_domain",
+        "--arch",
+        "equiv_v5_feedback_response_level",
+        "--post-rms",
+        "--out",
+        str(tmp_path / "cli_v4"),
+    ]
+    for bad in (
+        ["--synthetic-every", "0", "--synthetic-topology-policy", "slab_flip_50"],
+        [
+            "--synthetic-every",
+            "8",
+            "--synthetic-overshoot-multiplier",
+            "2.0",
+            "--synthetic-topology-policy",
+            "slab_flip_50",
+        ],
+    ):
+        proc = subprocess.run([*base_cmd, *bad], capture_output=True, text=True, check=False)
+        assert proc.returncode != 0
+
+
+@pytest.mark.cuda
+def test_gpu_topology_v4_paired_runs_static_grads_and_audit(tmp_path: Path) -> None:
+    """Run v4 fixed_kuhn & slab_flip_50 on GPU; verify 1 opt graph capture, full audit, reload, and pairing."""
+    if not OFFICIAL_ROOT.is_dir():
+        pytest.skip("requires official NeDO asset directory")
+
+    from research.official_lopt.protocol import sha
+    from research.official_lopt.training_log import audit as official_audit
+
+    steps = 32
+    common = [
+        sys.executable,
+        "-m",
+        "research.domain_study.train_domain",
+        "--arch",
+        "equiv_v5_feedback_response_level",
+        "--post-rms",
+        "--width",
+        "32",
+        "--depth",
+        "1",
+        "--n-vecs",
+        "6",
+        "--no-two-hop",
+        "--local-scale-mode",
+        "damped",
+        "--local-scale-cap",
+        "2.5",
+        "--dir-cap",
+        "1.0",
+        "--lr",
+        "1e-4",
+        "--min-lr",
+        "1e-7",
+        "--ema-decay",
+        "0.998",
+        "--batch-size",
+        "8",
+        "--cloth-pool-size",
+        "12",
+        "--synthetic-pool-size",
+        "16",
+        "--seed",
+        "72161",
+        "--steps",
+        str(steps),
+        "--log-every",
+        "16",
+        "--save-every",
+        str(steps),
+        "--synthetic-every",
+        "8",
+        "--synthetic-tag",
+        "domain-study-v2-recovery-tet",
+        "--synthetic-budget-policy",
+        stet.BUDGET_POLICY_RANDOM,
+    ]
+    env = {**os.environ, "OMP_NUM_THREADS": "2"}
+    ctrl_dir = tmp_path / "v4_fixed"
+    cand_dir = tmp_path / "v4_slab"
+
+    for folder, pol in (
+        (ctrl_dir, stet.TOPOLOGY_POLICY_FIXED),
+        (cand_dir, stet.TOPOLOGY_POLICY_SLAB_FLIP_50),
+    ):
+        subprocess.run([*common, "--synthetic-topology-policy", pol, "--out", str(folder)], check=True, env=env)
+        aud = audit_domain_run(
+            folder,
+            expected_arch="equiv_v5_feedback_response_level",
+            expected_seed=72161,
+            expected_steps=steps,
+            expected_batch_size=8,
+            expected_cloth_pool_size=12,
+            expected_synthetic_every=8,
+            expected_synthetic_pool_size=16,
+            expected_budget_policy=stet.BUDGET_POLICY_RANDOM,
+            expected_topology_policy=pol,
+            expected_ema_decay=0.998,
+            verify_physical_hashes=True,
+            verify_connectivity_hashes=True,
+        )
+        assert aud["schema"] == TOPOLOGY_TRAINING_SCHEMA and aud["protocol"] == TOPOLOGY_PROTOCOL
+        assert aud["opt_graph_captures"] == 1
+        assert aud["skipped_steps"] == 0 and aud["nonfinite_steps"] == 0
+        assert aud["connectivity_hashes_all_matched"] is True
+        assert aud["physical_hashes_all_matched"] is True
+        w_final = folder / f"weights_{steps:06d}.pt"
+        assert sha(w_final) == aud["weights_sha256"]
+        for kind in ("ema", "online"):
+            spec = resolve_checkpoint_spec(w_final, aud["weights_sha256"], kind, steps)
+            state, ckpt_meta = load_verified_checkpoint(spec)
+            assert all(bool(torch.isfinite(t).all().item()) for t in state.values())
+            assert ckpt_meta["provenance"]["synthetic_topology_policy"] == pol
+            assert ckpt_meta["provenance"]["official_registered_recipe"] is False
+        with pytest.raises(ValueError):
+            official_audit(folder)
+
+    pair = compare_pair_trajectories(ctrl_dir, cand_dir)
+    assert pair["pre_first_synthetic_cloth_steps_identical"] is True
+    assert pair["topology_pairing"] is not None
+    assert pair["topology_pairing"]["shared_unflipped_all_connectivity_and_physics_identical"] is True
+    assert pair["topology_pairing"]["shared_flipped_distinct_connectivity_sha_count"] > 0

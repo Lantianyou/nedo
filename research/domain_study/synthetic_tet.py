@@ -33,6 +33,24 @@ _KUHN_TETS: tuple[tuple[int, int, int, int], ...] = (
     (0, 1, 7, 3),  # z -> y -> x (swapped)
 )
 
+
+def _build_kuhn_xor_templates() -> tuple[tuple[tuple[int, int, int, int], ...], ...]:
+    """Precompute the 8 3-bit corner-XOR Kuhn templates (mask in 0..7), all strictly positive det=+1."""
+    templates: list[tuple[tuple[int, int, int, int], ...]] = []
+    for mask in range(8):
+        parity = ((mask >> 2) & 1) ^ ((mask >> 1) & 1) ^ (mask & 1)
+        tets_m: list[tuple[int, int, int, int]] = []
+        for c0, c1, c2, c3 in _KUHN_TETS:
+            v0, v1, v2, v3 = c0 ^ mask, c1 ^ mask, c2 ^ mask, c3 ^ mask
+            if parity:
+                v2, v3 = v3, v2
+            tets_m.append((v0, v1, v2, v3))
+        templates.append(tuple(tets_m))
+    return tuple(templates)
+
+
+_KUHN_XOR_TEMPLATES: tuple[tuple[tuple[int, int, int, int], ...], ...] = _build_kuhn_xor_templates()
+
 REGIMES: tuple[str, ...] = ("near_stationary", "moderate", "strong_distortion", "tangled")
 REGIME_PROBS: tuple[float, ...] = (0.25, 0.35, 0.25, 0.15)
 SEVERE_REGIMES: tuple[str, ...] = ("strong_distortion", "tangled")
@@ -40,6 +58,10 @@ BUDGET_POLICY_RANDOM = "random_10_20_30"
 BUDGET_POLICY_SEVERE_30 = "severe_fixed_30"
 BUDGET_POLICIES: tuple[str, ...] = (BUDGET_POLICY_RANDOM, BUDGET_POLICY_SEVERE_30)
 SEVERE_FIXED_BUDGET_K: int = 30
+TOPOLOGY_POLICY_FIXED = "fixed_kuhn"
+TOPOLOGY_POLICY_SLAB_FLIP_50 = "slab_flip_50"
+TOPOLOGY_POLICIES: tuple[str, ...] = (TOPOLOGY_POLICY_FIXED, TOPOLOGY_POLICY_SLAB_FLIP_50)
+TOPOLOGY_HASH_SPEC = "stateless_sha256_slab_xor_v1"
 BC_MODES: tuple[str, ...] = ("free", "one_side", "two_side_or_subset")
 BC_PROBS: tuple[float, ...] = (0.35, 0.40, 0.25)
 
@@ -79,15 +101,120 @@ def resolve_effective_budget(regime: str, raw_budget_k: int, budget_policy: str 
     raise ValueError(f"unknown synthetic budget_policy: {budget_policy!r}")
 
 
+def _hash_bit(key: str) -> int:
+    return hashlib.sha256(key.encode()).digest()[0] & 1
+
+
+def scheduled_topology_flipped_branch(
+    seed: int,
+    slot: int,
+    slot_ep_seq: int,
+    tag: str,
+    topology_policy: str | None,
+) -> bool:
+    """Stateless exogenous 1/2 branch decision keyed by (tag, seed, slot, slot_ep_seq)."""
+    if topology_policy is None or topology_policy == TOPOLOGY_POLICY_FIXED:
+        return False
+    if topology_policy == TOPOLOGY_POLICY_SLAB_FLIP_50:
+        return bool(_hash_bit(f"{tag}:{TOPOLOGY_HASH_SPEC}:branch:{seed}:{slot}:{slot_ep_seq}"))
+    raise ValueError(f"unknown synthetic topology_policy: {topology_policy!r}")
+
+
+def sample_topology_slab_bits(
+    topology_policy: str | None,
+    nx: int,
+    ny: int,
+    nz: int,
+    *,
+    seed: int,
+    slot: int,
+    slot_ep_seq: int,
+    tag: str = "domain-study-v1-tet",
+) -> tuple[bool, tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Statelessly sample (flipped_branch, fx, fy, fz) without touching torch RNG.
+
+    - fixed_kuhn or None: always (False, zeros(nx), zeros(ny), zeros(nz)).
+    - slab_flip_50:
+      - 1/2 probability: keep fixed Kuhn (False, zeros).
+      - 1/2 probability: draw independent axis-slab flip bits fx[i], fy[j], fz[k] in {0, 1}.
+    Because cell (i, j, k) uses mask (fx[i], fy[j], fz[k]), the two tangential bits match on both
+    sides of every shared internal quad face, guaranteeing watertight conforming triangulation.
+    """
+    if min(nx, ny, nz) < 1:
+        raise ValueError("grid dimensions must be >= 1")
+    flipped_branch = scheduled_topology_flipped_branch(seed, slot, slot_ep_seq, tag, topology_policy)
+    if not flipped_branch:
+        return False, (0,) * nx, (0,) * ny, (0,) * nz
+    fx = tuple(_hash_bit(f"{tag}:{TOPOLOGY_HASH_SPEC}:x:{seed}:{slot}:{slot_ep_seq}:{i}") for i in range(nx))
+    fy = tuple(_hash_bit(f"{tag}:{TOPOLOGY_HASH_SPEC}:y:{seed}:{slot}:{slot_ep_seq}:{j}") for j in range(ny))
+    fz = tuple(_hash_bit(f"{tag}:{TOPOLOGY_HASH_SPEC}:z:{seed}:{slot}:{slot_ep_seq}:{k}") for k in range(nz))
+    return True, fx, fy, fz
+
+
+def slab_bits_topology_stats(
+    fx: tuple[int, ...],
+    fy: tuple[int, ...],
+    fz: tuple[int, ...],
+) -> tuple[bool, float]:
+    """Return (differs_from_fixed_kuhn, flipped_cell_fraction).
+
+    In a unit cube, XOR mask 0 (identity) and XOR mask 7 (central inversion) produce the exact same
+    set of 6 Kuhn tetrahedra and undirected edge graph, whereas masks 1..6 change the body diagonal
+    and edge graph. Thus the mesh differs geometrically from fixed Kuhn iff not all slab bits equal.
+    """
+    differs = len(set(fx) | set(fy) | set(fz)) > 1
+    if not differs:
+        return False, 0.0
+    nx, ny, nz = len(fx), len(fy), len(fz)
+    total = nx * ny * nz
+    n_changed = 0
+    for bx in fx:
+        for by in fy:
+            for bz in fz:
+                if not (bx == by == bz):
+                    n_changed += 1
+    return True, n_changed / total
+
+
 def generator_spec(
     overshoot_multiplier: float | None = None,
     *,
     budget_policy: str | None = None,
+    topology_policy: str | None = None,
 ) -> dict[str, Any]:
-    """Return immutable generator specification for v1, v2 overshoot-recovery, or v3 budget-allocation mode."""
-    if overshoot_multiplier is not None and budget_policy is not None:
-        raise ValueError("overshoot_multiplier and budget_policy are mutually exclusive")
+    """Return immutable generator specification for v1, v2 overshoot-recovery, v3 budget-allocation, or v4 topology mode."""
+    if overshoot_multiplier is not None and (budget_policy is not None or topology_policy is not None):
+        raise ValueError("overshoot_multiplier is mutually exclusive with budget_policy and topology_policy")
     spec = dict(GENERATOR_SPEC)
+    if topology_policy is not None:
+        if topology_policy not in TOPOLOGY_POLICIES:
+            raise ValueError(f"unknown topology_policy: {topology_policy!r}")
+        eff_budget_policy = BUDGET_POLICY_RANDOM if budget_policy is None else budget_policy
+        if eff_budget_policy not in BUDGET_POLICIES:
+            raise ValueError(f"unknown budget_policy: {eff_budget_policy!r}")
+        spec.update(
+            {
+                "version": "procedural-tet-snh-topology-v4",
+                "grid_subdivision": (
+                    "kuhn_6tet_positive_det"
+                    if topology_policy == TOPOLOGY_POLICY_FIXED
+                    else "kuhn_6tet_or_slab_xor_50_50_positive_det"
+                ),
+                "rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+                "budget_policy": eff_budget_policy,
+                "raw_budget_draw_preserved": True,
+                "severe_regimes": list(SEVERE_REGIMES),
+                "severe_effective_budget_k": SEVERE_FIXED_BUDGET_K
+                if eff_budget_policy == BUDGET_POLICY_SEVERE_30
+                else None,
+                "topology_policy": topology_policy,
+                "topology_hash_spec": TOPOLOGY_HASH_SPEC,
+                "topology_flipped_branch_prob": 0.5 if topology_policy == TOPOLOGY_POLICY_SLAB_FLIP_50 else 0.0,
+                "overshoot_multiplier": None,
+                "inversion_penalty": False,
+            }
+        )
+        return spec
     if budget_policy is not None:
         if budget_policy not in BUDGET_POLICIES:
             raise ValueError(f"unknown budget_policy: {budget_policy!r}")
@@ -222,19 +349,22 @@ def random_so3_matrix(gen: torch.Generator) -> torch.Tensor:
     return q
 
 
-def build_kuhn_hex_tet_mesh(
+def _build_kuhn_hex_tet_mesh_with_info(
     nx: int,
     ny: int,
     nz: int,
     extents: tuple[float, float, float],
     gen: torch.Generator,
     jitter_frac: float = 0.12,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Generate a Kuhn-subdivided hexahedral tetrahedral mesh with strictly positive orientation.
+    *,
+    slab_flips: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Generate a Kuhn or conforming slab-XOR hexahedral tetrahedral mesh with strictly positive orientation.
 
     Returns:
         rest: (V, 3) float64 rest vertex positions (centered at origin, randomly rotated in SO(3)).
         tets: (T, 4) int64 tetrahedron vertex indices with det(Dm) > 0 for every tet.
+        jitter_accepted: bool indicating whether random vertex jitter satisfied the min-det guard.
     """
     if min(nx, ny, nz) < 1:
         raise ValueError("grid dimensions must be >= 1")
@@ -258,10 +388,29 @@ def build_kuhn_hex_tet_mesh(
         dtype=torch.long,
     )  # (8,)
     corners = base[:, None] + offsets[None, :]  # (C, 8)
-    kuhn = torch.tensor(_KUHN_TETS, dtype=torch.long)  # (6, 4)
-    tets = corners[:, kuhn].reshape(-1, 4)  # (6*C, 4)
+    if slab_flips is None:
+        kuhn = torch.tensor(_KUHN_TETS, dtype=torch.long)  # (6, 4)
+        tets = corners[:, kuhn].reshape(-1, 4)  # (6*C, 4)
+    else:
+        fx, fy, fz = slab_flips
+        if len(fx) != nx or len(fy) != ny or len(fz) != nz:
+            raise ValueError(f"slab_flips lengths {(len(fx), len(fy), len(fz))} != grid {(nx, ny, nz)}")
+        if any(b not in (0, 1) for b in (*fx, *fy, *fz)):
+            raise ValueError("slab_flips entries must be binary (0 or 1)")
+        if not any(fx) and not any(fy) and not any(fz):
+            kuhn = torch.tensor(_KUHN_TETS, dtype=torch.long)
+            tets = corners[:, kuhn].reshape(-1, 4)
+        else:
+            fx_t = torch.tensor(fx, dtype=torch.long)
+            fy_t = torch.tensor(fy, dtype=torch.long)
+            fz_t = torch.tensor(fz, dtype=torch.long)
+            cell_masks = ((fx_t[:, None, None] << 2) | (fy_t[None, :, None] << 1) | fz_t[None, None, :]).reshape(-1)
+            templates = torch.tensor(_KUHN_XOR_TEMPLATES, dtype=torch.long)  # (8, 6, 4)
+            local_tets = templates[cell_masks]  # (C, 6, 4)
+            tets = torch.gather(corners[:, None, :].expand(-1, 6, -1), 2, local_tets).reshape(-1, 4)
 
     # Apply bounded random vertex jitter (strictly preserving positive tet volumes)
+    jitter_accepted = False
     if jitter_frac > 0.0:
         dx_cell = lx / nx
         dy_cell = ly / ny
@@ -274,6 +423,7 @@ def build_kuhn_hex_tet_mesh(
         min_expected = (dx_cell * dy_cell * dz_cell) * 0.15
         if bool((det_cand > min_expected).all()):
             rest = cand_rest
+            jitter_accepted = True
 
     # Random SO(3) orientation & zero mean
     rot = random_so3_matrix(gen)
@@ -284,6 +434,28 @@ def build_kuhn_hex_tet_mesh(
     det = torch.linalg.det(dm)
     if not bool((det > 0).all()):
         raise ValueError("generated rest mesh contains non-positive tetrahedron volume")
+    return rest, tets, jitter_accepted
+
+
+def build_kuhn_hex_tet_mesh(
+    nx: int,
+    ny: int,
+    nz: int,
+    extents: tuple[float, float, float],
+    gen: torch.Generator,
+    jitter_frac: float = 0.12,
+    *,
+    slab_flips: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate a Kuhn-subdivided (or conforming slab-XOR) hexahedral tetrahedral mesh with strictly positive orientation.
+
+    Returns:
+        rest: (V, 3) float64 rest vertex positions (centered at origin, randomly rotated in SO(3)).
+        tets: (T, 4) int64 tetrahedron vertex indices with det(Dm) > 0 for every tet.
+    """
+    rest, tets, _ = _build_kuhn_hex_tet_mesh_with_info(
+        nx, ny, nz, extents, gen, jitter_frac=jitter_frac, slab_flips=slab_flips
+    )
     return rest, tets
 
 
@@ -437,10 +609,17 @@ class SyntheticTetEpisode:
     overshoot_applied: bool = False
     raw_budget_k: int = 0
     initial_physics_sha256: str = ""
+    connectivity_sha256: str = ""
+    topology_policy: str | None = None
+    topology_flipped_branch: bool = False
+    topology_differs_from_kuhn: bool = False
+    flipped_cell_fraction: float = 0.0
+    generation_attempt: int = 0
+    jitter_accepted: bool = False
 
     def exposure_digest(self) -> str:
         h = hashlib.sha256()
-        if self.overshoot_target_iter is None and self.slot < 0:
+        if self.overshoot_target_iter is None and self.slot < 0 and self.topology_policy is None:
             h.update(f"{self.episode_id}:{self.regime}:{self.bc_mode}:{self.iteration}:{self.budget_k}".encode())
             h.update(self.candidate.detach().cpu().numpy().tobytes())
             h.update(self.history.log_scale.detach().cpu().numpy().tobytes())
@@ -449,6 +628,8 @@ class SyntheticTetEpisode:
             f"{self.episode_id}:{self.slot}:{self.slot_ep_seq}:{self.regime}:{self.bc_mode}:"
             f"{self.iteration}:{self.budget_k}:{self.overshoot_target_iter}:{int(self.overshoot_applied)}".encode()
         )
+        if self.topology_policy is not None:
+            h.update(f":{self.topology_policy}:{int(self.topology_flipped_branch)}:{self.connectivity_sha256}".encode())
         h.update(self.candidate.detach().cpu().numpy().tobytes())
         h.update(self.history.log_scale.detach().cpu().numpy().tobytes())
         h.update(self.history.last_update.detach().cpu().numpy().tobytes())
@@ -652,9 +833,20 @@ def generate_synthetic_tet_episode(
     episode_id: int,
     device: torch.device,
     initial_scale: float = 1e-4,
+    *,
+    topology_policy: str | None = None,
+    topology_seed: int | None = None,
+    topology_slot: int = -1,
+    topology_slot_ep_seq: int = 0,
+    topology_tag: str = "domain-study-v1-tet",
 ) -> SyntheticTetEpisode:
     """Procedurally generate one generic, positive-orientation, FP32-safe 3D elastic solid episode."""
-    for _attempt in range(32):
+    if topology_policy is not None:
+        if topology_policy not in TOPOLOGY_POLICIES:
+            raise ValueError(f"unknown topology_policy: {topology_policy!r}")
+        if topology_seed is None:
+            raise ValueError("topology_seed is required when topology_policy is specified")
+    for attempt in range(32):
         nx, ny, nz = _sample_grid_shape(gen)
         char_len = _rand_log_uniform(gen, *GENERATOR_SPEC["length_scale_range_m"])
         raw_ar = [_rand_log_uniform(gen, *GENERATOR_SPEC["aspect_ratio_range"]) for _ in range(3)]
@@ -662,7 +854,29 @@ def generate_synthetic_tet_episode(
         extents = (char_len * raw_ar[0] / gm_ar, char_len * raw_ar[1] / gm_ar, char_len * raw_ar[2] / gm_ar)
         jitter_frac = _rand_uniform(gen, 0.0, GENERATOR_SPEC["jitter_max_cell_frac"])
 
-        rest, tets = build_kuhn_hex_tet_mesh(nx, ny, nz, extents, gen, jitter_frac=jitter_frac)
+        if topology_policy is not None:
+            assert topology_seed is not None
+            flipped_branch, fx, fy, fz = sample_topology_slab_bits(
+                topology_policy,
+                nx,
+                ny,
+                nz,
+                seed=topology_seed,
+                slot=topology_slot,
+                slot_ep_seq=topology_slot_ep_seq,
+                tag=topology_tag,
+            )
+            slab_flips: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None = (fx, fy, fz)
+            topology_differs, flipped_cell_frac = slab_bits_topology_stats(fx, fy, fz)
+        else:
+            flipped_branch = False
+            slab_flips = None
+            topology_differs = False
+            flipped_cell_frac = 0.0
+
+        rest, tets, jitter_accepted = _build_kuhn_hex_tet_mesh_with_info(
+            nx, ny, nz, extents, gen, jitter_frac=jitter_frac, slab_flips=slab_flips
+        )
         n_verts = rest.shape[0]
         n_tets = tets.shape[0]
 
@@ -796,6 +1010,7 @@ def generate_synthetic_tet_episode(
             density=density,
             dt=dt,
         )
+        conn_sha = episode_connectivity_sha256(grid_shape=(nx, ny, nz), tets=tets, edges=edges)
         cand_dev = cand_f32_cpu.to(device=device)
         return SyntheticTetEpisode(
             episode_id=episode_id,
@@ -828,6 +1043,13 @@ def generate_synthetic_tet_episode(
             dt=dt,
             raw_budget_k=raw_budget_k,
             initial_physics_sha256=phys_sha,
+            connectivity_sha256=conn_sha,
+            topology_policy=topology_policy,
+            topology_flipped_branch=flipped_branch,
+            topology_differs_from_kuhn=topology_differs,
+            flipped_cell_fraction=flipped_cell_frac,
+            generation_attempt=attempt,
+            jitter_accepted=jitter_accepted,
         )
     raise RuntimeError("failed to sample a numerically valid synthetic tet episode after 32 attempts")
 
@@ -884,6 +1106,30 @@ def episode_physical_input_sha256(
     return h.hexdigest()
 
 
+def episode_connectivity_sha256(
+    *,
+    grid_shape: tuple[int, int, int],
+    tets: torch.Tensor,
+    edges: torch.Tensor,
+) -> str:
+    """Deterministic SHA-256 of an episode's topological connectivity (grid_shape, tets, unique undirected edges)."""
+    h = hashlib.sha256()
+    h.update(f"conn-v1|{grid_shape[0]}x{grid_shape[1]}x{grid_shape[2]}\n".encode())
+    for tensor in (tets, edges):
+        arr = tensor.detach().cpu().contiguous().numpy()
+        h.update(f"{arr.dtype.str}:{arr.shape}:".encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def connectivity_batch_sha256(items: list[tuple[int, int, str]]) -> str:
+    """Deterministic batch-level hash combining (slot, slot_ep_seq, connectivity_sha256) in slot order."""
+    h = hashlib.sha256()
+    for slot, seq, conn_sha in items:
+        h.update(f"{int(slot)}:{int(seq)}:{conn_sha}\n".encode())
+    return h.hexdigest()
+
+
 def physical_batch_sha256(items: list[tuple[int, int, str]]) -> str:
     """Deterministic batch-level hash combining (slot, slot_ep_seq, initial_physics_sha256) in slot order."""
     h = hashlib.sha256()
@@ -902,6 +1148,37 @@ def regenerate_episode_signature(
     gen = make_slot_episode_generator(seed, slot, slot_ep_seq, tag=tag)
     ep = generate_synthetic_tet_episode(gen, 0, torch.device("cpu"))
     return ep.regime, ep.raw_budget_k, ep.initial_physics_sha256
+
+
+def regenerate_topology_episode_signature(
+    seed: int,
+    slot: int,
+    slot_ep_seq: int,
+    tag: str,
+    topology_policy: str,
+) -> tuple[str, int, str, str, bool, bool, int, bool]:
+    """Independently regenerate topology & physical signature on CPU from (seed, slot, seq, tag, topology_policy)."""
+    gen = make_slot_episode_generator(seed, slot, slot_ep_seq, tag=tag)
+    ep = generate_synthetic_tet_episode(
+        gen,
+        0,
+        torch.device("cpu"),
+        topology_policy=topology_policy,
+        topology_seed=seed,
+        topology_slot=slot,
+        topology_slot_ep_seq=slot_ep_seq,
+        topology_tag=tag,
+    )
+    return (
+        ep.regime,
+        ep.raw_budget_k,
+        ep.initial_physics_sha256,
+        ep.connectivity_sha256,
+        ep.topology_flipped_branch,
+        ep.topology_differs_from_kuhn,
+        ep.generation_attempt,
+        ep.jitter_accepted,
+    )
 
 
 def _seed63(key: str) -> int:
@@ -964,9 +1241,10 @@ class SyntheticTetPool:
         separated_rng: bool = False,
         overshoot_multiplier: float | None = None,
         budget_policy: str | None = None,
+        topology_policy: str | None = None,
     ) -> None:
-        if overshoot_multiplier is not None and budget_policy is not None:
-            raise ValueError("overshoot_multiplier and budget_policy are mutually exclusive")
+        if overshoot_multiplier is not None and (budget_policy is not None or topology_policy is not None):
+            raise ValueError("overshoot_multiplier is mutually exclusive with budget_policy and topology_policy")
         if overshoot_multiplier is not None:
             mult = float(overshoot_multiplier)
             if not (math.isfinite(mult) and mult >= 1.0):
@@ -974,6 +1252,8 @@ class SyntheticTetPool:
             overshoot_multiplier = mult
         if budget_policy is not None and budget_policy not in BUDGET_POLICIES:
             raise ValueError(f"unknown budget_policy: {budget_policy!r}")
+        if topology_policy is not None and topology_policy not in TOPOLOGY_POLICIES:
+            raise ValueError(f"unknown topology_policy: {topology_policy!r}")
         self.pool_size = int(pool_size)
         self.seed = int(seed)
         self.device = device
@@ -981,7 +1261,10 @@ class SyntheticTetPool:
         self.tag = str(tag)
         self.overshoot_multiplier = overshoot_multiplier
         self.budget_policy = budget_policy
-        self.separated_rng = bool(separated_rng or overshoot_multiplier is not None or budget_policy is not None)
+        self.topology_policy = topology_policy
+        self.separated_rng = bool(
+            separated_rng or overshoot_multiplier is not None or budget_policy is not None or topology_policy is not None
+        )
         self.generator = make_synthetic_generator(seed, tag=self.tag)
         self.synth_step_idx = 0
         self.slot_episode_seq: list[int] = [0] * self.pool_size
@@ -1002,6 +1285,11 @@ class SyntheticTetPool:
                 self.next_episode_id,
                 self.device,
                 initial_scale=self.initial_scale,
+                topology_policy=self.topology_policy,
+                topology_seed=self.seed if self.topology_policy is not None else None,
+                topology_slot=slot,
+                topology_slot_ep_seq=seq,
+                topology_tag=self.tag,
             )
             ep.slot = slot
             ep.slot_ep_seq = seq

@@ -38,6 +38,8 @@ from research.domain_study import (
     PROTOCOL,
     RECOVERY_PROTOCOL,
     RECOVERY_TRAINING_SCHEMA,
+    TOPOLOGY_PROTOCOL,
+    TOPOLOGY_TRAINING_SCHEMA,
     TRAINING_SCHEMA,
 )
 from research.domain_study import synthetic_tet as stet
@@ -80,6 +82,7 @@ class DomainAccounting:
         self.protocol = str(meta["protocol"])
         self.is_recovery = self.schema == RECOVERY_TRAINING_SCHEMA
         self.is_budget = self.schema == BUDGET_TRAINING_SCHEMA
+        self.is_topology = self.schema == TOPOLOGY_TRAINING_SCHEMA
         self.step = int(meta["step"])
         self.synthetic_every = int(meta["provenance"]["synthetic_every"])
         raw_bs = meta.get("batch_size")
@@ -122,8 +125,12 @@ class DomainAccounting:
         self.overshoot_multiplier: float | None = float(raw_mult) if raw_mult is not None else None
         raw_policy = meta["provenance"].get("synthetic_budget_policy")
         self.budget_policy: str | None = str(raw_policy) if raw_policy is not None else None
-        if self.is_budget and self.budget_policy not in stet.BUDGET_POLICIES:
-            raise ValueError(f"invalid synthetic_budget_policy for {BUDGET_TRAINING_SCHEMA}: {self.budget_policy!r}")
+        if (self.is_budget or self.is_topology) and self.budget_policy not in stet.BUDGET_POLICIES:
+            raise ValueError(f"invalid synthetic_budget_policy for {self.schema}: {self.budget_policy!r}")
+        raw_topo = meta["provenance"].get("synthetic_topology_policy")
+        self.topology_policy: str | None = str(raw_topo) if raw_topo is not None else None
+        if self.is_topology and self.topology_policy not in stet.TOPOLOGY_POLICIES:
+            raise ValueError(f"invalid synthetic_topology_policy for {TOPOLOGY_TRAINING_SCHEMA}: {self.topology_policy!r}")
 
         self.total: Counter[str] = Counter()
         self.window: Counter[str] = Counter()
@@ -167,6 +174,12 @@ class DomainAccounting:
         self.budget_slot_steps_overridden_accepted: Counter[str] = Counter()
         self.budget_completed: Counter[tuple[str, int, int]] = Counter()
         self.budget_resets: Counter[tuple[str, str, int]] = Counter()
+
+        # Topology audit state (active only when schema == TOPOLOGY_TRAINING_SCHEMA)
+        # maps (slot, seq) -> (connectivity_sha256, flipped_branch, differs_from_kuhn, flipped_cell_frac, gen_attempt, jitter_acc)
+        self.topology_episodes: dict[tuple[int, int], tuple[str, bool, bool, float, int, bool]] = {}
+        self.topology_slot_steps_selected: Counter[str] = Counter()
+        self.topology_slot_steps_accepted: Counter[str] = Counter()
 
     def expected_domain(self, step: int) -> str:
         if self.synthetic_every > 0 and step % self.synthetic_every == 0:
@@ -461,6 +474,153 @@ class DomainAccounting:
         if batch_phys_sha != exp_batch_phys:
             raise ValueError(f"step {step}: physical_input_sha256 mismatch ({batch_phys_sha} != {exp_batch_phys})")
 
+        if self.is_topology:
+            assert self.topology_policy is not None
+            conn_shas = sstats.get("connectivity_sha256s")
+            batch_conn_sha = sstats.get("connectivity_batch_sha256")
+            flipped_branches = sstats.get("topology_flipped_branches")
+            differs_flags = sstats.get("topology_differs_from_kuhn")
+            flipped_fracs = sstats.get("flipped_cell_fractions")
+            gen_attempts = sstats.get("generation_attempts")
+            jitter_flags = sstats.get("jitter_accepted")
+            if not (
+                isinstance(conn_shas, list)
+                and isinstance(batch_conn_sha, str)
+                and isinstance(flipped_branches, list)
+                and isinstance(differs_flags, list)
+                and isinstance(flipped_fracs, list)
+                and isinstance(gen_attempts, list)
+                and isinstance(jitter_flags, list)
+                and len(conn_shas)
+                == len(flipped_branches)
+                == len(differs_flags)
+                == len(flipped_fracs)
+                == len(gen_attempts)
+                == len(jitter_flags)
+                == len(slots)
+            ):
+                raise ValueError(f"step {step}: missing or malformed v4 topology synthetic_stats fields")
+
+            conn_items: list[tuple[int, int, str]] = []
+            for slot, seq, conn_sha, fbr, diff_k, fcf, gatt, jacc in zip(
+                slots,
+                seqs,
+                conn_shas,
+                flipped_branches,
+                differs_flags,
+                flipped_fracs,
+                gen_attempts,
+                jitter_flags,
+                strict=True,
+            ):
+                if not isinstance(conn_sha, str) or not re.fullmatch("[0-9a-f]{64}", conn_sha):
+                    raise ValueError(f"step {step}: invalid connectivity_sha256 for slot {slot}")
+                if type(fbr) is not bool or type(diff_k) is not bool or type(jacc) is not bool:
+                    raise ValueError(f"step {step}: non-bool topology flags for slot {slot}")
+                if type(gatt) is not int or gatt < 0:
+                    raise ValueError(f"step {step}: invalid generation_attempt={gatt!r} for slot {slot}")
+                if type(fcf) not in (int, float) or not (math.isfinite(float(fcf)) and 0.0 <= float(fcf) <= 1.0):
+                    raise ValueError(f"step {step}: invalid flipped_cell_fraction={fcf!r} for slot {slot}")
+                exp_fbr = stet.scheduled_topology_flipped_branch(
+                    int(self.meta["seed"]), int(slot), int(seq), self.synthetic_tag, self.topology_policy
+                )
+                if fbr != exp_fbr:
+                    raise ValueError(
+                        f"step {step}: slot {slot} topology_flipped_branch mismatch ({fbr} != {exp_fbr}) "
+                        f"for policy={self.topology_policy}"
+                    )
+                if not fbr and (diff_k or float(fcf) != 0.0):
+                    raise ValueError(
+                        f"step {step}: slot {slot} unflipped branch reported differs={diff_k}, frac={fcf}"
+                    )
+                if diff_k and float(fcf) <= 0.0:
+                    raise ValueError(f"step {step}: slot {slot} topology_differs_from_kuhn=True with frac={fcf}")
+                if not diff_k and float(fcf) != 0.0:
+                    raise ValueError(f"step {step}: slot {slot} topology_differs_from_kuhn=False with frac={fcf}")
+
+                ep_key = (slot, seq)
+                tsig = (conn_sha, fbr, diff_k, round(float(fcf), 6), gatt, jacc)
+                prev_tsig = self.topology_episodes.get(ep_key)
+                if prev_tsig is None:
+                    self.topology_episodes[ep_key] = tsig
+                elif prev_tsig != tsig:
+                    raise ValueError(f"step {step}: episode {ep_key} immutable topology changed ({tsig} != {prev_tsig})")
+
+                conn_items.append((slot, seq, conn_sha))
+                slot_accepted = bool(slot in proposal and finite)
+                self.topology_slot_steps_selected["total"] += 1
+                if fbr:
+                    self.topology_slot_steps_selected["flipped_branch"] += 1
+                if diff_k:
+                    self.topology_slot_steps_selected["distinct_topology"] += 1
+                if slot_accepted:
+                    self.topology_slot_steps_accepted["total"] += 1
+                    if fbr:
+                        self.topology_slot_steps_accepted["flipped_branch"] += 1
+                    if diff_k:
+                        self.topology_slot_steps_accepted["distinct_topology"] += 1
+
+            exp_batch_conn = stet.connectivity_batch_sha256(conn_items)
+            if batch_conn_sha != exp_batch_conn:
+                raise ValueError(
+                    f"step {step}: connectivity_batch_sha256 mismatch ({batch_conn_sha} != {exp_batch_conn})"
+                )
+
+    def topology_summary(self) -> dict[str, Any]:
+        total_eps = len(self.topology_episodes)
+        flipped_eps = 0
+        distinct_eps = 0
+        resampled_eps = 0
+        jitter_eps = 0
+        fcf_all: list[float] = []
+        fcf_distinct: list[float] = []
+        h_conn = hashlib.sha256()
+        for (slot, seq), (conn_sha, fbr, diff_k, fcf, gatt, jacc) in sorted(self.topology_episodes.items()):
+            flipped_eps += int(fbr)
+            distinct_eps += int(diff_k)
+            resampled_eps += int(gatt > 0)
+            jitter_eps += int(jacc)
+            fcf_all.append(fcf)
+            if diff_k:
+                fcf_distinct.append(fcf)
+            h_conn.update(f"{slot}:{seq}:{int(fbr)}:{int(diff_k)}:{conn_sha}\n".encode())
+
+        def _rate(num: int, den: int) -> float:
+            return round(num / den, 6) if den > 0 else 0.0
+
+        sel_tot = int(self.topology_slot_steps_selected["total"])
+        acc_tot = int(self.topology_slot_steps_accepted["total"])
+        return {
+            "topology_policy": self.topology_policy,
+            "topology_hash_spec": stet.TOPOLOGY_HASH_SPEC,
+            "unique_episodes_seen_total": total_eps,
+            "flipped_branch_episodes": flipped_eps,
+            "flipped_branch_rate": _rate(flipped_eps, total_eps),
+            "distinct_topology_episodes": distinct_eps,
+            "distinct_topology_rate": _rate(distinct_eps, total_eps),
+            "resampled_episodes_count": resampled_eps,
+            "resampled_episodes_rate": _rate(resampled_eps, total_eps),
+            "jitter_accepted_episodes": jitter_eps,
+            "jitter_accepted_rate": _rate(jitter_eps, total_eps),
+            "mean_flipped_cell_fraction_all": round(math.fsum(fcf_all) / len(fcf_all), 6) if fcf_all else 0.0,
+            "mean_flipped_cell_fraction_distinct": round(math.fsum(fcf_distinct) / len(fcf_distinct), 6)
+            if fcf_distinct
+            else 0.0,
+            "slot_steps_selected_total": sel_tot,
+            "slot_steps_selected_flipped_branch": int(self.topology_slot_steps_selected["flipped_branch"]),
+            "slot_steps_selected_flipped_branch_rate": _rate(
+                int(self.topology_slot_steps_selected["flipped_branch"]), sel_tot
+            ),
+            "slot_steps_selected_distinct_topology": int(self.topology_slot_steps_selected["distinct_topology"]),
+            "slot_steps_selected_distinct_topology_rate": _rate(
+                int(self.topology_slot_steps_selected["distinct_topology"]), sel_tot
+            ),
+            "slot_steps_accepted_total": acc_tot,
+            "slot_steps_accepted_flipped_branch": int(self.topology_slot_steps_accepted["flipped_branch"]),
+            "slot_steps_accepted_distinct_topology": int(self.topology_slot_steps_accepted["distinct_topology"]),
+            "connectivity_hashes_digest": h_conn.hexdigest(),
+        }
+
     def budget_allocation_summary(self) -> dict[str, Any]:
         max_k = max(int(k) for k in stet.GENERATOR_SPEC["iteration_budgets"])
         valid_ks = [str(k) for k in stet.GENERATOR_SPEC["iteration_budgets"]]
@@ -682,7 +842,7 @@ class DomainAccounting:
 
         if domain == "synthetic_tet" and self.is_recovery:
             self._audit_recovery_synthetic_event(step, slots, proposal, finite, reasons, event)
-        elif domain == "synthetic_tet" and self.is_budget:
+        elif domain == "synthetic_tet" and (self.is_budget or self.is_topology):
             self._audit_budget_synthetic_event(step, slots, proposal, finite, reasons, event)
 
         if accepted:
@@ -783,8 +943,10 @@ class DomainAccounting:
         synth_block = _domain_block(st, self.synth_ms)
         if self.is_recovery:
             synth_block["overshoot_summary"] = self.overshoot_summary()
-        if self.is_budget:
+        if self.is_budget or self.is_topology:
             synth_block["budget_allocation_summary"] = self.budget_allocation_summary()
+        if self.is_topology:
+            synth_block["topology_summary"] = self.topology_summary()
         if synth_pool is not None:
             synth_block["episodes_created"] = int(synth_pool.next_episode_id)
             synth_block["regime_counts"] = dict(synth_pool.regime_counts)
@@ -875,6 +1037,7 @@ def _synthetic_step_record(
     recovery_meta: dict[int, tuple[int, int | None]] | None = None,
     overshoot_events: list[dict[str, Any]] | None = None,
     budget_meta: dict[int, tuple[int, int, str]] | None = None,
+    topology_meta: dict[int, tuple[str, bool, bool, float, int, bool]] | None = None,
 ) -> dict[str, Any]:
     by_slot = {r.slot: r for r in results}
     energies = [by_slot[s].energy_val if s in by_slot else None for s in selected]
@@ -934,6 +1097,21 @@ def _synthetic_step_record(
                 ],
             }
         )
+        if topology_meta is not None:
+            conn_shas = [topology_meta[s][0] for s in selected]
+            synth_stats.update(
+                {
+                    "connectivity_sha256s": conn_shas,
+                    "connectivity_batch_sha256": stet.connectivity_batch_sha256(
+                        list(zip(selected, seqs, conn_shas, strict=True))
+                    ),
+                    "topology_flipped_branches": [bool(topology_meta[s][1]) for s in selected],
+                    "topology_differs_from_kuhn": [bool(topology_meta[s][2]) for s in selected],
+                    "flipped_cell_fractions": [round(float(topology_meta[s][3]), 6) for s in selected],
+                    "generation_attempts": [int(topology_meta[s][4]) for s in selected],
+                    "jitter_accepted": [bool(topology_meta[s][5]) for s in selected],
+                }
+            )
 
     return {
         "step": step,
@@ -1005,6 +1183,13 @@ def main() -> None:
         choices=stet.BUDGET_POLICIES,
         help="Optional distortion-budget v3 mode: 'random_10_20_30' (control) or 'severe_fixed_30' (strong_distortion & tangled fixed K_train=30).",
     )
+    p.add_argument(
+        "--synthetic-topology-policy",
+        type=str,
+        default=None,
+        choices=stet.TOPOLOGY_POLICIES,
+        help="Optional tet-topology v4 mode: 'fixed_kuhn' (control) or 'slab_flip_50' (50%% fixed Kuhn / 50%% conforming slab-XOR).",
+    )
     args = p.parse_args()
 
     if not args.post_rms or args.local_scale_mode == "none":
@@ -1028,8 +1213,10 @@ def main() -> None:
         p.error(f"cloth pool size ({eff_check_cps}) must be >= batch size ({eff_check_bs})")
     if args.synthetic_every < 0 or (args.synthetic_every > 0 and args.synthetic_pool_size < eff_check_bs):
         p.error("invalid synthetic-every or synthetic-pool-size (< batch_size)")
-    if args.synthetic_overshoot_multiplier is not None and args.synthetic_budget_policy is not None:
-        p.error("--synthetic-overshoot-multiplier and --synthetic-budget-policy are mutually exclusive")
+    if args.synthetic_overshoot_multiplier is not None and (
+        args.synthetic_budget_policy is not None or args.synthetic_topology_policy is not None
+    ):
+        p.error("--synthetic-overshoot-multiplier is mutually exclusive with --synthetic-budget-policy and --synthetic-topology-policy")
     if args.synthetic_overshoot_multiplier is not None:
         if args.synthetic_every <= 0:
             p.error("--synthetic-overshoot-multiplier requires --synthetic-every > 0")
@@ -1037,6 +1224,8 @@ def main() -> None:
             p.error("--synthetic-overshoot-multiplier must be finite and >= 1.0")
     if args.synthetic_budget_policy is not None and args.synthetic_every <= 0:
         p.error("--synthetic-budget-policy requires --synthetic-every > 0")
+    if args.synthetic_topology_policy is not None and args.synthetic_every <= 0:
+        p.error("--synthetic-topology-policy requires --synthetic-every > 0")
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -1082,8 +1271,17 @@ def main() -> None:
     }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
-    is_budget = args.synthetic_budget_policy is not None
-    if is_budget:
+    is_topology = args.synthetic_topology_policy is not None
+    is_budget = args.synthetic_budget_policy is not None and not is_topology
+    eff_budget_policy = (
+        args.synthetic_budget_policy
+        if args.synthetic_budget_policy is not None
+        else (stet.BUDGET_POLICY_RANDOM if is_topology else None)
+    )
+    if is_topology:
+        active_protocol = TOPOLOGY_PROTOCOL
+        active_schema = TOPOLOGY_TRAINING_SCHEMA
+    elif is_budget:
         active_protocol = BUDGET_PROTOCOL
         active_schema = BUDGET_TRAINING_SCHEMA
     elif is_recovery:
@@ -1094,6 +1292,11 @@ def main() -> None:
         active_schema = TRAINING_SCHEMA
     if args.synthetic_every == 0:
         training_domain = "cloth_only"
+    elif is_topology:
+        training_domain = (
+            f"cloth_plus_synthetic_tet_1of{args.synthetic_every}_budget_{eff_budget_policy}"
+            f"_topology_{args.synthetic_topology_policy}"
+        )
     elif is_budget:
         training_domain = f"cloth_plus_synthetic_tet_1of{args.synthetic_every}_budget_{args.synthetic_budget_policy}"
     elif is_recovery:
@@ -1115,7 +1318,8 @@ def main() -> None:
         "synthetic_tag": args.synthetic_tag if args.synthetic_every > 0 else None,
         "synthetic_generator_spec": stet.generator_spec(
             args.synthetic_overshoot_multiplier,
-            budget_policy=args.synthetic_budget_policy,
+            budget_policy=eff_budget_policy,
+            topology_policy=args.synthetic_topology_policy,
         )
         if args.synthetic_every > 0
         else None,
@@ -1137,18 +1341,28 @@ def main() -> None:
                 "synthetic_overshoot_schedule": "exogenous_uniform_once_per_episode_iter_1_to_k_minus_1",
             }
         )
-    if is_budget:
+    if is_budget or is_topology:
         provenance.update(
             {
-                "synthetic_budget_policy": args.synthetic_budget_policy,
+                "synthetic_budget_policy": eff_budget_policy,
                 "synthetic_severe_regimes": list(stet.SEVERE_REGIMES),
                 "synthetic_severe_budget_k": stet.SEVERE_FIXED_BUDGET_K
-                if args.synthetic_budget_policy == stet.BUDGET_POLICY_SEVERE_30
+                if eff_budget_policy == stet.BUDGET_POLICY_SEVERE_30
                 else None,
                 "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
                 "synthetic_raw_budget_draw_preserved": True,
                 "synthetic_overshoot_multiplier": None,
                 "synthetic_inversion_penalty": False,
+            }
+        )
+    if is_topology:
+        provenance.update(
+            {
+                "synthetic_topology_policy": args.synthetic_topology_policy,
+                "synthetic_topology_hash_spec": stet.TOPOLOGY_HASH_SPEC,
+                "synthetic_topology_flipped_branch_prob": 0.5
+                if args.synthetic_topology_policy == stet.TOPOLOGY_POLICY_SLAB_FLIP_50
+                else 0.0,
             }
         )
 
@@ -1171,9 +1385,10 @@ def main() -> None:
             device,
             initial_scale=float(model_cfg["initial_scale"]),
             tag=args.synthetic_tag,
-            separated_rng=(is_recovery or is_budget),
+            separated_rng=(is_recovery or is_budget or is_topology),
             overshoot_multiplier=args.synthetic_overshoot_multiplier,
-            budget_policy=args.synthetic_budget_policy,
+            budget_policy=eff_budget_policy,
+            topology_policy=args.synthetic_topology_policy,
         )
         if args.synthetic_every > 0
         else None
@@ -1307,7 +1522,22 @@ def main() -> None:
                         )
                         for s in selected
                     }
-                    if is_budget
+                    if (is_budget or is_topology)
+                    else None
+                )
+                topology_meta = (
+                    {
+                        s: (
+                            synth_pool.episodes[s].connectivity_sha256,
+                            synth_pool.episodes[s].topology_flipped_branch,
+                            synth_pool.episodes[s].topology_differs_from_kuhn,
+                            synth_pool.episodes[s].flipped_cell_fraction,
+                            synth_pool.episodes[s].generation_attempt,
+                            synth_pool.episodes[s].jitter_accepted,
+                        )
+                        for s in selected
+                    }
+                    if is_topology
                     else None
                 )
                 n_verts = sum(synth_pool.episodes[s].candidate.shape[0] for s in selected)
@@ -1352,6 +1582,7 @@ def main() -> None:
                     recovery_meta=recovery_meta,
                     overshoot_events=overshoot_events if is_recovery else None,
                     budget_meta=budget_meta,
+                    topology_meta=topology_meta,
                 )
 
             if optim._graph is not last_opt_graph and optim._graph is not None:

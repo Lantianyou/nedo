@@ -15,6 +15,8 @@ from research.domain_study import (
     PROTOCOL,
     RECOVERY_PROTOCOL,
     RECOVERY_TRAINING_SCHEMA,
+    TOPOLOGY_PROTOCOL,
+    TOPOLOGY_TRAINING_SCHEMA,
     TRAINING_SCHEMA,
 )
 from research.domain_study import synthetic_tet as stet
@@ -53,9 +55,13 @@ def audit_domain_run(
     expected_synthetic_pool_size: int | None = None,
     expected_overshoot_multiplier: float | None = None,
     expected_budget_policy: str | None = None,
+    expected_topology_policy: str | None = None,
     expected_ema_decay: float | None = None,
     verify_physical_hashes: bool = True,
+    verify_connectivity_hashes: bool = True,
     episode_sig_cache: dict[tuple[int, str, int, int], tuple[str, int, str]] | None = None,
+    topology_sig_cache: dict[tuple[int, str, str, int, int], tuple[str, int, str, str, bool, bool, int, bool]]
+    | None = None,
 ) -> dict[str, Any]:
     """Replay every attempt line, reconcile train.jsonl/summary.json, and verify hashes & schedules."""
     check_job(folder)
@@ -66,6 +72,7 @@ def audit_domain_run(
         (TRAINING_SCHEMA, PROTOCOL),
         (RECOVERY_TRAINING_SCHEMA, RECOVERY_PROTOCOL),
         (BUDGET_TRAINING_SCHEMA, BUDGET_PROTOCOL),
+        (TOPOLOGY_TRAINING_SCHEMA, TOPOLOGY_PROTOCOL),
     }
     if (schema, protocol) not in valid_pairs:
         raise ValueError(f"unexpected schema/protocol in {folder}: {schema!r}/{protocol!r}")
@@ -135,19 +142,33 @@ def audit_domain_run(
         actual_mult = prov.get("synthetic_overshoot_multiplier")
         if actual_mult is None or not math.isclose(float(actual_mult), expected_overshoot_multiplier, rel_tol=0.0, abs_tol=0.0):
             raise ValueError(f"overshoot_multiplier mismatch: {actual_mult!r} != {expected_overshoot_multiplier!r}")
-    if schema == BUDGET_TRAINING_SCHEMA:
+    if schema in (BUDGET_TRAINING_SCHEMA, TOPOLOGY_TRAINING_SCHEMA):
         if prov.get("synthetic_overshoot_multiplier") is not None:
-            raise ValueError("v3 budget-allocation run must not set synthetic_overshoot_multiplier")
+            raise ValueError(f"{schema} must not set synthetic_overshoot_multiplier")
         if prov.get("synthetic_inversion_penalty") is not False:
-            raise ValueError("v3 budget-allocation run must explicitly declare synthetic_inversion_penalty=False")
+            raise ValueError(f"{schema} must explicitly declare synthetic_inversion_penalty=False")
         if prov.get("synthetic_raw_budget_draw_preserved") is not True:
-            raise ValueError("v3 budget-allocation run must preserve raw_budget_k draw")
+            raise ValueError(f"{schema} must preserve raw_budget_k draw")
+    if schema == TOPOLOGY_TRAINING_SCHEMA:
+        actual_topo = prov.get("synthetic_topology_policy")
+        if actual_topo not in stet.TOPOLOGY_POLICIES:
+            raise ValueError(f"invalid synthetic_topology_policy: {actual_topo!r}")
+        if prov.get("synthetic_topology_hash_spec") != stet.TOPOLOGY_HASH_SPEC:
+            raise ValueError(
+                f"unexpected synthetic_topology_hash_spec: {prov.get('synthetic_topology_hash_spec')!r}"
+            )
     if expected_budget_policy is not None:
-        if schema != BUDGET_TRAINING_SCHEMA:
-            raise ValueError(f"expected {BUDGET_TRAINING_SCHEMA} for budget_policy check, got {schema!r}")
+        if schema not in (BUDGET_TRAINING_SCHEMA, TOPOLOGY_TRAINING_SCHEMA):
+            raise ValueError(f"expected budget/topology schema for budget_policy check, got {schema!r}")
         actual_policy = prov.get("synthetic_budget_policy")
         if actual_policy != expected_budget_policy:
             raise ValueError(f"budget_policy mismatch: {actual_policy!r} != {expected_budget_policy!r}")
+    if expected_topology_policy is not None:
+        if schema != TOPOLOGY_TRAINING_SCHEMA:
+            raise ValueError(f"expected {TOPOLOGY_TRAINING_SCHEMA} for topology_policy check, got {schema!r}")
+        actual_topo = prov.get("synthetic_topology_policy")
+        if actual_topo != expected_topology_policy:
+            raise ValueError(f"topology_policy mismatch: {actual_topo!r} != {expected_topology_policy!r}")
     ema_val = float(meta["ema_decay"])
     if not (math.isfinite(ema_val) and 0.0 <= ema_val < 1.0):
         raise ValueError(f"invalid meta ema_decay: {meta['ema_decay']!r}")
@@ -242,6 +263,8 @@ def audit_domain_run(
         expected["synthetic_tet"]["regime_counts"] = summary["synthetic_tet"]["regime_counts"]
     expected["physical_hashes_verified_episodes"] = 0
     expected["physical_hashes_all_matched"] = None
+    expected["connectivity_hashes_verified_episodes"] = 0
+    expected["connectivity_hashes_all_matched"] = None
     if schema == BUDGET_TRAINING_SCHEMA and verify_physical_hashes:
         seed_int = int(meta["seed"])
         tag_str = str(prov["synthetic_tag"])
@@ -260,6 +283,45 @@ def audit_domain_run(
                 )
         expected["physical_hashes_verified_episodes"] = len(book.budget_episodes)
         expected["physical_hashes_all_matched"] = True
+    elif schema == TOPOLOGY_TRAINING_SCHEMA and (verify_physical_hashes or verify_connectivity_hashes):
+        seed_int = int(meta["seed"])
+        tag_str = str(prov["synthetic_tag"])
+        topo_pol = str(prov["synthetic_topology_policy"])
+        tcache = topology_sig_cache if topology_sig_cache is not None else {}
+        for (slot, seq), (regime, raw_bk, _eff_bk, phys_sha) in sorted(book.budget_episodes.items()):
+            conn_sha, fbr, diff_k, _fcf, gatt, jacc = book.topology_episodes[(slot, seq)]
+            tkey = (seed_int, tag_str, topo_pol, slot, seq)
+            tsig = tcache.get(tkey)
+            if tsig is None:
+                tsig = stet.regenerate_topology_episode_signature(seed_int, slot, seq, tag_str, topo_pol)
+                tcache[tkey] = tsig
+            exp_regime, exp_raw_bk, exp_phys_sha, exp_conn_sha, exp_fbr, exp_diff_k, exp_gatt, exp_jacc = tsig
+            if verify_connectivity_hashes:
+                if (regime, raw_bk, conn_sha, fbr, diff_k) != (
+                    exp_regime,
+                    exp_raw_bk,
+                    exp_conn_sha,
+                    exp_fbr,
+                    exp_diff_k,
+                ):
+                    raise ValueError(
+                        f"regenerated connectivity/topology mismatch for (seed={seed_int}, slot={slot}, seq={seq}, "
+                        f"policy={topo_pol}): logged=({regime}, {raw_bk}, {conn_sha[:12]}, {fbr}, {diff_k}) "
+                        f"vs expected=({exp_regime}, {exp_raw_bk}, {exp_conn_sha[:12]}, {exp_fbr}, {exp_diff_k})"
+                    )
+            if verify_physical_hashes:
+                if (phys_sha, gatt, jacc) != (exp_phys_sha, exp_gatt, exp_jacc):
+                    raise ValueError(
+                        f"regenerated physical episode mismatch for (seed={seed_int}, slot={slot}, seq={seq}, "
+                        f"policy={topo_pol}): logged=({phys_sha[:12]}, att={gatt}, jit={jacc}) "
+                        f"vs expected=({exp_phys_sha[:12]}, att={exp_gatt}, jit={exp_jacc})"
+                    )
+        if verify_connectivity_hashes:
+            expected["connectivity_hashes_verified_episodes"] = len(book.topology_episodes)
+            expected["connectivity_hashes_all_matched"] = True
+        if verify_physical_hashes:
+            expected["physical_hashes_verified_episodes"] = len(book.budget_episodes)
+            expected["physical_hashes_all_matched"] = True
     return expected
 
 
@@ -290,6 +352,8 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
     pre_first_budget_div_max_energy_rel_diff = 0.0
     base_episodes: dict[tuple[int, int], tuple[str, int, str]] = {}
     cand_episodes: dict[tuple[int, int], tuple[str, int, str]] = {}
+    base_topo_episodes: dict[tuple[int, int], tuple[str, bool, bool, int, bool]] = {}
+    cand_topo_episodes: dict[tuple[int, int], tuple[str, bool, bool, int, bool]] = {}
 
     with (baseline_dir / "attempts.jsonl").open() as lb, (candidate_dir / "attempts.jsonl").open() as lc:
         for line_b, line_c in zip(lb, lc, strict=True):
@@ -342,6 +406,35 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
                             strict=True,
                         ):
                             cand_episodes.setdefault((int(slot), int(seq)), (str(reg), int(rbk), str(psha)))
+                        if "connectivity_sha256s" in sb and "connectivity_sha256s" in sc:
+                            for slot, seq, csha, fbr, diff_k, gatt, jacc in zip(
+                                eb["selected"],
+                                sb["slot_episode_seqs"],
+                                sb["connectivity_sha256s"],
+                                sb["topology_flipped_branches"],
+                                sb["topology_differs_from_kuhn"],
+                                sb["generation_attempts"],
+                                sb["jitter_accepted"],
+                                strict=True,
+                            ):
+                                base_topo_episodes.setdefault(
+                                    (int(slot), int(seq)),
+                                    (str(csha), bool(fbr), bool(diff_k), int(gatt), bool(jacc)),
+                                )
+                            for slot, seq, csha, fbr, diff_k, gatt, jacc in zip(
+                                ec["selected"],
+                                sc["slot_episode_seqs"],
+                                sc["connectivity_sha256s"],
+                                sc["topology_flipped_branches"],
+                                sc["topology_differs_from_kuhn"],
+                                sc["generation_attempts"],
+                                sc["jitter_accepted"],
+                                strict=True,
+                            ):
+                                cand_topo_episodes.setdefault(
+                                    (int(slot), int(seq)),
+                                    (str(csha), bool(fbr), bool(diff_k), int(gatt), bool(jacc)),
+                                )
                         if first_budget_divergence_step is None and (
                             sb.get("slot_episode_seqs") != sc.get("slot_episode_seqs")
                             or sb.get("iterations") != sc.get("iterations")
@@ -422,6 +515,40 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
         all(base_episodes[k] == cand_episodes[k] for k in shared_ep_keys) if shared_ep_keys else None
     )
 
+    shared_topo_keys = sorted(set(base_topo_episodes) & set(cand_topo_episodes))
+    topo_pairing: dict[str, Any] | None = None
+    if shared_topo_keys:
+        unflipped_keys = [k for k in shared_topo_keys if not cand_topo_episodes[k][1]]
+        flipped_keys = [k for k in shared_topo_keys if cand_topo_episodes[k][1]]
+        unflipped_all_identical = all(
+            base_episodes[k] == cand_episodes[k] and base_topo_episodes[k] == cand_topo_episodes[k]
+            for k in unflipped_keys
+        )
+        flipped_conn_diff = sum(
+            base_topo_episodes[k][0] != cand_topo_episodes[k][0] for k in flipped_keys
+        )
+        flipped_geom_diff = sum(cand_topo_episodes[k][2] for k in flipped_keys)
+        attempt_mismatch = sum(
+            base_topo_episodes[k][3] != cand_topo_episodes[k][3] for k in shared_topo_keys
+        )
+        jitter_mismatch = sum(
+            base_topo_episodes[k][4] != cand_topo_episodes[k][4] for k in shared_topo_keys
+        )
+        regime_or_rawk_mismatch = sum(
+            base_episodes[k][:2] != cand_episodes[k][:2] for k in shared_topo_keys
+        )
+        topo_pairing = {
+            "shared_topology_episodes_count": len(shared_topo_keys),
+            "shared_unflipped_episodes_count": len(unflipped_keys),
+            "shared_unflipped_all_connectivity_and_physics_identical": unflipped_all_identical,
+            "shared_flipped_episodes_count": len(flipped_keys),
+            "shared_flipped_distinct_connectivity_sha_count": flipped_conn_diff,
+            "shared_flipped_distinct_geometric_topology_count": flipped_geom_diff,
+            "shared_episodes_resampling_attempt_mismatch_count": attempt_mismatch,
+            "shared_episodes_jitter_acceptance_mismatch_count": jitter_mismatch,
+            "shared_episodes_regime_or_raw_k_mismatch_count": regime_or_rawk_mismatch,
+        }
+
     return {
         "shared_cloth_steps": shared_cloth_steps,
         "shared_synthetic_steps": shared_synth_steps,
@@ -455,7 +582,8 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
         else None,
         "shared_episodes_count": len(shared_ep_keys),
         "shared_episodes_all_physics_and_raw_budget_identical": shared_ep_identical,
-        "input_fingerprint_note": "cloth exposure_sha256 hashes immutable inputs; synthetic physical_input_sha256 hashes immutable per-(seed,slot,seq) initial physics + raw K draw independent of effective budget_k",
+        "topology_pairing": topo_pairing,
+        "input_fingerprint_note": "cloth exposure_sha256 hashes immutable inputs; synthetic physical_input_sha256 hashes immutable per-(seed,slot,seq) initial physics + raw K draw; connectivity_sha256 hashes immutable per-(seed,slot,seq) grid_shape + tets + unique edges",
         "baseline_meta_digest": digest(parse((baseline_dir / "meta.json").read_text())),
         "candidate_meta_digest": digest(parse((candidate_dir / "meta.json").read_text())),
     }
@@ -468,6 +596,7 @@ def main() -> None:
     p.add_argument("--expected-batch-size", type=int, default=None)
     p.add_argument("--expected-cloth-pool-size", type=int, default=None)
     p.add_argument("--expected-synthetic-pool-size", type=int, default=None)
+    p.add_argument("--expected-topology-policy", type=str, default=None)
     p.add_argument("--expected-ema-decay", type=float, default=None)
     args = p.parse_args()
     out = audit_domain_run(
@@ -475,6 +604,7 @@ def main() -> None:
         expected_batch_size=args.expected_batch_size,
         expected_cloth_pool_size=args.expected_cloth_pool_size,
         expected_synthetic_pool_size=args.expected_synthetic_pool_size,
+        expected_topology_policy=args.expected_topology_policy,
         expected_ema_decay=args.expected_ema_decay,
     )
     if args.pair is not None:
