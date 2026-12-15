@@ -953,7 +953,7 @@ def _synthetic_step_record(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--arch", type=str, required=True, choices=POST_RMS_ARCHES)
+    p.add_argument("--arch", type=str, required=True, choices=("official", *POST_RMS_ARCHES))
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
     p.add_argument("--sampling", choices=(SPLIT, OFFICIAL), default=SPLIT)
@@ -1065,7 +1065,7 @@ def main() -> None:
     from nedo.config import resolve_device
     from nedo.train import load_train_config
     from nedo.train.pool import EpisodePool
-    from nedo.train.runner import GraphedOptimizers, contact_scale, learning_rate
+    from nedo.train.runner import GraphedOptimizers, build_optimizers, contact_scale, learning_rate
 
     cfg = load_train_config(OFFICIAL_ROOT / "train.yaml")
     cfg = replace(cfg, seed=args.seed)
@@ -1080,21 +1080,29 @@ def main() -> None:
         )
     cfg = replace(cfg, train=replace(cfg.train, batch_size=batch_size, pool_size=cloth_pool_size))
 
-    model_cfg: dict[str, Any] = {
-        "width": args.width,
-        "n_vecs": args.n_vecs,
-        "depth": args.depth,
-        "two_hop": not args.no_two_hop,
-        "local_scale_mode": args.local_scale_mode,
-        "local_scale_cap": args.local_scale_cap,
-        "dir_cap": args.dir_cap,
-        "initial_scale": 1e-4,
-        "post_rms": bool(args.post_rms),
-        **({"dir_rms": False} if args.no_dir_rms else {}),
-        **({"dir_norm": args.dir_norm} if args.dir_norm != "rms" else {}),
-        **({"lu_rms_norm": True} if args.lu_rms_norm else {}),
-        **({"sdir_rms_fb": True} if args.sdir_rms_fb else {}),
-    }
+    if args.arch == "official":
+        model_cfg: dict[str, Any] = {
+            "width": args.width,
+            "depth": args.depth,
+            "initial_scale": 1e-4,
+        }
+        cfg = replace(cfg, network=replace(cfg.network, **model_cfg))
+    else:
+        model_cfg = {
+            "width": args.width,
+            "n_vecs": args.n_vecs,
+            "depth": args.depth,
+            "two_hop": not args.no_two_hop,
+            "local_scale_mode": args.local_scale_mode,
+            "local_scale_cap": args.local_scale_cap,
+            "dir_cap": args.dir_cap,
+            "initial_scale": 1e-4,
+            "post_rms": bool(args.post_rms),
+            **({"dir_rms": False} if args.no_dir_rms else {}),
+            **({"dir_norm": args.dir_norm} if args.dir_norm != "rms" else {}),
+            **({"lu_rms_norm": True} if args.lu_rms_norm else {}),
+            **({"sdir_rms_fb": True} if args.sdir_rms_fb else {}),
+        }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
     is_budget = args.synthetic_budget_policy is not None
@@ -1140,7 +1148,7 @@ def main() -> None:
         "sampler_sha256": sha(REPO_ROOT / "research/official_lopt/sampling.py"),
         "prepared_sha256": sha(REPO_ROOT / "research/official_lopt/prepared.py"),
         "trainer_sha256": sha(Path(__file__)),
-        "model_source_sha256": sha(REPO_ROOT / "research/official_lopt/models.py"),
+        "model_source_sha256": None if args.arch == "official" else sha(REPO_ROOT / "research/official_lopt/models.py"),
         "data_sha256": training_inputs(cfg.data),
         "train_yaml_sha256": PINS["train_yaml_sha256"],
     }
@@ -1173,7 +1181,11 @@ def main() -> None:
     generator = torch.Generator().manual_seed(args.seed)
     network = build_model(args.arch, **model_cfg).to(device).train()
     ema_net = copy.deepcopy(network).eval()
-    optimizers = _build_optimizers(network, cfg.train, args.lr)
+    optimizers = (
+        build_optimizers(network, cfg.train)
+        if args.arch == "official"
+        else _build_optimizers(network, cfg.train, args.lr)
+    )
     optim = GraphedOptimizers(optimizers, network, device, cfg.train.batch_size)
     pool = EpisodePool(cfg, network, device, generator, saved=None, step=0)
     batch = _build_training_batch(network)

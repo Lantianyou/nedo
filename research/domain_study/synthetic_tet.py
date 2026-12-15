@@ -1433,9 +1433,22 @@ def synthetic_iterate_and_backward(
             )
             gradient = g_before_64.to(candidate.dtype)
 
-        updates, next_log_scales, raw_gradient = network.forward_packed_raw(
-            gradient, last_g, last_u, log_s, pinned, lengths, node_ids, graph
-        )
+        if hasattr(network, "forward_packed_raw"):
+            updates, next_log_scales, raw_gradient = network.forward_packed_raw(
+                gradient, last_g, last_u, log_s, pinned, lengths, node_ids, graph
+            )
+        else:
+            from nedo.nn.network import packed_node_features
+            from nedo.state import History
+
+            features, raw_gradient = packed_node_features(
+                gradient=gradient,
+                history=History(last_g, last_u, log_s),
+                pinned=pinned,
+                lengths=lengths,
+                node_ids=node_ids,
+            )
+            updates, next_log_scales = network.forward_packed(features, graph, log_s, lengths, node_ids)
         proposal = candidate + updates
         if bool(pinned.any()):
             proposal = torch.where(pinned[:, None], pin_targets, proposal)
