@@ -82,9 +82,41 @@ class DomainAccounting:
         self.is_budget = self.schema == BUDGET_TRAINING_SCHEMA
         self.step = int(meta["step"])
         self.synthetic_every = int(meta["provenance"]["synthetic_every"])
-        self.batch_size = int(meta["batch_size"])
-        self.pool_size = int(meta["pool_size"])
-        self.synthetic_pool_size = int(meta["provenance"]["synthetic_pool_size"])
+        raw_bs = meta.get("batch_size")
+        raw_ps = meta.get("pool_size")
+        if type(raw_bs) is not int or raw_bs < 1:
+            raise ValueError(f"invalid meta batch_size: {raw_bs!r}")
+        if type(raw_ps) is not int or raw_ps < raw_bs:
+            raise ValueError(f"invalid meta pool_size: {raw_ps!r} for batch_size={raw_bs}")
+        self.batch_size = raw_bs
+        self.pool_size = raw_ps
+        raw_sps = meta["provenance"].get("synthetic_pool_size")
+        if type(raw_sps) is not int or raw_sps < 0:
+            raise ValueError(f"invalid provenance synthetic_pool_size: {raw_sps!r}")
+        if self.synthetic_every > 0 and raw_sps < self.batch_size:
+            raise ValueError(
+                f"synthetic_pool_size ({raw_sps}) must be >= batch_size ({self.batch_size}) when synthetic_every > 0"
+            )
+        self.synthetic_pool_size = raw_sps
+        prov = meta["provenance"]
+        if "batch_size" in prov:
+            if type(prov["batch_size"]) is not int or prov["batch_size"] != self.batch_size:
+                raise ValueError(f"provenance batch_size mismatch: {prov['batch_size']!r} != {self.batch_size}")
+        elif self.batch_size != 8:
+            raise ValueError(f"non-default batch_size={self.batch_size} must be declared in provenance")
+        if "cloth_pool_size" in prov:
+            if type(prov["cloth_pool_size"]) is not int or prov["cloth_pool_size"] != self.pool_size:
+                raise ValueError(
+                    f"provenance cloth_pool_size mismatch: {prov['cloth_pool_size']!r} != {self.pool_size}"
+                )
+        elif self.pool_size != 12:
+            raise ValueError(f"non-default cloth_pool_size={self.pool_size} must be declared in provenance")
+        cfg_train = meta.get("config", {}).get("train") if isinstance(meta.get("config"), dict) else None
+        if isinstance(cfg_train, dict):
+            if cfg_train.get("batch_size") != self.batch_size:
+                raise ValueError(f"config.train.batch_size mismatch: {cfg_train.get('batch_size')!r} != {self.batch_size}")
+            if cfg_train.get("pool_size") != self.pool_size:
+                raise ValueError(f"config.train.pool_size mismatch: {cfg_train.get('pool_size')!r} != {self.pool_size}")
         self.synthetic_tag = str(meta["provenance"].get("synthetic_tag") or "domain-study-v1-tet")
         raw_mult = meta["provenance"].get("synthetic_overshoot_multiplier")
         self.overshoot_multiplier: float | None = float(raw_mult) if raw_mult is not None else None
@@ -595,6 +627,8 @@ class DomainAccounting:
             raise ValueError(f"step {step}: invalid step_ms")
 
         max_pool = self.pool_size if domain == "cloth" else self.synthetic_pool_size
+        if "batch_size" in event and (type(event["batch_size"]) is not int or event["batch_size"] != self.batch_size):
+            raise ValueError(f"step {step}: event batch_size mismatch ({event['batch_size']!r} != {self.batch_size})")
         if (
             type(finite) is not bool
             or len(slots) != self.batch_size
@@ -936,6 +970,18 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--min-lr", type=float, default=1.0e-7)
     p.add_argument("--ema-decay", type=float, default=0.998)
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Explicit training batch size (default: official train.yaml batch_size=8).",
+    )
+    p.add_argument(
+        "--cloth-pool-size",
+        type=int,
+        default=None,
+        help="Explicit cloth EpisodePool size (default: official train.yaml pool_size=12).",
+    )
     p.add_argument("--log-every", type=int, default=500)
     p.add_argument("--save-every", type=int, default=10000)
     p.add_argument(
@@ -963,10 +1009,25 @@ def main() -> None:
 
     if not args.post_rms or args.local_scale_mode == "none":
         p.error("domain study requires --post-rms with active local scaling")
-    if min(args.log_every, args.save_every, args.steps) <= 0 or not 0 <= args.ema_decay < 1:
-        p.error("invalid step/interval/ema parameters")
-    if args.synthetic_every < 0 or (args.synthetic_every > 0 and args.synthetic_pool_size < 8):
-        p.error("invalid synthetic-every or synthetic-pool-size")
+    if (
+        min(args.log_every, args.save_every, args.steps) <= 0
+        or not (math.isfinite(args.ema_decay) and 0.0 <= args.ema_decay < 1.0)
+        or not (math.isfinite(args.lr) and args.lr > 0.0)
+        or not (math.isfinite(args.min_lr) and args.min_lr > 0.0)
+    ):
+        p.error("invalid step/interval/lr/ema parameters")
+    if args.batch_size is not None and args.batch_size < 1:
+        p.error("--batch-size must be >= 1")
+    if args.cloth_pool_size is not None and args.cloth_pool_size < 1:
+        p.error("--cloth-pool-size must be >= 1")
+    if args.batch_size is not None and args.cloth_pool_size is not None and args.cloth_pool_size < args.batch_size:
+        p.error("--cloth-pool-size must be >= --batch-size")
+    eff_check_bs = args.batch_size if args.batch_size is not None else 8
+    eff_check_cps = args.cloth_pool_size if args.cloth_pool_size is not None else 12
+    if eff_check_cps < eff_check_bs:
+        p.error(f"cloth pool size ({eff_check_cps}) must be >= batch size ({eff_check_bs})")
+    if args.synthetic_every < 0 or (args.synthetic_every > 0 and args.synthetic_pool_size < eff_check_bs):
+        p.error("invalid synthetic-every or synthetic-pool-size (< batch_size)")
     if args.synthetic_overshoot_multiplier is not None and args.synthetic_budget_policy is not None:
         p.error("--synthetic-overshoot-multiplier and --synthetic-budget-policy are mutually exclusive")
     if args.synthetic_overshoot_multiplier is not None:
@@ -998,6 +1059,15 @@ def main() -> None:
     cfg = load_train_config(OFFICIAL_ROOT / "train.yaml")
     cfg = replace(cfg, seed=args.seed)
     cfg = _configure_curriculum(cfg, args.curriculum, args.steps, args.lr, args.min_lr)
+    batch_size = int(cfg.train.batch_size if args.batch_size is None else args.batch_size)
+    cloth_pool_size = int(cfg.train.pool_size if args.cloth_pool_size is None else args.cloth_pool_size)
+    if not 1 <= batch_size <= cloth_pool_size:
+        p.error(f"batch_size ({batch_size}) must satisfy 1 <= batch_size <= cloth_pool_size ({cloth_pool_size})")
+    if args.synthetic_every > 0 and args.synthetic_pool_size < batch_size:
+        p.error(
+            f"synthetic_pool_size ({args.synthetic_pool_size}) must be >= batch_size ({batch_size})"
+        )
+    cfg = replace(cfg, train=replace(cfg.train, batch_size=batch_size, pool_size=cloth_pool_size))
 
     model_cfg: dict[str, Any] = {
         "width": args.width,
@@ -1038,6 +1108,8 @@ def main() -> None:
         "official_registered_recipe": False,
         "training_domain": training_domain,
         "unseen_tet_claim_allowed": args.synthetic_every == 0,
+        "batch_size": int(cfg.train.batch_size),
+        "cloth_pool_size": int(cfg.train.pool_size),
         "synthetic_every": int(args.synthetic_every),
         "synthetic_pool_size": int(args.synthetic_pool_size) if args.synthetic_every > 0 else 0,
         "synthetic_tag": args.synthetic_tag if args.synthetic_every > 0 else None,
@@ -1330,6 +1402,10 @@ def main() -> None:
         "model_config": model_cfg,
         "curriculum": args.curriculum,
         "parameters": count_params(network),
+        "batch_size": int(cfg.train.batch_size),
+        "pool_size": int(cfg.train.pool_size),
+        "cloth_pool_size": int(cfg.train.pool_size),
+        "synthetic_pool_size": int(args.synthetic_pool_size) if args.synthetic_every > 0 else 0,
         "provenance": provenance,
         "opt_graph_captures": opt_graph_captures,
         "cloth_bucket_count": len(batch._buckets),
