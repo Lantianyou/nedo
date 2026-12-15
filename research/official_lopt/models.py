@@ -102,6 +102,32 @@ def _free_rms_packed(
     return (peak * ms.clamp_min(tiny).sqrt()).clamp_min(tiny)[node_ids, None]
 
 
+def _free_peak_single(value: torch.Tensor, pinned: torch.Tensor) -> torch.Tensor:
+    """Overflow-safe exact O(3)-invariant max free-vertex L2 norm: (B, 1, 1)."""
+    v = value.masked_fill(pinned[None, :, None], 0)
+    peak = v.abs().amax(dim=(1, 2), keepdim=True)
+    scaled = v / torch.where(peak > 0, peak, torch.ones_like(peak))
+    max_n = scaled.square().sum(dim=-1).add(1e-24).sqrt().amax(dim=1, keepdim=True).unsqueeze(-1)
+    tiny = torch.finfo(value.dtype).tiny
+    return (peak * max_n).clamp_min(tiny)
+
+
+def _free_peak_packed(
+    value: torch.Tensor,
+    pinned: torch.Tensor,
+    lengths: torch.Tensor,
+    node_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Overflow-safe exact O(3)-invariant max free-vertex L2 norm per packed mesh: (N_total, 1)."""
+    tiny = torch.finfo(value.dtype).tiny
+    v = value.masked_fill(pinned[:, None], 0)
+    peak = torch.segment_reduce(v.abs().amax(-1), "max", lengths=lengths, unsafe=True)
+    scaled = v / torch.where(peak > 0, peak, 1.0)[node_ids, None]
+    vn = scaled.square().sum(-1).add(1e-24).sqrt()
+    max_n = torch.segment_reduce(vn, "max", lengths=lengths, unsafe=True)
+    return (peak * max_n).clamp_min(tiny)[node_ids, None]
+
+
 def _pool_mean(x: torch.Tensor, lengths: torch.Tensor, node_ids: torch.Tensor) -> torch.Tensor:
     """Per-mesh mean pool of packed node tensor (N_total, C) -> (B, C)."""
     pooled = x.new_zeros(lengths.shape[0], x.shape[1]).index_add(0, node_ids, x)
@@ -1302,6 +1328,7 @@ class EquivOptV4(EquivOptV3):
         initial_scale: float = 1e-4,
         post_rms: bool = False,
         dir_rms: bool = True,
+        dir_norm: str = "rms",
     ) -> None:
         super().__init__(
             width=width,
@@ -1313,8 +1340,11 @@ class EquivOptV4(EquivOptV3):
             dir_cap=dir_cap,
             initial_scale=initial_scale,
         )
+        if dir_norm not in ("rms", "peak", "rms_peak_guard"):
+            raise ValueError(f"unsupported dir_norm: {dir_norm}")
         self.post_rms = bool(post_rms)
         self.dir_rms = bool(dir_rms)
+        self.dir_norm = str(dir_norm)
         # Learnable descent anchor so step-0 starts as a clean descent direction
         self.grad_skip = nn.Parameter(torch.tensor(-0.1 if self.dir_rms else -0.5, dtype=torch.float32))
         self._use_fused: bool = False
@@ -1384,6 +1414,23 @@ class EquivOptV4(EquivOptV3):
         raw_dir = (coeffs[..., None] * v).sum(dim=1) + self.grad_skip.to(dtype) * vr
         raw_dir = raw_dir.masked_fill(pinned[:, None], 0)
         local_ls = self._compute_local_scale(ns, lengths=lengths, node_ids=node_ids)
+
+        if self.dir_norm in ("peak", "rms_peak_guard"):
+            pre_dir = raw_dir if local_ls is None else (local_ls.exp() * raw_dir)
+            if lengths is None or node_ids is None:
+                d_peak = _free_peak_single(pre_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
+                d_rms = _free_rms_single(pre_dir.unsqueeze(0), pinned)[0].clamp_min(1e-6)
+            else:
+                d_peak = _free_peak_packed(pre_dir, pinned, lengths, node_ids).clamp_min(1e-6)
+                d_rms = _free_rms_packed(pre_dir, pinned, lengths, node_ids).clamp_min(1e-6)
+            if self.dir_norm == "peak":
+                # Exact peak-normalized O(3)-equivariant field: max_i ||scaled_dir_i|| == dir_cap
+                scaled_dir = (self.dir_cap / d_peak) * pre_dir
+            else:
+                # Hybrid RMS with peak guard: pure RMS on uniform meshes, peak-bounded on sparse hotspots
+                d_scale = torch.maximum(d_rms, d_peak / self.dir_cap)
+                scaled_dir = pre_dir / d_scale
+            return ns, scaled_dir
 
         if not self.dir_rms:
             direction = _radial_soft_clip(raw_dir, self.dir_cap)
@@ -1629,6 +1676,7 @@ class EquivOptV5(EquivOptV4):
         initial_scale: float = 1e-4,
         post_rms: bool = False,
         dir_rms: bool = True,
+        dir_norm: str = "rms",
     ) -> None:
         super().__init__(
             width=width,
@@ -1641,6 +1689,7 @@ class EquivOptV5(EquivOptV4):
             initial_scale=initial_scale,
             post_rms=post_rms,
             dir_rms=dir_rms,
+            dir_norm=dir_norm,
         )
         # 7 input vectors -> n_vecs (no bias -> exact O(3) equivariant)
         self.vec_in = nn.Linear(7, n_vecs, bias=False)

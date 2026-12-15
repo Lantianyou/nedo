@@ -968,6 +968,7 @@ def main() -> None:
     p.add_argument("--dir-cap", type=float, default=1.0)
     p.add_argument("--post-rms", action="store_true")
     p.add_argument("--no-dir-rms", action="store_true")
+    p.add_argument("--dir-norm", type=str, default="rms", choices=("rms", "peak", "rms_peak_guard"))
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--min-lr", type=float, default=1.0e-7)
     p.add_argument("--ema-decay", type=float, default=0.998)
@@ -1083,6 +1084,7 @@ def main() -> None:
         "initial_scale": 1e-4,
         "post_rms": bool(args.post_rms),
         **({"dir_rms": False} if args.no_dir_rms else {}),
+        **({"dir_norm": args.dir_norm} if args.dir_norm != "rms" else {}),
     }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
