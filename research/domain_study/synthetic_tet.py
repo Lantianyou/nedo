@@ -63,6 +63,28 @@ GENERATOR_SPEC: dict[str, Any] = {
 }
 
 
+def generator_spec(overshoot_multiplier: float | None = None) -> dict[str, Any]:
+    """Return immutable generator specification for v1 or v2 overshoot-recovery mode."""
+    spec = dict(GENERATOR_SPEC)
+    if overshoot_multiplier is None:
+        return spec
+    spec.update(
+        {
+            "version": "procedural-tet-snh-overshoot-recovery-v2",
+            "rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+            "overshoot_schedule": "exogenous_uniform_once_per_episode_iter_1_to_k_minus_1",
+            "overshoot_multiplier": float(overshoot_multiplier),
+            "overshoot_free_vertices_only": True,
+            "overshoot_last_gradient_preserved": True,
+            "overshoot_last_update_physical_displacement": True,
+            "overshoot_log_scale_shift": "add_log_multiplier",
+            "overshoot_recompute_snh_gradient": True,
+            "overshoot_detach_cross_step": True,
+        }
+    )
+    return spec
+
+
 @dataclass
 class SimpleMeshGraph:
     """Drop-in MeshGraph compatible with EquivOptV5FeedbackResponseLevel and official MeshGraph."""
@@ -369,12 +391,26 @@ class SyntheticTetEpisode:
     poisson_ratio: float
     density: float
     dt: float
+    slot: int = -1
+    slot_ep_seq: int = 0
+    overshoot_target_iter: int | None = None
+    overshoot_applied: bool = False
 
     def exposure_digest(self) -> str:
         h = hashlib.sha256()
-        h.update(f"{self.episode_id}:{self.regime}:{self.bc_mode}:{self.iteration}:{self.budget_k}".encode())
+        if self.overshoot_target_iter is None and self.slot < 0:
+            h.update(f"{self.episode_id}:{self.regime}:{self.bc_mode}:{self.iteration}:{self.budget_k}".encode())
+            h.update(self.candidate.detach().cpu().numpy().tobytes())
+            h.update(self.history.log_scale.detach().cpu().numpy().tobytes())
+            return h.hexdigest()
+        h.update(
+            f"{self.episode_id}:{self.slot}:{self.slot_ep_seq}:{self.regime}:{self.bc_mode}:"
+            f"{self.iteration}:{self.budget_k}:{self.overshoot_target_iter}:{int(self.overshoot_applied)}".encode()
+        )
         h.update(self.candidate.detach().cpu().numpy().tobytes())
         h.update(self.history.log_scale.detach().cpu().numpy().tobytes())
+        h.update(self.history.last_update.detach().cpu().numpy().tobytes())
+        h.update(self.history.last_gradient.detach().cpu().numpy().tobytes())
         return h.hexdigest()
 
 
@@ -729,11 +765,50 @@ def generate_synthetic_tet_episode(
     raise RuntimeError("failed to sample a numerically valid synthetic tet episode after 32 attempts")
 
 
+def _seed63(key: str) -> int:
+    raw = hashlib.sha256(key.encode()).digest()
+    return int.from_bytes(raw[:8], "little") & ((1 << 63) - 1)
+
+
 def make_synthetic_generator(seed: int, tag: str = "domain-study-v1-tet") -> torch.Generator:
     """Create a completely independent deterministic CPU RNG for synthetic 3D elastic problems."""
-    raw = hashlib.sha256(f"{tag}:{seed}".encode()).digest()
-    s63 = int.from_bytes(raw[:8], "little") & ((1 << 63) - 1)
-    return torch.Generator(device="cpu").manual_seed(s63)
+    return torch.Generator(device="cpu").manual_seed(_seed63(f"{tag}:{seed}"))
+
+
+def make_slot_episode_generator(
+    seed: int,
+    slot: int,
+    slot_ep_seq: int,
+    tag: str = "domain-study-v1-tet",
+) -> torch.Generator:
+    """Create an isolated deterministic CPU RNG keyed solely by (seed, slot, slot_ep_seq)."""
+    return torch.Generator(device="cpu").manual_seed(_seed63(f"{tag}:slot-episode:{seed}:{slot}:{slot_ep_seq}"))
+
+
+def scheduled_synthetic_slots(
+    seed: int,
+    synth_step_idx: int,
+    pool_size: int,
+    batch_size: int,
+    tag: str = "domain-study-v1-tet",
+) -> list[int]:
+    """Deterministic exogenous synthetic slot schedule independent of episode resets."""
+    gen = torch.Generator(device="cpu").manual_seed(_seed63(f"{tag}:schedule:{seed}:{synth_step_idx}"))
+    return torch.randperm(pool_size, generator=gen)[:batch_size].tolist()
+
+
+def scheduled_overshoot_iter(
+    seed: int,
+    slot: int,
+    slot_ep_seq: int,
+    budget_k: int,
+    tag: str = "domain-study-v1-tet",
+) -> int | None:
+    """Exogenous uniform deterministic draw in {1, ..., budget_k - 1}, keyed by (seed, slot, slot_ep_seq)."""
+    if budget_k <= 1:
+        return None
+    gen = torch.Generator(device="cpu").manual_seed(_seed63(f"{tag}:overshoot-draw:{seed}:{slot}:{slot_ep_seq}"))
+    return int(torch.randint(1, budget_k, (1,), generator=gen).item())
 
 
 class SyntheticTetPool:
@@ -745,33 +820,72 @@ class SyntheticTetPool:
         seed: int,
         device: torch.device,
         initial_scale: float = 1e-4,
+        *,
+        tag: str = "domain-study-v1-tet",
+        separated_rng: bool = False,
+        overshoot_multiplier: float | None = None,
     ) -> None:
+        if overshoot_multiplier is not None:
+            mult = float(overshoot_multiplier)
+            if not (math.isfinite(mult) and mult >= 1.0):
+                raise ValueError(f"overshoot_multiplier must be finite and >= 1.0, got {overshoot_multiplier!r}")
+            overshoot_multiplier = mult
         self.pool_size = int(pool_size)
         self.seed = int(seed)
         self.device = device
         self.initial_scale = float(initial_scale)
-        self.generator = make_synthetic_generator(seed)
+        self.tag = str(tag)
+        self.overshoot_multiplier = overshoot_multiplier
+        self.separated_rng = bool(separated_rng or overshoot_multiplier is not None)
+        self.generator = make_synthetic_generator(seed, tag=self.tag)
+        self.synth_step_idx = 0
+        self.slot_episode_seq: list[int] = [0] * self.pool_size
         self.next_episode_id = 0
         self.resets = 0
         self.regime_counts: dict[str, int] = {r: 0 for r in REGIMES}
-        self.episodes: list[SyntheticTetEpisode] = [self._new_episode() for _ in range(self.pool_size)]
+        self.episodes: list[SyntheticTetEpisode] = [self._new_episode(slot) for slot in range(self.pool_size)]
 
-    def _new_episode(self) -> SyntheticTetEpisode:
-        ep = generate_synthetic_tet_episode(
-            self.generator,
-            self.next_episode_id,
-            self.device,
-            initial_scale=self.initial_scale,
-        )
+    def _new_episode(self, slot: int = -1) -> SyntheticTetEpisode:
+        if self.separated_rng:
+            if not 0 <= slot < self.pool_size:
+                raise ValueError(f"separated_rng requires valid slot index, got {slot}")
+            seq = self.slot_episode_seq[slot]
+            self.slot_episode_seq[slot] += 1
+            ep_gen = make_slot_episode_generator(self.seed, slot, seq, tag=self.tag)
+            ep = generate_synthetic_tet_episode(
+                ep_gen,
+                self.next_episode_id,
+                self.device,
+                initial_scale=self.initial_scale,
+            )
+            ep.slot = slot
+            ep.slot_ep_seq = seq
+            if self.overshoot_multiplier is not None:
+                ep.overshoot_target_iter = scheduled_overshoot_iter(
+                    self.seed, slot, seq, ep.budget_k, tag=self.tag
+                )
+            ep.overshoot_applied = False
+        else:
+            ep = generate_synthetic_tet_episode(
+                self.generator,
+                self.next_episode_id,
+                self.device,
+                initial_scale=self.initial_scale,
+            )
         self.next_episode_id += 1
         self.regime_counts[ep.regime] += 1
         return ep
 
     def select(self, batch_size: int) -> list[int]:
+        if self.separated_rng:
+            self.synth_step_idx += 1
+            return scheduled_synthetic_slots(
+                self.seed, self.synth_step_idx, self.pool_size, batch_size, tag=self.tag
+            )
         return torch.randperm(self.pool_size, generator=self.generator)[:batch_size].tolist()
 
     def reset(self, slot: int) -> None:
-        self.episodes[slot] = self._new_episode()
+        self.episodes[slot] = self._new_episode(slot)
         self.resets += 1
 
     def fingerprint(self, selected: list[int]) -> str:
@@ -795,13 +909,229 @@ class SyntheticStepResult:
     inverted_after: float
     max_edge_ratio: float
     bad_edge_fraction: float
+    overshoot_triggered: bool = False
+
+
+@dataclass
+class _PreparedSlotStep:
+    slot: int
+    cand_in: torch.Tensor
+    last_g_in: torch.Tensor
+    last_u_in: torch.Tensor
+    log_s_in: torch.Tensor
+    input_ok: bool
+    overshoot_triggered: bool
+    g_post_free_64: torch.Tensor | None = None
+    u_in_free_64: torch.Tensor | None = None
+    overshoot_event: dict[str, Any] | None = None
+
+
+def _finite_float_or_none(val: float | None) -> float | None:
+    if val is None or not math.isfinite(val):
+        return None
+    return float(val)
+
+
+def _cosine_fp64(a: torch.Tensor, b: torch.Tensor) -> float | None:
+    na = float(a.square().sum().sqrt().item())
+    nb = float(b.square().sum().sqrt().item())
+    if not (math.isfinite(na) and math.isfinite(nb) and na > 0.0 and nb > 0.0):
+        return None
+    dot = float((a * b).sum().item())
+    if not math.isfinite(dot):
+        return None
+    val = dot / (na * nb)
+    if not math.isfinite(val):
+        return None
+    return max(-1.0, min(1.0, val))
+
+
+def _ratio_or_none(num: float | None, den: float | None) -> float | None:
+    if num is None or den is None or not (math.isfinite(num) and math.isfinite(den) and den > 0.0):
+        return None
+    val = num / den
+    return val if math.isfinite(val) else None
+
+
+def _single_episode_energy_and_grad(ep: SyntheticTetEpisode, positions: torch.Tensor) -> tuple[float, torch.Tensor]:
+    z_t = torch.zeros(ep.tets.shape[0], dtype=torch.long, device=positions.device)
+    z_v = torch.zeros(ep.rest.shape[0], dtype=torch.long, device=positions.device)
+    e, g = snh_tet_energy_and_grad(
+        positions,
+        ep.tets,
+        ep.dm_inv,
+        ep.volume,
+        ep.mu,
+        ep.lam,
+        ep.vertex_mass,
+        ep.inv_dt2,
+        ep.inertial,
+        ep.gravity_vec,
+        ep.rest,
+        z_t,
+        z_v,
+        1,
+    )
+    return float(e[0].item()), g
+
+
+def _prepare_slot_inputs(
+    pool: SyntheticTetPool,
+    selected: list[int],
+) -> dict[int, _PreparedSlotStep]:
+    """Prepare per-slot detached inputs ONCE before any sub-batch retries (single-application guarantee)."""
+    prepared: dict[int, _PreparedSlotStep] = {}
+    mult = pool.overshoot_multiplier
+    with torch.no_grad():
+        for slot in selected:
+            ep = pool.episodes[slot]
+            triggered = (
+                mult is not None
+                and ep.overshoot_target_iter is not None
+                and ep.iteration == ep.overshoot_target_iter
+                and not ep.overshoot_applied
+            )
+            if not triggered:
+                prepared[slot] = _PreparedSlotStep(
+                    slot=slot,
+                    cand_in=ep.candidate.detach(),
+                    last_g_in=ep.history.last_gradient[0].detach(),
+                    last_u_in=ep.history.last_update[0].detach(),
+                    log_s_in=ep.history.log_scale.detach(),
+                    input_ok=True,
+                    overshoot_triggered=False,
+                )
+                continue
+
+            if ep.iteration < 1:
+                raise RuntimeError(f"slot {slot}: overshoot triggered without history (iteration={ep.iteration})")
+
+            assert mult is not None
+            x_pre = ep.candidate.detach()
+            u_prev = ep.history.last_update[0].detach()
+            last_g_in = ep.history.last_gradient[0].detach()
+            log_s_pre = ep.history.log_scale.detach()
+            has_pins = bool(ep.pinned.any().item())
+            u_prev_free = u_prev.masked_fill(ep.pinned[:, None], 0.0) if has_pins else u_prev
+
+            if mult == 1.0:
+                cand_in = x_pre
+                last_u_in = u_prev
+                log_s_in = log_s_pre
+            else:
+                cand_in = x_pre + (mult - 1.0) * u_prev_free
+                if has_pins:
+                    cand_in = torch.where(ep.pinned[:, None], ep.pin_targets, cand_in)
+                last_u_in = mult * u_prev_free
+                log_s_in = log_s_pre + math.log(mult)
+
+            e_pre_val, g_pre_64 = _single_episode_energy_and_grad(ep, x_pre)
+            g_pre_free_64 = g_pre_64.masked_fill(ep.pinned[:, None], 0.0) if has_pins else g_pre_64
+            if mult == 1.0:
+                e_post_val, g_post_64, g_post_free_64 = e_pre_val, g_pre_64, g_pre_free_64
+            else:
+                e_post_val, g_post_64 = _single_episode_energy_and_grad(ep, cand_in)
+                g_post_free_64 = g_post_64.masked_fill(ep.pinned[:, None], 0.0) if has_pins else g_post_64
+
+            g_post_32 = g_post_64.to(cand_in.dtype)
+            input_ok = (
+                bool(torch.isfinite(cand_in).all().item())
+                and math.isfinite(e_post_val)
+                and bool(torch.isfinite(g_post_free_64).all().item())
+                and bool(torch.isfinite(g_post_32).all().item())
+                and bool(torch.isfinite(last_u_in).all().item())
+                and bool(torch.isfinite(log_s_in).all().item())
+            )
+
+            last_g_free_64 = (
+                last_g_in.to(torch.float64).masked_fill(ep.pinned[:, None], 0.0)
+                if has_pins
+                else last_g_in.to(torch.float64)
+            )
+            u_prev_free_64 = u_prev_free.to(torch.float64)
+            u_in_free_64 = (
+                last_u_in.to(torch.float64).masked_fill(ep.pinned[:, None], 0.0)
+                if has_pins
+                else last_u_in.to(torch.float64)
+            )
+
+            g_norm_prev = _finite_float_or_none(float(last_g_free_64.square().sum().sqrt().item()))
+            g_norm_pre = _finite_float_or_none(float(g_pre_free_64.square().sum().sqrt().item()))
+            g_norm_post = _finite_float_or_none(float(g_post_free_64.square().sum().sqrt().item())) if input_ok else None
+            u_prev_norm = _finite_float_or_none(float(u_prev_free_64.square().sum().sqrt().item()))
+            u_in_norm = _finite_float_or_none(float(u_in_free_64.square().sum().sqrt().item()))
+            e_pre_f = _finite_float_or_none(e_pre_val)
+            e_post_f = _finite_float_or_none(e_post_val) if input_ok else None
+            e_delta_f = _finite_float_or_none(e_post_f - e_pre_f) if (e_pre_f is not None and e_post_f is not None) else None
+            inv_pre = tet_inverted_fraction(x_pre, ep.tets)
+            inv_post = tet_inverted_fraction(cand_in, ep.tets) if input_ok else None
+
+            event: dict[str, Any] = {
+                "slot": slot,
+                "episode_id": ep.episode_id,
+                "slot_ep_seq": ep.slot_ep_seq,
+                "regime": ep.regime,
+                "iteration": ep.iteration,
+                "budget_k": ep.budget_k,
+                "target_iter": ep.overshoot_target_iter,
+                "multiplier": float(mult),
+                "exposed": bool(mult != 1.0),
+                "input_valid": bool(input_ok),
+                "accepted": False,
+                "reset_reason": None,
+                "energy_pre": e_pre_f,
+                "energy_post": e_post_f,
+                "energy_delta": e_delta_f,
+                "energy_proposal": None,
+                "proposal_energy_decreased_from_post": None,
+                "proposal_energy_decreased_from_pre": None,
+                "grad_norm_prev": g_norm_prev,
+                "grad_norm_pre": g_norm_pre,
+                "grad_norm_post": g_norm_post,
+                "grad_norm_proposal": None,
+                "grad_ratio_post_over_pre": _ratio_or_none(g_norm_post, g_norm_pre),
+                "grad_ratio_post_over_prev": _ratio_or_none(g_norm_post, g_norm_prev),
+                "grad_ratio_proposal_over_post": None,
+                "cos_g_pre_prev": _cosine_fp64(g_pre_free_64, last_g_free_64),
+                "cos_g_post_prev": _cosine_fp64(g_post_free_64, last_g_free_64) if input_ok else None,
+                "cos_g_post_pre": _cosine_fp64(g_post_free_64, g_pre_free_64) if input_ok else None,
+                "cos_g_proposal_post": None,
+                "u_prev_norm": u_prev_norm,
+                "u_in_norm": u_in_norm,
+                "u_next_norm": None,
+                "cos_u_next_u_in": None,
+                "cos_u_next_neg_g_post": None,
+                "log_scale_pre": float(log_s_pre.mean().item()),
+                "log_scale_in": float(log_s_in.mean().item()),
+                "log_scale_next": None,
+                "log_scale_delta": None,
+                "inverted_pre": inv_pre,
+                "inverted_post": inv_post,
+                "inverted_proposal": None,
+            }
+            prepared[slot] = _PreparedSlotStep(
+                slot=slot,
+                cand_in=cand_in,
+                last_g_in=last_g_in,
+                last_u_in=last_u_in,
+                log_s_in=log_s_in,
+                input_ok=input_ok,
+                overshoot_triggered=True,
+                g_post_free_64=g_post_free_64 if input_ok else None,
+                u_in_free_64=u_in_free_64 if input_ok else None,
+                overshoot_event=event,
+            )
+    return prepared
 
 
 def _grads_finite_tensor(grads: list[torch.Tensor]) -> torch.Tensor:
     return torch.stack([torch.isfinite(g).all() for g in grads]).all()
 
 
-def _pack_synthetic_batch(group: list[SyntheticTetEpisode]):
+def _pack_synthetic_batch(
+    group: list[SyntheticTetEpisode],
+    prepared_group: list[_PreparedSlotStep] | None = None,
+):
     device = group[0].candidate.device
     sizes = [ep.candidate.shape[0] for ep in group]
     t_sizes = [ep.tets.shape[0] for ep in group]
@@ -826,7 +1156,17 @@ def _pack_synthetic_batch(group: list[SyntheticTetEpisode]):
         tets_list.append(ep.tets + v_off)
         v_off += nv
 
-    candidate = torch.cat([ep.candidate for ep in group], dim=0)
+    if prepared_group is None:
+        candidate = torch.cat([ep.candidate for ep in group], dim=0)
+        last_g = torch.cat([ep.history.last_gradient[0] for ep in group], dim=0)
+        last_u = torch.cat([ep.history.last_update[0] for ep in group], dim=0)
+        log_s = torch.cat([ep.history.log_scale for ep in group], dim=0)
+    else:
+        candidate = torch.cat([p.cand_in for p in prepared_group], dim=0)
+        last_g = torch.cat([p.last_g_in for p in prepared_group], dim=0)
+        last_u = torch.cat([p.last_u_in for p in prepared_group], dim=0)
+        log_s = torch.cat([p.log_s_in for p in prepared_group], dim=0)
+
     rest = torch.cat([ep.rest for ep in group], dim=0)
     tets = torch.cat(tets_list, dim=0)
     dm_inv = torch.cat([ep.dm_inv for ep in group], dim=0)
@@ -839,9 +1179,6 @@ def _pack_synthetic_batch(group: list[SyntheticTetEpisode]):
     inertial = torch.cat([ep.inertial for ep in group], dim=0)
     pinned = torch.cat([ep.pinned for ep in group], dim=0)
     pin_targets = torch.cat([ep.pin_targets for ep in group], dim=0)
-    last_g = torch.cat([ep.history.last_gradient[0] for ep in group], dim=0)
-    last_u = torch.cat([ep.history.last_update[0] for ep in group], dim=0)
-    log_s = torch.cat([ep.history.log_scale for ep in group], dim=0)
     graph = join_simple_graphs([ep.graph for ep in group])
 
     return (
@@ -875,23 +1212,37 @@ def synthetic_iterate_and_backward(
     selected: list[int],
     *,
     static_grads: list[torch.Tensor] | None = None,
+    overshoot_events_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[SyntheticStepResult], torch.Tensor | None, bool]:
     """Run one single-step truncated-energy training step on synthetic 3D elastic solid episodes.
 
     Preserves `static_grads` tensor identity in-place when provided, matching `_StaticGradTrainingBatch`.
+    If `pool.overshoot_multiplier` is set, prepares any triggered overshoot inputs ONCE before sub-batch
+    retries so sub-batch recomputation never re-applies the overshoot perturbation.
     """
     if static_grads is not None:
         torch._foreach_zero_(static_grads)
     else:
         network.zero_grad(set_to_none=True)
 
+    if overshoot_events_out is not None:
+        overshoot_events_out.clear()
+
     if not selected:
         return [], None, True
+
+    prepared = _prepare_slot_inputs(pool, selected)
+    if overshoot_events_out is not None:
+        for s in selected:
+            ev = prepared[s].overshoot_event
+            if ev is not None:
+                overshoot_events_out.append(ev)
 
     def _run_subset(active_slots: list[int]):
         if not active_slots:
             return [], None
         group = [pool.episodes[s] for s in active_slots]
+        prep_group = [prepared[s] for s in active_slots]
         (
             sizes,
             lengths,
@@ -914,7 +1265,7 @@ def synthetic_iterate_and_backward(
             last_u,
             log_s,
             graph,
-        ) = _pack_synthetic_batch(group)
+        ) = _pack_synthetic_batch(group, prep_group)
 
         with torch.no_grad():
             _, g_before_64 = snh_tet_energy_and_grad(
@@ -987,14 +1338,17 @@ def synthetic_iterate_and_backward(
         results: list[SyntheticStepResult] = []
         v_off = 0
         with torch.no_grad():
-            for row, (slot, ep, nv) in enumerate(zip(active_slots, group, sizes, strict=True)):
+            for row, (slot, ep, prep, nv) in enumerate(zip(active_slots, group, prep_group, sizes, strict=True)):
                 sl = slice(v_off, v_off + nv)
                 v_off += nv
                 prop_i = proposal[sl].detach()
-                actual_u = prop_i - ep.candidate
+                # Physical displacement MUST be relative to the effective input position cand_in (x'), not pre-overshoot x
+                actual_u = prop_i - prep.cand_in
+                if bool(ep.pinned.any()):
+                    actual_u = actual_u.masked_fill(ep.pinned[:, None], 0.0)
                 raw_g_i = raw_gradient[sl].detach()
                 ls_i = next_log_scales[row : row + 1].detach()
-                inv_b = tet_inverted_fraction(ep.candidate, ep.tets)
+                inv_b = tet_inverted_fraction(prep.cand_in, ep.tets)
                 inv_a = tet_inverted_fraction(prop_i, ep.tets)
                 edge_ratios = (prop_i[ep.edges[:, 1]] - prop_i[ep.edges[:, 0]]).to(torch.float64).norm(
                     dim=-1
@@ -1014,11 +1368,61 @@ def synthetic_iterate_and_backward(
                         inverted_after=inv_a,
                         max_edge_ratio=emax,
                         bad_edge_fraction=bad_frac,
+                        overshoot_triggered=prep.overshoot_triggered,
                     )
                 )
+                if prep.overshoot_event is not None:
+                    ev = prep.overshoot_event
+                    e_prop_f = _finite_float_or_none(float(e_after_64[row].item()))
+                    g_prop_free_64 = (
+                        g_after_64[sl].masked_fill(ep.pinned[:, None], 0.0)
+                        if bool(ep.pinned.any())
+                        else g_after_64[sl]
+                    )
+                    g_norm_prop = _finite_float_or_none(float(g_prop_free_64.square().sum().sqrt().item()))
+                    u_next_free_64 = actual_u.to(torch.float64)
+                    u_next_norm = _finite_float_or_none(float(u_next_free_64.square().sum().sqrt().item()))
+                    ls_next_f = _finite_float_or_none(float(ls_i.mean().item()))
+                    ev["energy_proposal"] = e_prop_f
+                    ev["proposal_energy_decreased_from_post"] = (
+                        bool(e_prop_f <= ev["energy_post"])
+                        if (e_prop_f is not None and ev["energy_post"] is not None)
+                        else None
+                    )
+                    ev["proposal_energy_decreased_from_pre"] = (
+                        bool(e_prop_f <= ev["energy_pre"])
+                        if (e_prop_f is not None and ev["energy_pre"] is not None)
+                        else None
+                    )
+                    ev["grad_norm_proposal"] = g_norm_prop
+                    ev["grad_ratio_proposal_over_post"] = _ratio_or_none(g_norm_prop, ev["grad_norm_post"])
+                    ev["cos_g_proposal_post"] = (
+                        _cosine_fp64(g_prop_free_64, prep.g_post_free_64)
+                        if prep.g_post_free_64 is not None
+                        else None
+                    )
+                    ev["u_next_norm"] = u_next_norm
+                    ev["cos_u_next_u_in"] = (
+                        _cosine_fp64(u_next_free_64, prep.u_in_free_64)
+                        if prep.u_in_free_64 is not None
+                        else None
+                    )
+                    ev["cos_u_next_neg_g_post"] = (
+                        _cosine_fp64(u_next_free_64, -prep.g_post_free_64)
+                        if prep.g_post_free_64 is not None
+                        else None
+                    )
+                    ev["log_scale_next"] = ls_next_f
+                    ev["log_scale_delta"] = (
+                        _finite_float_or_none(ls_next_f - ev["log_scale_in"])
+                        if ls_next_f is not None
+                        else None
+                    )
+                    ev["inverted_proposal"] = inv_a
         return results, losses
 
-    results, losses = _run_subset(selected)
+    initial_active = [s for s in selected if prepared[s].input_ok]
+    results, losses = _run_subset(initial_active)
     if losses is not None:
         losses.sum().backward()
     grads = (
@@ -1035,18 +1439,28 @@ def accept_synthetic_results(
     selected: list[int],
     results: list[SyntheticStepResult],
     finite: bool,
+    *,
+    overshoot_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Update synthetic pool episodes after a step and return {str(slot): reset_reason}."""
     reasons: dict[str, str] = {}
     by_slot = {r.slot: r for r in results}
+    ev_by_slot = {int(ev["slot"]): ev for ev in overshoot_events} if overshoot_events is not None else {}
     for slot in selected:
+        ev = ev_by_slot.get(slot)
         if slot not in by_slot:
             pool.reset(slot)
             reasons[str(slot)] = "invalid_proposal"
+            if ev is not None:
+                ev["accepted"] = False
+                ev["reset_reason"] = "invalid_proposal"
             continue
         if not finite:
             pool.reset(slot)
             reasons[str(slot)] = "nonfinite_gradient"
+            if ev is not None:
+                ev["accepted"] = False
+                ev["reset_reason"] = "nonfinite_gradient"
             continue
         r = by_slot[slot]
         ep = pool.episodes[slot]
@@ -1057,6 +1471,8 @@ def accept_synthetic_results(
             log_scale=r.log_scale,
         )
         ep.iteration += 1
+        if r.overshoot_triggered:
+            ep.overshoot_applied = True
         max_allowed = max(
             float(GENERATOR_SPEC["max_edge_ratio_reset_floor"]),
             float(GENERATOR_SPEC["max_edge_ratio_reset_mult"]) * ep.initial_max_edge_ratio,
@@ -1067,4 +1483,7 @@ def accept_synthetic_results(
         elif ep.iteration >= ep.budget_k:
             pool.reset(slot)
             reasons[str(slot)] = "horizon"
+        if ev is not None:
+            ev["accepted"] = True
+            ev["reset_reason"] = reasons.get(str(slot))
     return reasons

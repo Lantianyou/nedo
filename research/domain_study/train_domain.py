@@ -30,7 +30,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 
-from research.domain_study import PROTOCOL, TRAINING_SCHEMA
+from research.domain_study import (
+    PROTOCOL,
+    RECOVERY_PROTOCOL,
+    RECOVERY_TRAINING_SCHEMA,
+    TRAINING_SCHEMA,
+)
 from research.domain_study import synthetic_tet as stet
 from research.official_lopt import prepared, study
 from research.official_lopt.models import build_model, count_params
@@ -52,11 +57,17 @@ class DomainAccounting:
 
     def __init__(self, meta: dict[str, Any]) -> None:
         self.meta = meta
+        self.schema = str(meta["schema"])
+        self.protocol = str(meta["protocol"])
+        self.is_recovery = self.schema == RECOVERY_TRAINING_SCHEMA
         self.step = int(meta["step"])
         self.synthetic_every = int(meta["provenance"]["synthetic_every"])
         self.batch_size = int(meta["batch_size"])
         self.pool_size = int(meta["pool_size"])
         self.synthetic_pool_size = int(meta["provenance"]["synthetic_pool_size"])
+        self.synthetic_tag = str(meta["provenance"].get("synthetic_tag") or "domain-study-v1-tet")
+        raw_mult = meta["provenance"].get("synthetic_overshoot_multiplier")
+        self.overshoot_multiplier: float | None = float(raw_mult) if raw_mult is not None else None
 
         self.total: Counter[str] = Counter()
         self.window: Counter[str] = Counter()
@@ -69,10 +80,196 @@ class DomainAccounting:
         self.peak: dict[str, Any] | None = None
         self.window_peak: dict[str, Any] | None = None
 
+        # Overshoot recovery audit state (active only when schema == RECOVERY_TRAINING_SCHEMA)
+        self.synth_step_idx = 0
+        self.overshoot_seen_episodes: set[tuple[int, int]] = set()
+        self.overshoot_counts: Counter[str] = Counter()
+        self.overshoot_series: dict[str, list[float]] = {
+            "energy_delta": [],
+            "grad_ratio_post_over_pre": [],
+            "grad_ratio_post_over_prev": [],
+            "grad_ratio_proposal_over_post": [],
+            "cos_g_pre_prev": [],
+            "cos_g_post_prev": [],
+            "cos_g_post_pre": [],
+            "cos_g_proposal_post": [],
+            "cos_u_next_u_in": [],
+            "cos_u_next_neg_g_post": [],
+            "log_scale_delta": [],
+            "inverted_pre": [],
+            "inverted_post": [],
+            "inverted_proposal": [],
+        }
+
     def expected_domain(self, step: int) -> str:
         if self.synthetic_every > 0 and step % self.synthetic_every == 0:
             return "synthetic_tet"
         return "cloth"
+
+    def _audit_recovery_synthetic_event(
+        self,
+        step: int,
+        slots: list[int],
+        proposal: dict[int, float],
+        finite: bool,
+        reasons: dict[str, str],
+        event: dict[str, Any],
+    ) -> None:
+        assert self.overshoot_multiplier is not None
+        self.synth_step_idx += 1
+        exp_synth_slots = stet.scheduled_synthetic_slots(
+            int(self.meta["seed"]),
+            self.synth_step_idx,
+            self.synthetic_pool_size,
+            self.batch_size,
+            tag=self.synthetic_tag,
+        )
+        if slots != exp_synth_slots:
+            raise ValueError(f"step {step}: synthetic batch schedule mismatch ({slots} != {exp_synth_slots})")
+
+        sstats = event.get("synthetic_stats") or {}
+        seqs = sstats.get("slot_episode_seqs")
+        iters = sstats.get("iterations")
+        bks = sstats.get("budget_ks")
+        targets = sstats.get("overshoot_target_iters")
+        draw_slots = sstats.get("overshoot_draw_slots")
+        ov_events = sstats.get("overshoot_events")
+        if not (
+            isinstance(seqs, list)
+            and isinstance(iters, list)
+            and isinstance(bks, list)
+            and isinstance(targets, list)
+            and isinstance(draw_slots, list)
+            and isinstance(ov_events, list)
+            and len(seqs) == len(iters) == len(bks) == len(targets) == len(slots)
+        ):
+            raise ValueError(f"step {step}: missing or malformed recovery synthetic_stats fields")
+
+        expected_draw_slots: list[int] = []
+        slot_meta_map: dict[int, tuple[int, int, int, int | None]] = {}
+        for slot, seq, it, bk, tgt in zip(slots, seqs, iters, bks, targets, strict=True):
+            exp_tgt = stet.scheduled_overshoot_iter(int(self.meta["seed"]), int(slot), int(seq), int(bk), tag=self.synthetic_tag)
+            if tgt != exp_tgt:
+                raise ValueError(f"step {step}: slot {slot} overshoot draw mismatch ({tgt} != {exp_tgt})")
+            slot_meta_map[int(slot)] = (int(seq), int(it), int(bk), exp_tgt)
+            if exp_tgt is not None and int(it) == exp_tgt:
+                if (int(slot), int(seq)) in self.overshoot_seen_episodes:
+                    raise ValueError(f"step {step}: duplicate overshoot on (slot={slot}, seq={seq})")
+                expected_draw_slots.append(int(slot))
+
+        if draw_slots != expected_draw_slots:
+            raise ValueError(f"step {step}: overshoot_draw_slots mismatch ({draw_slots} != {expected_draw_slots})")
+        if [int(ev["slot"]) for ev in ov_events] != expected_draw_slots:
+            raise ValueError(f"step {step}: overshoot_events slot list mismatch")
+
+        mult = self.overshoot_multiplier
+        for ev in ov_events:
+            slot = int(ev["slot"])
+            seq, it, bk, exp_tgt = slot_meta_map[slot]
+            key = (slot, seq)
+            if key in self.overshoot_seen_episodes:
+                raise ValueError(f"step {step}: episode {key} received overshoot more than once")
+            self.overshoot_seen_episodes.add(key)
+
+            if (
+                int(ev["slot_ep_seq"]) != seq
+                or int(ev["iteration"]) != it
+                or int(ev["budget_k"]) != bk
+                or ev["target_iter"] != exp_tgt
+                or it != exp_tgt
+                or it < 1
+            ):
+                raise ValueError(f"step {step}: overshoot event metadata mismatch for slot {slot}")
+            if not math.isclose(float(ev["multiplier"]), mult, rel_tol=0.0, abs_tol=0.0):
+                raise ValueError(f"step {step}: overshoot multiplier mismatch ({ev['multiplier']} != {mult})")
+            if bool(ev["exposed"]) != (mult != 1.0):
+                raise ValueError(f"step {step}: overshoot exposed flag mismatch")
+
+            exp_ls_in = float(ev["log_scale_pre"]) + math.log(mult)
+            if not math.isclose(float(ev["log_scale_in"]), exp_ls_in, rel_tol=1e-5, abs_tol=1e-5):
+                raise ValueError(f"step {step}: log_scale_in mismatch ({ev['log_scale_in']} vs {exp_ls_in})")
+
+            if mult == 1.0:
+                if ev["energy_post"] != ev["energy_pre"]:
+                    raise ValueError(f"step {step}: control (x1) altered energy ({ev['energy_post']} != {ev['energy_pre']})")
+                if ev["grad_ratio_post_over_pre"] is not None and not math.isclose(
+                    float(ev["grad_ratio_post_over_pre"]), 1.0, rel_tol=1e-9, abs_tol=1e-9
+                ):
+                    raise ValueError(f"step {step}: control (x1) altered gradient norm")
+                if ev["cos_g_post_pre"] is not None and not math.isclose(
+                    float(ev["cos_g_post_pre"]), 1.0, rel_tol=1e-9, abs_tol=1e-9
+                ):
+                    raise ValueError(f"step {step}: control (x1) altered gradient direction")
+            elif ev["u_prev_norm"] is not None and ev["u_in_norm"] is not None:
+                if not math.isclose(float(ev["u_in_norm"]), mult * float(ev["u_prev_norm"]), rel_tol=1e-5, abs_tol=1e-7):
+                    raise ValueError(f"step {step}: u_in_norm mismatch ({ev['u_in_norm']} vs {mult * float(ev['u_prev_norm'])})")
+
+            exp_reason = reasons.get(str(slot))
+            exp_accepted = bool(slot in proposal and finite)
+            if ev["reset_reason"] != exp_reason or bool(ev["accepted"]) != exp_accepted:
+                raise ValueError(
+                    f"step {step}: overshoot outcome mismatch for slot {slot}: "
+                    f"ev=({ev['accepted']}, {ev['reset_reason']}) vs exp=({exp_accepted}, {exp_reason})"
+                )
+
+            self.overshoot_counts["draws_total"] += 1
+            if ev["exposed"]:
+                self.overshoot_counts["exposed_total"] += 1
+            if ev["input_valid"]:
+                self.overshoot_counts["input_valid_total"] += 1
+            else:
+                self.overshoot_counts["input_invalid_total"] += 1
+            if ev["accepted"]:
+                self.overshoot_counts["accepted_total"] += 1
+            if exp_reason is not None:
+                self.overshoot_counts[f"reset_{exp_reason}"] += 1
+            if ev["proposal_energy_decreased_from_post"] is True:
+                self.overshoot_counts["energy_decreased_from_post"] += 1
+            if ev["proposal_energy_decreased_from_pre"] is True:
+                self.overshoot_counts["energy_decreased_from_pre"] += 1
+            if ev["energy_delta"] is not None and float(ev["energy_delta"]) > 0.0:
+                self.overshoot_counts["energy_increased_by_overshoot"] += 1
+
+            for skey, buf in self.overshoot_series.items():
+                val = ev.get(skey)
+                if val is not None and math.isfinite(float(val)):
+                    buf.append(float(val))
+
+    def overshoot_summary(self) -> dict[str, Any]:
+        c = self.overshoot_counts
+
+        def _stats(vals: list[float]) -> dict[str, float | int | None]:
+            if not vals:
+                return {"n": 0, "mean": None, "p50": None, "p95": None, "min": None, "max": None}
+            s = sorted(vals)
+            n = len(s)
+            return {
+                "n": n,
+                "mean": round(math.fsum(s) / n, 6),
+                "p50": round(s[math.ceil(n * 0.50) - 1], 6),
+                "p95": round(s[math.ceil(n * 0.95) - 1], 6),
+                "min": round(s[0], 6),
+                "max": round(s[-1], 6),
+            }
+
+        draws = int(c["draws_total"])
+        accepted = int(c["accepted_total"])
+        return {
+            "multiplier": self.overshoot_multiplier,
+            "unique_episodes_drawn": len(self.overshoot_seen_episodes),
+            "draws_total": draws,
+            "exposed_total": int(c["exposed_total"]),
+            "input_valid_total": int(c["input_valid_total"]),
+            "input_invalid_total": int(c["input_invalid_total"]),
+            "accepted_total": accepted,
+            "resets_on_overshoot_step": {r: int(c[f"reset_{r}"]) for r in REASONS},
+            "energy_increased_by_overshoot_count": int(c["energy_increased_by_overshoot"]),
+            "energy_decreased_from_post_count": int(c["energy_decreased_from_post"]),
+            "energy_decreased_from_pre_count": int(c["energy_decreased_from_pre"]),
+            "energy_decreased_from_post_rate": round(c["energy_decreased_from_post"] / accepted, 6) if accepted else None,
+            "energy_decreased_from_pre_rate": round(c["energy_decreased_from_pre"] / accepted, 6) if accepted else None,
+            "metrics": {k: _stats(v) for k, v in self.overshoot_series.items()},
+        }
 
     def add(self, event: dict[str, Any]) -> None:
         step = int(event["step"])
@@ -141,6 +338,9 @@ class DomainAccounting:
 
         if [ctx[0] for ctx in event["anomalies"]] != [int(i) for i, r in reasons.items() if r != "horizon"]:
             raise ValueError(f"step {step}: anomaly list mismatch")
+
+        if domain == "synthetic_tet" and self.is_recovery:
+            self._audit_recovery_synthetic_event(step, slots, proposal, finite, reasons, event)
 
         if accepted:
             self.step_means.append(math.fsum(accepted) / len(accepted))
@@ -238,13 +438,15 @@ class DomainAccounting:
             }
 
         synth_block = _domain_block(st, self.synth_ms)
+        if self.is_recovery:
+            synth_block["overshoot_summary"] = self.overshoot_summary()
         if synth_pool is not None:
             synth_block["episodes_created"] = int(synth_pool.next_episode_id)
             synth_block["regime_counts"] = dict(synth_pool.regime_counts)
 
         return {
-            "schema": TRAINING_SCHEMA,
-            "protocol": PROTOCOL,
+            "schema": self.schema,
+            "protocol": self.protocol,
             "execution": "complete",
             "start_step": int(self.meta["step"]),
             "steps": self.step,
@@ -324,6 +526,9 @@ def _synthetic_step_record(
     step_ms: float,
     n_verts: int,
     n_tets: int,
+    *,
+    recovery_meta: dict[int, tuple[int, int | None]] | None = None,
+    overshoot_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     by_slot = {r.slot: r for r in results}
     energies = [by_slot[s].energy_val if s in by_slot else None for s in selected]
@@ -338,6 +543,28 @@ def _synthetic_step_record(
     inv_a = [by_slot[s].inverted_after for s in valid_slots]
     emaxes = [by_slot[s].max_edge_ratio for s in valid_slots]
 
+    synth_stats: dict[str, Any] = {
+        "n_verts": n_verts,
+        "n_tets": n_tets,
+        "inverted_before_mean": round(sum(inv_b) / len(inv_b), 6) if inv_b else None,
+        "inverted_after_mean": round(sum(inv_a) / len(inv_a), 6) if inv_a else None,
+        "max_edge_ratio": round(max(emaxes), 6) if emaxes else None,
+        "regimes": [before_meta[s][1] for s in selected],
+        "episode_ids": [before_meta[s][0] for s in selected],
+    }
+    if recovery_meta is not None:
+        ev_list = list(overshoot_events or [])
+        synth_stats.update(
+            {
+                "slot_episode_seqs": [recovery_meta[s][0] for s in selected],
+                "iterations": [before_meta[s][2] for s in selected],
+                "budget_ks": [before_meta[s][3] for s in selected],
+                "overshoot_target_iters": [recovery_meta[s][1] for s in selected],
+                "overshoot_draw_slots": [int(ev["slot"]) for ev in ev_list],
+                "overshoot_events": ev_list,
+            }
+        )
+
     return {
         "step": step,
         "domain": "synthetic_tet",
@@ -350,15 +577,7 @@ def _synthetic_step_record(
         "peak": _ctx(peak_slot) if peak_slot is not None else None,
         "anomalies": [_ctx(int(s)) for s, r in reasons.items() if r != "horizon"],
         "step_ms": round(step_ms, 4),
-        "synthetic_stats": {
-            "n_verts": n_verts,
-            "n_tets": n_tets,
-            "inverted_before_mean": round(sum(inv_b) / len(inv_b), 6) if inv_b else None,
-            "inverted_after_mean": round(sum(inv_a) / len(inv_a), 6) if inv_a else None,
-            "max_edge_ratio": round(max(emaxes), 6) if emaxes else None,
-            "regimes": [before_meta[s][1] for s in selected],
-            "episode_ids": [before_meta[s][0] for s in selected],
-        },
+        "synthetic_stats": synth_stats,
     }
 
 
@@ -391,6 +610,12 @@ def main() -> None:
     )
     p.add_argument("--synthetic-pool-size", type=int, default=16)
     p.add_argument("--synthetic-tag", type=str, default="domain-study-v1-tet")
+    p.add_argument(
+        "--synthetic-overshoot-multiplier",
+        type=float,
+        default=None,
+        help="Optional overshoot-recovery v2 mode: exogenous once-per-episode draw in 1..K-1 with multiplier M >= 1.0 (1.0=control, 4.0=candidate).",
+    )
     args = p.parse_args()
 
     if not args.post_rms or args.local_scale_mode == "none":
@@ -399,6 +624,11 @@ def main() -> None:
         p.error("invalid step/interval/ema parameters")
     if args.synthetic_every < 0 or (args.synthetic_every > 0 and args.synthetic_pool_size < 8):
         p.error("invalid synthetic-every or synthetic-pool-size")
+    if args.synthetic_overshoot_multiplier is not None:
+        if args.synthetic_every <= 0:
+            p.error("--synthetic-overshoot-multiplier requires --synthetic-every > 0")
+        if not (math.isfinite(args.synthetic_overshoot_multiplier) and args.synthetic_overshoot_multiplier >= 1.0):
+            p.error("--synthetic-overshoot-multiplier must be finite and >= 1.0")
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -434,20 +664,29 @@ def main() -> None:
         "post_rms": True,
     }
 
-    training_domain = (
-        "cloth_only"
-        if args.synthetic_every == 0
-        else f"cloth_plus_synthetic_tet_1of{args.synthetic_every}"
-    )
+    is_recovery = args.synthetic_overshoot_multiplier is not None
+    active_protocol = RECOVERY_PROTOCOL if is_recovery else PROTOCOL
+    active_schema = RECOVERY_TRAINING_SCHEMA if is_recovery else TRAINING_SCHEMA
+    if args.synthetic_every == 0:
+        training_domain = "cloth_only"
+    elif is_recovery:
+        mult = float(args.synthetic_overshoot_multiplier)
+        mult_tag = str(int(mult)) if mult.is_integer() else str(mult).replace(".", "p")
+        training_domain = f"cloth_plus_synthetic_tet_1of{args.synthetic_every}_overshoot_x{mult_tag}"
+    else:
+        training_domain = f"cloth_plus_synthetic_tet_1of{args.synthetic_every}"
+
     provenance: dict[str, Any] = {
-        "protocol": PROTOCOL,
+        "protocol": active_protocol,
         "official_registered_recipe": False,
         "training_domain": training_domain,
         "unseen_tet_claim_allowed": args.synthetic_every == 0,
         "synthetic_every": int(args.synthetic_every),
         "synthetic_pool_size": int(args.synthetic_pool_size) if args.synthetic_every > 0 else 0,
         "synthetic_tag": args.synthetic_tag if args.synthetic_every > 0 else None,
-        "synthetic_generator_spec": stet.GENERATOR_SPEC if args.synthetic_every > 0 else None,
+        "synthetic_generator_spec": stet.generator_spec(args.synthetic_overshoot_multiplier)
+        if args.synthetic_every > 0
+        else None,
         "synthetic_generator_sha256": sha(Path(stet.__file__)),
         "sampling": args.sampling,
         "source_sha256": PINS["source_sha256"],
@@ -458,6 +697,14 @@ def main() -> None:
         "data_sha256": training_inputs(cfg.data),
         "train_yaml_sha256": PINS["train_yaml_sha256"],
     }
+    if is_recovery:
+        provenance.update(
+            {
+                "synthetic_overshoot_multiplier": float(args.synthetic_overshoot_multiplier),
+                "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+                "synthetic_overshoot_schedule": "exogenous_uniform_once_per_episode_iter_1_to_k_minus_1",
+            }
+        )
 
     device = resolve_device()
     # Exact identical RNG & initialization sequence for both baseline and candidate BEFORE synthetic pool creation
@@ -477,6 +724,9 @@ def main() -> None:
             args.seed,
             device,
             initial_scale=float(model_cfg["initial_scale"]),
+            tag=args.synthetic_tag,
+            separated_rng=is_recovery,
+            overshoot_multiplier=args.synthetic_overshoot_multiplier,
         )
         if args.synthetic_every > 0
         else None
@@ -491,8 +741,8 @@ def main() -> None:
     started = time.monotonic()
     meta: dict[str, Any] = {
         "event": "start",
-        "schema": TRAINING_SCHEMA,
-        "protocol": PROTOCOL,
+        "schema": active_schema,
+        "protocol": active_protocol,
         "provenance": provenance,
         "source_sha256": PINS["source_sha256"],
         "model_source_sha256": provenance["model_source_sha256"],
@@ -590,17 +840,30 @@ def main() -> None:
                     )
                     for s in selected
                 }
+                recovery_meta = (
+                    {
+                        s: (
+                            synth_pool.episodes[s].slot_ep_seq,
+                            synth_pool.episodes[s].overshoot_target_iter,
+                        )
+                        for s in selected
+                    }
+                    if is_recovery
+                    else None
+                )
                 n_verts = sum(synth_pool.episodes[s].candidate.shape[0] for s in selected)
                 n_tets = sum(synth_pool.episodes[s].tets.shape[0] for s in selected)
                 exposure_sha256 = synth_pool.fingerprint(selected)
 
                 # Reuse persistent static_grads from batch so p.grad tensor identity never changes
                 static_grads = batch._ensure_static_grads()
+                overshoot_events: list[dict[str, Any]] = []
                 results, _losses, finite = stet.synthetic_iterate_and_backward(
                     network,
                     synth_pool,
                     selected,
                     static_grads=static_grads,
+                    overshoot_events_out=overshoot_events if is_recovery else None,
                 )
                 gradients = [p.grad for p in network.parameters() if p.grad is not None]
                 if results and finite:
@@ -608,7 +871,13 @@ def main() -> None:
                         raise RuntimeError(f"step {step}: optimizer has no gradients on synthetic batch")
                     optim.step(gradients, len(selected))
                     _update_ema(ema_params, src_params, args.ema_decay)
-                reasons = stet.accept_synthetic_results(synth_pool, selected, results, finite)
+                reasons = stet.accept_synthetic_results(
+                    synth_pool,
+                    selected,
+                    results,
+                    finite,
+                    overshoot_events=overshoot_events if is_recovery else None,
+                )
                 step_ms = (time.perf_counter() - t0) * 1000.0
                 event = _synthetic_step_record(
                     step,
@@ -621,6 +890,8 @@ def main() -> None:
                     step_ms,
                     n_verts,
                     n_tets,
+                    recovery_meta=recovery_meta,
+                    overshoot_events=overshoot_events if is_recovery else None,
                 )
 
             if optim._graph is not last_opt_graph and optim._graph is not None:
