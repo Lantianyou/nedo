@@ -8,12 +8,11 @@ git HEAD, staging area, or working tree.
 
 Usage:
   # Run any Python / pytest / shell command on 1 leased free cluster RTX 4090:
-  .venv/bin/python scripts/cluster/gpu_run.py exec -- scripts/bench_hoi.py probes
   .venv/bin/python scripts/cluster/gpu_run.py exec -- -c "import torch; print(torch.cuda.get_device_name(0))"
 
   # Shard pytest across up to N free cluster RTX 4090s in parallel (work-stealing):
   .venv/bin/python scripts/cluster/gpu_run.py pytest -m "cuda and not slow"
-  .venv/bin/python scripts/cluster/gpu_run.py pytest --max-gpus 12 tests/test_kernels.py tests/test_npco.py
+  .venv/bin/python scripts/cluster/gpu_run.py pytest --max-gpus 12 tests/test_official_lopt_models.py
 """
 
 from __future__ import annotations
@@ -414,7 +413,7 @@ def _run_worker(request: dict[str, Any]) -> int:
             "PYTHONDONTWRITEBYTECODE": "1",
             **extra_env,
             "CUDA_VISIBLE_DEVICES": dev,
-            "PYTHONPATH": str(ROOT / "src"),
+            "PYTHONPATH": str(ROOT),
         }
 
         def _make_cmd(offline_uv: bool) -> list[str]:
@@ -522,7 +521,7 @@ def run_exec(args: argparse.Namespace) -> int:
         local_py = str(ROOT / ".venv" / "bin" / "python")
         py_exe = local_py if Path(local_py).is_file() else sys.executable
         cmd = build_exec_command(argv, python_exe=py_exe, has_pytest=True)
-        env = {**os.environ, **extra_env, "PYTHONPATH": str(ROOT / "src")}
+        env = {**os.environ, **extra_env, "PYTHONPATH": str(ROOT)}
         proc = subprocess.run(cmd, cwd=ROOT, env=env, timeout=args.timeout, check=False)
         return int(proc.returncode)
 
@@ -583,7 +582,7 @@ def run_pytest(args: argparse.Namespace, pytest_args: list[str]) -> int:
     if _should_use_local(args.local):
         local_pytest = str(ROOT / ".venv" / "bin" / "pytest")
         cmd = [local_pytest, *pytest_args] if Path(local_pytest).is_file() else [sys.executable, "-m", "pytest", *pytest_args]
-        env = {**os.environ, **extra_env, "PYTHONPATH": str(ROOT / "src")}
+        env = {**os.environ, **extra_env, "PYTHONPATH": str(ROOT)}
         proc = subprocess.run(cmd, cwd=ROOT, env=env, timeout=args.timeout, check=False)
         return int(proc.returncode)
 

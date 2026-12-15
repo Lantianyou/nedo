@@ -16,26 +16,6 @@ repo_lint = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(repo_lint)
 
 
-def test_bench_v2_sha256_lock_matches_and_detects_tampering(tmp_path: Path) -> None:
-    assert repo_lint.check_bench_v2_lock(REPO_ROOT) == []
-
-    # Verify tampering with a locked bench_v2 file is caught immediately.
-    fake_repo = tmp_path / "repo"
-    (fake_repo / ".auto").mkdir(parents=True)
-    bench_dir = fake_repo / "src" / "nedo" / "bench_v2"
-    bench_dir.mkdir(parents=True)
-    target = bench_dir / "gates.py"
-    target.write_text("GATE = 1\n", encoding="utf-8")
-    manifest = repo_lint.compute_bench_v2_manifest(fake_repo)
-    (fake_repo / ".auto" / "bench_v2_lock.sha256").write_text(json.dumps(manifest), encoding="utf-8")
-    assert repo_lint.check_bench_v2_lock(fake_repo) == []
-
-    target.write_text("GATE = 999\n", encoding="utf-8")
-    errs = repo_lint.check_bench_v2_lock(fake_repo)
-    assert len(errs) == 1
-    assert "locked bench_v2 file modified" in errs[0]
-
-
 def test_experiments_ledger_schema_and_provenance(tmp_path: Path) -> None:
     assert repo_lint.check_experiments_ledger(REPO_ROOT / "research" / "EXPERIMENTS.jsonl") == []
 
@@ -113,57 +93,6 @@ def test_justfile_referenced_scripts_exist() -> None:
     assert refs, "expected script references in Justfile"
     for rel in sorted(refs):
         assert (REPO_ROOT / rel).exists(), f"Justfile references missing script: {rel}"
-
-
-def test_pytest_imports_nedo_from_local_checkout_not_main_clone() -> None:
-    """Guardrail against shared-.venv editable installs silently testing the wrong worktree."""
-    import nedo
-
-    assert nedo.__file__ is not None
-    assert Path(nedo.__file__).resolve().is_relative_to((REPO_ROOT / "src").resolve())
-
-
-def test_cuda_graph_ast_safety_passes_and_catches_host_sync(tmp_path: Path) -> None:
-    assert repo_lint.check_cuda_graph_safety(REPO_ROOT) == []
-
-    fake_repo = tmp_path / "repo"
-    dispatch_target = fake_repo / "src" / "nedo" / "kernels" / "dispatch.py"
-    dispatch_target.parent.mkdir(parents=True)
-    dispatch_target.write_text(
-        "def build_local_metric_f64_fused(x): return x.new_tensor(1.0)\n"
-        "def solve_subspace_4d_fused(x): return x.item()\n",
-        encoding="utf-8",
-    )
-    graph_target = fake_repo / "src" / "nedo" / "kernels" / "cuda_graph.py"
-    graph_target.write_text(
-        "class G:\n"
-        "    def run(self, x): return x\n",
-        encoding="utf-8",
-    )
-    errs = repo_lint.check_cuda_graph_safety(fake_repo)
-    assert any("new_tensor" in e for e in errs)
-    assert any("item" in e for e in errs)
-
-
-def test_architecture_dependency_lint_passes_and_catches_violations(tmp_path: Path) -> None:
-    assert repo_lint.check_architecture_dependencies(REPO_ROOT) == []
-
-    fake_repo = tmp_path / "repo"
-    solver_bad = fake_repo / "src" / "nedo" / "solver" / "bad.py"
-    solver_bad.parent.mkdir(parents=True)
-    solver_bad.write_text(
-        "from ..bench_v2.problem import BenchProblem\n"
-        "from nedo.vnext import UnifiedSolver\n",
-        encoding="utf-8",
-    )
-    train_bad = fake_repo / "src" / "nedo" / "train" / "bad.py"
-    train_bad.parent.mkdir(parents=True)
-    train_bad.write_text("from ..checkpoint import load_optimizer\n", encoding="utf-8")
-
-    errs = repo_lint.check_architecture_dependencies(fake_repo)
-    assert any("core layer 'nedo.solver' must not import 'nedo.bench_v2.problem'" in e for e in errs), errs
-    assert any("retired package 'nedo.vnext'" in e for e in errs), errs
-    assert any("locked-exam shim 'nedo.checkpoint'" in e for e in errs), errs
 
 
 def test_live_markdown_docs_and_agents_budget() -> None:

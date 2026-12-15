@@ -1,4 +1,4 @@
-"""CPU unit tests for scripts/cluster/submit.py atomic NFS lane locks and kill."""
+"""CPU unit tests for scripts/cluster/submit.py atomic NFS lane locks, kill, and log_exp."""
 from __future__ import annotations
 
 import importlib.util
@@ -109,7 +109,7 @@ def test_cmd_kill_terminates_process_group_and_releases_lock(monkeypatch: pytest
     assert any("rm -rf /data/shared/locks/lanes/lane1.lock" in c for _, c in calls)
 
 
-def test_log_exp_ingests_unified_bench_summary_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_log_exp_ingests_summary_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log_path = Path(__file__).resolve().parents[1] / "scripts" / "research" / "log_exp.py"
     spec = importlib.util.spec_from_file_location("nedo_log_exp", log_path)
     assert spec and spec.loader
@@ -179,7 +179,6 @@ def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
         ["jj", "--no-pager", "-R", str(repo), "config", "set", "--repo", "user.email", "test@example.com"], check=True
     )
 
-    # Copy sync_sha.sh into repo so REPO_ROOT inside sync_sha.sh points at the temp repo
     sync_src = Path(__file__).resolve().parents[1] / "scripts" / "cluster" / "sync_sha.sh"
     sync_dst = repo / "scripts" / "cluster" / "sync_sha.sh"
     sync_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -217,7 +216,6 @@ def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
     assert resolved_dirty == dirty_sha
     assert dirty_sha != parent_sha
 
-    # log_exp._git_short_sha works in secondary jj workspace
     log_path = Path(__file__).resolve().parents[1] / "scripts" / "research" / "log_exp.py"
     spec = importlib.util.spec_from_file_location("nedo_log_exp_jj", log_path)
     assert spec and spec.loader
@@ -243,44 +241,6 @@ def test_jj_sync_and_log_exp_resolve_sha_in_colocated_and_secondary_workspace(
     assert subprocess.check_output(["bash", str(nocol_sync), "--resolve-only", "HEAD"], text=True).strip() == nocol_sha
     monkeypatch.setattr(log_exp, "REPO_ROOT", nocol)
     assert log_exp._git_short_sha("HEAD") == nocol_sha[:7]
-
-
-def test_cmd_bench_precreates_remote_shards_dir(monkeypatch: pytest.MonkeyPatch) -> None:
-    ssh_calls: list[tuple[str, str]] = []
-    bench_cmds: list[list[str]] = []
-
-    def fake_check_output(cmd: list[str], text: bool = True) -> str:
-        return "/data/shared/checkouts/abc1234567\n"
-
-    def fake_ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        ssh_calls.append((host, cmd))
-        return _ok()
-
-    def fake_call(cmd: list[str]) -> int:
-        bench_cmds.append(cmd)
-        return 0
-
-    monkeypatch.setattr(submit.subprocess, "check_output", fake_check_output)
-    monkeypatch.setattr(submit, "_ssh", fake_ssh)
-    monkeypatch.setattr(submit.subprocess, "call", fake_call)
-
-    rc = submit.cmd_bench(
-        SimpleNamespace(
-            name="exp_shards",
-            profile="standard",
-            ckpt="/data/shared/ckpt.pt",
-            build_baselines=False,
-            out=None,
-            ref="HEAD",
-        )
-    )
-    assert rc == 0
-    assert any(
-        host == submit.LOCK_HOST and "mkdir -p /data/shared/runs/unified/bench/exp_shards_standard/shards" in cmd
-        for host, cmd in ssh_calls
-    )
-    assert len(bench_cmds) == 1
-    assert "--cluster" in bench_cmds[0]
 
 
 def test_log_exp_rejects_manual_transcription_and_metric_overrides(
@@ -323,7 +283,7 @@ def test_log_exp_rejects_manual_transcription_and_metric_overrides(
     assert not ledger_file.exists()
 
 
-def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
+def test_23_gpu_topology_disjoint() -> None:
     seen: set[str] = set()
     for lname, (host, devs, _port) in submit.ALL_LANES.items():
         for d in devs.split(","):
@@ -333,141 +293,17 @@ def test_23_gpu_topology_disjoint_and_run_sh_nproc_and_queue_drain() -> None:
     assert len(seen) == 23
     assert submit.TOTAL_CLUSTER_GPUS == 23
 
-    sh3 = submit._render_run_sh(
-        lane="scout0",
-        host="gpu-131",
-        devs="1,2,6",
-        port=29914,
-        checkout="/data/shared/checkouts/abc",
-        out_dir="/data/shared/runs/unified/s0",
-        train_args=["--steps", "500"],
-    )
-    assert "--nproc_per_node=3" in sh3
-    assert "any-flex" in sh3
-    assert "/data/shared/queue" in sh3
 
-    sh1 = submit._render_run_sh(
-        lane="solo0",
-        host="gpu-133",
-        devs="0",
-        port=29916,
-        checkout="/data/shared/checkouts/abc",
-        out_dir="/data/shared/runs/unified/s1",
-        train_args=["--steps", "100"],
-    )
-    launch_tail = sh1.rsplit("export CUDA_VISIBLE_DEVICES=0", 1)[1]
-    assert "torch.distributed.run" not in launch_tail
-    assert "-m nedo.train" in launch_tail
-    assert "-m nedo.train.multiphysics" not in launch_tail
-
-
-def test_cmd_bench_precreates_shards_and_avoids_locked_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
-    ssh_cmds: list[tuple[str, str]] = []
-    bench_invoked: list[list[str]] = []
+def test_cmd_queue_list_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
 
     def fake_ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        ssh_cmds.append((host, cmd))
-        if "scout0.lock" in cmd:
-            return _ok('{"lane": "scout0", "name": "busy_scout"}')
-        if "lease.json" in cmd:
-            return _ok("")
-        if "nvidia-smi" in cmd:
-            return _ok("0, u0, 10 MiB\n1, u1, 10 MiB\n2, u2, 10 MiB\n3, u3, 10 MiB\n---\n")
-        return _ok()
-
-    monkeypatch.setattr(submit, "_ssh", fake_ssh)
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "/data/shared/checkouts/deadbeef00\n")
-    monkeypatch.setattr(subprocess, "call", lambda cmd, *a, **kw: (bench_invoked.append(list(cmd)), 0)[1])
-
-    rc = submit.cmd_bench(
-        SimpleNamespace(
-            name="demo_eval",
-            ckpt="/data/shared/runs/unified/x/weights_ema_001000.pt",
-            profile="fast",
-            build_baselines=False,
-            out=None,
-            ref="HEAD",
-            pool=None,
-            all_free=False,
-            include_latency_slot=False,
-        )
-    )
-    assert rc == 0
-    assert any("mkdir -p /data/shared/runs/unified/bench/demo_eval_fast/shards" in c for _, c in ssh_cmds)
-    assert len(bench_invoked) == 1
-    pool_idx = bench_invoked[0].index("--pool") + 1
-    chosen_slots = bench_invoked[0][pool_idx].split(",")
-    # scout0 (gpu-131:1,2,6) is locked, so none of its GPUs may be chosen, and gpu-133:0 is reserved
-    assert not (set(chosen_slots) & {"gpu-131:1", "gpu-131:2", "gpu-131:6", "gpu-133:0"})
-    assert len(chosen_slots) == 6
-
-
-def test_cmd_queue_add_enqueue_only_and_list(monkeypatch: pytest.MonkeyPatch) -> None:
-    written: list[str] = []
-
-    def fake_ssh(host: str, cmd: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        written.append(cmd)
-        if "find /data/shared/queue" in cmd:
+        calls.append(cmd)
+        if "find /data/shared/queue" in cmd and "-delete" not in cmd:
             return _ok("/data/shared/queue/any-4gpu/123_exp_next.json\n")
         return _ok()
 
     monkeypatch.setattr(submit, "_ssh", fake_ssh)
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "/data/shared/checkouts/abc1234567\n")
-
-    rc = submit.cmd_queue(
-        SimpleNamespace(
-            queue_cmd="add",
-            name="exp_next",
-            target="any-4gpu",
-            ref="HEAD",
-            auto_bench=None,
-            enqueue_only=True,
-            train_args=["--", "--steps", "2000"],
-        )
-    )
-    assert rc == 0
-    assert any("/data/shared/queue/any-4gpu/" in c and '"exp_next"' in c for c in written)
     assert submit.cmd_queue(SimpleNamespace(queue_cmd="list")) == 0
-
-
-def test_render_single_gpu_run_sh_multislot_and_mps() -> None:
-    # Default exclusive single-slot preserves direct CUDA_VISIBLE_DEVICES and exports WARP_CACHE_PATH
-    sh_plain = submit._render_single_gpu_run_sh(
-        lease_id="lease-aaa",
-        host="gpu-133",
-        devs="1",
-        checkout="/data/shared/checkouts/56103285de",
-        out_dir="/data/shared/runs/unified/exp_plain",
-        extra=["--steps", "100"],
-        slot_idx=0,
-        max_slots=1,
-        use_mps=False,
-    )
-    assert "export CUDA_VISIBLE_DEVICES=1" in sh_plain
-    assert 'export WARP_CACHE_PATH="$LOCAL_CACHE/warp_cache"' in sh_plain
-    assert "nvidia-cuda-mps-control" not in sh_plain
-    assert "taskset -c" not in sh_plain
-
-    # Multi-slot + user-space MPS isolates pipe/log dir per GPU, pins NUMA-local cores, and remaps client GPU to 0
-    sh_mps = submit._render_single_gpu_run_sh(
-        lease_id="lease-bbb",
-        host="gpu-133",
-        devs="1",
-        checkout="/data/shared/checkouts/56103285de",
-        out_dir="/data/shared/runs/unified/exp_mps",
-        extra=["--steps", "100"],
-        slot_idx=2,
-        max_slots=4,
-        use_mps=True,
-    )
-    assert "/tmp/nedo-mps-gpu1" in sh_mps
-    assert "CUDA_VISIBLE_DEVICES=1 CUDA_MPS_PIPE_DIRECTORY=" in sh_mps
-    assert "export CUDA_VISIBLE_DEVICES=0" in sh_mps
-    assert "nvidia-cuda-mps-control <<< \"quit\"" in sh_mps
-    assert f"taskset -c {submit._slot_cpu_affinity(1, 2)}" in sh_mps
-    assert "trap cleanup EXIT INT TERM" in sh_mps
-
-    # Disjoint NUMA-local cores for slots 0..3 on GPU 1 (NUMA 0) and GPU 4 (NUMA 1)
-    assert len({submit._slot_cpu_affinity(1, s) for s in range(4)}) == 4
-    assert submit._slot_cpu_affinity(1, 0).startswith(("0-", "8-"))
-    assert int(submit._slot_cpu_affinity(4, 0).split("-")[0]) >= 32
+    assert submit.cmd_queue(SimpleNamespace(queue_cmd="clear", target=None)) == 0
+    assert any("-delete" in c for c in calls)

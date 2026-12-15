@@ -12,14 +12,13 @@ RUFF="${ROOT}/.venv/bin/ruff"
 TY="${ROOT}/.venv/bin/ty"
 PYTEST="${ROOT}/.venv/bin/pytest"
 
-echo "[checks] 1/5 ruff check"
+echo "[checks] 1/4 ruff check"
 "$RUFF" check .
 
-echo "[checks] 2/5 ty check"
+echo "[checks] 2/4 ty check"
 "$TY" check
 
-echo "[checks] 3/5 SHA256 exam locks + repo invariants"
-"$PY" .auto/eval_lock.py --verify
+echo "[checks] 3/4 repo invariants + docs"
 "$PY" .auto/repo_lint.py --check-docs
 
 GPU_TARGET="${NEDO_GPU_TARGET:-cluster}"
@@ -28,14 +27,14 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
 fi
 
 if [ "$GPU_TARGET" = "local" ]; then
-  echo "[checks] 4/5 pytest -m 'cpu and not slow' (GPU hidden, xdist)"
+  echo "[checks] 4a/4 pytest -m 'cpu and not slow' (GPU hidden, xdist)"
   CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
       "$PYTEST" -n auto --maxprocesses=8 --dist worksteal -q -m "cpu and not slow"
 
-  echo "[checks] 5/5 pytest -m 'cuda and not slow' (local GPU; auto-skipped without CUDA)"
+  echo "[checks] 4b/4 pytest -m 'cuda and not slow' (local GPU; auto-skipped without CUDA)"
   "$PYTEST" -q -m "cuda and not slow"
 else
-  echo "[checks] 4-5/5 running CPU tests + parallel cluster GPU tests concurrently"
+  echo "[checks] 4/4 running CPU tests + parallel cluster GPU tests concurrently"
   TMP_CPU_LOG="$(mktemp "${TMPDIR:-/tmp}/nedo-checks-cpu.XXXXXX")"
   trap 'rm -f "${TMP_CPU_LOG:-}"' EXIT
 

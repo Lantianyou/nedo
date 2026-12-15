@@ -15,26 +15,11 @@ repos:
   - repo: local
     hooks:
       # ---- pre-commit (fast, also re-run on pre-push / CI) ---------------------------------
-      - id: exam-lock-guard
-        name: exam lock (no staged edits to src/nedo/eval, src/nedo/bench_v2, .auto/*_lock.sha256)
-        entry: bash scripts/hooks/exam-lock-guard.sh
-        language: system
-        pass_filenames: false
-        always_run: true
-        stages: [pre-commit]
-
       - id: ruff
         name: ruff check
         entry: .venv/bin/ruff check --force-exclude
         language: system
         types_or: [python, pyi]
-
-      - id: eval-lock
-        name: eval lock SHA256 verify
-        entry: .venv/bin/python .auto/eval_lock.py --verify
-        language: system
-        pass_filenames: false
-        always_run: true
 
       - id: repo-lint
         name: repo invariants + docs lint

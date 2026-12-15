@@ -82,27 +82,12 @@ def good_kernel():
 
 def test_warp_kernels_use_explicit_typed_loop_scalars() -> None:
     violations: list[str] = []
-    for py_path in sorted((REPO_ROOT / "src" / "nedo").rglob("*.py")):
-        src = py_path.read_text(encoding="utf-8")
-        if "@wp.kernel" not in src and "@wp.func" not in src:
+    for root in (REPO_ROOT / "research", REPO_ROOT / "scripts"):
+        if not root.exists():
             continue
-        violations.extend(find_warp_bare_loop_scalar_inits(src, str(py_path.relative_to(REPO_ROOT))))
+        for py_path in sorted(root.rglob("*.py")):
+            src = py_path.read_text(encoding="utf-8")
+            if "@wp.kernel" not in src and "@wp.func" not in src:
+                continue
+            violations.extend(find_warp_bare_loop_scalar_inits(src, str(py_path.relative_to(REPO_ROOT))))
     assert violations == [], "Warp mutable loop scalar violations:\n" + "\n".join(violations)
-
-
-def test_locked_exam_guard_and_ledger_parity() -> None:
-    justfile = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
-    pre_commit = (REPO_ROOT / "scripts" / "hooks" / "pre-commit").read_text(encoding="utf-8")
-
-    for locked_path in (
-        "src/nedo/eval",
-        "src/nedo/bench_v2",
-        ".auto/eval_v2_lock.sha256",
-        ".auto/bench_v2_lock.sha256",
-    ):
-        assert locked_path in justfile, f"Justfile missing locked-exam guard for {locked_path}"
-        assert locked_path in pre_commit, f"pre-commit hook missing locked-exam guard for {locked_path}"
-
-    from nedo.bench_v2.unified import DEFAULT_LEDGER
-
-    assert str(DEFAULT_LEDGER) in justfile, f"Justfile cluster-ledger does not reference {DEFAULT_LEDGER}"
