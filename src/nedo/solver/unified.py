@@ -22,6 +22,7 @@ import torch
 from ..kernels.cuda_graph import CapturedCoreGraph
 from ..kernels.dispatch import Secant4DFusedWorkspace
 from ..network import ProposalNetwork, clip_proposals_to_vcycle
+from ..numerics.coarsening import MeshGraph
 from ..numerics.metric import build_local_metric_f64
 from ..numerics.vcycle import (
     HonestAMGBundle,
@@ -31,7 +32,7 @@ from ..numerics.vcycle import (
 )
 from .config import NPCOv2Config, SolverBudget, StepPolicy
 from .history_subspace import try_history_subspace_step
-from .oracle import PhysicsOracle, adaptive_max_coarse
+from .oracle import CoupledSystemOracle, PhysicsOracle, adaptive_max_coarse
 from .safety import (
     LossBreakdown,
     apply_dat_boundary,
@@ -39,7 +40,7 @@ from .safety import (
     pick_dat_normals,
     run_line_search_1d,
 )
-from .state import FrameTelemetry, OptimizerState, PhysicsState, StepTrace
+from .state import FrameTelemetry, OptimizerState, OracleEval, PhysicsState, StepTrace
 from .subspace import (
     SubspaceSolveOutput,
     SurrogateAnchoredSecantOp,
@@ -80,14 +81,58 @@ class FrameSolveResult:
     traces: list[StepTrace] | None = None
 
 
+class DirectUpdate(Protocol):
+    """An optimizer given only fine adjacency, gradients and its own displacement history."""
+
+    initial_scale: float
+
+    def __call__(
+        self,
+        grad: torch.Tensor,
+        last_grad: torch.Tensor,
+        last_step: torch.Tensor,
+        log_scale: torch.Tensor,
+        pinned: torch.Tensor,
+        graph: MeshGraph,
+        iteration: int,
+        /,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@dataclass
+class _HybridProposal:
+    subspace: SubspaceSolveOutput
+    next_latent: torch.Tensor
+    amg: HonestAMGBundle
+    vcycle: torch.Tensor
+    secant: SurrogateAnchoredSecantOp
+    metric: torch.Tensor
+    g_hinv_g: float
+    g_met: float
+    extreme_cond: bool
+
+
 class UnifiedSolver:
-    """Single train-inference NPCO v2 solver operating on any ``PhysicsOracle``."""
+    """A common physics and acceptance loop for hybrid or direct learned updates.
+
+    With ``direct_model``, only the fine graph, gradients, last accepted displacement
+    and log scale enter the model. StepPolicy still controls caps, line search and
+    projection. No multigrid, subspace, or Tier-1 direction is computed.
+    """
 
     def __init__(
         self,
         model: ProposalNetwork | None,
         cfg: NPCOv2Config | None = None,
+        *,
+        direct_model: DirectUpdate | None = None,
+        reuse_direct_energy: bool = False,
     ) -> None:
+        if direct_model is not None and model is not None:
+            raise ValueError("Choose either a direct update or a hybrid proposal network")
+        self.direct_model = direct_model
+        self.reuse_direct_energy = reuse_direct_energy
+        self._fine_graph: MeshGraph | None = None
         self.model = model
         self.cfg = cfg if cfg is not None else NPCOv2Config()
         self._cached_oracle_id: int | None = None
@@ -130,12 +175,14 @@ class UnifiedSolver:
 
     @staticmethod
     def _cap_step(dx: torch.Tensor, max_norm: float) -> torch.Tensor:
-        """Differentiable infinity-norm step cap preventing catastrophic overshoot."""
+        """Differentiable infinity-norm step cap preventing catastrophic overshoot (no host sync)."""
         peak = dx.detach().norm(dim=-1).amax()
-        peak_val = float(peak.item())
-        if peak_val > max_norm and peak_val > 1e-18:
-            return dx * (max_norm / peak)
-        return dx
+        scale = torch.where(
+            (peak > max_norm) & (peak > 1e-18),
+            max_norm / peak.clamp_min(1e-18),
+            peak.new_ones(()),
+        )
+        return dx * scale
 
     def iterate(
         self,
@@ -149,6 +196,7 @@ class UnifiedSolver:
         prev_trace: StepTrace | None = None,
         telemetry: FrameTelemetry | None = None,
         tracker: DATTrackerProtocol | None = None,
+        _within_frame: bool = False,
     ) -> tuple[bool, StepTrace | None]:
         """Execute one unified NPCO v2 iteration (Tier-0 + optional on-demand Tier-1).
 
@@ -163,7 +211,7 @@ class UnifiedSolver:
         free_idx, n_free = self._free_meta(pinned)
 
         policy: StepPolicy = getattr(oracle, "step_policy", None) or StepPolicy()
-        allow_tier1 = bool(policy.enable_tier1 and max_escalations > 0)
+        allow_tier1 = self.direct_model is None and policy.enable_tier1 and max_escalations > 0
 
         # Invalidate solver-side caches on oracle/topology change
         oid = id(oracle)
@@ -174,7 +222,7 @@ class UnifiedSolver:
             self._core_graph_failed = False
             self._sec4_ws = (
                 Secant4DFusedWorkspace.alloc(oracle.num_nodes, dev)
-                if (cfg.use_fused_kernels and dev.type == "cuda")
+                if (self.direct_model is None and cfg.use_fused_kernels and dev.type == "cuda")
                 else None
             )
 
@@ -197,7 +245,7 @@ class UnifiedSolver:
         frame_idx = self._frame_counts.get(oid, 0)
         amg_interval = max(1, int(cfg.amg_refresh_interval))
         frame_period = max(1, int(cfg.amg_frame_refresh)) if oracle.num_nodes >= 512 else 1
-        need_amg = (
+        need_amg = self.direct_model is None and (
             self._cached_bundle is None
             or self._cached_sa_state is None
             or body_moved
@@ -218,21 +266,55 @@ class UnifiedSolver:
         else:
             need_energy_eval = bool(record_trace or policy.use_line_search or allow_tier1)
             had_cached_energy = phys.cached_energy is not None
-            eval_step = getattr(oracle, "evaluate_step", None)
-            if callable(eval_step):
-                ev = eval_step(
+            used_direct_fast = False
+            eval_direct = (
+                getattr(oracle, "evaluate_direct_step", None)
+                if (self.direct_model is not None and not record_trace)
+                else None
+            )
+            if callable(eval_direct):
+                # On plain CoupledSystemOracle, step-start and accepted trial energies
+                # call the same lag-independent function of (x, inertial, x_prev).
+                # Only solve_frame owns these states between consecutive iterations.
+                reuse = (
+                    self.reuse_direct_energy and _within_frame and need_energy_eval
+                    and phys.cached_energy is not None and not body_moved and not oracle_dirty
+                    and type(oracle) is CoupledSystemOracle and oracle._can_use_direct_fast_eval()
+                    and callable(getattr(oracle.system, "energy_f64", None))
+                )
+                ev = eval_direct(
                     phys,
                     phys.x,
                     x_lag=phys.x_lag,
-                    need_energy=need_energy_eval,
-                    need_contact_pack=need_amg,
+                    need_energy=need_energy_eval and not reuse,
                 )
+                if reuse:
+                    assert phys.cached_energy is not None
+                    ev.energy = phys.cached_energy
+                    phys.cached_energy = None
+                    if telemetry is not None:
+                        telemetry.direct_energy_reuses += 1
+                used_direct_fast = bool(getattr(ev, "direct_fast_path", False))
             else:
-                ev = oracle.evaluate(phys, phys.x, x_lag=phys.x_lag)
+                eval_step = getattr(oracle, "evaluate_step", None)
+                if callable(eval_step):
+                    ev = eval_step(
+                        phys,
+                        phys.x,
+                        x_lag=phys.x_lag,
+                        need_energy=need_energy_eval,
+                        need_contact_pack=need_amg,
+                    )
+                else:
+                    ev = oracle.evaluate(phys, phys.x, x_lag=phys.x_lag)
             consumed_cached_energy = had_cached_energy and (phys.cached_energy is None)
             phys.cached_energy = None
             if telemetry is not None:
                 telemetry.grad_evals += 1
+                if used_direct_fast:
+                    telemetry.direct_fast_evals += 1
+                else:
+                    telemetry.full_evals += 1
                 if need_energy_eval and not consumed_cached_energy:
                     telemetry.energy_evals += 1
         if telemetry is not None:
@@ -253,8 +335,6 @@ class UnifiedSolver:
 
         e_before = ev.energy
         g_f64 = ev.grad_f64.detach().double().masked_fill(pin_m, 0.0)
-        h6_f32 = ev.hess6_f32.detach().float()
-        cpack = ev.contact_pack
 
         if (not math.isfinite(e_before)) or (not bool(torch.isfinite(g_f64).all())):
             if telemetry is not None:
@@ -262,7 +342,7 @@ class UnifiedSolver:
             return True, None
 
         # Update secant pair ONLY once per accepted step (pending_secant eliminates duplicate pairs after rejects!)
-        if opt.pending_secant:
+        if opt.pending_secant and self.direct_model is None:
             opt.pending_secant = False
             if opt.has_prev_grad and (not body_moved) and float(opt.last_step.norm().item()) > 1e-14:
                 prev_len = len(opt.secant_s)
@@ -331,6 +411,8 @@ class UnifiedSolver:
                 pinned=pinned,
                 keep_latent_grad=(record_trace and cfg.bptt_window > 1),
             )
+            if self.direct_model is not None:
+                opt.pending_secant = False
             phys.x = x_new_bp
             phys.body_pos = b_new_bp
             phys.cached_energy = None
@@ -348,7 +430,478 @@ class UnifiedSolver:
                 return True, None
             return False, None
 
-        # 2. Build or reuse honest 2-level 6-DOF AMG bundle (shared by Tier-0 V-cycle, Secant B_0, and Tier-1!)
+        hybrid = None
+        next_scale = None
+        if self.direct_model is None:
+            amg_bundle = self._get_or_build_amg_bundle(
+                oracle, phys, ev, iter_idx=iter_idx, need_amg=need_amg, telemetry=telemetry
+            )
+            if (
+                cfg.use_history_subspace
+                and (not record_trace)
+                and iter_idx == 0
+                and policy.use_line_search
+                and (not body_pending)
+                and (not (oracle.dat_enabled and oracle.moving_body))
+                and len(opt.frame_dx_history) > 0
+            ):
+                cap_val_hist: float | None = None
+                if not policy.disable_global_cap:
+                    if policy.global_cap_override is not None:
+                        cap_val_hist = float(policy.global_cap_override)
+                    else:
+                        cap_val_hist = (
+                            oracle.step_cap_contact
+                            if (amg_bundle.contact_active or oracle.dat_enabled)
+                            else cfg.step_cap_smooth
+                        )
+                t_h0 = time.perf_counter()
+                hist_res = try_history_subspace_step(
+                    oracle,
+                    phys,
+                    amg_bundle,
+                    opt.frame_dx_history,
+                    e_before,
+                    g_f64,
+                    mode=cfg.history_subspace_mode,
+                    max_rank=cfg.history_subspace_max_rank,
+                    use_exact_hvp=cfg.use_exact_subspace_hvp,
+                    armijo_c1=cfg.armijo_c1,
+                    cap_val=cap_val_hist,
+                    per_vertex_cap=policy.per_vertex_cap,
+                )
+                if telemetry is not None:
+                    telemetry.secant_ms += (time.perf_counter() - t_h0) * 1000.0
+                    telemetry.history_subspace_attempts += 1
+                    telemetry.energy_evals += hist_res.energy_evals
+                    telemetry.exact_hvps += hist_res.exact_hvps
+                if hist_res.accepted:
+                    x_hist = hist_res.x_new_f64.detach()
+                    b_hist = hist_res.body_pos
+                    actual_hist = (x_hist - phys.x).detach().double().masked_fill(pin_m, 0.0)
+                    if telemetry is not None:
+                        telemetry.history_subspace_accepts += 1
+                        telemetry.tier0_accepts += 1
+                        telemetry.tier0_first_try_accepts += 1
+                        telemetry.iters_run = iter_idx + 1
+                        if hist_res.proj is not None:
+                            clip_frac_h = float(hist_res.proj.clipped_mask[free].float().sum().item()) / n_free
+                            telemetry.dat_clip_frac_mean = clip_frac_h
+                            if hist_res.proj.needs_refresh:
+                                telemetry.dat_refreshes += 1
+                    if tracker is not None and oracle.dat_enabled and hist_res.proj is not None:
+                        nrm_h = pick_dat_normals(hist_res.proj, cfg.dat_normal_mode)
+                        tracker.record(
+                            phys.x.float(),
+                            x_hist.float(),
+                            x_hist.float(),
+                            hist_res.proj.clipped_mask,
+                            nrm_h.float(),
+                            hist_res.proj.needs_refresh,
+                            e_before,
+                            hist_res.e_after,
+                        )
+                    if hist_res.proj is not None and hist_res.proj.needs_refresh:
+                        self.invalidate_caches()
+                    opt.commit_step(
+                        accepted=True,
+                        actual_step_f64=actual_hist,
+                        grad_before_f64=g_f64,
+                        next_latent=opt.latent,
+                        pinned=pinned,
+                        keep_latent_grad=False,
+                    )
+                    phys.x = x_hist
+                    phys.body_pos = b_hist
+                    phys.cached_energy = (
+                        hist_res.e_after
+                        if (
+                            math.isfinite(hist_res.e_after)
+                            and (hist_res.proj is None or not hist_res.proj.needs_refresh)
+                        )
+                        else None
+                    )
+                    if (not bool(torch.isfinite(phys.x).all())) or float(phys.x.abs().max().item()) > 1e3:
+                        if telemetry is not None:
+                            telemetry.exploded = True
+                        return True, None
+                    return False, None
+
+            hybrid = self._hybrid_proposal(
+                oracle, phys, opt, ev, g_f64, free_idx, amg_bundle,
+                iter_idx=iter_idx, record_trace=record_trace, allow_tier1=allow_tier1, telemetry=telemetry,
+            )
+            dx_raw = hybrid.subspace.p_f64
+            next_latent = hybrid.next_latent
+            contact_active = hybrid.amg.contact_active
+        else:
+            # Never pass the stiffness-aware hierarchy or a classical direction to a direct model.
+            mesh = getattr(oracle, "direct_graph", None)
+            if mesh is None:
+                mesh = oracle.mesh_graph
+            fine = self._fine_graph
+            if fine is None or fine.neighbors is not mesh.neighbors or fine.row_ptr is not mesh.row_ptr:
+                fine = self._fine_graph = MeshGraph(mesh.neighbors, mesh.row_ptr)
+            scale = opt.log_scale
+            if scale is None:
+                scale = opt.latent.new_full((1, 3), math.log(self.direct_model.initial_scale))
+            t_g0 = time.perf_counter()
+            with torch.set_grad_enabled(record_trace):
+                dx, next_scale = self.direct_model(
+                    g_f64.float(), opt.last_grad.float(), opt.last_step.float(), scale, pinned, fine, iter_idx,
+                )
+                dx_raw = dx.double()
+            if telemetry is not None:
+                telemetry.gnn_ms += (time.perf_counter() - t_g0) * 1000.0
+            if dx.shape != g_f64.shape or next_scale.shape != scale.shape:
+                raise ValueError("Direct optimizer returned an invalid displacement or log scale shape")
+            if not bool(torch.isfinite(dx).all() & torch.isfinite(next_scale).all()):
+                if telemetry is not None:
+                    telemetry.exploded = True
+                return True, None
+            next_latent = opt.latent
+            contact_active = ev.contact_pack is not None
+
+        with torch.set_grad_enabled(record_trace):
+            # Apply oracle-declared StepPolicy scaling and caps identically in train & eval
+            if policy.step_scale != 1.0:
+                dx_raw = dx_raw * float(policy.step_scale)
+            if policy.per_vertex_cap is not None and policy.per_vertex_cap > 0.0:
+                dn = dx_raw.detach().norm(dim=-1, keepdim=True).clamp_min(1e-18)
+                v_scale = (float(policy.per_vertex_cap) / dn).clamp_max(1.0)
+                dx_raw = dx_raw * v_scale
+            cap_val: float | None = None
+            if not policy.disable_global_cap:
+                if policy.global_cap_override is not None:
+                    cap_val = float(policy.global_cap_override)
+                else:
+                    cap_val = (
+                        oracle.step_cap_contact
+                        if (contact_active or oracle.dat_enabled)
+                        else cfg.step_cap_smooth
+                    )
+                dx_raw = self._cap_step(dx_raw, cap_val)
+                if telemetry is not None:
+                    telemetry.global_cap_applied += 1
+            dx_tier0 = dx_raw.masked_fill(pin_m, 0.0)
+
+        # 4. Tier-0 Safety Gate: 1D Line Search OR Direct Feasible Projection (JointBody damped stepping)
+        ls_mode_eff = policy.ls_mode_override if policy.ls_mode_override is not None else cfg.ls_mode
+        t_ls0 = time.perf_counter()
+        ls_out = None
+        if policy.use_line_search:
+            if telemetry is not None:
+                telemetry.line_search_calls += 1
+            ls_out = run_line_search_1d(
+                oracle,
+                phys,
+                phys.x,
+                dx_tier0.detach(),
+                e_before,
+                g_f64,
+                ls_mode=ls_mode_eff,
+                fixed_lag_friction=cfg.fixed_lag_friction,
+                armijo_c1=cfg.armijo_c1,
+                alpha_min=cfg.alpha_min,
+                max_evals=cfg.max_ls_evals,
+                energy_tol_rel=policy.energy_tol_rel,
+            )
+            if telemetry is not None:
+                telemetry.energy_evals += ls_out.num_evals
+                telemetry.physics_dat_ms += (time.perf_counter() - t_ls0) * 1000.0
+            e_before_ls = ls_out.e_before_eff
+            t0_rejected = ls_out.accepted is None
+            if ls_out.accepted is not None:
+                acc_tr = ls_out.accepted
+                x_new_det = acc_tr.proj.x_dat_f64
+                b_new = acc_tr.proj.body_positions
+                e_after = acc_tr.e_val
+                alpha_used = acc_tr.alpha
+                proj_used = acc_tr.proj
+                if telemetry is not None:
+                    telemetry.tier0_accepts += 1
+                    if alpha_used >= 0.99:
+                        telemetry.tier0_first_try_accepts += 1
+            else:
+                x_new_det = phys.x.detach().clone()
+                b_new = phys.body_pos
+                e_after = e_before_ls
+                alpha_used = 0.0
+                proj_used = ls_out.trial_alpha1.proj
+                if telemetry is not None:
+                    telemetry.tier0_rejects += 1
+        else:
+            x_prop_det = phys.x + dx_tier0.detach()
+            if bool(pinned.any()):
+                x_prop_det = torch.where(pin_m, phys.x, x_prop_det)
+            proj_used = oracle.project_feasible(phys, phys.x, x_prop_det, advance_body=True)
+            if telemetry is not None:
+                telemetry.physics_dat_ms += (time.perf_counter() - t_ls0) * 1000.0
+            x_new_det = proj_used.x_dat_f64
+            b_new = proj_used.body_positions
+            e_before_ls = e_before
+            t0_rejected = False
+            alpha_used = 1.0
+            if record_trace or allow_tier1:
+                e_after = oracle.evaluate_lagged_energy(phys, x_new_det, x_lag=phys.x_lag)
+                if telemetry is not None:
+                    telemetry.energy_evals += 1
+            else:
+                e_after = e_before
+            if telemetry is not None:
+                telemetry.tier0_accepts += 1
+                telemetry.tier0_first_try_accepts += 1
+
+        if telemetry is not None:
+            clip_frac = float(proj_used.clipped_mask[free].float().sum().item()) / n_free
+            prev_n = telemetry.iters_run
+            telemetry.dat_clip_frac_mean = (telemetry.dat_clip_frac_mean * prev_n + clip_frac) / float(prev_n + 1)
+            if proj_used.needs_refresh:
+                telemetry.dat_refreshes += 1
+
+        # 5. Stall check & On-Demand Tier-1 Escalator (0 extra AMG builds; reuses amg_bundle with PCG)
+        escalated = False
+        if allow_tier1:
+            assert hybrid is not None
+            p_vcycle, amg_bundle = hybrid.vcycle, hybrid.amg
+            g_hinv_g, g_met, extreme_cond = hybrid.g_hinv_g, hybrid.g_met, hybrid.extreme_cond
+            de_t0 = max(0.0, e_before_ls - e_after)
+            if de_t0 > opt.de_ref:
+                opt.de_ref = de_t0
+            pg_vc = math.sqrt(max(0.0, float((-g_f64 * p_vcycle.detach()).sum().item())))
+            rel_floor = cfg.stall_grad_rel_floor * max(1.0, math.sqrt(abs(e_before_ls)))
+            g_met_0 = opt.g_met_0 if opt.g_met_0 is not None else max(g_met, 1e-12)
+            unconverged = (
+                (pg_vc > rel_floor)
+                and (g_met > cfg.stall_grad_rel_floor * g_met_0)
+                and (g_hinv_g > cfg.stall_grad_abs_floor * max(abs(e_before_ls), 1.0))
+            )
+            is_stalled_step = (
+                (not t0_rejected)
+                and unconverged
+                and (
+                    ((opt.de_ref > 1e-12) and (de_t0 < cfg.stall_prog_tol * opt.de_ref))
+                    or (alpha_used < float(cfg.tier1_ls_shrink_thresh))
+                    or extreme_cond
+                )
+            )
+            opt.stall_count = (opt.stall_count + 1) if is_stalled_step else 0
+
+            need_t1_rej = t0_rejected and unconverged
+            need_t1_severe = (
+                (not t0_rejected)
+                and unconverged
+                and (
+                    (alpha_used < 0.5 * float(cfg.tier1_ls_shrink_thresh))
+                    or extreme_cond
+                )
+            )
+            need_t1_stall = ((opt.stall_count >= cfg.stall_patience) or need_t1_severe) and unconverged
+
+            if (need_t1_rej or need_t1_stall) and (opt.escalations_used < max_escalations):
+                escalated = True
+                opt.escalations_used += 1
+                opt.stall_count = 0
+                if telemetry is not None:
+                    telemetry.tier1_escalations += 1
+                    if need_t1_rej:
+                        telemetry.armijo_rej_escalations += 1
+                    else:
+                        telemetry.stall_escalations += 1
+
+                t_e0 = time.perf_counter()
+                p_t1, n_pcg_i, n_pcg_c = solve_tier1_pcg(
+                    amg_bundle,
+                    g_f64,
+                    opt.secant_s,
+                    opt.secant_y,
+                    n_cg=cfg.tier1_n_cg,
+                    init_step=cfg.tier1_init_step,
+                )
+                if policy.per_vertex_cap is not None and policy.per_vertex_cap > 0.0:
+                    dn1 = p_t1.detach().norm(dim=-1, keepdim=True).clamp_min(1e-18)
+                    p_t1 = p_t1 * (float(policy.per_vertex_cap) / dn1).clamp_max(1.0)
+                if cap_val is not None:
+                    p_t1 = self._cap_step(p_t1, cap_val)
+                    if telemetry is not None:
+                        telemetry.global_cap_applied += 1
+                p_t1 = p_t1.masked_fill(pin_m, 0.0)
+                if telemetry is not None:
+                    telemetry.pcg_iters += n_pcg_i
+                    telemetry.pcg_col_iters += n_pcg_c
+                    telemetry.vcycles += n_pcg_i + 1
+                    telemetry.vcycle_tier1_ms += (time.perf_counter() - t_e0) * 1000.0
+
+                t_els0 = time.perf_counter()
+                if oracle.dat_enabled and not t0_rejected:
+                    # Tier-0 accepted a step (potentially updating DAT snapshot), but Tier-1 searches from phys.x.
+                    oracle.sync_feasible_state(phys, phys.x, phys.body_pos)
+                if telemetry is not None:
+                    telemetry.line_search_calls += 1
+                ls_t1 = run_line_search_1d(
+                    oracle,
+                    phys,
+                    phys.x,
+                    p_t1,
+                    e_before,
+                    g_f64,
+                    ls_mode=ls_mode_eff,
+                    fixed_lag_friction=cfg.fixed_lag_friction,
+                    armijo_c1=cfg.armijo_c1,
+                    alpha_min=cfg.alpha_min,
+                    max_evals=cfg.max_ls_evals,
+                    energy_tol_rel=policy.energy_tol_rel,
+                )
+                if telemetry is not None:
+                    telemetry.energy_evals += ls_t1.num_evals
+                    telemetry.physics_dat_ms += (time.perf_counter() - t_els0) * 1000.0
+
+                if ls_t1.accepted is not None and math.isfinite(ls_t1.accepted.e_val) and ls_t1.accepted.e_val < e_after:
+                    x_new_det = ls_t1.accepted.proj.x_dat_f64
+                    b_new = ls_t1.accepted.proj.body_positions
+                    e_after = ls_t1.accepted.e_val
+                    alpha_used = ls_t1.accepted.alpha
+                    proj_used = ls_t1.accepted.proj
+                    de_t1 = max(0.0, ls_t1.e_before_eff - e_after)
+                    if de_t1 > opt.de_ref:
+                        opt.de_ref = de_t1
+                elif oracle.dat_enabled and not t0_rejected:
+                    # Keeping Tier-0's accepted x_new_det -> ensure DAT snapshot matches x_new_det.
+                    oracle.sync_feasible_state(phys, x_new_det, b_new)
+
+        # 6. Optional Differentiable StepTrace (ONLY when record_trace=True; 0 cost in inference)
+        trace: StepTrace | None = None
+        if record_trace:
+            nrm_use = pick_dat_normals(proj_used, cfg.dat_normal_mode)
+            allow_fb_nrm = cfg.dat_normal_mode != "avg_contact"
+            x_base_det = phys.x.detach()
+
+            x_acc_diff: torch.Tensor | None = None
+            x_prop_diff: torch.Tensor | None = None
+            q_rej_norm: torch.Tensor | None = None
+
+            if (not t0_rejected) and (not escalated) and alpha_used > 0.0:
+                x_prop_diff = x_base_det + float(alpha_used) * dx_tier0
+                if bool(pinned.any()):
+                    x_prop_diff = torch.where(pin_m, x_base_det, x_prop_diff)
+                if oracle.dat_enabled and bool(proj_used.clipped_mask[free].any()):
+                    x_acc_diff = apply_dat_boundary(
+                        x_prop_diff,
+                        x_new_det,
+                        x_base_det,
+                        proj_used.clipped_mask,
+                        nrm_use,
+                        cfg.dat_jac_mode,
+                        allow_waste_fallback=allow_fb_nrm,
+                    )
+                else:
+                    x_acc_diff = x_prop_diff + (x_new_det - x_prop_diff.detach())
+            else:
+                x_prop_diff = x_base_det + dx_tier0
+                if t0_rejected and dx_tier0.requires_grad:
+                    if hybrid is None:
+                        # A rejected direct proposal can still learn a descent direction.
+                        ref = (dx_tier0.detach().norm() * g_norm).clamp_min(1e-12)
+                        q_rej_norm = (dx_tier0 * g_f64).sum() / ref
+                    else:
+                        with torch.no_grad():
+                            bp_t0 = hybrid.secant.apply_batched(dx_tier0.detach().unsqueeze(-1)).squeeze(-1)
+                            ref_s = max(1e-12, hybrid.g_hinv_g)
+                        q_rej_norm = (((dx_tier0 * g_f64).sum() + 0.5 * (dx_tier0 * bp_t0).sum()) / ref_s).clamp(-5.0, 10.0)
+
+            x_dat_trace = (
+                x_new_det
+                if (not t0_rejected) or ls_out is None
+                else ls_out.trial_alpha1.proj.x_dat_f64
+            )
+            trace = StepTrace(
+                iter_idx=iter_idx,
+                accepted=(not t0_rejected),
+                escalated=escalated,
+                alpha=alpha_used,
+                e_before=e_before_ls,
+                e_after=e_after,
+                g_hinv_g=hybrid.g_hinv_g if hybrid is not None else 0.0,
+                x_acc_diff=x_acc_diff,
+                x_prop_diff=x_prop_diff,
+                x_dat_det=x_dat_trace,
+                clipped_mask=proj_used.clipped_mask,
+                win_normals_f64=nrm_use,
+                q_nn_norm=hybrid.subspace.q_nn_norm if hybrid is not None else None,
+                q_vc_norm=hybrid.subspace.q_vc_norm if hybrid is not None else None,
+                q_rej_norm=q_rej_norm,
+                m_loc_f64=hybrid.metric if hybrid is not None else None,
+            )
+
+        # 7. Record DAT cooperation diagnostics if requested
+        if tracker is not None and oracle.dat_enabled:
+            nrm_diag = pick_dat_normals(proj_used, cfg.dat_normal_mode)
+            x_prop_diag = (phys.x + (alpha_used if alpha_used > 0.0 else 1.0) * dx_tier0.detach()).float()
+            tracker.record(
+                phys.x.float(),
+                x_prop_diag,
+                x_new_det.float(),
+                proj_used.clipped_mask,
+                nrm_diag.float(),
+                proj_used.needs_refresh,
+                e_before_ls,
+                e_after,
+            )
+
+        # 8. Invalidate cached AMG / CUDA graph on DAT refresh
+        if proj_used.needs_refresh:
+            self.invalidate_caches()
+
+        # 9. Commit state (strictly non-polluting on rejected steps; always clones latent!)
+        actual_step = (x_new_det - phys.x).detach().double().masked_fill(pin_m, 0.0)
+        step_accepted = (not t0_rejected) or (escalated and e_after < e_before_ls)
+        opt.commit_step(
+            accepted=step_accepted,
+            actual_step_f64=actual_step,
+            grad_before_f64=g_f64,
+            next_latent=next_latent,
+            pinned=pinned,
+            keep_latent_grad=(record_trace and cfg.bptt_window > 1),
+        )
+        if next_scale is not None:
+            opt.pending_secant = False
+            if step_accepted:
+                opt.log_scale = next_scale.detach().clone()
+        phys.x = x_new_det.detach()
+        phys.body_pos = b_new
+        if (
+            step_accepted
+            and policy.use_line_search
+            and math.isfinite(e_after)
+            and ((not proj_used.needs_refresh) or alpha_used >= 1.0 - 1e-9)
+        ):
+            phys.cached_energy = e_after
+        else:
+            phys.cached_energy = None
+
+        if telemetry is not None:
+            telemetry.iters_run = iter_idx + 1
+
+        if (not bool(torch.isfinite(phys.x).all())) or float(phys.x.abs().max().item()) > 1e3:
+            if telemetry is not None:
+                telemetry.exploded = True
+            return True, trace
+
+        return False, trace
+
+    def _get_or_build_amg_bundle(
+        self,
+        oracle: PhysicsOracle,
+        phys: PhysicsState,
+        ev: OracleEval,
+        *,
+        iter_idx: int,
+        need_amg: bool,
+        telemetry: FrameTelemetry | None,
+    ) -> HonestAMGBundle:
+        cfg, pinned = self.cfg, oracle.pinned
+        h6_f32 = ev.hess6_f32.detach().float()
+        cpack = ev.contact_pack
         t_v0 = time.perf_counter()
         if need_amg:
             sa_state = oracle.sa_cache.get_or_build(
@@ -382,102 +935,31 @@ class UnifiedSolver:
         else:
             assert self._cached_bundle is not None and self._cached_sa_state is not None
             amg_bundle = self._cached_bundle
-            sa_state = self._cached_sa_state
-            sa_state.step_in_frame.fill_(iter_idx)
+            self._cached_sa_state.step_in_frame.fill_(iter_idx)
+        return amg_bundle
 
-        # 2b. Optional strictly causal k=0 cross-frame history subspace warm-start (C7, opt-in).
-        # Skip while a moving rigid body has an unreached target or active BodyDAT advancement so
-        # cross-frame cloth displacements never preempt moving-body collision resolution.
-        if (
-            cfg.use_history_subspace
-            and (not record_trace)
-            and iter_idx == 0
-            and policy.use_line_search
-            and (not body_pending)
-            and (not (oracle.dat_enabled and oracle.moving_body))
-            and len(opt.frame_dx_history) > 0
-        ):
-            cap_val_hist: float | None = None
-            if not policy.disable_global_cap:
-                if policy.global_cap_override is not None:
-                    cap_val_hist = float(policy.global_cap_override)
-                else:
-                    cap_val_hist = (
-                        oracle.step_cap_contact
-                        if (amg_bundle.contact_active or oracle.dat_enabled)
-                        else cfg.step_cap_smooth
-                    )
-            t_h0 = time.perf_counter()
-            hist_res = try_history_subspace_step(
-                oracle,
-                phys,
-                amg_bundle,
-                opt.frame_dx_history,
-                e_before,
-                g_f64,
-                mode=cfg.history_subspace_mode,
-                max_rank=cfg.history_subspace_max_rank,
-                use_exact_hvp=cfg.use_exact_subspace_hvp,
-                armijo_c1=cfg.armijo_c1,
-                cap_val=cap_val_hist,
-                per_vertex_cap=policy.per_vertex_cap,
-            )
-            if telemetry is not None:
-                telemetry.secant_ms += (time.perf_counter() - t_h0) * 1000.0
-                telemetry.history_subspace_attempts += 1
-                telemetry.energy_evals += hist_res.energy_evals
-                telemetry.exact_hvps += hist_res.exact_hvps
-            if hist_res.accepted:
-                x_hist = hist_res.x_new_f64.detach()
-                b_hist = hist_res.body_pos
-                actual_hist = (x_hist - phys.x).detach().double().masked_fill(pin_m, 0.0)
-                if telemetry is not None:
-                    telemetry.history_subspace_accepts += 1
-                    telemetry.tier0_accepts += 1
-                    telemetry.tier0_first_try_accepts += 1
-                    telemetry.iters_run = iter_idx + 1
-                    if hist_res.proj is not None:
-                        clip_frac_h = float(hist_res.proj.clipped_mask[free].float().sum().item()) / n_free
-                        telemetry.dat_clip_frac_mean = clip_frac_h
-                        if hist_res.proj.needs_refresh:
-                            telemetry.dat_refreshes += 1
-                if tracker is not None and oracle.dat_enabled and hist_res.proj is not None:
-                    nrm_h = pick_dat_normals(hist_res.proj, cfg.dat_normal_mode)
-                    tracker.record(
-                        phys.x.float(),
-                        x_hist.float(),
-                        x_hist.float(),
-                        hist_res.proj.clipped_mask,
-                        nrm_h.float(),
-                        hist_res.proj.needs_refresh,
-                        e_before,
-                        hist_res.e_after,
-                    )
-                if hist_res.proj is not None and hist_res.proj.needs_refresh:
-                    self.invalidate_caches()
-                opt.commit_step(
-                    accepted=True,
-                    actual_step_f64=actual_hist,
-                    grad_before_f64=g_f64,
-                    next_latent=opt.latent,
-                    pinned=pinned,
-                    keep_latent_grad=False,
-                )
-                phys.x = x_hist
-                phys.body_pos = b_hist
-                phys.cached_energy = (
-                    hist_res.e_after
-                    if (
-                        math.isfinite(hist_res.e_after)
-                        and (hist_res.proj is None or not hist_res.proj.needs_refresh)
-                    )
-                    else None
-                )
-                if (not bool(torch.isfinite(phys.x).all())) or float(phys.x.abs().max().item()) > 1e3:
-                    if telemetry is not None:
-                        telemetry.exploded = True
-                    return True, None
-                return False, None
+    def _hybrid_proposal(
+        self,
+        oracle: PhysicsOracle,
+        phys: PhysicsState,
+        opt: OptimizerState,
+        ev: OracleEval,
+        g_f64: torch.Tensor,
+        free_idx: torch.Tensor,
+        amg_bundle: HonestAMGBundle,
+        *,
+        iter_idx: int,
+        record_trace: bool,
+        allow_tier1: bool,
+        telemetry: FrameTelemetry | None,
+    ) -> _HybridProposal:
+        """Compute the original NPCO proposal before common caps, projection and acceptance."""
+        cfg, dev, pinned = self.cfg, oracle.device, oracle.pinned
+        pin_m = pinned[:, None]
+        sa_state = self._cached_sa_state
+        assert sa_state is not None
+        amg_interval = max(1, int(cfg.amg_refresh_interval))
+        h6_f32 = ev.hess6_f32.detach().float()
 
         # 3. Tier-0 local metric + neural proposal + single 6-DOF V-cycle + 0-HVP Secant Micro-Subspace
         use_neural = self.model is not None and cfg.subspace_mode == "anchored_4d"
@@ -729,312 +1211,10 @@ class UnifiedSolver:
             if telemetry is not None:
                 telemetry.secant_ms += (time.perf_counter() - t_s0) * 1000.0
 
-            # Apply oracle-declared StepPolicy scaling and caps identically in train & eval
-            dx_raw = sub_out.p_f64
-            if policy.step_scale != 1.0:
-                dx_raw = dx_raw * float(policy.step_scale)
-            if policy.per_vertex_cap is not None and policy.per_vertex_cap > 0.0:
-                dn = dx_raw.detach().norm(dim=-1, keepdim=True).clamp_min(1e-18)
-                v_scale = (float(policy.per_vertex_cap) / dn).clamp_max(1.0)
-                dx_raw = dx_raw * v_scale
-            cap_val: float | None = None
-            if not policy.disable_global_cap:
-                if policy.global_cap_override is not None:
-                    cap_val = float(policy.global_cap_override)
-                else:
-                    cap_val = (
-                        oracle.step_cap_contact
-                        if (amg_bundle.contact_active or oracle.dat_enabled)
-                        else cfg.step_cap_smooth
-                    )
-                dx_raw = self._cap_step(dx_raw, cap_val)
-            dx_tier0 = dx_raw.masked_fill(pin_m, 0.0)
-
-        # 4. Tier-0 Safety Gate: 1D Line Search OR Direct Feasible Projection (JointBody damped stepping)
-        ls_mode_eff = policy.ls_mode_override if policy.ls_mode_override is not None else cfg.ls_mode
-        t_ls0 = time.perf_counter()
-        ls_out = None
-        if policy.use_line_search:
-            ls_out = run_line_search_1d(
-                oracle,
-                phys,
-                phys.x,
-                dx_tier0.detach(),
-                e_before,
-                g_f64,
-                ls_mode=ls_mode_eff,
-                fixed_lag_friction=cfg.fixed_lag_friction,
-                armijo_c1=cfg.armijo_c1,
-                alpha_min=cfg.alpha_min,
-                max_evals=cfg.max_ls_evals,
-                energy_tol_rel=policy.energy_tol_rel,
-            )
-            if telemetry is not None:
-                telemetry.energy_evals += ls_out.num_evals
-                telemetry.physics_dat_ms += (time.perf_counter() - t_ls0) * 1000.0
-            e_before_ls = ls_out.e_before_eff
-            t0_rejected = ls_out.accepted is None
-            if ls_out.accepted is not None:
-                acc_tr = ls_out.accepted
-                x_new_det = acc_tr.proj.x_dat_f64
-                b_new = acc_tr.proj.body_positions
-                e_after = acc_tr.e_val
-                alpha_used = acc_tr.alpha
-                proj_used = acc_tr.proj
-                if telemetry is not None:
-                    telemetry.tier0_accepts += 1
-                    if alpha_used >= 0.99:
-                        telemetry.tier0_first_try_accepts += 1
-            else:
-                x_new_det = phys.x.detach().clone()
-                b_new = phys.body_pos
-                e_after = e_before_ls
-                alpha_used = 0.0
-                proj_used = ls_out.trial_alpha1.proj
-                if telemetry is not None:
-                    telemetry.tier0_rejects += 1
-        else:
-            x_prop_det = phys.x + dx_tier0.detach()
-            if bool(pinned.any()):
-                x_prop_det = torch.where(pin_m, phys.x, x_prop_det)
-            proj_used = oracle.project_feasible(phys, phys.x, x_prop_det, advance_body=True)
-            if telemetry is not None:
-                telemetry.physics_dat_ms += (time.perf_counter() - t_ls0) * 1000.0
-            x_new_det = proj_used.x_dat_f64
-            b_new = proj_used.body_positions
-            e_before_ls = e_before
-            t0_rejected = False
-            alpha_used = 1.0
-            if record_trace or allow_tier1:
-                e_after = oracle.evaluate_lagged_energy(phys, x_new_det, x_lag=phys.x_lag)
-                if telemetry is not None:
-                    telemetry.energy_evals += 1
-            else:
-                e_after = e_before
-            if telemetry is not None:
-                telemetry.tier0_accepts += 1
-                telemetry.tier0_first_try_accepts += 1
-
-        if telemetry is not None:
-            clip_frac = float(proj_used.clipped_mask[free].float().sum().item()) / n_free
-            prev_n = telemetry.iters_run
-            telemetry.dat_clip_frac_mean = (telemetry.dat_clip_frac_mean * prev_n + clip_frac) / float(prev_n + 1)
-            if proj_used.needs_refresh:
-                telemetry.dat_refreshes += 1
-
-        # 5. Stall check & On-Demand Tier-1 Escalator (0 extra AMG builds; reuses amg_bundle with PCG)
-        escalated = False
-        if allow_tier1:
-            de_t0 = max(0.0, e_before_ls - e_after)
-            if de_t0 > opt.de_ref:
-                opt.de_ref = de_t0
-            pg_vc = math.sqrt(max(0.0, float((-g_f64 * p_vcycle.detach()).sum().item())))
-            rel_floor = cfg.stall_grad_rel_floor * max(1.0, math.sqrt(abs(e_before_ls)))
-            g_met_0 = opt.g_met_0 if opt.g_met_0 is not None else max(g_met, 1e-12)
-            unconverged = (
-                (pg_vc > rel_floor)
-                and (g_met > cfg.stall_grad_rel_floor * g_met_0)
-                and (g_hinv_g > cfg.stall_grad_abs_floor * max(abs(e_before_ls), 1.0))
-            )
-            is_stalled_step = (
-                (not t0_rejected)
-                and unconverged
-                and (
-                    ((opt.de_ref > 1e-12) and (de_t0 < cfg.stall_prog_tol * opt.de_ref))
-                    or (alpha_used < float(cfg.tier1_ls_shrink_thresh))
-                    or extreme_cond
-                )
-            )
-            opt.stall_count = (opt.stall_count + 1) if is_stalled_step else 0
-
-            need_t1_rej = t0_rejected and unconverged
-            need_t1_severe = (
-                (not t0_rejected)
-                and unconverged
-                and (
-                    (alpha_used < 0.5 * float(cfg.tier1_ls_shrink_thresh))
-                    or extreme_cond
-                )
-            )
-            need_t1_stall = ((opt.stall_count >= cfg.stall_patience) or need_t1_severe) and unconverged
-
-            if (need_t1_rej or need_t1_stall) and (opt.escalations_used < max_escalations):
-                escalated = True
-                opt.escalations_used += 1
-                opt.stall_count = 0
-                if telemetry is not None:
-                    telemetry.tier1_escalations += 1
-                    if need_t1_rej:
-                        telemetry.armijo_rej_escalations += 1
-                    else:
-                        telemetry.stall_escalations += 1
-
-                t_e0 = time.perf_counter()
-                p_t1, n_pcg_i, n_pcg_c = solve_tier1_pcg(
-                    amg_bundle,
-                    g_f64,
-                    opt.secant_s,
-                    opt.secant_y,
-                    n_cg=cfg.tier1_n_cg,
-                    init_step=cfg.tier1_init_step,
-                )
-                if policy.per_vertex_cap is not None and policy.per_vertex_cap > 0.0:
-                    dn1 = p_t1.detach().norm(dim=-1, keepdim=True).clamp_min(1e-18)
-                    p_t1 = p_t1 * (float(policy.per_vertex_cap) / dn1).clamp_max(1.0)
-                if cap_val is not None:
-                    p_t1 = self._cap_step(p_t1, cap_val)
-                p_t1 = p_t1.masked_fill(pin_m, 0.0)
-                if telemetry is not None:
-                    telemetry.pcg_iters += n_pcg_i
-                    telemetry.pcg_col_iters += n_pcg_c
-                    telemetry.vcycles += n_pcg_i + 1
-                    telemetry.vcycle_tier1_ms += (time.perf_counter() - t_e0) * 1000.0
-
-                t_els0 = time.perf_counter()
-                if oracle.dat_enabled and not t0_rejected:
-                    # Tier-0 accepted a step (potentially updating DAT snapshot), but Tier-1 searches from phys.x.
-                    oracle.sync_feasible_state(phys, phys.x, phys.body_pos)
-                ls_t1 = run_line_search_1d(
-                    oracle,
-                    phys,
-                    phys.x,
-                    p_t1,
-                    e_before,
-                    g_f64,
-                    ls_mode=ls_mode_eff,
-                    fixed_lag_friction=cfg.fixed_lag_friction,
-                    armijo_c1=cfg.armijo_c1,
-                    alpha_min=cfg.alpha_min,
-                    max_evals=cfg.max_ls_evals,
-                    energy_tol_rel=policy.energy_tol_rel,
-                )
-                if telemetry is not None:
-                    telemetry.energy_evals += ls_t1.num_evals
-                    telemetry.physics_dat_ms += (time.perf_counter() - t_els0) * 1000.0
-
-                if ls_t1.accepted is not None and math.isfinite(ls_t1.accepted.e_val) and ls_t1.accepted.e_val < e_after:
-                    x_new_det = ls_t1.accepted.proj.x_dat_f64
-                    b_new = ls_t1.accepted.proj.body_positions
-                    e_after = ls_t1.accepted.e_val
-                    alpha_used = ls_t1.accepted.alpha
-                    proj_used = ls_t1.accepted.proj
-                    de_t1 = max(0.0, ls_t1.e_before_eff - e_after)
-                    if de_t1 > opt.de_ref:
-                        opt.de_ref = de_t1
-                elif oracle.dat_enabled and not t0_rejected:
-                    # Keeping Tier-0's accepted x_new_det -> ensure DAT snapshot matches x_new_det.
-                    oracle.sync_feasible_state(phys, x_new_det, b_new)
-
-        # 6. Optional Differentiable StepTrace (ONLY when record_trace=True; 0 cost in inference)
-        trace: StepTrace | None = None
-        if record_trace:
-            nrm_use = pick_dat_normals(proj_used, cfg.dat_normal_mode)
-            allow_fb_nrm = cfg.dat_normal_mode != "avg_contact"
-            x_base_det = phys.x.detach()
-
-            x_acc_diff: torch.Tensor | None = None
-            x_prop_diff: torch.Tensor | None = None
-            q_rej_norm: torch.Tensor | None = None
-
-            if (not t0_rejected) and (not escalated) and alpha_used > 0.0:
-                x_prop_diff = x_base_det + float(alpha_used) * dx_tier0
-                if bool(pinned.any()):
-                    x_prop_diff = torch.where(pin_m, x_base_det, x_prop_diff)
-                if oracle.dat_enabled and bool(proj_used.clipped_mask[free].any()):
-                    x_acc_diff = apply_dat_boundary(
-                        x_prop_diff,
-                        x_new_det,
-                        x_base_det,
-                        proj_used.clipped_mask,
-                        nrm_use,
-                        cfg.dat_jac_mode,
-                        allow_waste_fallback=allow_fb_nrm,
-                    )
-                else:
-                    x_acc_diff = x_prop_diff + (x_new_det - x_prop_diff.detach())
-            else:
-                x_prop_diff = x_base_det + dx_tier0
-                if t0_rejected and dx_tier0.requires_grad:
-                    with torch.no_grad():
-                        bp_t0 = secant_op.apply_batched(dx_tier0.detach().unsqueeze(-1)).squeeze(-1)
-                        ref_s = max(1e-12, g_hinv_g)
-                    q_rej_norm = (((dx_tier0 * g_f64).sum() + 0.5 * (dx_tier0 * bp_t0).sum()) / ref_s).clamp(-5.0, 10.0)
-
-            x_dat_trace = (
-                x_new_det
-                if (not t0_rejected) or ls_out is None
-                else ls_out.trial_alpha1.proj.x_dat_f64
-            )
-            trace = StepTrace(
-                iter_idx=iter_idx,
-                accepted=(not t0_rejected),
-                escalated=escalated,
-                alpha=alpha_used,
-                e_before=e_before_ls,
-                e_after=e_after,
-                g_hinv_g=g_hinv_g,
-                x_acc_diff=x_acc_diff,
-                x_prop_diff=x_prop_diff,
-                x_dat_det=x_dat_trace,
-                clipped_mask=proj_used.clipped_mask,
-                win_normals_f64=nrm_use,
-                q_nn_norm=sub_out.q_nn_norm,
-                q_vc_norm=sub_out.q_vc_norm,
-                q_rej_norm=q_rej_norm,
-                m_loc_f64=metric.m_spd,
-            )
-
-        # 7. Record DAT cooperation diagnostics if requested
-        if tracker is not None and oracle.dat_enabled:
-            nrm_diag = pick_dat_normals(proj_used, cfg.dat_normal_mode)
-            x_prop_diag = (phys.x + (alpha_used if alpha_used > 0.0 else 1.0) * dx_tier0.detach()).float()
-            tracker.record(
-                phys.x.float(),
-                x_prop_diag,
-                x_new_det.float(),
-                proj_used.clipped_mask,
-                nrm_diag.float(),
-                proj_used.needs_refresh,
-                e_before_ls,
-                e_after,
-            )
-
-        # 8. Invalidate cached AMG / CUDA graph on DAT refresh
-        if proj_used.needs_refresh:
-            self.invalidate_caches()
-
-        # 9. Commit state (strictly non-polluting on rejected steps; always clones latent!)
-        actual_step = (x_new_det - phys.x).detach().double().masked_fill(pin_m, 0.0)
-        step_accepted = (not t0_rejected) or (escalated and e_after < e_before_ls)
-        opt.commit_step(
-            accepted=step_accepted,
-            actual_step_f64=actual_step,
-            grad_before_f64=g_f64,
-            next_latent=next_latent,
-            pinned=pinned,
-            keep_latent_grad=(record_trace and cfg.bptt_window > 1),
+        return _HybridProposal(
+            sub_out, next_latent, amg_bundle, p_vcycle, secant_op, metric.m_spd,
+            g_hinv_g, g_met, extreme_cond,
         )
-        phys.x = x_new_det.detach()
-        phys.body_pos = b_new
-        if (
-            step_accepted
-            and policy.use_line_search
-            and math.isfinite(e_after)
-            and ((not proj_used.needs_refresh) or alpha_used >= 1.0 - 1e-9)
-        ):
-            phys.cached_energy = e_after
-        else:
-            phys.cached_energy = None
-
-        if telemetry is not None:
-            telemetry.iters_run = iter_idx + 1
-
-        if (not bool(torch.isfinite(phys.x).all())) or float(phys.x.abs().max().item()) > 1e3:
-            if telemetry is not None:
-                telemetry.exploded = True
-            return True, trace
-
-        return False, trace
 
     def solve_frame(
         self,
@@ -1074,6 +1254,7 @@ class UnifiedSolver:
                 max_escalations=max_esc,
                 record_trace=record_trace,
                 prev_trace=prev_tr,
+                _within_frame=it > 0,
                 telemetry=telemetry,
                 tracker=tracker,
             )

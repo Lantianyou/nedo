@@ -128,10 +128,17 @@ if [ "$REF" = "HEAD" ] && [ "$SNAPSHOT" -eq 0 ] && [ "${NEDO_ALLOW_STALE_MAIN:-0
   done
 fi
 
+# Independent local launchers may try to publish the same ref for the first
+# time. Serialize just that checkout across worktrees, before any remote I/O.
+COMMON_DIR="$(git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} rev-parse --git-common-dir)"
+mkdir -p "$COMMON_DIR/nedo-sync"
+exec {publish_lock}>"$COMMON_DIR/nedo-sync/$SHORT_SHA"
+flock -x "$publish_lock"
+
 ssh -o ConnectTimeout=10 "$HOST" "mkdir -p '$CHECKOUT_BASE' && if [ ! -d '$MIRROR' ]; then git init --bare '$MIRROR' >/dev/null; fi"
 
 # Push exact commit object to NFS bare mirror over SSH
-git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} push --force "ssh://${HOST}${MIRROR}" "${FULL_SHA}:refs/heads/sha-${SHORT_SHA}" >/dev/null 2>&1
+git ${GIT_DIR_ARG[@]+"${GIT_DIR_ARG[@]}"} push --quiet --force "ssh://${HOST}${MIRROR}" "${FULL_SHA}:refs/heads/sha-${SHORT_SHA}"
 
 DEST="${CHECKOUT_BASE}/${SHORT_SHA}"
 ssh -o ConnectTimeout=10 "$HOST" bash -s -- "$MIRROR" "$DEST" "$FULL_SHA" <<'REMOTE'
@@ -152,6 +159,7 @@ git --git-dir="$MIRROR" archive "$FULL_SHA" | tar -x -C "$TMP"
 printf '%s\n' "$FULL_SHA" > "$TMP/.nedo_sha"
 mv "$TMP" "$DEST"
 REMOTE
+exec {publish_lock}>&-
 
 # Revalidate NFS directory caches on peer worker nodes so immediate launches
 # on gpu-131/gpu-133 never hit negative dentry cache ENOENT for a brand-new checkout.

@@ -233,3 +233,28 @@ def test_sync_sha_snapshot_is_deterministic_and_leaves_worktree_untouched(tmp_pa
     assert git("status", "--porcelain") == status_before
     assert git("show", f"{snap1}:a.txt") == "modified"
     assert git("show", f"{snap1}:new_untracked.py") == "X = 1"
+
+
+def test_sync_serializes_publish_for_one_sha_across_worktrees(tmp_path, monkeypatch):
+    """Stop at the first remote operation, before any actual transfer."""
+    import os
+
+    repo = tmp_path / "repo"
+    script = repo / "scripts" / "cluster" / "sync_sha.sh"
+    script.parent.mkdir(parents=True)
+    script.write_bytes((CLUSTER_DIR / "sync_sha.sh").read_bytes())
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "test"],
+        cwd=repo,
+        check=True,
+    )
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    lock = repo / ".git" / "nedo-sync" / rev[:10]
+    stub = tmp_path / "ssh"
+    stub.write_text('#!/bin/sh\n[ -f "$LOCK" ] || exit 70\nflock -n "$LOCK" true && exit 71\nexit 72\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("LOCK", str(lock))
+    assert subprocess.run(["bash", str(script), rev], cwd=repo).returncode == 72
+    subprocess.run(["flock", "-n", str(lock), "true"], check=True)

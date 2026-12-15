@@ -1,0 +1,20 @@
+[
+  {"name": "a0_s41", "script": "batched", "args": ["--variant", "a0", "--seed", "41", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a1_s41", "script": "batched", "args": ["--variant", "a1", "--seed", "41", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a2_s41", "script": "batched", "args": ["--variant", "a2", "--seed", "41", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a3_s41", "script": "batched", "args": ["--variant", "a3", "--seed", "41", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a4_s41", "script": "batched", "args": ["--variant", "a4", "--seed", "41", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a5_s41", "script": "batched", "args": ["--variant", "a5", "--seed", "41", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a0_s73", "script": "batched", "args": ["--variant", "a0", "--seed", "73", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a1_s73", "script": "batched", "args": ["--variant", "a1", "--seed", "73", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a2_s73", "script": "batched", "args": ["--variant", "a2", "--seed", "73", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a3_s73", "script": "batched", "args": ["--variant", "a3", "--seed", "73", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a4_s73", "script": "batched", "args": ["--variant", "a4", "--seed", "73", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a5_s73", "script": "batched", "args": ["--variant", "a5", "--seed", "73", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a0_s107", "script": "batched", "args": ["--variant", "a0", "--seed", "107", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a1_s107", "script": "batched", "args": ["--variant", "a1", "--seed", "107", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a2_s107", "script": "batched", "args": ["--variant", "a2", "--seed", "107", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a3_s107", "script": "batched", "args": ["--variant", "a3", "--seed", "107", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a4_s107", "script": "batched", "args": ["--variant", "a4", "--seed", "107", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]},
+  {"name": "a5_s107", "script": "batched", "args": ["--variant", "a5", "--seed", "107", "--steps", "1500", "--batch", "16", "--init", "scratch", "--save-every", "500"]}
+]

@@ -1,0 +1,237 @@
+{
+  "data_sha256": "582d4d31ca5bd69af60618ffc0e90dcab2bf03a7b597ab4232220f2fc80ef9c2",
+  "config": {
+    "data": {
+      "smpl_root": "/data/shared/datasets/SMPL_python_v.1.1.0",
+      "hood_root": "/data/shared/datasets/hood_data",
+      "ccraft_root": "/data/shared/datasets/ccraft_data",
+      "vto_root": "/data/shared/datasets/vto-dataset/dress",
+      "motion_root": "/data/shared/datasets/vto-dataset/motions_dress_shape01_30hz",
+      "hood_garments": [
+        "tshirt",
+        "dress",
+        "longsleeve",
+        "pants",
+        "shorts",
+        "tank",
+        "tshirt_unzipped"
+      ],
+      "ccraft_garments": [
+        "beatrice_019::bottom",
+        "ben_004::top_tshirt",
+        "ben_004::top_coat",
+        "ben_004::scarf",
+        "aaron_022::bottom_pants",
+        "aaron_022::top_blouse",
+        "celina_002::top_blouse",
+        "cindy_020::bottom_skirt"
+      ],
+      "body_shape_range": [
+        -3.0,
+        3.0
+      ]
+    },
+    "network": {
+      "width": 96,
+      "depth": 1,
+      "initial_scale": 0.0001
+    },
+    "material": {
+      "density": 0.2,
+      "tri_ke": 10.0,
+      "tri_ka": 20.0,
+      "edge_ke": 0.001,
+      "friction": 0.6,
+      "cloth_friction": null
+    },
+    "physics": {
+      "dt": 0.0033333333333333335,
+      "gravity": 9.81,
+      "damping_rate": 0.0,
+      "body_contact_radius": 0.002,
+      "body_contact_stiffness": 1000.0,
+      "cloth_contact_radius": 0.002,
+      "cloth_contact_stiffness": 1000.0,
+      "friction_eps": 0.01
+    },
+    "solver": {
+      "iterations": 30,
+      "cuda_graph": true,
+      "reuse_contacts": false,
+      "dat": false,
+      "query_radius": 0.02,
+      "dat_gamma": 0.85,
+      "initialization": "inertial",
+      "rest_exclusion_radius": 0.0,
+      "filter_rings": 2,
+      "edge_eps": 1e-05,
+      "vt_buffer_size": 256,
+      "ee_buffer_size": 512,
+      "grid_row_reserve": null,
+      "graph_pair_reserve": null
+    },
+    "train": {
+      "pool_size": 12,
+      "batch_size": 8,
+      "dt_subdivisions": [
+        10
+      ],
+      "iteration_budgets": [
+        10,
+        20,
+        30
+      ],
+      "optimizer": "muon",
+      "weight_decay": 1e-06,
+      "lr_schedule": [
+        {
+          "step": 0,
+          "rate": 0.0001,
+          "interpolation": "linear"
+        },
+        {
+          "rate": 1e-07,
+          "interpolation": "cosine"
+        }
+      ],
+      "horizons": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128
+      ],
+      "horizon_caps": {
+        "32": 2,
+        "64": 2,
+        "128": 2
+      },
+      "horizon_max_active": 6,
+      "contact_scale_start": 0.0033333333333333335,
+      "cloth_contact_prob": 1.0,
+      "material_ranges": {
+        "density": [
+          0.1,
+          1.0
+        ],
+        "tri_ke": [
+          5.0,
+          25.0
+        ],
+        "tri_ka": [
+          10.0,
+          50.0
+        ],
+        "edge_ke": [
+          1e-06,
+          0.005
+        ],
+        "friction": [
+          0.1,
+          1.5
+        ]
+      },
+      "max_edge_ratio": 4.0,
+      "max_bad_edge_fraction": 0.05,
+      "log_every": 100,
+      "save_every": 10000
+    }
+  },
+  "ema_decay": 0.998,
+  "official": {
+    "width": 96,
+    "depth": 1,
+    "initial_scale": 0.0001
+  },
+  "equiv": {
+    "width": 32,
+    "n_vecs": 6,
+    "depth": 1,
+    "two_hop": false,
+    "local_scale_mode": "damped",
+    "local_scale_cap": 2.5,
+    "dir_cap": 1.0,
+    "initial_scale": 0.0001
+  },
+  "optimizer_parameters": {
+    "official": {
+      "adamw": [
+        "input_encoder.0.bias",
+        "input_encoder.2.bias",
+        "blocks.0.norm1.weight",
+        "blocks.0.norm1.bias",
+        "blocks.0.projection.bias",
+        "blocks.0.norm2.weight",
+        "blocks.0.norm2.bias",
+        "blocks.0.mlp.0.bias",
+        "blocks.0.mlp.2.bias",
+        "output_norm.weight",
+        "output_norm.bias",
+        "direction_head.0.bias",
+        "direction_head.2.weight",
+        "direction_head.2.bias",
+        "scale_head.0.bias",
+        "scale_head.2.weight",
+        "scale_head.2.bias"
+      ],
+      "muon": [
+        "input_encoder.0.weight",
+        "input_encoder.2.weight",
+        "blocks.0.projection.weight",
+        "blocks.0.mlp.0.weight",
+        "blocks.0.mlp.2.weight",
+        "direction_head.0.weight",
+        "scale_head.0.weight"
+      ]
+    },
+    "equiv": {
+      "adamw": [
+        "grad_skip",
+        "scalar_in.0.bias",
+        "scalar_in.2.bias",
+        "blocks.0.s_norm.weight",
+        "blocks.0.s_norm.bias",
+        "blocks.0.s_nbr_proj.bias",
+        "blocks.0.s_glob_proj.bias",
+        "blocks.0.s_inv_proj.bias",
+        "blocks.0.s_mlp.0.weight",
+        "blocks.0.s_mlp.0.bias",
+        "blocks.0.s_mlp.1.bias",
+        "blocks.0.s_mlp.3.bias",
+        "blocks.0.vec_gate.0.weight",
+        "blocks.0.vec_gate.0.bias",
+        "blocks.0.vec_gate.1.weight",
+        "blocks.0.vec_gate.1.bias",
+        "out_norm.weight",
+        "out_norm.bias",
+        "coeff_head.0.bias",
+        "coeff_head.2.weight",
+        "coeff_head.2.bias",
+        "local_scale_head.0.bias",
+        "local_scale_head.2.weight",
+        "local_scale_head.2.bias",
+        "scale_head.0.bias",
+        "scale_head.2.weight",
+        "scale_head.2.bias"
+      ],
+      "muon": [
+        "vec_in.weight",
+        "scalar_in.0.weight",
+        "scalar_in.2.weight",
+        "blocks.0.vec_self.weight",
+        "blocks.0.vec_nbr.weight",
+        "blocks.0.s_nbr_proj.weight",
+        "blocks.0.s_glob_proj.weight",
+        "blocks.0.s_inv_proj.weight",
+        "blocks.0.s_mlp.1.weight",
+        "blocks.0.s_mlp.3.weight",
+        "coeff_head.0.weight",
+        "local_scale_head.0.weight",
+        "scale_head.0.weight"
+      ]
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "mode": "controlled",
+  "evaluation": "pilot",
+  "seeds": [317],
+  "steps": 16,
+  "kind": "ema",
+  "baseline": {"arch": "equiv_v5", "post_rms": false},
+  "candidate": {"arch": "equiv_v5", "post_rms": true}
+}

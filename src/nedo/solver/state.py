@@ -26,6 +26,7 @@ class OracleEval:
     grad_f64: torch.Tensor              # (N, 3) float64
     hess6_f32: torch.Tensor             # (N, 6) float32
     contact_pack: DynamicContactPack | None = None
+    direct_fast_path: bool = False
 
 
 @dataclass
@@ -74,6 +75,8 @@ class OptimizerState:
     step_in_frame: int = 0
     secant_s: list[torch.Tensor] = field(default_factory=list)
     secant_y: list[torch.Tensor] = field(default_factory=list)
+    # Per-axis step controller used only by the direct learned optimizer.
+    log_scale: torch.Tensor | None = None
     frame_dx_history: list[torch.Tensor] = field(default_factory=list)
 
     @classmethod
@@ -99,6 +102,7 @@ class OptimizerState:
         self.de_ref = 0.0
         self.g_met_0 = None
         self.step_in_frame = 0
+        self.log_scale = None
         self.secant_s.clear()
         self.secant_y.clear()
 
@@ -200,6 +204,11 @@ class FrameTelemetry:
     pcg_col_iters: int = 0
     energy_evals: int = 0
     grad_evals: int = 0
+    direct_fast_evals: int = 0
+    direct_energy_reuses: int = 0
+    full_evals: int = 0
+    line_search_calls: int = 0
+    global_cap_applied: int = 0
     fd_hvps: int = 0
     exact_hvps: int = 0
     history_subspace_attempts: int = 0

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -115,8 +117,48 @@ def test_build_point_command_placeholders_and_out_flag(tmp_path: Path) -> None:
     assert cmd3 == ["/usr/bin/py", "-u", "research/x.py", "--flag"]
 
 
+@pytest.fixture
+def local_records(tmp_path, monkeypatch):
+    """Execute the actual remote snapshot reader against a temporary filesystem."""
+    run = subprocess.run
+
+    def simulate_remote(command, **kwargs):
+        assert command[0] == "ssh"
+        _, flag, script, base = shlex.split(command[-1])
+        assert Path(base).is_relative_to(tmp_path)
+        return run([sys.executable, flag, script, base], **kwargs)
+
+    monkeypatch.setattr(batch_run, "_is_worktree_dirty", lambda repo_root=None: False)
+    monkeypatch.setattr(batch_run.subprocess, "run", simulate_remote)
+    monkeypatch.setattr(
+        batch_run.subprocess, "check_output", lambda cmd, **kw: "b" * 40 if cmd[0] == "git" else "/checkout"
+    )
+    monkeypatch.setattr(batch_run.submit, "kick_queue", lambda: None)
+    monkeypatch.setattr(batch_run.sweep, "free_slots", lambda spec, count: [("scout0", "1")])
+    monkeypatch.setattr(batch_run, "_write_remote_summary", lambda *a: None)
+    return tmp_path / "store"
+
+
+def write_attempt(out, point, sha, *, slot="gpu-130:4", rc=0):
+    out.mkdir(parents=True, exist_ok=False)
+    common = dict(job=out.parent.name, name=point["name"], slot=slot)
+    command = batch_run.build_point_command(point, out, slot, python_exe=batch_run.submit.REMOTE_PYTHON)
+    meta = dict(**common, sha=sha, command=command, started=100)
+    (out / "metadata.json").write_text(json.dumps(meta))
+    event = dict(**common, path=str(out), rc=rc, timed_out=rc == 124, elapsed_s=10, finished=110, cached=False)
+    if rc is not None:
+        (out / "exit.json").write_text(json.dumps(event))
+    return event
+
+
+def write_worker(req, slot, rc=0):
+    plan = req["plan"]
+    point = plan["points"][req["index"]]
+    return write_attempt(Path(req["store"]) / plan["job"] / point["name"], point, plan["sha"], slot=slot, rc=rc)
+
+
 def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_records
 ) -> None:
     manifest = tmp_path / "wave.json"
     manifest.write_text(
@@ -137,7 +179,6 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
         "check_output",
         lambda cmd, **kw: fake_sha if cmd[0] == "git" else f"/data/shared/checkouts/{fake_sha[:10]}\n",
     )
-    monkeypatch.setattr(batch_run, "_fetch_existing_results", lambda job_dir, names: {})
     # Only 2 slots free for 5 points (plus 1 slot that immediately turns busy)
     monkeypatch.setattr(
         batch_run.sweep,
@@ -150,12 +191,12 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
     monkeypatch.setattr(
         batch_run.board,
         "register",
-        lambda job, name, parent, prefix="batch": (board_events.append(("register", prefix)) or "msg_batch_1"),
+        lambda job, name, parent, prefix="batch": board_events.append(("register", prefix)) or "msg_batch_1",
     )
     monkeypatch.setattr(
         batch_run.board,
         "finish",
-        lambda job, outcome, evidence, **kw: (board_events.append(("finish", outcome)) or {}),
+        lambda job, outcome, evidence, **kw: board_events.append(("finish", outcome)) or {},
     )
     kicked = []
     monkeypatch.setattr(batch_run.submit, "kick_queue", lambda: kicked.append(True))
@@ -171,19 +212,11 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
         time.sleep(0.01)
         with lock:
             executed.append((pt_name, slot))
-        return {
-            "job": req["plan"]["job"],
-            "name": pt_name,
-            "slot": slot,
-            "path": f"/data/shared/runs/unified/batch/{req['plan']['job']}/{pt_name}",
-            "rc": 0,
-            "elapsed_s": 0.01,
-            "cached": False,
-        }
+        return write_worker(req, slot)
 
     monkeypatch.setattr(batch_run, "_run_remote_worker", fake_worker)
 
-    report = batch_run.dispatch(manifest, max_gpus=22, task_parent="msg_parent_1")
+    report = batch_run.dispatch(manifest, store=local_records, max_gpus=22, task_parent="msg_parent_1")
     assert report["status"] == "complete"
     assert report["planned"] == 5
     assert report["succeeded"] == 5
@@ -197,7 +230,7 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
 
 
 def test_dispatch_resumes_cached_points_and_reports_partial_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_records
 ) -> None:
     manifest = tmp_path / "resume.json"
     manifest.write_text(
@@ -218,42 +251,19 @@ def test_dispatch_resumes_cached_points_and_reports_partial_failure(
         "check_output",
         lambda cmd, **kw: fake_sha if cmd[0] == "git" else f"/data/shared/checkouts/{fake_sha[:10]}\n",
     )
-    monkeypatch.setattr(
-        batch_run,
-        "_fetch_existing_results",
-        lambda job_dir, names: {
-            "done_before": {
-                "name": "done_before",
-                "slot": "gpu-130:4",
-                "path": str(job_dir / "done_before"),
-                "rc": 0,
-                "elapsed_s": 12.0,
-                "cached": True,
-            }
-        },
-    )
-    monkeypatch.setattr(batch_run.sweep, "free_slots", lambda spec, count: [("scout0", "1")])
-    monkeypatch.setattr(batch_run, "_write_remote_summary", lambda job_dir, rep: None)
-    monkeypatch.setattr(batch_run.submit, "kick_queue", lambda: None)
+    root = Path(batch_run.dispatch(manifest, store=local_records, dry_run=True)["store"])
+    write_attempt(root / "done_before", batch_run.load_manifest(manifest)["points"][0], fake_sha)
 
     ran: list[str] = []
 
     def fake_worker(host: str, checkout: str, req: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         pt_name = req["plan"]["points"][req["index"]]["name"]
         ran.append(pt_name)
-        return {
-            "job": req["plan"]["job"],
-            "name": pt_name,
-            "slot": f"{host}:{req['dev']}",
-            "path": f"/tmp/{pt_name}",
-            "rc": 1 if pt_name == "will_fail" else 0,
-            "elapsed_s": 0.5,
-            "cached": False,
-        }
+        return write_worker(req, f"{host}:{req['dev']}", 1 if pt_name == "will_fail" else 0)
 
     monkeypatch.setattr(batch_run, "_run_remote_worker", fake_worker)
 
-    report = batch_run.dispatch(manifest, no_board=True)
+    report = batch_run.dispatch(manifest, store=local_records, no_board=True)
     assert ran == ["will_fail", "will_pass"]
     assert report["status"] == "failed"
     assert report["execution_status"] == "failed"
@@ -401,28 +411,30 @@ def test_worker_stall_timeout_kills_silent_hung_subprocess(
     monkeypatch.setattr(batch_run.submit, "_lane_lock_dir", lambda lane: str(tmp_path / "locks"))
 
     store = tmp_path / "store"
+    plan_payload = {
+        "name": "job_stall",
+        "sha": sha,
+        "replicate": "",
+        "points": [
+            {
+                "name": "hung_pt",
+                "script": "hung.py",
+                "module": None,
+                "args": [],
+                "env": {},
+                "out_flag": None,
+                "timeout": 20,
+                "stall_timeout": 1,
+            }
+        ],
+    }
+    job_id = batch_run.digest(plan_payload)
     req = {
         "lane": "scout0",
         "dev": "1",
         "index": 0,
         "store": str(store),
-        "force": True,
-        "plan": {
-            "job": "job_stall",
-            "sha": sha,
-            "points": [
-                {
-                    "name": "hung_pt",
-                    "script": "hung.py",
-                    "module": None,
-                    "args": [],
-                    "env": {},
-                    "out_flag": None,
-                    "timeout": 20,
-                    "stall_timeout": 1,
-                }
-            ],
-        },
+        "plan": {**plan_payload, "job": job_id},
     }
     t0 = time.monotonic()
     ev = batch_run.worker(req)
@@ -431,7 +443,7 @@ def test_worker_stall_timeout_kills_silent_hung_subprocess(
     assert ev["timed_out"] is True
     assert ev["stalled"] is True
     assert elapsed < 6.0
-    log_text = (store / "job_stall" / "hung_pt" / "run.log").read_text(encoding="utf-8")
+    log_text = (store / job_id / "hung_pt" / "run.log").read_text(encoding="utf-8")
     assert "STALLED" in log_text
 
 
@@ -442,3 +454,240 @@ def test_sync_sha_script_passes_shell_syntax_check() -> None:
     text = sync_script.read_text(encoding="utf-8")
     assert "NEDO_CLUSTER_HOSTS" in text
     assert "NEDO_SKIP_NFS_WARM" in text
+
+
+@pytest.fixture
+def batch(tmp_path, local_records):
+    manifest = tmp_path / "run.json"
+    manifest.write_text(json.dumps([dict(name="p0", script="research/demo.py")]))
+
+    def dispatch(**kwargs):
+        return batch_run.dispatch(manifest, store=local_records, no_board=True, **kwargs)
+
+    root = Path(dispatch(dry_run=True)["store"])
+    point = batch_run.load_manifest(manifest)["points"][0]
+    return dispatch, root, point
+
+
+def never(*args, **kwargs):
+    pytest.fail("unexpected side effect")
+
+
+def test_reconcile_absent_is_read_only_and_dispatch_prepares_parent(batch, monkeypatch):
+    dispatch, root, _ = batch
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run.submit, "kick_queue", never)
+    monkeypatch.setattr(batch_run, "_write_remote_summary", never)
+    report = dispatch(reconcile=True)
+    assert report["status"] == "pending" and report["missing"] == ["p0"] and not root.exists()
+    assert dispatch(reconcile=True, replicate="second")["job"] != report["job"]
+    assert not root.parent.exists()
+    with pytest.raises(ValueError):
+        dispatch(reconcile=True, force=True)
+
+
+@pytest.mark.parametrize("rc,expected", [(None, "pending"), (0, "complete"), (1, "failed"), (124, "failed")])
+def test_disconnect_cannot_decide_outcome_or_repeat_attempt(batch, monkeypatch, rc, expected):
+    dispatch, root, _ = batch
+
+    def disconnected(host, checkout, req, timeout):
+        assert root.is_dir()
+        write_worker(req, "gpu-131:1", rc)
+        raise RuntimeError("ssh exited 255 without event")
+
+    monkeypatch.setattr(batch_run, "_run_remote_worker", disconnected)
+    report = dispatch()
+    assert report["status"] == expected
+    assert "255" in report["transport_errors"]["p0"]
+    assert report["failed"] == (["p0"] if rc else [])
+    assert report["completed"] == int(rc is not None)
+    assert report["pending"] == (["p0"] if rc is None else [])
+    assert report["missing"] == []
+    monkeypatch.setattr(batch_run, "_run_remote_worker", never)
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    assert dispatch()["status"] == expected
+    with pytest.raises(ValueError, match="replicate"):
+        dispatch(force=True)
+
+
+def test_lost_slot_is_retired_without_failing_board(tmp_path, local_records, monkeypatch):
+    manifest = tmp_path / "run.json"
+    manifest.write_text(json.dumps([dict(name=n, module="demo") for n in ("first", "second")]))
+    ran = []
+
+    def lost(host, checkout, req, timeout):
+        ran.append(req["index"])
+        write_worker(req, "gpu-131:1", None)
+        raise subprocess.TimeoutExpired("ssh", 10)
+
+    monkeypatch.setattr(batch_run, "_run_remote_worker", lost)
+    monkeypatch.setattr(batch_run.board, "register", lambda *a, **kw: "board-task")
+    monkeypatch.setattr(batch_run.board, "finish", never)
+    monkeypatch.setattr(batch_run, "_write_remote_summary", never)
+    dest = tmp_path / "dest"
+    report = batch_run.dispatch(manifest, store=local_records, collect_dir=dest)
+    assert ran == [0] and not dest.exists()
+    assert report["pending"] == ["first", "second"] and report["missing"] == ["second"]
+    assert not report["failed"] and not report["results"]
+
+
+def test_reconcile_late_exit_preserves_contradictory_summary(batch, monkeypatch, tmp_path):
+    dispatch, root, pt = batch
+    event = write_attempt(root / "p0", pt, "b" * 40, rc=None)
+    stale = dict(status="failed", results=[dict(rc=1, error="ssh 255")])
+    (root / "summary.json").write_text(json.dumps(stale))
+    dest = tmp_path / "dest"
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "_write_remote_summary", never)
+    monkeypatch.setattr(batch_run.submit, "kick_queue", never)
+    monkeypatch.setattr(batch_run, "_download", lambda src, dst: shutil.copytree(src, dst, dirs_exist_ok=True))
+    assert dispatch(reconcile=True, collect_dir=dest)["status"] == "pending"
+    assert not dest.exists()
+    event["rc"] = 0
+    (root / "p0" / "exit.json").write_text(json.dumps(event))
+    report = dispatch(reconcile=True, wait_exit=2, collect_dir=dest)
+    assert report["status"] == "complete" and report["collected_to"] == str(dest)
+    assert json.loads((dest / "summary.json").read_text())["results"] == [event]
+    assert (
+        json.loads((dest / "dispatch-summary.json").read_text())
+        == stale
+        == json.loads((root / "summary.json").read_text())
+    )
+    assert "collection_error" in dispatch(reconcile=True, collect_dir=dest)
+
+
+@pytest.mark.parametrize(
+    "file,patch",
+    [
+        ("exit", {"slot": "another:2"}),
+        ("exit", {"job": "wrong"}),
+        ("exit", {"name": "another"}),
+        ("exit", {"finished": 99}),
+        ("exit", {"rc": False}),
+        ("exit", {"timed_out": True}),
+        ("exit", {"elapsed_s": float("nan")}),
+        ("exit", {"cached": True}),
+        ("exit", {"path": "/wrong"}),
+        ("metadata", {"command": ["changed"]}),
+        ("metadata", {"sha": "wrong"}),
+        ("metadata", None),
+        ("exit", '{"rc":1,"rc":0}'),
+        ("exit", "{unfinished"),
+    ],
+)
+def test_reject_stale_or_corrupt_evidence(batch, monkeypatch, file, patch):
+    dispatch, root, point = batch
+    write_attempt(root / "p0", point, "b" * 40)
+    f = root / "p0" / (file + ".json")
+    if patch is None:
+        f.unlink()
+    elif isinstance(patch, str):
+        f.write_text(patch)
+    else:
+        f.write_text(json.dumps({**json.loads(f.read_text()), **patch}))
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    report = dispatch()
+    assert report["status"] == "invalid" and "p0" in report["invalid"]
+    assert not report["completed"] and not report["failed"]
+
+
+def test_read_error_is_not_an_empty_cache(batch, monkeypatch):
+    dispatch, root, _ = batch
+    monkeypatch.setattr(
+        batch_run.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 255, "", "disconnected")
+    )
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    report = dispatch()
+    assert report["status"] == "unknown" and report["pending"] == ["p0"]
+    assert not report["missing"] and not report["failed"] and not root.exists()
+
+
+@pytest.mark.parametrize("mode", ["interrupted", "changed"])
+def test_partial_download_never_published(batch, monkeypatch, tmp_path, mode):
+    dispatch, root, pt = batch
+    event = write_attempt(root / "p0", pt, "b" * 40)
+    dest = tmp_path / "dest"
+
+    def download(src, dst):
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+        if mode == "interrupted":
+            raise subprocess.CalledProcessError(255, "ssh")
+        (dst / "p0" / "exit.json").write_text(json.dumps({**event, "rc": 1}))
+
+    monkeypatch.setattr(batch_run, "_download", download)
+    report = dispatch(reconcile=True, collect_dir=dest)
+    assert report["status"] == "complete" and report["collection_error"]
+    assert not dest.exists() and not list(tmp_path.glob(".dest.*"))
+
+
+def test_orphaned_training_artifacts_never_restart(batch, monkeypatch):
+    dispatch, root, _ = batch
+    (root / "p0").mkdir(parents=True)
+    (root / "p0" / "run.log").write_text("step=300000")
+    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    assert dispatch()["status"] == "invalid"
+
+
+def test_exit_seals_exact_start_and_environment(batch):
+    dispatch, root, pt = batch
+    exit_event = write_attempt(root / "p0", pt, "b" * 40)
+    path = root / "p0" / "metadata.json"
+    meta = json.loads(path.read_bytes())
+    meta["point_sha256"] = batch_run.digest(pt)
+    path.write_text(json.dumps(meta))
+    assert dispatch(reconcile=True)["status"] == "invalid"
+    exit_event["metadata_sha256"] = batch_run.digest(meta)
+    (path.parent / "exit.json").write_text(json.dumps(exit_event))
+    assert dispatch(reconcile=True)["status"] == "complete"
+    path.write_text(json.dumps({**meta, "started": 99}))
+    assert dispatch(reconcile=True)["status"] == "invalid"
+    meta["point_sha256"] = batch_run.digest({**pt, "env": {"OMP_NUM_THREADS": "1"}})
+    path.write_text(json.dumps(meta))
+    (path.parent / "exit.json").write_text(json.dumps({**exit_event, "metadata_sha256": batch_run.digest(meta)}))
+    assert dispatch(reconcile=True)["status"] == "invalid"
+
+
+def test_summary_publication_preserves_first_dispatch(tmp_path, monkeypatch):
+    run = subprocess.run
+
+    def simulate_remote(command, **kwargs):
+        _, flag, script, base = shlex.split(command[-1])
+        assert base == str(tmp_path)
+        return run([sys.executable, flag, script, base], **kwargs)
+
+    monkeypatch.setattr(batch_run.subprocess, "run", simulate_remote)
+    original = dict(status="failed", results=[{"rc": 1, "error": "ssh 255"}])
+    batch_run._write_remote_summary(tmp_path, original)
+    new = dict(status="complete", results=[{"rc": 0}])
+    batch_run._write_remote_summary(tmp_path, new)
+    batch_run._write_remote_summary(tmp_path, new)
+    (previous,) = tmp_path.glob("previous-*-summary.json")
+    assert json.loads(previous.read_text()) == original
+    assert json.loads((tmp_path / "summary.json").read_text()) == new
+
+
+@pytest.mark.parametrize(
+    "status,extra,rc",
+    [
+        ("complete", {}, 0),
+        ("failed", {}, 1),
+        ("pending", {}, 2),
+        ("unknown", {}, 2),
+        ("invalid", {}, 3),
+        ("complete", {"collection_error": "broken stream"}, 4),
+    ],
+)
+def test_cli_distinguishes_exit_evidence_from_collection(monkeypatch, status, extra, rc):
+    def fake_dispatch(manifest, **kw):
+        assert kw["reconcile"] and kw["wait_exit"] == 20
+        return {"status": status, **extra}
+
+    monkeypatch.setattr(batch_run, "dispatch", fake_dispatch)
+    assert batch_run.main(["batch.json", "--reconcile", "--wait-exit", "20"]) == rc
+
+
+def test_duplicate_seed_override_cannot_change_manifest_identity(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text('[{"name":"trial","module":"train","args":["--seed","1"],"args":["--seed","2"]}]')
+    with pytest.raises(ValueError, match="duplicate"):
+        batch_run.load_manifest(path)
