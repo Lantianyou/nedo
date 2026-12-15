@@ -9,7 +9,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from research.domain_study import PROTOCOL, TRAINING_SCHEMA
+from research.domain_study import (
+    PROTOCOL,
+    RECOVERY_PROTOCOL,
+    RECOVERY_TRAINING_SCHEMA,
+    TRAINING_SCHEMA,
+)
 from research.domain_study.train_domain import DomainAccounting
 from research.official_lopt import recipe
 from research.official_lopt.protocol import PINS, parse, sha
@@ -40,18 +45,27 @@ def audit_domain_run(
     expected_seed: int | None = None,
     expected_steps: int | None = None,
     expected_synthetic_every: int | None = None,
+    expected_overshoot_multiplier: float | None = None,
     expected_ema_decay: float = 0.998,
 ) -> dict[str, Any]:
     """Replay every attempt line, reconcile train.jsonl/summary.json, and verify hashes & schedules."""
     check_job(folder)
     meta = parse((folder / "meta.json").read_text())
-    if meta.get("schema") != TRAINING_SCHEMA or meta.get("protocol") != PROTOCOL:
-        raise ValueError(f"unexpected schema/protocol in {folder}: {meta.get('schema')!r}/{meta.get('protocol')!r}")
+    schema = meta.get("schema")
+    protocol = meta.get("protocol")
+    valid_pairs = {
+        (TRAINING_SCHEMA, PROTOCOL),
+        (RECOVERY_TRAINING_SCHEMA, RECOVERY_PROTOCOL),
+    }
+    if (schema, protocol) not in valid_pairs:
+        raise ValueError(f"unexpected schema/protocol in {folder}: {schema!r}/{protocol!r}")
     prov = meta["provenance"]
     if prov.get("official_registered_recipe") is not False:
-        raise ValueError("domain-training-v1 must explicitly declare official_registered_recipe=False")
+        raise ValueError(f"{schema} must explicitly declare official_registered_recipe=False")
     if prov.get("source_sha256") != PINS["source_sha256"]:
         raise ValueError("official source_sha256 mismatch")
+    if int(prov.get("synthetic_every", 0)) > 0 and prov.get("unseen_tet_claim_allowed") is not False:
+        raise ValueError("mixed-domain run must explicitly declare unseen_tet_claim_allowed=False")
 
     if expected_arch is not None and meta["arch"] != expected_arch:
         raise ValueError(f"arch mismatch: {meta['arch']} != {expected_arch}")
@@ -61,6 +75,12 @@ def audit_domain_run(
         raise ValueError(f"steps mismatch: {meta['total_steps']} != {expected_steps}")
     if expected_synthetic_every is not None and prov["synthetic_every"] != expected_synthetic_every:
         raise ValueError(f"synthetic_every mismatch: {prov['synthetic_every']} != {expected_synthetic_every}")
+    if expected_overshoot_multiplier is not None:
+        if schema != RECOVERY_TRAINING_SCHEMA:
+            raise ValueError(f"expected {RECOVERY_TRAINING_SCHEMA} for overshoot multiplier check, got {schema!r}")
+        actual_mult = prov.get("synthetic_overshoot_multiplier")
+        if actual_mult is None or not math.isclose(float(actual_mult), expected_overshoot_multiplier, rel_tol=0.0, abs_tol=0.0):
+            raise ValueError(f"overshoot_multiplier mismatch: {actual_mult!r} != {expected_overshoot_multiplier!r}")
     if not math.isclose(float(meta["ema_decay"]), expected_ema_decay, rel_tol=0, abs_tol=0):
         raise ValueError(f"ema_decay mismatch: {meta['ema_decay']} != {expected_ema_decay}")
 
@@ -140,15 +160,24 @@ def audit_domain_run(
 
 
 def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[str, Any]:
-    """Compare baseline (all-cloth) and candidate (cloth + 1/8 synthetic) per-step exposure and trajectories."""
+    """Compare paired baseline/control and candidate per-step exposure, schedules, draws, and divergence."""
     shared_cloth_steps = 0
     same_cloth_selected = 0
     same_cloth_exposure = 0
     first_cloth_exposure_diff = None
     first_cloth_reset_diff = None
     diff_cloth_resets = 0
-    synth_steps = 0
+    shared_synth_steps = 0
+    same_synth_selected = 0
+    same_synth_exposure = 0
+    same_synth_draws_pre_overshoot = True
+    first_synth_step_input_match = None
+    first_synth_exposure_diff = None
+    first_overshoot_step = None
+    synth_steps_in_candidate = 0
     pre_first_synth_identical = True
+    pre_first_overshoot_schedule_match = True
+    pre_first_overshoot_max_energy_rel_diff = 0.0
 
     with (baseline_dir / "attempts.jsonl").open() as lb, (candidate_dir / "attempts.jsonl").open() as lc:
         for line_b, line_c in zip(lb, lc, strict=True):
@@ -158,18 +187,58 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
                 raise ValueError("step misalignment between paired runs")
             step = eb["step"]
             if ec["domain"] == "synthetic_tet":
-                synth_steps += 1
+                synth_steps_in_candidate += 1
+                if eb["domain"] == "synthetic_tet":
+                    shared_synth_steps += 1
+                    if eb["selected"] == ec["selected"]:
+                        same_synth_selected += 1
+                    elif first_overshoot_step is None:
+                        pre_first_overshoot_schedule_match = False
+                    sb = eb.get("synthetic_stats") or {}
+                    sc = ec.get("synthetic_stats") or {}
+                    ev_c = sc.get("overshoot_events") or []
+                    has_exposed_now = any(bool(ev.get("exposed")) for ev in ev_c)
+                    if has_exposed_now and first_overshoot_step is None:
+                        first_overshoot_step = step
+                    if shared_synth_steps == 1:
+                        first_synth_step_input_match = eb["exposure_sha256"] == ec["exposure_sha256"]
+                    if eb["exposure_sha256"] == ec["exposure_sha256"]:
+                        same_synth_exposure += 1
+                    elif first_synth_exposure_diff is None:
+                        first_synth_exposure_diff = step
+                    if first_overshoot_step is None:
+                        for key in ("slot_episode_seqs", "iterations", "budget_ks", "overshoot_target_iters"):
+                            if sb.get(key) != sc.get(key):
+                                same_synth_draws_pre_overshoot = False
+                        if eb["reset"] != ec["reset"]:
+                            pre_first_overshoot_schedule_match = False
+                        for vb, vc in zip(eb["proposal_energy"], ec["proposal_energy"], strict=True):
+                            if vb is not None and vc is not None:
+                                rel = abs(vb - vc) / max(abs(vb), abs(vc), 1e-12)
+                                pre_first_overshoot_max_energy_rel_diff = max(pre_first_overshoot_max_energy_rel_diff, rel)
                 continue
+
             shared_cloth_steps += 1
             if eb["selected"] == ec["selected"]:
                 same_cloth_selected += 1
+            elif first_overshoot_step is None:
+                pre_first_overshoot_schedule_match = False
             if eb["exposure_sha256"] == ec["exposure_sha256"]:
                 same_cloth_exposure += 1
             else:
                 if first_cloth_exposure_diff is None:
                     first_cloth_exposure_diff = step
-                if synth_steps == 0:
+                if synth_steps_in_candidate == 0:
                     pre_first_synth_identical = False
+                if first_overshoot_step is None:
+                    pre_first_overshoot_schedule_match = False
+            if first_overshoot_step is None:
+                if eb["reset"] != ec["reset"]:
+                    pre_first_overshoot_schedule_match = False
+                for vb, vc in zip(eb["proposal_energy"], ec["proposal_energy"], strict=True):
+                    if vb is not None and vc is not None:
+                        rel = abs(vb - vc) / max(abs(vb), abs(vc), 1e-12)
+                        pre_first_overshoot_max_energy_rel_diff = max(pre_first_overshoot_max_energy_rel_diff, rel)
             if eb["reset"] != ec["reset"]:
                 diff_cloth_resets += 1
                 if first_cloth_reset_diff is None:
@@ -177,14 +246,26 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
 
     return {
         "shared_cloth_steps": shared_cloth_steps,
-        "synthetic_steps_in_candidate": synth_steps,
+        "shared_synthetic_steps": shared_synth_steps,
+        "synthetic_steps_in_candidate": synth_steps_in_candidate,
         "same_cloth_selected_steps": same_cloth_selected,
+        "same_synth_selected_steps": same_synth_selected,
         "same_cloth_exposure_steps": same_cloth_exposure,
         "different_cloth_exposure_steps": shared_cloth_steps - same_cloth_exposure,
+        "same_synth_exposure_steps": same_synth_exposure,
+        "different_synth_exposure_steps": shared_synth_steps - same_synth_exposure,
+        "first_synthetic_step_input_fingerprint_match": first_synth_step_input_match,
+        "first_overshoot_step": first_overshoot_step,
+        "first_synth_exposure_diff_step": first_synth_exposure_diff,
         "first_cloth_exposure_diff_step": first_cloth_exposure_diff,
         "different_cloth_reset_steps": diff_cloth_resets,
         "first_cloth_reset_diff_step": first_cloth_reset_diff,
         "pre_first_synthetic_cloth_steps_identical": pre_first_synth_identical,
+        "pre_first_overshoot_schedule_and_draws_match": bool(
+            pre_first_overshoot_schedule_match and same_synth_draws_pre_overshoot
+        ),
+        "pre_first_overshoot_max_energy_rel_diff": pre_first_overshoot_max_energy_rel_diff,
+        "input_fingerprint_note": "cloth exposure_sha256 hashes immutable inputs; synthetic exposure_sha256 includes GPU-evolved candidate/history state (subject to 1-ULP CUDA float drift)",
         "baseline_meta_digest": digest(parse((baseline_dir / "meta.json").read_text())),
         "candidate_meta_digest": digest(parse((candidate_dir / "meta.json").read_text())),
     }
