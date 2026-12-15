@@ -11,9 +11,16 @@ from pathlib import Path
 
 import pytest
 import torch
-from research.domain_study import PROTOCOL, RECOVERY_PROTOCOL, RECOVERY_TRAINING_SCHEMA
+from research.domain_study import (
+    BUDGET_PROTOCOL,
+    BUDGET_TRAINING_SCHEMA,
+    PROTOCOL,
+    RECOVERY_PROTOCOL,
+    RECOVERY_TRAINING_SCHEMA,
+)
 from research.domain_study import synthetic_tet as stet
 from research.domain_study.audit_domain import audit_domain_run, compare_pair_trajectories
+from research.domain_study.train_domain import DomainAccounting
 from research.official_lopt.models import build_model, count_params
 from research.official_lopt.recipe import RECIPE
 from scripts.research.official_checkpoint import load_verified_checkpoint, resolve_checkpoint_spec
@@ -909,3 +916,563 @@ def test_gpu_overshoot_recovery_end_to_end_audit_and_diagnostic(tmp_path: Path) 
     diag_doc = json.loads((diag_out / "recovery_diagnostic.json").read_text())
     assert diag_doc["zero_test_assets"] is True
     assert diag_doc["pooled"]["neutral_physics_origin"]["4"]["candidate"]["n"] > 0
+
+
+def test_budget_policy_same_physical_samples_rng_and_raw_k_preservation() -> None:
+    """v3 control/candidate & v2 control share identical per-(seed,slot,seq) physical episodes, raw K draw, and slot schedule."""
+    tag = "domain-study-v2-recovery-tet"
+    seed = 44089
+    p_v2 = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, separated_rng=True, overshoot_multiplier=1.0)
+    p_ctrl = stet.SyntheticTetPool(
+        16, seed, torch.device("cpu"), tag=tag, budget_policy=stet.BUDGET_POLICY_RANDOM
+    )
+    p_cand = stet.SyntheticTetPool(
+        16, seed, torch.device("cpu"), tag=tag, budget_policy=stet.BUDGET_POLICY_SEVERE_30
+    )
+
+    # Identical exogenous slot selection schedule
+    for _ in range(12):
+        s2 = p_v2.select(8)
+        sc = p_ctrl.select(8)
+        sd = p_cand.select(8)
+        assert s2 == sc == sd
+
+    # Identical initial physical episodes & raw_budget_k across all 16 slots
+    for slot in range(16):
+        e2 = p_v2.episodes[slot]
+        ec = p_ctrl.episodes[slot]
+        ed = p_cand.episodes[slot]
+        assert e2.regime == ec.regime == ed.regime
+        assert e2.bc_mode == ec.bc_mode == ed.bc_mode
+        assert e2.raw_budget_k == ec.raw_budget_k == ed.raw_budget_k
+        assert e2.initial_physics_sha256 == ec.initial_physics_sha256 == ed.initial_physics_sha256
+        assert torch.equal(e2.rest, ec.rest) and torch.equal(ec.rest, ed.rest)
+        assert torch.equal(e2.tets, ec.tets) and torch.equal(ec.tets, ed.tets)
+        assert torch.equal(e2.candidate, ec.candidate) and torch.equal(ec.candidate, ed.candidate)
+        assert torch.equal(e2.inertial, ec.inertial) and torch.equal(ec.inertial, ed.inertial)
+        assert torch.equal(e2.pinned, ec.pinned) and torch.equal(ec.pinned, ed.pinned)
+        assert torch.equal(e2.mu, ec.mu) and torch.equal(ec.mu, ed.mu)
+        assert torch.equal(e2.lam, ec.lam) and torch.equal(ec.lam, ed.lam)
+
+        # Independent CPU regeneration signature matches exactly
+        assert stet.regenerate_episode_signature(seed, slot, 0, tag) == (
+            ec.regime,
+            ec.raw_budget_k,
+            ec.initial_physics_sha256,
+        )
+
+        # Effective budget policy check
+        assert ec.budget_k == ec.raw_budget_k
+        if ed.regime in stet.SEVERE_REGIMES:
+            assert ed.budget_k == 30
+        else:
+            assert ed.budget_k == ed.raw_budget_k
+        assert ec.overshoot_target_iter is None and ed.overshoot_target_iter is None
+
+    # Resetting slot 0 multiple times must not perturb slot 1 or schedule, and raw_budget_k spans {10, 20, 30} on severe regimes
+    severe_raw_ks: set[int] = set()
+    mild_raw_ks: set[int] = set()
+    for _ in range(40):
+        p_ctrl.reset(0)
+        p_cand.reset(0)
+        ec0 = p_ctrl.episodes[0]
+        ed0 = p_cand.episodes[0]
+        assert ec0.slot_ep_seq == ed0.slot_ep_seq
+        assert ec0.initial_physics_sha256 == ed0.initial_physics_sha256
+        assert ec0.regime == ed0.regime
+        assert ec0.raw_budget_k == ed0.raw_budget_k
+        assert ec0.budget_k == ec0.raw_budget_k
+        if ed0.regime in stet.SEVERE_REGIMES:
+            severe_raw_ks.add(ed0.raw_budget_k)
+            assert ed0.budget_k == 30
+        else:
+            mild_raw_ks.add(ed0.raw_budget_k)
+            assert ed0.budget_k == ed0.raw_budget_k
+    assert severe_raw_ks == {10, 20, 30}
+    assert mild_raw_ks == {10, 20, 30}
+
+    # Slot 1 still generates the exact same seq=1 episode regardless of slot 0 resets
+    p_v2.reset(1)
+    p_ctrl.reset(1)
+    p_cand.reset(1)
+    assert (
+        p_v2.episodes[1].initial_physics_sha256
+        == p_ctrl.episodes[1].initial_physics_sha256
+        == p_cand.episodes[1].initial_physics_sha256
+    )
+
+
+def test_budget_policy_control_neutrality_resets_and_static_grad_addresses() -> None:
+    """v3 control is bit-for-bit neutral vs v2 x1 control; severe raw_k=10 resets at 10 in control vs 30 in candidate; static_grads ptrs invariant."""
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        _run_budget_policy_control_neutrality_resets_and_static_grad_addresses()
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def _run_budget_policy_control_neutrality_resets_and_static_grad_addresses() -> None:
+    tag = "domain-study-v2-recovery-tet"
+    seed = 55103
+    torch.manual_seed(seed)
+    net_v2 = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    torch.manual_seed(seed)
+    net_ctrl = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    opt_v2 = torch.optim.AdamW(net_v2.parameters(), lr=1e-4)
+    opt_ctrl = torch.optim.AdamW(net_ctrl.parameters(), lr=1e-4)
+
+    sg_v2 = [torch.zeros_like(p) for p in net_v2.parameters() if p.requires_grad]
+    sg_ctrl = [torch.zeros_like(p) for p in net_ctrl.parameters() if p.requires_grad]
+    for p, g in zip((p for p in net_v2.parameters() if p.requires_grad), sg_v2, strict=True):
+        p.grad = g
+    for p, g in zip((p for p in net_ctrl.parameters() if p.requires_grad), sg_ctrl, strict=True):
+        p.grad = g
+    ctrl_ids = [id(g) for g in sg_ctrl]
+    ctrl_ptrs = [g.data_ptr() for g in sg_ctrl]
+
+    pool_v2 = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, separated_rng=True, overshoot_multiplier=1.0)
+    pool_ctrl = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, budget_policy=stet.BUDGET_POLICY_RANDOM)
+
+    for _ in range(10):
+        sel_v2 = pool_v2.select(8)
+        sel_ctrl = pool_ctrl.select(8)
+        assert sel_v2 == sel_ctrl
+        evs: list[dict] = []
+        r2, l2, f2 = stet.synthetic_iterate_and_backward(net_v2, pool_v2, sel_v2, static_grads=sg_v2, overshoot_events_out=evs)
+        rc, lc, fc = stet.synthetic_iterate_and_backward(net_ctrl, pool_ctrl, sel_ctrl, static_grads=sg_ctrl)
+        assert f2 and fc and l2 is not None and lc is not None
+        assert torch.equal(l2, lc)
+        assert [id(p.grad) for p in net_ctrl.parameters() if p.requires_grad] == ctrl_ids
+        assert [p.grad.data_ptr() for p in net_ctrl.parameters() if p.requires_grad] == ctrl_ptrs
+        for gv2, gctrl in zip(sg_v2, sg_ctrl, strict=True):
+            assert torch.equal(gv2, gctrl)
+        opt_v2.step()
+        opt_ctrl.step()
+        rs2 = stet.accept_synthetic_results(pool_v2, sel_v2, r2, f2, overshoot_events=evs)
+        rsc = stet.accept_synthetic_results(pool_ctrl, sel_ctrl, rc, fc)
+        assert rs2 == rsc
+
+    for p2, pc in zip(net_v2.parameters(), net_ctrl.parameters(), strict=True):
+        assert torch.equal(p2, pc)
+
+    # Horizon reset divergence test: find a severe episode with raw_budget_k == 10
+    p_c = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, budget_policy=stet.BUDGET_POLICY_RANDOM)
+    p_d = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, budget_policy=stet.BUDGET_POLICY_SEVERE_30)
+    target_slot = 0
+    for _ in range(100):
+        epc = p_c.episodes[target_slot]
+        if epc.regime in stet.SEVERE_REGIMES and epc.raw_budget_k == 10:
+            break
+        p_c.reset(target_slot)
+        p_d.reset(target_slot)
+    assert p_c.episodes[target_slot].regime in stet.SEVERE_REGIMES
+    assert p_c.episodes[target_slot].raw_budget_k == 10
+    assert p_c.episodes[target_slot].budget_k == 10
+    assert p_d.episodes[target_slot].budget_k == 30
+    assert p_c.episodes[target_slot].initial_physics_sha256 == p_d.episodes[target_slot].initial_physics_sha256
+
+    seq0 = p_c.episodes[target_slot].slot_ep_seq
+    torch.manual_seed(seed)
+    net_step = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    sg_step = [torch.zeros_like(p) for p in net_step.parameters() if p.requires_grad]
+    for p, g in zip((p for p in net_step.parameters() if p.requires_grad), sg_step, strict=True):
+        p.grad = g
+    step_ptrs = [g.data_ptr() for g in sg_step]
+
+    ctrl_horizon_step = None
+    cand_horizon_step = None
+    for k in range(1, 31):
+        rc_k, _, fc_k = stet.synthetic_iterate_and_backward(net_step, p_c, [target_slot], static_grads=sg_step)
+        assert fc_k
+        assert [p.grad.data_ptr() for p in net_step.parameters() if p.requires_grad] == step_ptrs
+        rs_c = stet.accept_synthetic_results(p_c, [target_slot], rc_k, fc_k)
+        if rs_c.get(str(target_slot)) == "horizon" and ctrl_horizon_step is None:
+            ctrl_horizon_step = k
+
+        rd_k, _, fd_k = stet.synthetic_iterate_and_backward(net_step, p_d, [target_slot], static_grads=sg_step)
+        assert fd_k
+        rs_d = stet.accept_synthetic_results(p_d, [target_slot], rd_k, fd_k)
+        if rs_d.get(str(target_slot)) == "horizon" and cand_horizon_step is None:
+            cand_horizon_step = k
+            break
+    assert ctrl_horizon_step == 10
+    assert cand_horizon_step == 30
+    assert p_d.episodes[target_slot].slot_ep_seq == seq0 + 1
+    assert p_d.episodes[target_slot].iteration == 0
+
+    # Nonfinite gradient reset + invalid_proposal reset preserve static_grads ptrs & advance seq
+    seq_before = p_d.episodes[1].slot_ep_seq
+    r_nf, _, _ = stet.synthetic_iterate_and_backward(net_step, p_d, [1], static_grads=sg_step)
+    assert stet.accept_synthetic_results(p_d, [1], r_nf, False) == {"1": "nonfinite_gradient"}
+    assert p_d.episodes[1].slot_ep_seq == seq_before + 1
+
+    seq_before2 = p_d.episodes[2].slot_ep_seq
+    p_d.episodes[2].candidate = p_d.episodes[2].candidate.clone()
+    p_d.episodes[2].candidate[0, 0] = float("nan")
+    r_inv, _, fin_inv = stet.synthetic_iterate_and_backward(net_step, p_d, [2, 3], static_grads=sg_step)
+    assert fin_inv and [r.slot for r in r_inv] == [3]
+    assert [p.grad.data_ptr() for p in net_step.parameters() if p.requires_grad] == step_ptrs
+    assert stet.accept_synthetic_results(p_d, [2, 3], r_inv, fin_inv) == {"2": "invalid_proposal"}
+    assert p_d.episodes[2].slot_ep_seq == seq_before2 + 1
+
+
+def _build_minimal_v3_run(folder: Path, *, policy: str = stet.BUDGET_POLICY_SEVERE_30, seed: int = 44089) -> None:
+    """Create a complete, self-consistent minimal v3 synthetic-only run on CPU for tamper-rejection audit tests."""
+    from research.official_lopt import recipe
+    from research.official_lopt.protocol import PINS, sha
+
+    folder.mkdir(parents=True, exist_ok=True)
+    steps = 4
+    tag = "domain-study-v2-recovery-tet"
+    torch.manual_seed(seed)
+    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    pool = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, budget_policy=policy)
+
+    train_cfg = recipe.config(seed, steps)["train"]
+    start_lr, end_lr = train_cfg["lr_schedule"]
+    meta = {
+        "event": "start",
+        "schema": BUDGET_TRAINING_SCHEMA,
+        "protocol": BUDGET_PROTOCOL,
+        "provenance": {
+            "protocol": BUDGET_PROTOCOL,
+            "official_registered_recipe": False,
+            "training_domain": f"cloth_plus_synthetic_tet_1of1_budget_{policy}",
+            "unseen_tet_claim_allowed": False,
+            "synthetic_every": 1,
+            "synthetic_pool_size": 16,
+            "synthetic_tag": tag,
+            "synthetic_budget_policy": policy,
+            "synthetic_severe_regimes": list(stet.SEVERE_REGIMES),
+            "synthetic_severe_budget_k": 30 if policy == stet.BUDGET_POLICY_SEVERE_30 else None,
+            "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+            "synthetic_raw_budget_draw_preserved": True,
+            "synthetic_overshoot_multiplier": None,
+            "synthetic_inversion_penalty": False,
+            "source_sha256": PINS["source_sha256"],
+        },
+        "source_sha256": PINS["source_sha256"],
+        "sampling": "split-v1",
+        "seed": seed,
+        "ema_decay": 0.998,
+        "log_every": 2,
+        "save_every": 4,
+        "batch_size": 8,
+        "pool_size": 12,
+        "start_resets": 0,
+        "arch": "equiv_v5_feedback_response_level",
+        "model_config": _model_kwargs(),
+        "parameters": count_params(net),
+        "step": 0,
+        "total_steps": steps,
+    }
+    (folder / "meta.json").write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
+
+    from research.domain_study.train_domain import _synthetic_step_record
+
+    book = DomainAccounting(meta)
+    attempts_lines = []
+    train_lines = []
+    for step in range(1, steps + 1):
+        selected = pool.select(8)
+        before_meta = {
+            s: (pool.episodes[s].episode_id, pool.episodes[s].regime, pool.episodes[s].iteration, pool.episodes[s].budget_k)
+            for s in selected
+        }
+        budget_meta = {
+            s: (pool.episodes[s].slot_ep_seq, pool.episodes[s].raw_budget_k, pool.episodes[s].initial_physics_sha256)
+            for s in selected
+        }
+        n_verts = sum(pool.episodes[s].candidate.shape[0] for s in selected)
+        n_tets = sum(pool.episodes[s].tets.shape[0] for s in selected)
+        exp_sha = pool.fingerprint(selected)
+        res, _, fin = stet.synthetic_iterate_and_backward(net, pool, selected)
+        reasons = stet.accept_synthetic_results(pool, selected, res, fin)
+        ev = _synthetic_step_record(
+            step, selected, before_meta, res, fin, reasons, exp_sha, 1.0, n_verts, n_tets, budget_meta=budget_meta
+        )
+        attempts_lines.append(json.dumps(ev, separators=(",", ":"), allow_nan=False))
+        book.add(ev)
+        if step == 1 or step % meta["log_every"] == 0 or step == steps:
+            frac = 0.5 * (1.0 - math.cos(math.pi * (step / steps)))
+            rate = start_lr["rate"] + frac * (end_lr["rate"] - start_lr["rate"])
+            scale = train_cfg["contact_scale_start"] + min(1.0, step / train_cfg["contact_ramp_steps"]) * (
+                1.0 - train_cfg["contact_scale_start"]
+            )
+            row = {**book.close_window(0, pool.resets), "lr": rate, "contact_scale": round(scale, 5)}
+            train_lines.append(json.dumps(row, allow_nan=False))
+
+    (folder / "attempts.jsonl").write_text("\n".join(attempts_lines) + "\n")
+    (folder / "train.jsonl").write_text("\n".join(train_lines) + "\n")
+    w_path = folder / f"weights_{steps:06d}.pt"
+    torch.save({"network": net.state_dict(), "ema_state_dict": net.state_dict()}, w_path)
+    summary = {
+        "arch": meta["arch"],
+        "model_config": meta["model_config"],
+        "parameters": meta["parameters"],
+        "provenance": meta["provenance"],
+        **book.summary(pool),
+        "sha256": {n: sha(folder / n) for n in ("meta.json", "attempts.jsonl", "train.jsonl", w_path.name)},
+        "seconds": 1.0,
+    }
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+
+
+def _rehash_run(folder: Path, steps: int = 4) -> None:
+    from research.official_lopt.protocol import sha
+
+    s_path = folder / "summary.json"
+    summary = json.loads(s_path.read_text())
+    summary["sha256"] = {
+        n: sha(folder / n) for n in ("meta.json", "attempts.jsonl", "train.jsonl", f"weights_{steps:06d}.pt")
+    }
+    s_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+
+
+def test_budget_policy_audit_rejects_tampering(tmp_path: Path) -> None:
+    """Audit accepts clean v3 runs and rejects tampered physical hashes, budgets, schedules, iterations, summaries, and provenance."""
+    base = tmp_path / "clean"
+    _build_minimal_v3_run(base, policy=stet.BUDGET_POLICY_SEVERE_30)
+    aud = audit_domain_run(
+        base,
+        expected_arch="equiv_v5_feedback_response_level",
+        expected_seed=44089,
+        expected_steps=4,
+        expected_synthetic_every=1,
+        expected_budget_policy=stet.BUDGET_POLICY_SEVERE_30,
+        verify_physical_hashes=True,
+    )
+    assert aud["physical_hashes_all_matched"] is True
+    assert aud["physical_hashes_verified_episodes"] > 0
+
+    # Anti-masquerade: official audit rejects v3 runs
+    from research.official_lopt.training_log import audit as official_audit
+
+    with pytest.raises(ValueError):
+        official_audit(base)
+
+    import shutil
+
+    def _clone(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(base, dst)
+        return dst
+
+    # 1. Tampered initial_physics_sha256 (even with updated batch physical_input_sha256 & summary sha256)
+    d1 = _clone("tamper_phys_hash")
+    rows = [json.loads(line) for line in (d1 / "attempts.jsonl").read_text().splitlines()]
+    sstats = rows[0]["synthetic_stats"]
+    fake_hash = "0" * 64
+    sstats["initial_physics_sha256s"][0] = fake_hash
+    sstats["physical_input_sha256"] = stet.physical_batch_sha256(
+        list(zip(rows[0]["selected"], sstats["slot_episode_seqs"], sstats["initial_physics_sha256s"], strict=True))
+    )
+    # Also update any later step referencing the same (slot, seq) so state machine passes and regeneration catches it
+    t_slot, t_seq = rows[0]["selected"][0], sstats["slot_episode_seqs"][0]
+    for r in rows[1:]:
+        ss = r["synthetic_stats"]
+        for i, (sl, sq) in enumerate(zip(r["selected"], ss["slot_episode_seqs"], strict=True)):
+            if sl == t_slot and sq == t_seq:
+                ss["initial_physics_sha256s"][i] = fake_hash
+                ss["physical_input_sha256"] = stet.physical_batch_sha256(
+                    list(zip(r["selected"], ss["slot_episode_seqs"], ss["initial_physics_sha256s"], strict=True))
+                )
+    (d1 / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    # Update summary physical_input_hashes_digest so only regeneration check catches it
+    s1 = json.loads((d1 / "summary.json").read_text())
+    meta1 = json.loads((d1 / "meta.json").read_text())
+    b1 = DomainAccounting(meta1)
+    for r in rows:
+        b1.add(r)
+        if b1.step in (1, 2, 4):
+            b1.close_window(0, 0)
+    s1["synthetic_tet"]["budget_allocation_summary"] = b1.budget_allocation_summary()
+    (d1 / "summary.json").write_text(json.dumps(s1, indent=2) + "\n")
+    _rehash_run(d1)
+    with pytest.raises(ValueError, match="regenerated physical episode mismatch"):
+        audit_domain_run(d1, verify_physical_hashes=True)
+
+    # 2. Tampered effective budget_k violating policy
+    d2 = _clone("tamper_budget")
+    rows2 = [json.loads(line) for line in (d2 / "attempts.jsonl").read_text().splitlines()]
+    rows2[0]["synthetic_stats"]["budget_ks"][0] = 15
+    (d2 / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows2) + "\n")
+    _rehash_run(d2)
+    with pytest.raises(ValueError, match="effective budget mismatch"):
+        audit_domain_run(d2, verify_physical_hashes=True)
+
+    # 3. Tampered selected slot schedule
+    d3 = _clone("tamper_schedule")
+    rows3 = [json.loads(line) for line in (d3 / "attempts.jsonl").read_text().splitlines()]
+    rows3[0]["selected"] = list(reversed(rows3[0]["selected"]))
+    (d3 / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows3) + "\n")
+    _rehash_run(d3)
+    with pytest.raises(ValueError, match="synthetic batch schedule mismatch"):
+        audit_domain_run(d3, verify_physical_hashes=True)
+
+    # 4. Tampered iteration counter
+    d4 = _clone("tamper_iter")
+    rows4 = [json.loads(line) for line in (d4 / "attempts.jsonl").read_text().splitlines()]
+    rows4[0]["synthetic_stats"]["iterations"][0] = 2
+    (d4 / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows4) + "\n")
+    _rehash_run(d4)
+    with pytest.raises(ValueError, match="iteration mismatch"):
+        audit_domain_run(d4, verify_physical_hashes=True)
+
+    # 5. Tampered summary budget_allocation_summary
+    d5 = _clone("tamper_summary")
+    s5 = json.loads((d5 / "summary.json").read_text())
+    s5["synthetic_tet"]["budget_allocation_summary"]["bad_edge_events_total"] += 1
+    (d5 / "summary.json").write_text(json.dumps(s5, indent=2) + "\n")
+    with pytest.raises(ValueError, match="budget_allocation_summary mismatch"):
+        audit_domain_run(d5, verify_physical_hashes=True)
+
+    # 6. Tampered provenance official_registered_recipe / unseen_tet_claim_allowed
+    d6 = _clone("tamper_prov")
+    m6 = json.loads((d6 / "meta.json").read_text())
+    m6["provenance"]["unseen_tet_claim_allowed"] = True
+    (d6 / "meta.json").write_text(json.dumps(m6, indent=2) + "\n")
+    _rehash_run(d6)
+    with pytest.raises(ValueError, match="unseen_tet_claim_allowed"):
+        audit_domain_run(d6, verify_physical_hashes=True)
+
+
+@pytest.mark.cuda
+def test_gpu_budget_allocation_end_to_end_audit_weights_and_static_grads(tmp_path: Path) -> None:
+    """Run paired 160-step v3 control vs severe_fixed_30 on GPU; verify audit, physics hashes, divergence, static_grads, and final weights."""
+    if not OFFICIAL_ROOT.is_dir():
+        pytest.skip("requires official NeDO asset directory")
+
+    ctrl_dir = tmp_path / "ctrl"
+    cand_dir = tmp_path / "cand"
+    common = [
+        sys.executable,
+        "-m",
+        "research.domain_study.train_domain",
+        "--arch",
+        "equiv_v5_feedback_response_level",
+        "--post-rms",
+        "--width",
+        "32",
+        "--depth",
+        "1",
+        "--n-vecs",
+        "6",
+        "--no-two-hop",
+        "--local-scale-mode",
+        "damped",
+        "--local-scale-cap",
+        "2.5",
+        "--dir-cap",
+        "1.0",
+        "--lr",
+        "1e-4",
+        "--min-lr",
+        "1e-7",
+        "--ema-decay",
+        "0.998",
+        "--seed",
+        "44089",
+        "--steps",
+        "160",
+        "--log-every",
+        "40",
+        "--save-every",
+        "160",
+        "--synthetic-every",
+        "8",
+        "--synthetic-pool-size",
+        "16",
+        "--synthetic-tag",
+        "domain-study-v2-recovery-tet",
+    ]
+    env = {**os.environ, "OMP_NUM_THREADS": "2"}
+    subprocess.run(
+        [*common, "--synthetic-budget-policy", stet.BUDGET_POLICY_RANDOM, "--out", str(ctrl_dir)],
+        check=True,
+        env=env,
+    )
+    subprocess.run(
+        [*common, "--synthetic-budget-policy", stet.BUDGET_POLICY_SEVERE_30, "--out", str(cand_dir)],
+        check=True,
+        env=env,
+    )
+
+    sig_cache: dict[tuple[int, str, int, int], tuple[str, int, str]] = {}
+    c_aud = audit_domain_run(
+        ctrl_dir,
+        expected_arch="equiv_v5_feedback_response_level",
+        expected_seed=44089,
+        expected_steps=160,
+        expected_synthetic_every=8,
+        expected_budget_policy=stet.BUDGET_POLICY_RANDOM,
+        verify_physical_hashes=True,
+        episode_sig_cache=sig_cache,
+    )
+    d_aud = audit_domain_run(
+        cand_dir,
+        expected_arch="equiv_v5_feedback_response_level",
+        expected_seed=44089,
+        expected_steps=160,
+        expected_synthetic_every=8,
+        expected_budget_policy=stet.BUDGET_POLICY_SEVERE_30,
+        verify_physical_hashes=True,
+        episode_sig_cache=sig_cache,
+    )
+
+    assert c_aud["schema"] == BUDGET_TRAINING_SCHEMA and c_aud["protocol"] == BUDGET_PROTOCOL
+    assert d_aud["schema"] == BUDGET_TRAINING_SCHEMA and d_aud["protocol"] == BUDGET_PROTOCOL
+    assert c_aud["provenance"]["official_registered_recipe"] is False
+    assert d_aud["provenance"]["official_registered_recipe"] is False
+    assert c_aud["provenance"]["unseen_tet_claim_allowed"] is False
+    assert d_aud["provenance"]["unseen_tet_claim_allowed"] is False
+    assert c_aud["opt_graph_captures"] == 1 and d_aud["opt_graph_captures"] == 1
+    assert c_aud["skipped_steps"] == 0 and d_aud["skipped_steps"] == 0
+    assert c_aud["nonfinite_steps"] == 0 and d_aud["nonfinite_steps"] == 0
+    assert c_aud["physical_hashes_all_matched"] is True and d_aud["physical_hashes_all_matched"] is True
+
+    c_bsum = c_aud["synthetic_tet"]["budget_allocation_summary"]
+    d_bsum = d_aud["synthetic_tet"]["budget_allocation_summary"]
+    assert c_bsum["episodes_overridden_total"] == 0
+    assert c_bsum["slot_steps_overridden_selected_total"] == 0
+    assert d_bsum["episodes_overridden_total"] > 0
+    assert d_bsum["episodes_overridden_by_regime"]["near_stationary"] == 0
+    assert d_bsum["episodes_overridden_by_regime"]["moderate"] == 0
+    assert (
+        d_bsum["episodes_overridden_by_regime"]["strong_distortion"]
+        + d_bsum["episodes_overridden_by_regime"]["tangled"]
+        == d_bsum["episodes_overridden_total"]
+    )
+
+    pair = compare_pair_trajectories(ctrl_dir, cand_dir)
+    assert pair["shared_cloth_steps"] == 140 and pair["same_cloth_selected_steps"] == 140
+    assert pair["shared_synthetic_steps"] == 20 and pair["same_synth_selected_steps"] == 20
+    assert pair["pre_first_synthetic_cloth_steps_identical"] is True
+    assert pair["first_synthetic_step_physical_input_match"] is True
+    assert pair["shared_episodes_all_physics_and_raw_budget_identical"] is True
+    assert pair["shared_episodes_count"] >= 16
+
+    # Verify final 160-step EMA & online checkpoints load cleanly and match weights_latest.pt
+    from research.official_lopt.protocol import sha
+
+    for folder, aud in ((ctrl_dir, c_aud), (cand_dir, d_aud)):
+        w_final = folder / "weights_000160.pt"
+        assert sha(w_final) == aud["weights_sha256"]
+        assert sha(folder / "weights_latest.pt") == aud["weights_sha256"]
+        for kind in ("ema", "online"):
+            spec = resolve_checkpoint_spec(w_final, aud["weights_sha256"], kind, 160)
+            state, ckpt_meta = load_verified_checkpoint(spec)
+            assert all(bool(torch.isfinite(t).all().item()) for t in state.values())
+            assert ckpt_meta["arch"] == "equiv_v5_feedback_response_level"
+            assert ckpt_meta["n_params"] == 12770
+            assert ckpt_meta["provenance"]["official_registered_recipe"] is False
+            assert ckpt_meta["provenance"]["unseen_tet_claim_allowed"] is False
+
+    # Anti-masquerade: official audit rejects v3 directories
+    from research.official_lopt.training_log import audit as official_audit
+
+    with pytest.raises(ValueError):
+        official_audit(ctrl_dir)
+    with pytest.raises(ValueError):
+        official_audit(cand_dir)

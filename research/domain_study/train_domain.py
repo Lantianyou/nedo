@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
+import re
 import sys
 import time
 from collections import Counter
@@ -31,6 +33,8 @@ if str(REPO_ROOT) not in sys.path:
 OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 
 from research.domain_study import (
+    BUDGET_PROTOCOL,
+    BUDGET_TRAINING_SCHEMA,
     PROTOCOL,
     RECOVERY_PROTOCOL,
     RECOVERY_TRAINING_SCHEMA,
@@ -51,6 +55,21 @@ from research.official_lopt.train import (
 )
 from research.official_lopt.training_log import REASONS, capture_slots, step_record
 
+STAGE3_KEYS: tuple[str, ...] = ("early_1_10", "mid_11_20", "late_21_30")
+STAGE2_KEYS: tuple[str, ...] = ("k_1_15", "k_16_30")
+
+
+def _stage3_for_iter(it: int) -> str:
+    if it < 10:
+        return "early_1_10"
+    if it < 20:
+        return "mid_11_20"
+    return "late_21_30"
+
+
+def _stage2_for_iter(it: int) -> str:
+    return "k_1_15" if it < 15 else "k_16_30"
+
 
 class DomainAccounting:
     """Reconcilable per-step accounting tracking cloth and synthetic_tet domains separately."""
@@ -60,6 +79,7 @@ class DomainAccounting:
         self.schema = str(meta["schema"])
         self.protocol = str(meta["protocol"])
         self.is_recovery = self.schema == RECOVERY_TRAINING_SCHEMA
+        self.is_budget = self.schema == BUDGET_TRAINING_SCHEMA
         self.step = int(meta["step"])
         self.synthetic_every = int(meta["provenance"]["synthetic_every"])
         self.batch_size = int(meta["batch_size"])
@@ -68,6 +88,10 @@ class DomainAccounting:
         self.synthetic_tag = str(meta["provenance"].get("synthetic_tag") or "domain-study-v1-tet")
         raw_mult = meta["provenance"].get("synthetic_overshoot_multiplier")
         self.overshoot_multiplier: float | None = float(raw_mult) if raw_mult is not None else None
+        raw_policy = meta["provenance"].get("synthetic_budget_policy")
+        self.budget_policy: str | None = str(raw_policy) if raw_policy is not None else None
+        if self.is_budget and self.budget_policy not in stet.BUDGET_POLICIES:
+            raise ValueError(f"invalid synthetic_budget_policy for {BUDGET_TRAINING_SCHEMA}: {self.budget_policy!r}")
 
         self.total: Counter[str] = Counter()
         self.window: Counter[str] = Counter()
@@ -100,6 +124,17 @@ class DomainAccounting:
             "inverted_post": [],
             "inverted_proposal": [],
         }
+
+        # Budget-allocation audit state (active only when schema == BUDGET_TRAINING_SCHEMA)
+        self.slot_expected_seq: list[int] = [0] * self.synthetic_pool_size
+        self.slot_expected_iter: list[int] = [0] * self.synthetic_pool_size
+        self.budget_episodes: dict[tuple[int, int], tuple[str, int, int, str]] = {}
+        self.budget_slot_steps_selected: Counter[tuple[str, int]] = Counter()
+        self.budget_slot_steps_accepted: Counter[tuple[str, int]] = Counter()
+        self.budget_slot_steps_overridden_selected: Counter[str] = Counter()
+        self.budget_slot_steps_overridden_accepted: Counter[str] = Counter()
+        self.budget_completed: Counter[tuple[str, int, int]] = Counter()
+        self.budget_resets: Counter[tuple[str, str, int]] = Counter()
 
     def expected_domain(self, step: int) -> str:
         if self.synthetic_every > 0 and step % self.synthetic_every == 0:
@@ -271,6 +306,278 @@ class DomainAccounting:
             "metrics": {k: _stats(v) for k, v in self.overshoot_series.items()},
         }
 
+    def _audit_budget_synthetic_event(
+        self,
+        step: int,
+        slots: list[int],
+        proposal: dict[int, float],
+        finite: bool,
+        reasons: dict[str, str],
+        event: dict[str, Any],
+    ) -> None:
+        assert self.budget_policy is not None
+        self.synth_step_idx += 1
+        exp_synth_slots = stet.scheduled_synthetic_slots(
+            int(self.meta["seed"]),
+            self.synth_step_idx,
+            self.synthetic_pool_size,
+            self.batch_size,
+            tag=self.synthetic_tag,
+        )
+        if slots != exp_synth_slots:
+            raise ValueError(f"step {step}: synthetic batch schedule mismatch ({slots} != {exp_synth_slots})")
+
+        sstats = event.get("synthetic_stats") or {}
+        regimes = sstats.get("regimes")
+        seqs = sstats.get("slot_episode_seqs")
+        iters = sstats.get("iterations")
+        raw_bks = sstats.get("raw_budget_ks")
+        eff_bks = sstats.get("budget_ks")
+        overridden = sstats.get("budget_overridden")
+        phys_shas = sstats.get("initial_physics_sha256s")
+        batch_phys_sha = sstats.get("physical_input_sha256")
+        if not (
+            isinstance(regimes, list)
+            and isinstance(seqs, list)
+            and isinstance(iters, list)
+            and isinstance(raw_bks, list)
+            and isinstance(eff_bks, list)
+            and isinstance(overridden, list)
+            and isinstance(phys_shas, list)
+            and isinstance(batch_phys_sha, str)
+            and len(regimes)
+            == len(seqs)
+            == len(iters)
+            == len(raw_bks)
+            == len(eff_bks)
+            == len(overridden)
+            == len(phys_shas)
+            == len(slots)
+        ):
+            raise ValueError(f"step {step}: missing or malformed v3 budget synthetic_stats fields")
+
+        valid_raw_budgets = set(stet.GENERATOR_SPEC["iteration_budgets"])
+        batch_items: list[tuple[int, int, str]] = []
+        for slot, regime, seq, it, raw_bk, eff_bk, ov, phys_sha in zip(
+            slots, regimes, seqs, iters, raw_bks, eff_bks, overridden, phys_shas, strict=True
+        ):
+            if regime not in stet.REGIMES:
+                raise ValueError(f"step {step}: unknown regime {regime!r}")
+            if type(seq) is not int or type(it) is not int or type(raw_bk) is not int or type(eff_bk) is not int:
+                raise ValueError(f"step {step}: non-integer sequence/iteration/budget for slot {slot}")
+            if type(ov) is not bool:
+                raise ValueError(f"step {step}: non-bool budget_overridden for slot {slot}")
+            if not isinstance(phys_sha, str) or not re.fullmatch("[0-9a-f]{64}", phys_sha):
+                raise ValueError(f"step {step}: invalid initial_physics_sha256 for slot {slot}")
+            if raw_bk not in valid_raw_budgets:
+                raise ValueError(f"step {step}: invalid raw_budget_k={raw_bk} for slot {slot}")
+            exp_eff_bk = stet.resolve_effective_budget(regime, raw_bk, self.budget_policy)
+            if eff_bk != exp_eff_bk:
+                raise ValueError(
+                    f"step {step}: slot {slot} effective budget mismatch ({eff_bk} != {exp_eff_bk}) "
+                    f"for regime={regime}, raw_k={raw_bk}, policy={self.budget_policy}"
+                )
+            if ov != (eff_bk != raw_bk):
+                raise ValueError(f"step {step}: slot {slot} budget_overridden flag mismatch")
+            if seq != self.slot_expected_seq[slot]:
+                raise ValueError(
+                    f"step {step}: slot {slot} slot_ep_seq discontinuity ({seq} != {self.slot_expected_seq[slot]})"
+                )
+            if it != self.slot_expected_iter[slot] or not (0 <= it < eff_bk):
+                raise ValueError(
+                    f"step {step}: slot {slot} iteration mismatch ({it} != {self.slot_expected_iter[slot]}, eff_bk={eff_bk})"
+                )
+
+            ep_key = (slot, seq)
+            sig = (regime, raw_bk, eff_bk, phys_sha)
+            prev_sig = self.budget_episodes.get(ep_key)
+            if prev_sig is None:
+                self.budget_episodes[ep_key] = sig
+            elif prev_sig != sig:
+                raise ValueError(f"step {step}: episode {ep_key} immutable metadata changed ({sig} != {prev_sig})")
+
+            batch_items.append((slot, seq, phys_sha))
+
+            slot_accepted = bool(slot in proposal and finite)
+            reason = reasons.get(str(slot))
+            self.budget_slot_steps_selected[(regime, it)] += 1
+            if slot_accepted:
+                self.budget_slot_steps_accepted[(regime, it)] += 1
+            if ov:
+                self.budget_slot_steps_overridden_selected[regime] += 1
+                if slot_accepted:
+                    self.budget_slot_steps_overridden_accepted[regime] += 1
+
+            if reason is not None:
+                if reason == "horizon":
+                    if not slot_accepted or it + 1 != eff_bk:
+                        raise ValueError(
+                            f"step {step}: slot {slot} horizon reset inconsistent with iter={it}, eff_bk={eff_bk}, accepted={slot_accepted}"
+                        )
+                    self.budget_completed[(regime, raw_bk, eff_bk)] += 1
+                self.budget_resets[(reason, regime, it)] += 1
+                self.slot_expected_seq[slot] += 1
+                self.slot_expected_iter[slot] = 0
+            else:
+                if not slot_accepted or it + 1 >= eff_bk:
+                    raise ValueError(
+                        f"step {step}: slot {slot} missing reset at iter={it}, eff_bk={eff_bk}, accepted={slot_accepted}"
+                    )
+                self.slot_expected_iter[slot] = it + 1
+
+        exp_batch_phys = stet.physical_batch_sha256(batch_items)
+        if batch_phys_sha != exp_batch_phys:
+            raise ValueError(f"step {step}: physical_input_sha256 mismatch ({batch_phys_sha} != {exp_batch_phys})")
+
+    def budget_allocation_summary(self) -> dict[str, Any]:
+        max_k = max(int(k) for k in stet.GENERATOR_SPEC["iteration_budgets"])
+        valid_ks = [str(k) for k in stet.GENERATOR_SPEC["iteration_budgets"]]
+
+        ep_by_regime: Counter[str] = Counter()
+        ep_overridden_by_regime: Counter[str] = Counter()
+        ep_raw_k: dict[str, Counter[str]] = {r: Counter() for r in stet.REGIMES}
+        ep_eff_k: dict[str, Counter[str]] = {r: Counter() for r in stet.REGIMES}
+        h = hashlib.sha256()
+        for (slot, seq), (regime, raw_bk, eff_bk, phys_sha) in sorted(self.budget_episodes.items()):
+            ep_by_regime[regime] += 1
+            ep_raw_k[regime][str(raw_bk)] += 1
+            ep_eff_k[regime][str(eff_bk)] += 1
+            if eff_bk != raw_bk:
+                ep_overridden_by_regime[regime] += 1
+            h.update(f"{slot}:{seq}:{regime}:{raw_bk}:{phys_sha}\n".encode())
+
+        sel_total = sum(self.budget_slot_steps_selected.values())
+        acc_total = sum(self.budget_slot_steps_accepted.values())
+
+        def _share(num: int, den: int) -> float:
+            return round(num / den, 6) if den > 0 else 0.0
+
+        stage3_all_sel: Counter[str] = Counter()
+        stage3_all_acc: Counter[str] = Counter()
+        stage2_all_sel: Counter[str] = Counter()
+        stage2_all_acc: Counter[str] = Counter()
+        by_regime_steps: dict[str, Any] = {}
+        for r in stet.REGIMES:
+            r_sel = sum(self.budget_slot_steps_selected[(r, it)] for it in range(max_k))
+            r_acc = sum(self.budget_slot_steps_accepted[(r, it)] for it in range(max_k))
+            s3_sel: Counter[str] = Counter()
+            s3_acc: Counter[str] = Counter()
+            s2_sel: Counter[str] = Counter()
+            s2_acc: Counter[str] = Counter()
+            by_iter_sel: list[int] = []
+            by_iter_acc: list[int] = []
+            for it in range(max_k):
+                cs = int(self.budget_slot_steps_selected[(r, it)])
+                ca = int(self.budget_slot_steps_accepted[(r, it)])
+                by_iter_sel.append(cs)
+                by_iter_acc.append(ca)
+                k3 = _stage3_for_iter(it)
+                k2 = _stage2_for_iter(it)
+                s3_sel[k3] += cs
+                s3_acc[k3] += ca
+                s2_sel[k2] += cs
+                s2_acc[k2] += ca
+                stage3_all_sel[k3] += cs
+                stage3_all_acc[k3] += ca
+                stage2_all_sel[k2] += cs
+                stage2_all_acc[k2] += ca
+            by_regime_steps[r] = {
+                "selected": r_sel,
+                "accepted": r_acc,
+                "selected_share": _share(r_sel, sel_total),
+                "accepted_share": _share(r_acc, acc_total),
+                "overridden_selected": int(self.budget_slot_steps_overridden_selected[r]),
+                "overridden_accepted": int(self.budget_slot_steps_overridden_accepted[r]),
+                "by_stage3": {
+                    k: {"selected": int(s3_sel[k]), "accepted": int(s3_acc[k])} for k in STAGE3_KEYS
+                },
+                "by_stage2": {
+                    k: {"selected": int(s2_sel[k]), "accepted": int(s2_acc[k])} for k in STAGE2_KEYS
+                },
+                "by_iter_selected": by_iter_sel,
+                "by_iter_accepted": by_iter_acc,
+            }
+
+        completed_by_regime: dict[str, int] = {r: 0 for r in stet.REGIMES}
+        completed_by_regime_budget: dict[str, dict[str, int]] = {r: {} for r in stet.REGIMES}
+        for (r, raw_bk, eff_bk), cnt in sorted(self.budget_completed.items()):
+            completed_by_regime[r] += int(cnt)
+            completed_by_regime_budget[r][f"raw_{raw_bk}_eff_{eff_bk}"] = int(cnt)
+
+        bad_edge_by_regime: dict[str, int] = {r: 0 for r in stet.REGIMES}
+        bad_edge_by_stage3: dict[str, int] = {k: 0 for k in STAGE3_KEYS}
+        bad_edge_by_stage2: dict[str, int] = {k: 0 for k in STAGE2_KEYS}
+        bad_edge_by_regime_stage3: dict[str, dict[str, int]] = {
+            r: {k: 0 for k in STAGE3_KEYS} for r in stet.REGIMES
+        }
+        invalid_by_regime: dict[str, int] = {r: 0 for r in stet.REGIMES}
+        nonfinite_by_regime: dict[str, int] = {r: 0 for r in stet.REGIMES}
+        for (reason, r, it), cnt in self.budget_resets.items():
+            c = int(cnt)
+            if reason == "bad_edges":
+                bad_edge_by_regime[r] += c
+                k3 = _stage3_for_iter(it)
+                k2 = _stage2_for_iter(it)
+                bad_edge_by_stage3[k3] += c
+                bad_edge_by_stage2[k2] += c
+                bad_edge_by_regime_stage3[r][k3] += c
+            elif reason == "invalid_proposal":
+                invalid_by_regime[r] += c
+            elif reason == "nonfinite_gradient":
+                nonfinite_by_regime[r] += c
+
+        return {
+            "policy": self.budget_policy,
+            "severe_regimes": list(stet.SEVERE_REGIMES),
+            "severe_effective_budget_k": stet.SEVERE_FIXED_BUDGET_K
+            if self.budget_policy == stet.BUDGET_POLICY_SEVERE_30
+            else None,
+            "unique_episodes_seen_total": len(self.budget_episodes),
+            "unique_episodes_seen_by_regime": {r: int(ep_by_regime[r]) for r in stet.REGIMES},
+            "episodes_overridden_total": sum(int(v) for v in ep_overridden_by_regime.values()),
+            "episodes_overridden_by_regime": {r: int(ep_overridden_by_regime[r]) for r in stet.REGIMES},
+            "episodes_by_regime_raw_budget": {
+                r: {k: int(ep_raw_k[r][k]) for k in valid_ks} for r in stet.REGIMES
+            },
+            "episodes_by_regime_effective_budget": {
+                r: {k: int(ep_eff_k[r][k]) for k in valid_ks} for r in stet.REGIMES
+            },
+            "slot_steps_selected_total": sel_total,
+            "slot_steps_accepted_total": acc_total,
+            "slot_steps_overridden_selected_total": sum(int(v) for v in self.budget_slot_steps_overridden_selected.values()),
+            "slot_steps_overridden_accepted_total": sum(int(v) for v in self.budget_slot_steps_overridden_accepted.values()),
+            "slot_steps_by_stage3": {
+                k: {
+                    "selected": int(stage3_all_sel[k]),
+                    "accepted": int(stage3_all_acc[k]),
+                    "selected_share": _share(int(stage3_all_sel[k]), sel_total),
+                    "accepted_share": _share(int(stage3_all_acc[k]), acc_total),
+                }
+                for k in STAGE3_KEYS
+            },
+            "slot_steps_by_stage2": {
+                k: {
+                    "selected": int(stage2_all_sel[k]),
+                    "accepted": int(stage2_all_acc[k]),
+                    "selected_share": _share(int(stage2_all_sel[k]), sel_total),
+                    "accepted_share": _share(int(stage2_all_acc[k]), acc_total),
+                }
+                for k in STAGE2_KEYS
+            },
+            "slot_steps_by_regime": by_regime_steps,
+            "completed_episodes_total": sum(completed_by_regime.values()),
+            "completed_episodes_by_regime": completed_by_regime,
+            "completed_episodes_by_regime_and_budget": completed_by_regime_budget,
+            "bad_edge_events_total": sum(bad_edge_by_regime.values()),
+            "bad_edge_events_by_regime": bad_edge_by_regime,
+            "bad_edge_events_by_stage3": bad_edge_by_stage3,
+            "bad_edge_events_by_stage2": bad_edge_by_stage2,
+            "bad_edge_events_by_regime_and_stage3": bad_edge_by_regime_stage3,
+            "invalid_proposal_events_by_regime": invalid_by_regime,
+            "nonfinite_gradient_events_by_regime": nonfinite_by_regime,
+            "physical_input_hashes_digest": h.hexdigest(),
+        }
+
     def add(self, event: dict[str, Any]) -> None:
         step = int(event["step"])
         domain = event["domain"]
@@ -341,6 +648,8 @@ class DomainAccounting:
 
         if domain == "synthetic_tet" and self.is_recovery:
             self._audit_recovery_synthetic_event(step, slots, proposal, finite, reasons, event)
+        elif domain == "synthetic_tet" and self.is_budget:
+            self._audit_budget_synthetic_event(step, slots, proposal, finite, reasons, event)
 
         if accepted:
             self.step_means.append(math.fsum(accepted) / len(accepted))
@@ -440,6 +749,8 @@ class DomainAccounting:
         synth_block = _domain_block(st, self.synth_ms)
         if self.is_recovery:
             synth_block["overshoot_summary"] = self.overshoot_summary()
+        if self.is_budget:
+            synth_block["budget_allocation_summary"] = self.budget_allocation_summary()
         if synth_pool is not None:
             synth_block["episodes_created"] = int(synth_pool.next_episode_id)
             synth_block["regime_counts"] = dict(synth_pool.regime_counts)
@@ -529,6 +840,7 @@ def _synthetic_step_record(
     *,
     recovery_meta: dict[int, tuple[int, int | None]] | None = None,
     overshoot_events: list[dict[str, Any]] | None = None,
+    budget_meta: dict[int, tuple[int, int, str]] | None = None,
 ) -> dict[str, Any]:
     by_slot = {r.slot: r for r in results}
     energies = [by_slot[s].energy_val if s in by_slot else None for s in selected]
@@ -562,6 +874,30 @@ def _synthetic_step_record(
                 "overshoot_target_iters": [recovery_meta[s][1] for s in selected],
                 "overshoot_draw_slots": [int(ev["slot"]) for ev in ev_list],
                 "overshoot_events": ev_list,
+            }
+        )
+    if budget_meta is not None:
+        seqs = [budget_meta[s][0] for s in selected]
+        raw_bks = [budget_meta[s][1] for s in selected]
+        eff_bks = [before_meta[s][3] for s in selected]
+        phys_shas = [budget_meta[s][2] for s in selected]
+        synth_stats.update(
+            {
+                "slot_episode_seqs": seqs,
+                "iterations": [before_meta[s][2] for s in selected],
+                "raw_budget_ks": raw_bks,
+                "budget_ks": eff_bks,
+                "budget_overridden": [eff != raw for eff, raw in zip(eff_bks, raw_bks, strict=True)],
+                "initial_physics_sha256s": phys_shas,
+                "physical_input_sha256": stet.physical_batch_sha256(
+                    list(zip(selected, seqs, phys_shas, strict=True))
+                ),
+                "max_edge_ratios": [
+                    round(by_slot[s].max_edge_ratio, 6) if s in by_slot else None for s in selected
+                ],
+                "bad_edge_fractions": [
+                    round(by_slot[s].bad_edge_fraction, 6) if s in by_slot else None for s in selected
+                ],
             }
         )
 
@@ -616,6 +952,13 @@ def main() -> None:
         default=None,
         help="Optional overshoot-recovery v2 mode: exogenous once-per-episode draw in 1..K-1 with multiplier M >= 1.0 (1.0=control, 4.0=candidate).",
     )
+    p.add_argument(
+        "--synthetic-budget-policy",
+        type=str,
+        default=None,
+        choices=stet.BUDGET_POLICIES,
+        help="Optional distortion-budget v3 mode: 'random_10_20_30' (control) or 'severe_fixed_30' (strong_distortion & tangled fixed K_train=30).",
+    )
     args = p.parse_args()
 
     if not args.post_rms or args.local_scale_mode == "none":
@@ -624,11 +967,15 @@ def main() -> None:
         p.error("invalid step/interval/ema parameters")
     if args.synthetic_every < 0 or (args.synthetic_every > 0 and args.synthetic_pool_size < 8):
         p.error("invalid synthetic-every or synthetic-pool-size")
+    if args.synthetic_overshoot_multiplier is not None and args.synthetic_budget_policy is not None:
+        p.error("--synthetic-overshoot-multiplier and --synthetic-budget-policy are mutually exclusive")
     if args.synthetic_overshoot_multiplier is not None:
         if args.synthetic_every <= 0:
             p.error("--synthetic-overshoot-multiplier requires --synthetic-every > 0")
         if not (math.isfinite(args.synthetic_overshoot_multiplier) and args.synthetic_overshoot_multiplier >= 1.0):
             p.error("--synthetic-overshoot-multiplier must be finite and >= 1.0")
+    if args.synthetic_budget_policy is not None and args.synthetic_every <= 0:
+        p.error("--synthetic-budget-policy requires --synthetic-every > 0")
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -665,10 +1012,20 @@ def main() -> None:
     }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
-    active_protocol = RECOVERY_PROTOCOL if is_recovery else PROTOCOL
-    active_schema = RECOVERY_TRAINING_SCHEMA if is_recovery else TRAINING_SCHEMA
+    is_budget = args.synthetic_budget_policy is not None
+    if is_budget:
+        active_protocol = BUDGET_PROTOCOL
+        active_schema = BUDGET_TRAINING_SCHEMA
+    elif is_recovery:
+        active_protocol = RECOVERY_PROTOCOL
+        active_schema = RECOVERY_TRAINING_SCHEMA
+    else:
+        active_protocol = PROTOCOL
+        active_schema = TRAINING_SCHEMA
     if args.synthetic_every == 0:
         training_domain = "cloth_only"
+    elif is_budget:
+        training_domain = f"cloth_plus_synthetic_tet_1of{args.synthetic_every}_budget_{args.synthetic_budget_policy}"
     elif is_recovery:
         mult = float(args.synthetic_overshoot_multiplier)
         mult_tag = str(int(mult)) if mult.is_integer() else str(mult).replace(".", "p")
@@ -684,7 +1041,10 @@ def main() -> None:
         "synthetic_every": int(args.synthetic_every),
         "synthetic_pool_size": int(args.synthetic_pool_size) if args.synthetic_every > 0 else 0,
         "synthetic_tag": args.synthetic_tag if args.synthetic_every > 0 else None,
-        "synthetic_generator_spec": stet.generator_spec(args.synthetic_overshoot_multiplier)
+        "synthetic_generator_spec": stet.generator_spec(
+            args.synthetic_overshoot_multiplier,
+            budget_policy=args.synthetic_budget_policy,
+        )
         if args.synthetic_every > 0
         else None,
         "synthetic_generator_sha256": sha(Path(stet.__file__)),
@@ -703,6 +1063,20 @@ def main() -> None:
                 "synthetic_overshoot_multiplier": float(args.synthetic_overshoot_multiplier),
                 "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
                 "synthetic_overshoot_schedule": "exogenous_uniform_once_per_episode_iter_1_to_k_minus_1",
+            }
+        )
+    if is_budget:
+        provenance.update(
+            {
+                "synthetic_budget_policy": args.synthetic_budget_policy,
+                "synthetic_severe_regimes": list(stet.SEVERE_REGIMES),
+                "synthetic_severe_budget_k": stet.SEVERE_FIXED_BUDGET_K
+                if args.synthetic_budget_policy == stet.BUDGET_POLICY_SEVERE_30
+                else None,
+                "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+                "synthetic_raw_budget_draw_preserved": True,
+                "synthetic_overshoot_multiplier": None,
+                "synthetic_inversion_penalty": False,
             }
         )
 
@@ -725,8 +1099,9 @@ def main() -> None:
             device,
             initial_scale=float(model_cfg["initial_scale"]),
             tag=args.synthetic_tag,
-            separated_rng=is_recovery,
+            separated_rng=(is_recovery or is_budget),
             overshoot_multiplier=args.synthetic_overshoot_multiplier,
+            budget_policy=args.synthetic_budget_policy,
         )
         if args.synthetic_every > 0
         else None
@@ -851,6 +1226,18 @@ def main() -> None:
                     if is_recovery
                     else None
                 )
+                budget_meta = (
+                    {
+                        s: (
+                            synth_pool.episodes[s].slot_ep_seq,
+                            synth_pool.episodes[s].raw_budget_k,
+                            synth_pool.episodes[s].initial_physics_sha256,
+                        )
+                        for s in selected
+                    }
+                    if is_budget
+                    else None
+                )
                 n_verts = sum(synth_pool.episodes[s].candidate.shape[0] for s in selected)
                 n_tets = sum(synth_pool.episodes[s].tets.shape[0] for s in selected)
                 exposure_sha256 = synth_pool.fingerprint(selected)
@@ -892,6 +1279,7 @@ def main() -> None:
                     n_tets,
                     recovery_meta=recovery_meta,
                     overshoot_events=overshoot_events if is_recovery else None,
+                    budget_meta=budget_meta,
                 )
 
             if optim._graph is not last_opt_graph and optim._graph is not None:
