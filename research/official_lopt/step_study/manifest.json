@@ -1,0 +1,265 @@
+{
+  "name": "step-study-be080aa4",
+  "script": "research/official_lopt/step_study/run.py",
+  "timeout": 1200,
+  "points": [
+    {
+      "name": "transfer-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "transfer-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "transfer-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "transfer-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "transfer-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "transfer-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "transfer-release",
+      "args": [
+        "--key",
+        "release",
+        "--part",
+        "transfer"
+      ]
+    },
+    {
+      "name": "beams-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "beams-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "beams-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "beams-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "beams-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "beams-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "beams-release",
+      "args": [
+        "--key",
+        "release",
+        "--part",
+        "beams"
+      ]
+    },
+    {
+      "name": "mass-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-mass-ratio"
+      ]
+    },
+    {
+      "name": "mass-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-mass-ratio"
+      ]
+    },
+    {
+      "name": "mass-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-mass-ratio"
+      ]
+    },
+    {
+      "name": "mass-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-mass-ratio"
+      ]
+    },
+    {
+      "name": "mass-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-mass-ratio"
+      ]
+    },
+    {
+      "name": "mass-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-mass-ratio"
+      ]
+    },
+    {
+      "name": "stiffness-s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-stiffness-ratio"
+      ]
+    },
+    {
+      "name": "stiffness-s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-stiffness-ratio"
+      ]
+    },
+    {
+      "name": "stiffness-s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-stiffness-ratio"
+      ]
+    },
+    {
+      "name": "stiffness-s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-stiffness-ratio"
+      ]
+    },
+    {
+      "name": "stiffness-s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-stiffness-ratio"
+      ]
+    },
+    {
+      "name": "stiffness-s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini",
+        "--part",
+        "roll",
+        "--scene",
+        "beam-stiffness-ratio"
+      ]
+    }
+  ]
+}

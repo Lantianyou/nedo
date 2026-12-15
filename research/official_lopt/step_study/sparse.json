@@ -1,0 +1,47 @@
+{
+  "s910127-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s910127-mini/weights_040000.pt",
+    "sha": "741c4bb1cc214684b4abb9fc0d66c52e67f30e7dccda48a5330c6b26c874a45b",
+    "step": 40000
+  },
+  "s921137-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s921137-mini/weights_040000.pt",
+    "sha": "dc93579e1da4971fc327a5aec614bfd31130a219e639ea09e6e7055ee973c5c9",
+    "step": 40000
+  },
+  "s932141-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s932141-mini/weights_040000.pt",
+    "sha": "a74848849994f0b034b7475ecede2a314f394d5a95cc5fb9e3d2a11ad328e9a0",
+    "step": 40000
+  },
+  "s943151-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s943151-mini/weights_040000.pt",
+    "sha": "fac92fe9dacfafd4eb8614647d327608f5ae7c53b1167d4c3d3453f0f3d61aab",
+    "step": 40000
+  },
+  "s954157-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s954157-mini/weights_040000.pt",
+    "sha": "f3aa5748401b191a7cde781dd92b755f83f627cf8d1b6277d929ffec67060864",
+    "step": 40000
+  },
+  "s965167-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s965167-mini/weights_040000.pt",
+    "sha": "02975ee9a82c6290145466d4dba5b3964c67d482b6980a2dd5aced5afb540d70",
+    "step": 40000
+  },
+  "s976177-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s976177-mini/weights_040000.pt",
+    "sha": "78fb580567fceba8a5f145bb538d421d3bda45851a041a2474f82f682b37d365",
+    "step": 40000
+  },
+  "s987191-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s987191-mini/weights_040000.pt",
+    "sha": "54f8c7b72747200c14e64234a5cc78b855e787f59265a1739f4119754a4df70d",
+    "step": 40000
+  },
+  "s998197-mini": {
+    "store": "/data/shared/runs/unified/batch/2ba3b433baeb4f480eac07f9cbc20eeab2f3c83a455ddaeb36744b37c6e3f861/s998197-mini/weights_040000.pt",
+    "sha": "76b54d2d433b97eeefc9b26212e1279056f0aee855a82d7ae3d732bce9853680",
+    "step": 40000
+  }
+}

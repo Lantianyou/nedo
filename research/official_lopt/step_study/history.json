@@ -1,0 +1,49 @@
+{
+  "name": "history-head-be080aa4",
+  "script": "research/official_lopt/step_study/history_eval.py",
+  "timeout": 600,
+  "points": [
+    {
+      "name": "s810137-mini",
+      "args": [
+        "--key",
+        "s810137-mini"
+      ]
+    },
+    {
+      "name": "s821149-mini",
+      "args": [
+        "--key",
+        "s821149-mini"
+      ]
+    },
+    {
+      "name": "s832157-mini",
+      "args": [
+        "--key",
+        "s832157-mini"
+      ]
+    },
+    {
+      "name": "s711101-mini",
+      "args": [
+        "--key",
+        "s711101-mini"
+      ]
+    },
+    {
+      "name": "s722103-mini",
+      "args": [
+        "--key",
+        "s722103-mini"
+      ]
+    },
+    {
+      "name": "s733107-mini",
+      "args": [
+        "--key",
+        "s733107-mini"
+      ]
+    }
+  ]
+}
