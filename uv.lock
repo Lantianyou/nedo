@@ -938,7 +938,7 @@ wheels = [
 [[package]]
 name = "nedo"
 version = "0.2.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "numpy" },
     { name = "optuna" },

@@ -1,11 +1,7 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "nedo"
 version = "0.2.0"
-description = "Neural Deformable Optimizer — unified physics-preconditioned learned dynamics solver"
+description = "Neural Deformable Optimizer — O(3)-equivariant learned optimizer research & 23-GPU cluster harness"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
@@ -37,19 +33,13 @@ dev = [
 ]
 
 [tool.uv]
+package = false
 default-groups = ["dev"]
-
-[project.scripts]
-nedo = "nedo.cli:app"
-
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["nedo", "nedo.*"]
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["src", "tests", "examples"]
+src = ["tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]
@@ -64,11 +54,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["nedo", "examples"]
+known-first-party = ["nedo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "."]
+pythonpath = ["."]
 addopts = ["-ra", "--strict-markers"]
 # Device markers are assigned in tests/conftest.py: mark GPU tests `cuda`; everything else is auto-`cpu`.
 markers = [
@@ -79,37 +69,19 @@ markers = [
 
 [tool.ty.environment]
 python-version = "3.12"
-root = ["src", "."]
+root = ["."]
 
 [tool.ty.src]
-include = ["src", "tests", "examples", "scripts/cluster/submit.py", "scripts/research/log_exp.py", "scripts/research/aim_sync.py"]
+include = ["scripts/cluster/submit.py", "scripts/research/log_exp.py"]
 exclude = [
     "**/.venv",
     "**/__pycache__",
-    # GPU DSL kernel modules (NVIDIA Warp @wp.kernel / Triton @triton.jit lack PEP 484 stubs)
-    "src/nedo/kernels/dynamic_contact.py",
-    "src/nedo/kernels/exact_hvp.py",
-    "src/nedo/kernels/npco_kernels.py",
-    "src/nedo/kernels/surface_ipc.py",
-    "src/nedo/collision/**",
-    "src/nedo/energy/**",
 ]
 
-# Gradual typing: tighten these modules over time while keeping strict ty checks on core APIs & CLI.
 [[tool.ty.overrides]]
 include = [
-    "src/nedo/physics/**",
     "tests/**",
 ]
 
 [tool.ty.overrides.rules]
 all = "ignore"
-
-# Locked immutable exam files pass `str` into strictly-typed `PhysicsConfig.contact_model: Literal[...]`.
-[[tool.ty.overrides]]
-include = [
-    "src/nedo/bench_v2/scenes_batch1.py",
-]
-
-[tool.ty.overrides.rules]
-invalid-argument-type = "ignore"

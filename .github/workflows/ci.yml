@@ -1,10 +1,9 @@
 # NeDO CI, designed for a public repo with NO cloud GPU budget (see docs/CI.md).
 #   cpu  - GitHub-hosted ubuntu-latest (free, unlimited for public repos): every prek hook at the
-#          pre-push stage over all files == `just ci-local` (ruff, eval lock, repo lint, ty, CPU tests).
+#          pre-push stage over all files == `just ci-local` (ruff, repo lint, ty, CPU tests).
 #   gpu  - self-hosted local GPU runner (labels: self-hosted, linux, ARM64, gpu): `pytest -m cuda`.
 #          Opt-in via repo variable `ENABLE_GPU_CI=true` (or `workflow_dispatch` with `run_gpu=true`)
 #          and restricted to trusted events: push to main, manual dispatch, nightly schedule, same-repo PRs.
-# The exam-lock check lives in exam-lock.yml (it must also re-run on PR label changes).
 name: CI
 
 on:

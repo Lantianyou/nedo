@@ -1,26 +1,25 @@
 """Run arbitrary manifest-defined GPU experiments on leased cluster slots with work stealing.
 
-Unlike ``sweep.py`` (single-factor UnifiedSolver diagnostics), ``batch_run.py`` executes
-any repo-relative Python script or module across up to 22 free GPUs using event-driven
-work stealing (``FIRST_COMPLETED``). It never requires all points to fit in one gang wave:
-if 12 GPUs are free for 40 points, 12 launch immediately and each finished GPU pulls the next
-point until drained. With `--refill-on-completion`, a worker exit can also bring newly
-available slots into the batch while existing workers keep taking points. A resumed
-batch reserves capacity for prior attempts until their exits are verified. If those
-attempts already fill the cap, dispatch returns pending without starting more work.
+``batch_run.py`` executes any repo-relative Python script or module across up to 22 free
+GPUs using event-driven work stealing (``FIRST_COMPLETED``). It never requires all points
+to fit in one gang wave: if 12 GPUs are free for 40 points, 12 launch immediately and each
+finished GPU pulls the next point until drained. With `--refill-on-completion`, a worker
+exit can also bring newly available slots into the batch while existing workers keep taking
+points. A resumed batch reserves capacity for prior attempts until their exits are verified.
+If those attempts already fill the cap, dispatch returns pending without starting more work.
 
 Manifest formats (JSON):
   1. Array of point specs:
-       [{"name": "a0_s41", "script": "research/mslopt/batched.py", "args": ["--variant", "a0"]}]
+       [{"name": "v5_s41", "module": "research.official_lopt.train", "args": ["--seed", "41"]}]
   2. Object with shared defaults:
        {
-         "name": "mslopt_warm",
-         "script": "research/mslopt/batched.py",
-         "common_args": ["--inputs", "/data/shared/assets/tiny_nedo_ref"],
+         "name": "lopt_ablation",
+         "module": "research.official_lopt.train",
+         "common_args": ["--steps", "40000"],
          "out_flag": "--out",
          "env": {"OMP_NUM_THREADS": "2"},
-         "timeout": 600,
-         "points": [{"name": "a0_s41", "args": ["--variant", "a0"]}]
+         "timeout": 3600,
+         "points": [{"name": "v5_s41", "args": ["--seed", "41"]}]
        }
 
 Each point may set ``script`` (repo-relative ``.py``) or ``module`` (dotted Python module).
@@ -55,10 +54,50 @@ if str(CLUSTER_DIR) not in sys.path:
 
 import board  # noqa: E402
 import submit  # noqa: E402
-import sweep  # noqa: E402
 from autobench import available, publish  # noqa: E402
 from batch_evidence import build_point_command, observe, parse_record, validate  # noqa: E402
 from preflight import digest, valid_name  # noqa: E402
+
+
+def slots(spec: dict[str, Any], count: int) -> list[tuple[str, str]]:
+    """Pack whole idle training lanes first, then borrow individual evaluation cards."""
+    budget = min(count, spec["max_gpus"])
+    result: list[tuple[str, str]] = []
+    if spec["pool"] != "eval" and budget >= 4:
+        for lane, (_, devs, _) in submit.DDP_LANES.items():
+            result.extend((lane, d) for d in devs.split(","))
+    if spec["pool"] != "ddp":
+        result.extend(
+            (lane, d)
+            for lane, (host, devs, _) in submit.FLEX_LANES.items()
+            for d in devs.split(",")
+            if f"{host}:{d}" in submit.DEFAULT_EVAL_SLOTS
+        )
+    if spec["pool"] == "ddp" and not result:
+        result.extend((lane, d) for lane, (_, devs, _) in submit.DDP_LANES.items() for d in devs.split(","))
+    return result
+
+
+def free_slots(spec: dict[str, Any], count: int) -> list[tuple[str, str]]:
+    possible = slots(spec, count)
+
+    def busy(host: str) -> set[int]:
+        try:
+            return submit._busy_gpu_indices(host)
+        except (OSError, subprocess.SubprocessError):
+            return set(range(submit.HOST_GPU_COUNTS[host]))
+
+    hosts = sorted({submit.ALL_LANES[lane][0] for lane, _ in possible})
+    with futures.ThreadPoolExecutor(max_workers=3) as ex:
+        used = dict(zip(hosts, ex.map(busy, hosts)))
+    result: list[tuple[str, str]] = []
+    ddp_limit = min(count, spec["max_gpus"]) // 4 * 4 if spec["pool"] == "auto" else 16
+    for lane in dict.fromkeys(l for l, _ in possible):
+        host, devs, _ = submit.ALL_LANES[lane]
+        if lane in submit.DDP_LANES and (len(result) >= ddp_limit or set(map(int, devs.split(","))) & used[host]):
+            continue
+        result.extend((lane, d) for d in devs.split(",") if int(d) not in used[host])
+    return result
 
 STORE = Path("/data/shared/runs/unified/batch")
 EVENT_PREFIX = "NEDO_BATCH_EVENT "
@@ -300,7 +339,7 @@ def worker(request: dict[str, Any]) -> dict[str, Any]:
             "PYTHONDONTWRITEBYTECODE": "1",
             **point.get("env", {}),
             "CUDA_VISIBLE_DEVICES": dev,
-            "PYTHONPATH": str(ROOT / "src"),
+            "PYTHONPATH": str(ROOT),
         }
         metadata = {
             "job": job,
@@ -822,7 +861,7 @@ def dispatch(
         if todo:
             slot_spec = {"max_gpus": max_gpus, "pool": pool}
             budget = max_gpus - len(inherited)
-            free = sweep.free_slots(slot_spec, min(len(todo), budget))
+            free = free_slots(slot_spec, min(len(todo), budget))
             if not free:
                 raise RuntimeError("No free unlocked GPU slots available; retry once a slot releases")
             choices: deque[tuple[str, str]] = deque(free[:budget])
@@ -853,7 +892,7 @@ def dispatch(
                     pending = pending.difference(row["name"] for row in latest["results"])
                 # Preserve auto pool's whole-lane rule for the incremental budget.
                 need = min(capacity - len(pending), queued)
-                return pending, sweep.free_slots(slot_spec, need) if need > 0 else [], False
+                return pending, free_slots(slot_spec, need) if need > 0 else [], False
 
             # Discovery gets one extra thread so it cannot stall a free slot's next launch.
             # A disconnected worker might still be running. Keep its slot in the budget.

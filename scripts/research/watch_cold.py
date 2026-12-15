@@ -101,7 +101,7 @@ sys.exit(3)
 
 def wait_for_release(seconds, pool, budget):
     slots = {}
-    for lane, dev in batch_run.sweep.slots({"pool": pool, "max_gpus": budget}, budget):
+    for lane, dev in batch_run.slots({"pool": pool, "max_gpus": budget}, budget):
         host = batch_run.submit.ALL_LANES[lane][0]
         slots.setdefault(host, []).append(str(batch_run.gpu_lease_path(dev)))
     with ExitStack() as stack, selectors.DefaultSelector() as done:

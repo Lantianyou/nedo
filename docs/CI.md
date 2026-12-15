@@ -8,8 +8,7 @@ NeDO is a public repository (`Lantianyou/nedo`) with **zero cloud GPU budget**. 
 
 | Job | Workflow | Runner | Trigger | What it runs |
 | --- | --- | --- | --- | --- |
-| `cpu` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `ubuntu-latest` (free) | `push` (`main`), `pull_request`, `workflow_dispatch`, nightly `schedule` | `prek run --all-files --hook-stage pre-push` (`ruff`, `eval_lock`, `repo_lint --check-docs`, `ty`, `CUDA_VISIBLE_DEVICES= pytest -q -m "cpu and not slow"`) |
-| `exam-lock` | [`.github/workflows/exam-lock.yml`](../.github/workflows/exam-lock.yml) | `ubuntu-latest` (free) | `pull_request` (`opened`, `synchronize`, `reopened`, `labeled`, `unlabeled`) | Fails if PR diff touches `src/nedo/eval/`, `src/nedo/bench_v2/`, or `.auto/*_lock.sha256` unless maintainer adds label `exam-edit-approved` |
+| `cpu` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `ubuntu-latest` (free) | `push` (`main`), `pull_request`, `workflow_dispatch`, nightly `schedule` | `prek run --all-files --hook-stage pre-push` (`ruff`, `repo_lint --check-docs`, `ty`, `CUDA_VISIBLE_DEVICES= pytest -q -m "cpu and not slow"`) |
 | `gpu` | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | `[self-hosted, linux, ARM64, gpu]` | Trusted events after `cpu` passes when `vars.ENABLE_GPU_CI == 'true'` (or `workflow_dispatch` with `run_gpu=true`) | `pytest -q -m "cuda and not slow"` (`-m cuda` on nightly schedule or `workflow_dispatch` with `slow=true`) |
 
 ### `uv.lock` cross-platform note (`ubuntu-latest` x86_64)
@@ -37,7 +36,7 @@ Common commands:
 just test-cpu      # CUDA_VISIBLE_DEVICES= pytest -q -m "cpu and not slow"
 just test-gpu      # pytest -q -m "cuda and not slow"
 just test-gpu-all  # pytest -q -m cuda
-just check-fast    # ruff + ty + locks + repo_lint + test-cpu
+just check-fast    # ruff + ty + repo_lint + test-cpu
 just ci-local      # prek run --all-files --hook-stage pre-push (exact CI cpu job)
 ```
 
@@ -47,7 +46,7 @@ just ci-local      # prek run --all-files --hook-stage pre-push (exact CI cpu jo
 
 All hooks in [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) use `repo: local` + `language: system` calling `.venv/bin/*`, so tool versions come strictly from `uv.lock` with zero network downloads at hook time.
 
-- **`pre-commit` stage:** `exam-lock-guard` (blocks staged edits to locked exam paths unless `NEDO_ALLOW_EXAM_EDIT=1`), `ruff check`, `eval_lock.py --verify`, `repo_lint.py --check-docs`.
+- **`pre-commit` stage:** `ruff check`, `repo_lint.py --check-docs`.
 - **`pre-push` stage:** everything above plus `ty check` and `CUDA_VISIBLE_DEVICES= pytest -q -m "cpu and not slow"`.
 
 ### Git / T3 worktree setup
@@ -130,7 +129,7 @@ Self-hosted runners on public repos must **never** execute untrusted fork code:
 
 ### Required status checks on `main`
 
-Protect `main` so every PR must pass the free `cpu` and `exam-lock` checks (keeping `gpu` non-blocking when the local runner is powered off or busy with training):
+Protect `main` so every PR must pass the free `cpu` check (keeping `gpu` non-blocking when the local runner is powered off or busy with training):
 
 ```bash
 gh api --method PUT repos/Lantianyou/nedo/branches/main/protection \
@@ -139,7 +138,7 @@ gh api --method PUT repos/Lantianyou/nedo/branches/main/protection \
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": ["cpu", "exam-lock"]
+    "contexts": ["cpu"]
   },
   "enforce_admins": false,
   "required_pull_request_reviews": null,

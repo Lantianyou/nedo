@@ -134,7 +134,7 @@ def local_records(tmp_path, monkeypatch):
         batch_run.subprocess, "check_output", lambda cmd, **kw: "b" * 40 if cmd[0] == "git" else "/checkout"
     )
     monkeypatch.setattr(batch_run.submit, "kick_queue", lambda: None)
-    monkeypatch.setattr(batch_run.sweep, "free_slots", lambda spec, count: [("scout0", "1")])
+    monkeypatch.setattr(batch_run, "free_slots", lambda spec, count: [("scout0", "1")])
     monkeypatch.setattr(batch_run, "_write_remote_summary", lambda *a: None)
     return tmp_path / "store"
 
@@ -181,7 +181,7 @@ def test_dispatch_work_steals_more_points_than_free_slots_and_handles_busy(
     )
     # Only 2 slots free for 5 points (plus 1 slot that immediately turns busy)
     monkeypatch.setattr(
-        batch_run.sweep,
+        batch_run,
         "free_slots",
         lambda spec, count: [("scout0", "1"), ("scout0", "2"), ("scout1", "1")],
     )
@@ -255,7 +255,7 @@ def test_refill_grows_during_active_dispatch_without_delaying_slot_reuse(tmp_pat
             joined.set()
         return write_worker(req, f"{host}:{req['dev']}")
 
-    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "free_slots", discover)
     monkeypatch.setattr(batch_run, "_run_remote_worker", run)
     report = batch_run.dispatch(
         manifest, store=local_records, max_gpus=2, pool="eval", refill_on_completion=True, no_board=True
@@ -296,7 +296,7 @@ def test_refill_only_discovers_on_demand(tmp_path, local_records, monkeypatch, e
             return {"busy": True}
         return write_worker(req, f"{host}:{req['dev']}", rc=int(mode == "fail_fast"))
 
-    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "free_slots", discover)
     monkeypatch.setattr(batch_run, "_run_remote_worker", run)
     report = batch_run.dispatch(
         manifest, store=local_records, refill_on_completion=enabled, fail_fast=mode == "fail_fast", no_board=True
@@ -328,7 +328,7 @@ def test_refill_preserves_disconnected_slot_and_requeues_raced_work(tmp_path, lo
             return {"busy": True}
         return write_worker(req, slot)
 
-    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "free_slots", discover)
     monkeypatch.setattr(batch_run, "_run_remote_worker", run)
     report = batch_run.dispatch(manifest, max_gpus=3, store=local_records, refill_on_completion=True, no_board=True)
     assert report["pending"] == ["p0"] and not report["missing"] and not report["dispatch_error"]
@@ -346,7 +346,7 @@ def test_refill_reserves_prior_attempt_until_verified_exit(tmp_path, local_recor
     old = Path(plan["store"]) / "p0"
     point = batch_run.load_manifest(manifest)["points"][0]
     event = write_attempt(old, point, plan["sha"], slot="gpu-131:2", rc=None)
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     assert batch_run.dispatch(manifest, max_gpus=1, **options)["missing"] == ["p1", "p2", "p3"]
     searches = []
     joined = threading.Event()
@@ -364,7 +364,7 @@ def test_refill_reserves_prior_attempt_until_verified_exit(tmp_path, local_recor
             joined.set()
         return write_worker(req, f"{host}:{req['dev']}")
 
-    monkeypatch.setattr(batch_run.sweep, "free_slots", discover)
+    monkeypatch.setattr(batch_run, "free_slots", discover)
     monkeypatch.setattr(batch_run, "_run_remote_worker", run)
     report = batch_run.dispatch(manifest, max_gpus=2, **options)
     assert not report["transport_errors"] and not report["dispatch_error"] and not report["missing"]
@@ -632,7 +632,7 @@ def never(*args, **kwargs):
 
 def test_reconcile_absent_is_read_only_and_dispatch_prepares_parent(batch, monkeypatch):
     dispatch, root, _ = batch
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     monkeypatch.setattr(batch_run.submit, "kick_queue", never)
     monkeypatch.setattr(batch_run, "_write_remote_summary", never)
     report = dispatch(reconcile=True)
@@ -661,7 +661,7 @@ def test_disconnect_cannot_decide_outcome_or_repeat_attempt(batch, monkeypatch, 
     assert report["pending"] == (["p0"] if rc is None else [])
     assert report["missing"] == []
     monkeypatch.setattr(batch_run, "_run_remote_worker", never)
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     assert dispatch()["status"] == expected
     with pytest.raises(ValueError, match="replicate"):
         dispatch(force=True)
@@ -694,7 +694,7 @@ def test_reconcile_late_exit_preserves_contradictory_summary(batch, monkeypatch,
     stale = dict(status="failed", results=[dict(rc=1, error="ssh 255")])
     (root / "summary.json").write_text(json.dumps(stale))
     dest = tmp_path / "dest"
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     monkeypatch.setattr(batch_run, "_write_remote_summary", never)
     monkeypatch.setattr(batch_run.submit, "kick_queue", never)
     monkeypatch.setattr(batch_run, "_download", lambda src, dst: shutil.copytree(src, dst, dirs_exist_ok=True))
@@ -742,7 +742,7 @@ def test_reject_stale_or_corrupt_evidence(batch, monkeypatch, file, patch):
         f.write_text(patch)
     else:
         f.write_text(json.dumps({**json.loads(f.read_text()), **patch}))
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     report = dispatch()
     assert report["status"] == "invalid" and "p0" in report["invalid"]
     assert not report["completed"] and not report["failed"]
@@ -753,7 +753,7 @@ def test_read_error_is_not_an_empty_cache(batch, monkeypatch):
     monkeypatch.setattr(
         batch_run.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 255, "", "disconnected")
     )
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     report = dispatch()
     assert report["status"] == "unknown" and report["pending"] == ["p0"]
     assert not report["missing"] and not report["failed"] and not root.exists()
@@ -781,7 +781,7 @@ def test_orphaned_training_artifacts_never_restart(batch, monkeypatch):
     dispatch, root, _ = batch
     (root / "p0").mkdir(parents=True)
     (root / "p0" / "run.log").write_text("step=300000")
-    monkeypatch.setattr(batch_run.sweep, "free_slots", never)
+    monkeypatch.setattr(batch_run, "free_slots", never)
     assert dispatch()["status"] == "invalid"
 
 
