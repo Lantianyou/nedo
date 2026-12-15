@@ -1,4 +1,5 @@
 """Packed forward/backward equivalence, cross-graph isolation, and CUDA Graph replay tests."""
+
 from __future__ import annotations
 
 import math
@@ -128,14 +129,28 @@ def test_packed_forward_backward_equivalence_and_cross_graph_isolation(device) -
     # Reference: two independent single-mesh forward+backward passes
     net.zero_grad(set_to_none=True)
     u1_ref, ls1_ref, rg1_ref = net.forward_packed_raw(
-        grad1, lg1, lu1, ls1, pin1, torch.tensor([n1], device=device), torch.zeros(n1, dtype=torch.long, device=device), g1
+        grad1,
+        lg1,
+        lu1,
+        ls1,
+        pin1,
+        torch.tensor([n1], device=device),
+        torch.zeros(n1, dtype=torch.long, device=device),
+        g1,
     )
     u1_ref.backward(up1)
     grads_ref = [p.grad.detach().clone() for p in net.parameters() if p.requires_grad and p.grad is not None]
 
     net.zero_grad(set_to_none=True)
     u2_ref, ls2_ref, rg2_ref = net.forward_packed_raw(
-        grad2, lg2, lu2, ls2, pin2, torch.tensor([n2], device=device), torch.zeros(n2, dtype=torch.long, device=device), g2
+        grad2,
+        lg2,
+        lu2,
+        ls2,
+        pin2,
+        torch.tensor([n2], device=device),
+        torch.zeros(n2, dtype=torch.long, device=device),
+        g2,
     )
     u2_ref.backward(up2)
     for acc, p in zip(grads_ref, (p for p in net.parameters() if p.requires_grad), strict=True):
@@ -281,11 +296,7 @@ def test_cuda_graph_static_replay_uneven_padding_and_grad_equivalence(cuda_devic
     """_StaticGraphBucket forward+backward replay matches eager grads on uneven/empty-row padding."""
     MeshGraph, _StaticGraphBucket, _ = _import_official()
     torch.manual_seed(31)
-    net = (
-        EquivOptMinimal()
-        .to(cuda_device)
-        .train()
-    )
+    net = EquivOptMinimal().to(cuda_device).train()
     _randomize_zero_params(net, seed=37)
 
     static_grads = []
@@ -380,11 +391,7 @@ def test_cuda_graph_replay_survives_dynamic_fallback_past_stream_pool_wraparound
     """
     MeshGraph, _, GraphedOptimizers = _import_official()
     torch.manual_seed(43)
-    net = (
-        EquivOptMinimal()
-        .to(cuda_device)
-        .train()
-    )
+    net = EquivOptMinimal().to(cuda_device).train()
 
     class _Cfg:
         optimizer = "muon"
@@ -469,11 +476,7 @@ def test_cuda_infer_step_and_compiled_inference_parity(cuda_device) -> None:
     from nedo.state import History
 
     torch.manual_seed(53)
-    net = (
-        EquivOptMinimal()
-        .to(cuda_device)
-        .eval()
-    )
+    net = EquivOptMinimal().to(cuda_device).eval()
     _randomize_zero_params(net, seed=59)
     g_grid = _GridGraph.grid(6, 7, cuda_device)
     graph = MeshGraph(g_grid.neighbors, g_grid.row_ptr)
@@ -489,7 +492,14 @@ def test_cuda_infer_step_and_compiled_inference_parity(cuda_device) -> None:
     with torch.no_grad():
         u_s, h_s = net(gradient=grad, history=History(lg, lu, ls), pinned=pinned, graph=graph)
         u_p, ls_p, _ = net.forward_packed_raw(
-            grad[0], lg[0], lu[0], ls, pinned, torch.tensor([n], device=cuda_device), torch.zeros(n, dtype=torch.long, device=cuda_device), graph
+            grad[0],
+            lg[0],
+            lu[0],
+            ls,
+            pinned,
+            torch.tensor([n], device=cuda_device),
+            torch.zeros(n, dtype=torch.long, device=cuda_device),
+            graph,
         )
         torch.testing.assert_close(u_p[None], u_s, atol=1e-5, rtol=1e-4)
         torch.testing.assert_close(ls_p, h_s.log_scale, atol=1e-5, rtol=1e-4)

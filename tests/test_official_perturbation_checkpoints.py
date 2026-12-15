@@ -165,7 +165,9 @@ def test_load_verified_checkpoint_checks_sha_kind_step_provenance_and_siblings(t
 
     bad_model = tmp_path / "bad_model.pt"
     bm_sha = _save_trained(
-        bad_model, arch="equiv_minimal", provenance={"source_sha256": PINS["source_sha256"], "model_source_sha256": "d" * 64}
+        bad_model,
+        arch="equiv_minimal",
+        provenance={"source_sha256": PINS["source_sha256"], "model_source_sha256": "d" * 64},
     )
     with pytest.raises(ValueError, match="model implementation differs"):
         load_verified_checkpoint(resolve_checkpoint_spec(bad_model, bm_sha, "ema", 10))
@@ -262,6 +264,10 @@ def _make_synthetic_checkpoint(path: Path, arch: str, model_config: dict[str, ob
     ema_net = build_model(arch, **model_config).eval()
     # Perturb EMA weights slightly so online and ema produce distinct rollouts while staying finite and small.
     with torch.no_grad():
+        # The minimal model has a zero-initialized output. Use a nonzero head
+        # so that both branches move vertices before the velocity injection.
+        if arch == "equiv_minimal":
+            online_net.coeff_head[-1].weight.normal_(0, 0.08)
         for p_ema, p_on in zip(ema_net.parameters(), online_net.parameters(), strict=True):
             p_ema.copy_(p_on)
             p_ema.add_(torch.full_like(p_ema, 1e-3))
@@ -310,7 +316,8 @@ def test_rejects_incompatible_legacy_shared_checkpoints(tmp_path):
             timeout=120,
         )
         assert proc.returncode != 0
-        assert "missing provenance" in proc.stderr
+        expected = "missing provenance" if subdir.startswith("official") else "unsupported arch"
+        assert expected in proc.stderr
         assert not out.exists()
 
 
@@ -319,7 +326,11 @@ def test_rejects_incompatible_legacy_shared_checkpoints(tmp_path):
     ("arch", "model_config", "expected"),
     [
         ("official", {"width": 96, "depth": 1, "initial_scale": 1e-4}, "FusedOptimizer"),
-        ("equiv_minimal", {"width": 32, "depth": 1, "n_vecs": 6, "dir_cap": 1.0, "initial_scale": 1e-4}, "EquivOptMinimal"),
+        (
+            "equiv_minimal",
+            {"width": 32, "depth": 1, "n_vecs": 6, "dir_cap": 1.0, "initial_scale": 1e-4},
+            "EquivOptMinimal",
+        ),
     ],
 )
 def test_custom_checkpoint_perturbation_zero_control_and_backend(tmp_path, arch, model_config, expected):

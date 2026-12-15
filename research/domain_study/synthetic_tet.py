@@ -254,7 +254,7 @@ def generator_spec(
 
 @dataclass
 class SimpleMeshGraph:
-    """Drop-in MeshGraph compatible with EquivOptV5FeedbackResponseLevel and official MeshGraph."""
+    """MeshGraph adapter for the minimal optimizer and the official reference."""
 
     neighbors: torch.Tensor
     row_ptr: torch.Tensor
