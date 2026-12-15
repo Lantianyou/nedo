@@ -59,7 +59,7 @@ def _meta():
         batch_size=3,
         log_every=4,
         start_resets=7,
-        arch="equiv_v4",
+        arch="equiv_minimal",
         model_source_sha256="a" * 64,
         parameters=42,
         model_config={},
@@ -272,14 +272,14 @@ def test_complete_evidence_is_not_a_win(tmp_path):
         check()
 
 
-def test_checkpoint_selection_and_fused_request_fail_closed(tmp_path):
+def test_checkpoint_selection_and_compile_request_fail_closed(tmp_path):
     from research.official_lopt.eval_official import _diagnostic_backend, checkpoint
 
     weights = tmp_path / "weights_000012.pt"
     payload = dict(
         network={"w": torch.tensor([1.0])},
         ema_state_dict={"w": torch.tensor([2.0])},
-        arch="equiv_v5",
+        arch="equiv_minimal",
         step=12,
         model_config={},
         ema_decay=0.998,
@@ -288,8 +288,8 @@ def test_checkpoint_selection_and_fused_request_fail_closed(tmp_path):
     state, meta = checkpoint(weights, "ema", 12)
     assert state["w"].item() == 2 and meta["ema_decay"] == 0.998
     assert meta["checkpoint_sha256"] == sha(weights)
-    with pytest.raises(ValueError, match="unsupported"):
-        _diagnostic_backend(None, meta, use_fused=True, compile_model=False)
+    with pytest.raises(ValueError, match="cannot compile"):
+        _diagnostic_backend(None, meta, compile_model=True)
     with pytest.raises(ValueError, match="expected step"):
         checkpoint(weights, "online", 13)
     _write(tmp_path / "metadata.json", {"command": ["--ema-decay", "0.0"]})

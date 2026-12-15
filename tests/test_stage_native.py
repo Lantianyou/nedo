@@ -14,7 +14,7 @@ def _spec(root):
         "weights_kind": "ema",
         "state_key": "ema_state_dict",
         "step": 40000,
-        "arch": "equiv_v5",
+        "arch": "equiv_minimal",
         "model_config": {},
         "n_params": 32,
         "model_source_sha256": "e" * 64,

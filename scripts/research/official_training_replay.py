@@ -32,7 +32,7 @@ def _with_requeried_body(restore):
 def _research(tmp, arch, steps, cut, resume, requery_body):
     from research.official_lopt import recipe, train, training_log
 
-    argv = recipe.train_args(dict(arch=arch, post_rms=False), 317, steps)
+    argv = recipe.train_args(dict(arch=arch), 317, steps)
     if cut:
         argv[argv.index("--save-every") + 1] = str(cut)
     if resume:
@@ -256,21 +256,9 @@ def main():
     p.add_argument("--mode", choices=("native", "both"), default="both")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument(
-        "--research-arch",
-        choices=(
-            "official",
-            "equiv_v4",
-            "equiv_v5",
-            "equiv_v5_plain",
-            "equiv_v5_gated",
-            "equiv_v5_feedback",
-            "equiv_v5_feedback_response_zero",
-            "equiv_v5_feedback_response",
-            "equiv_v5_feedback_response_level_zero",
-            "equiv_v5_feedback_response_level",
-        ),
-    )
+    from research.official_lopt.recipe import ARCHES
+
+    p.add_argument("--research-arch", choices=ARCHES)
     p.add_argument("--resume-after", type=int, default=0)
     p.add_argument(
         "--compare-body-requery", action="store_true", help="also resume with only the recomputed body contacts"

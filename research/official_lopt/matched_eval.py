@@ -342,7 +342,6 @@ def eval_matched_scene(
     *,
     weights_kind: str = "online",
     compile_model: bool = True,
-    use_fused: bool = False,
     repeats: int = 2,
 ) -> dict[str, Any]:
     """Evaluate Official vs Candidate on the SAME frozen snapshots + paired same-GPU Iso-Time."""
@@ -357,7 +356,7 @@ def eval_matched_scene(
         cand_net, cand_meta = off_net, off_meta
     else:
         cand_net, cand_meta = _load_model(weights_path, device, weights_kind)
-    backend = _diagnostic_backend(cand_net, cand_meta, use_fused=use_fused, compile_model=compile_model)
+    backend = _diagnostic_backend(cand_net, cand_meta, compile_model=compile_model)
 
     # Paired back-to-back timing on the EXACT SAME GPU!
     if is_official_self:
@@ -479,7 +478,6 @@ def main() -> None:
     pe.add_argument("--out", type=Path, required=True)
     pe.add_argument("--repeats", type=int, default=2)
     pe.add_argument("--no-compile", action="store_true")
-    pe.add_argument("--fused", action="store_true", help="Opt-in FP16 FusedEquivV4 Triton kernel.")
 
     args = p.parse_args()
     scenes = list(ALL_OFFICIAL_SCENES) if args.scene == "all" else [args.scene]
@@ -509,7 +507,6 @@ def main() -> None:
             args.ref_dir,
             weights_kind=args.weights_kind,
             compile_model=not args.no_compile,
-            use_fused=args.fused,
             repeats=args.repeats,
         )
         rows.append(res)

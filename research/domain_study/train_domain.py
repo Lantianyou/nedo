@@ -46,7 +46,7 @@ from research.domain_study import synthetic_tet as stet
 from research.official_lopt import prepared, study
 from research.official_lopt.models import build_model, count_params
 from research.official_lopt.protocol import PINS, sha, validate_source
-from research.official_lopt.recipe import POST_RMS_ARCHES
+from research.official_lopt.recipe import DEFAULT_ARCH, build_model_config
 from research.official_lopt.sampling import OFFICIAL, SPLIT, Exposure, scheduled_slots, training_inputs
 from research.official_lopt.train import (
     _build_optimizers,
@@ -1131,7 +1131,7 @@ def _synthetic_step_record(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--arch", type=str, required=True, choices=POST_RMS_ARCHES)
+    p.add_argument("--arch", default=DEFAULT_ARCH, choices=(DEFAULT_ARCH,))
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--steps", type=int, default=40000)
     p.add_argument("--sampling", choices=(SPLIT, OFFICIAL), default=SPLIT)
@@ -1139,12 +1139,6 @@ def main() -> None:
     p.add_argument("--curriculum", type=str, default="official", choices=("official",))
     p.add_argument("--width", type=int, default=32)
     p.add_argument("--depth", type=int, default=1)
-    p.add_argument("--n-vecs", type=int, default=6)
-    p.add_argument("--local-scale-mode", type=str, default="damped", choices=("centered", "damped", "none"))
-    p.add_argument("--no-two-hop", action="store_true")
-    p.add_argument("--local-scale-cap", type=float, default=2.5)
-    p.add_argument("--dir-cap", type=float, default=1.0)
-    p.add_argument("--post-rms", action="store_true")
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--min-lr", type=float, default=1.0e-7)
     p.add_argument("--ema-decay", type=float, default=0.998)
@@ -1192,8 +1186,7 @@ def main() -> None:
     )
     args = p.parse_args()
 
-    if not args.post_rms or args.local_scale_mode == "none":
-        p.error("domain study requires --post-rms with active local scaling")
+    model_cfg = build_model_config(args.arch, width=args.width, depth=args.depth)
     if (
         min(args.log_every, args.save_every, args.steps) <= 0
         or not (math.isfinite(args.ema_decay) and 0.0 <= args.ema_decay < 1.0)
@@ -1257,18 +1250,6 @@ def main() -> None:
             f"synthetic_pool_size ({args.synthetic_pool_size}) must be >= batch_size ({batch_size})"
         )
     cfg = replace(cfg, train=replace(cfg.train, batch_size=batch_size, pool_size=cloth_pool_size))
-
-    model_cfg: dict[str, Any] = {
-        "width": args.width,
-        "n_vecs": args.n_vecs,
-        "depth": args.depth,
-        "two_hop": not args.no_two_hop,
-        "local_scale_mode": args.local_scale_mode,
-        "local_scale_cap": args.local_scale_cap,
-        "dir_cap": args.dir_cap,
-        "initial_scale": 1e-4,
-        "post_rms": True,
-    }
 
     is_recovery = args.synthetic_overshoot_multiplier is not None
     is_topology = args.synthetic_topology_policy is not None

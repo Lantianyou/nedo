@@ -31,7 +31,7 @@ OFFICIAL_ROOT = Path("/data/shared/assets/official_nedo_5f9e94f")
 
 
 def _model_kwargs() -> dict:
-    return {**RECIPE["equiv"], "post_rms": True}
+    return dict(RECIPE["equiv"])
 
 
 def test_kuhn_subdivision_positive_reference_and_zero_rest_stress() -> None:
@@ -270,8 +270,8 @@ def test_o3_rotation_and_reflection_equivariance() -> None:
 def test_end_to_end_gradients_and_reproducibility_cpu() -> None:
     """Synthetic tet step backprops finite non-zero gradients into all model params and reproduces identically."""
     torch.manual_seed(11027)
-    net1 = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
-    assert count_params(net1) == 12770
+    net1 = build_model("equiv_minimal", **_model_kwargs()).train()
+    assert count_params(net1) == 11667
 
     # Save global RNG before creating synthetic pool to prove complete independence
     rng_before = torch.get_rng_state().clone()
@@ -303,14 +303,12 @@ def test_end_to_end_gradients_and_reproducibility_cpu() -> None:
     res1, losses1, finite1 = stet.synthetic_iterate_and_backward(net1, pool1, sel1, static_grads=static_grads1)
     assert finite1 and losses1 is not None and len(res1) == 8
     named_grads = {name: p.grad.detach().clone() for name, p in net1.named_parameters() if p.requires_grad}
-    assert float(named_grads["log_gain"].abs().item()) > 0.0
-    assert float(named_grads["vec_in.weight"].norm().item()) > 0.0
-    assert float(named_grads["scale_head.0.weight"][:, -2].norm().item()) > 0.0  # response col
-    assert float(named_grads["scale_head.0.weight"][:, -1].norm().item()) > 0.0  # level col
+    for key in ("vec_in.weight", "coeff_head.2.weight", "scale_head.2.weight"):
+        assert named_grads[key].norm().item() > 0.0, key
 
     # Exact reproducibility from same seed
     torch.manual_seed(11027)
-    net2 = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net2 = build_model("equiv_minimal", **_model_kwargs()).train()
     opt2 = torch.optim.AdamW(net2.parameters(), lr=1e-3)
     pool2 = stet.SyntheticTetPool(pool_size=12, seed=11027, device=torch.device("cpu"))
     sel2 = pool2.select(8)
@@ -347,7 +345,7 @@ def test_gpu_static_dynamic_synthetic_pgrad_identity_and_graphed_optimizer() -> 
 
     torch.manual_seed(11027)
     gen = torch.Generator().manual_seed(11027)
-    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).to(device).train()
+    net = build_model("equiv_minimal", **_model_kwargs()).to(device).train()
     opts = _build_optimizers(net, cfg.train, 1e-4)
     optim = GraphedOptimizers(opts, net, device, cfg.train.batch_size)
     pool = EpisodePool(cfg, net, device, gen, saved=None, step=0)
@@ -418,21 +416,11 @@ def test_gpu_train_domain_end_to_end_audit_and_overhead(tmp_path: Path) -> None:
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--width",
         "32",
         "--depth",
         "1",
-        "--n-vecs",
-        "6",
-        "--no-two-hop",
-        "--local-scale-mode",
-        "damped",
-        "--local-scale-cap",
-        "2.5",
-        "--dir-cap",
-        "1.0",
         "--lr",
         "1e-4",
         "--min-lr",
@@ -452,8 +440,8 @@ def test_gpu_train_domain_end_to_end_audit_and_overhead(tmp_path: Path) -> None:
     subprocess.run([*common, "--synthetic-every", "0", "--out", str(base_dir)], check=True, env=env)
     subprocess.run([*common, "--synthetic-every", "8", "--out", str(cand_dir)], check=True, env=env)
 
-    b_audit = audit_domain_run(base_dir, expected_arch="equiv_v5_feedback_response_level", expected_seed=11027, expected_steps=32, expected_synthetic_every=0)
-    c_audit = audit_domain_run(cand_dir, expected_arch="equiv_v5_feedback_response_level", expected_seed=11027, expected_steps=32, expected_synthetic_every=8)
+    b_audit = audit_domain_run(base_dir, expected_arch="equiv_minimal", expected_seed=11027, expected_steps=32, expected_synthetic_every=0)
+    c_audit = audit_domain_run(cand_dir, expected_arch="equiv_minimal", expected_seed=11027, expected_steps=32, expected_synthetic_every=8)
 
     assert b_audit["cloth"]["steps"] == 32 and b_audit["synthetic_tet"]["steps"] == 0
     assert c_audit["cloth"]["steps"] == 28 and c_audit["synthetic_tet"]["steps"] == 4
@@ -476,8 +464,8 @@ def test_gpu_train_domain_end_to_end_audit_and_overhead(tmp_path: Path) -> None:
         w_path = (folder / "weights_000032.pt").resolve()
         spec = resolve_checkpoint_spec(w_path, aud["weights_sha256"], "ema", 32)
         state, info = load_verified_checkpoint(spec)
-        assert info["arch"] == "equiv_v5_feedback_response_level"
-        assert info["n_params"] == 12770
+        assert info["arch"] == "equiv_minimal"
+        assert info["n_params"] == 11667
         assert info["ema_decay"] == 0.998
         assert info["provenance"]["protocol"] == PROTOCOL
         assert info["provenance"]["official_registered_recipe"] is False
@@ -548,9 +536,9 @@ def test_separated_rng_isolation_across_resets_and_arms() -> None:
 def test_overshoot_math_pins_physical_last_update_diagnostics_and_control_x1() -> None:
     """Verify exact x'=x+3u, last_update'=4u, unchanged last_gradient, log_scale'+log4, recomputed SNH grad, pins, actual_u=prop-x', and x1 control."""
     torch.manual_seed(44089)
-    net_cand = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net_cand = build_model("equiv_minimal", **_model_kwargs()).train()
     torch.manual_seed(44089)
-    net_ctrl = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net_ctrl = build_model("equiv_minimal", **_model_kwargs()).train()
 
     pool_cand = stet.SyntheticTetPool(
         16, 44089, torch.device("cpu"), tag="unit-math", separated_rng=True, overshoot_multiplier=4.0
@@ -679,7 +667,7 @@ def test_overshoot_math_pins_physical_last_update_diagnostics_and_control_x1() -
 def test_overshoot_single_application_subbatch_retry_invalid_event_and_resets() -> None:
     """Cover single-application across horizon, sub-batch retry without double-apply, invalid overshoot input, and resets."""
     torch.manual_seed(55103)
-    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net = build_model("equiv_minimal", **_model_kwargs()).train()
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
     static_grads = [torch.zeros_like(p) for p in net.parameters() if p.requires_grad]
     for p, g in zip((p for p in net.parameters() if p.requires_grad), static_grads, strict=True):
@@ -809,21 +797,11 @@ def test_gpu_overshoot_recovery_end_to_end_audit_and_diagnostic(tmp_path: Path) 
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--width",
         "32",
         "--depth",
         "1",
-        "--n-vecs",
-        "6",
-        "--no-two-hop",
-        "--local-scale-mode",
-        "damped",
-        "--local-scale-cap",
-        "2.5",
-        "--dir-cap",
-        "1.0",
         "--lr",
         "1e-4",
         "--min-lr",
@@ -851,7 +829,7 @@ def test_gpu_overshoot_recovery_end_to_end_audit_and_diagnostic(tmp_path: Path) 
 
     c_aud = audit_domain_run(
         ctrl_dir,
-        expected_arch="equiv_v5_feedback_response_level",
+        expected_arch="equiv_minimal",
         expected_seed=44089,
         expected_steps=64,
         expected_synthetic_every=8,
@@ -859,7 +837,7 @@ def test_gpu_overshoot_recovery_end_to_end_audit_and_diagnostic(tmp_path: Path) 
     )
     d_aud = audit_domain_run(
         cand_dir,
-        expected_arch="equiv_v5_feedback_response_level",
+        expected_arch="equiv_minimal",
         expected_seed=44089,
         expected_steps=64,
         expected_synthetic_every=8,
@@ -1018,9 +996,9 @@ def _run_budget_policy_control_neutrality_resets_and_static_grad_addresses() -> 
     tag = "domain-study-v2-recovery-tet"
     seed = 55103
     torch.manual_seed(seed)
-    net_v2 = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net_v2 = build_model("equiv_minimal", **_model_kwargs()).train()
     torch.manual_seed(seed)
-    net_ctrl = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net_ctrl = build_model("equiv_minimal", **_model_kwargs()).train()
     opt_v2 = torch.optim.AdamW(net_v2.parameters(), lr=1e-4)
     opt_ctrl = torch.optim.AdamW(net_ctrl.parameters(), lr=1e-4)
 
@@ -1076,7 +1054,7 @@ def _run_budget_policy_control_neutrality_resets_and_static_grad_addresses() -> 
 
     seq0 = p_c.episodes[target_slot].slot_ep_seq
     torch.manual_seed(seed)
-    net_step = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net_step = build_model("equiv_minimal", **_model_kwargs()).train()
     sg_step = [torch.zeros_like(p) for p in net_step.parameters() if p.requires_grad]
     for p, g in zip((p for p in net_step.parameters() if p.requires_grad), sg_step, strict=True):
         p.grad = g
@@ -1128,7 +1106,7 @@ def _build_minimal_v3_run(folder: Path, *, policy: str = stet.BUDGET_POLICY_SEVE
     steps = 4
     tag = "domain-study-v2-recovery-tet"
     torch.manual_seed(seed)
-    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net = build_model("equiv_minimal", **_model_kwargs()).train()
     pool = stet.SyntheticTetPool(16, seed, torch.device("cpu"), tag=tag, budget_policy=policy)
 
     train_cfg = recipe.config(seed, steps)["train"]
@@ -1163,7 +1141,7 @@ def _build_minimal_v3_run(folder: Path, *, policy: str = stet.BUDGET_POLICY_SEVE
         "batch_size": 8,
         "pool_size": 12,
         "start_resets": 0,
-        "arch": "equiv_v5_feedback_response_level",
+        "arch": "equiv_minimal",
         "model_config": _model_kwargs(),
         "parameters": count_params(net),
         "step": 0,
@@ -1238,7 +1216,7 @@ def test_budget_policy_audit_rejects_tampering(tmp_path: Path) -> None:
     _build_minimal_v3_run(base, policy=stet.BUDGET_POLICY_SEVERE_30)
     aud = audit_domain_run(
         base,
-        expected_arch="equiv_v5_feedback_response_level",
+        expected_arch="equiv_minimal",
         expected_seed=44089,
         expected_steps=4,
         expected_synthetic_every=1,
@@ -1353,21 +1331,11 @@ def test_gpu_budget_allocation_end_to_end_audit_weights_and_static_grads(tmp_pat
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--width",
         "32",
         "--depth",
         "1",
-        "--n-vecs",
-        "6",
-        "--no-two-hop",
-        "--local-scale-mode",
-        "damped",
-        "--local-scale-cap",
-        "2.5",
-        "--dir-cap",
-        "1.0",
         "--lr",
         "1e-4",
         "--min-lr",
@@ -1404,7 +1372,7 @@ def test_gpu_budget_allocation_end_to_end_audit_weights_and_static_grads(tmp_pat
     sig_cache: dict[tuple[int, str, int, int], tuple[str, int, str]] = {}
     c_aud = audit_domain_run(
         ctrl_dir,
-        expected_arch="equiv_v5_feedback_response_level",
+        expected_arch="equiv_minimal",
         expected_seed=44089,
         expected_steps=160,
         expected_synthetic_every=8,
@@ -1414,7 +1382,7 @@ def test_gpu_budget_allocation_end_to_end_audit_weights_and_static_grads(tmp_pat
     )
     d_aud = audit_domain_run(
         cand_dir,
-        expected_arch="equiv_v5_feedback_response_level",
+        expected_arch="equiv_minimal",
         expected_seed=44089,
         expected_steps=160,
         expected_synthetic_every=8,
@@ -1466,8 +1434,8 @@ def test_gpu_budget_allocation_end_to_end_audit_weights_and_static_grads(tmp_pat
             spec = resolve_checkpoint_spec(w_final, aud["weights_sha256"], kind, 160)
             state, ckpt_meta = load_verified_checkpoint(spec)
             assert all(bool(torch.isfinite(t).all().item()) for t in state.values())
-            assert ckpt_meta["arch"] == "equiv_v5_feedback_response_level"
-            assert ckpt_meta["n_params"] == 12770
+            assert ckpt_meta["arch"] == "equiv_minimal"
+            assert ckpt_meta["n_params"] == 11667
             assert ckpt_meta["provenance"]["official_registered_recipe"] is False
             assert ckpt_meta["provenance"]["unseen_tet_claim_allowed"] is False
 
@@ -1501,7 +1469,7 @@ def _build_minimal_v3_run_custom(
     folder.mkdir(parents=True, exist_ok=True)
     tag = "domain-study-v2-recovery-tet"
     torch.manual_seed(seed)
-    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net = build_model("equiv_minimal", **_model_kwargs()).train()
     pool = stet.SyntheticTetPool(synthetic_pool_size, seed, torch.device("cpu"), tag=tag, budget_policy=policy)
 
     cfg_dict = recipe.config(seed, steps)
@@ -1544,7 +1512,7 @@ def _build_minimal_v3_run_custom(
         "batch_size": batch_size,
         "pool_size": cloth_pool_size,
         "start_resets": 0,
-        "arch": "equiv_v5_feedback_response_level",
+        "arch": "equiv_minimal",
         "model_config": _model_kwargs(),
         "parameters": count_params(net),
         "step": 0,
@@ -1650,7 +1618,7 @@ def test_explicit_batch_and_pool_provenance_audit_legacy_compat_and_cli_validati
     )
     aud16 = audit_domain_run(
         b16_dir,
-        expected_arch="equiv_v5_feedback_response_level",
+        expected_arch="equiv_minimal",
         expected_seed=72161,
         expected_steps=4,
         expected_batch_size=16,
@@ -1743,8 +1711,7 @@ def test_explicit_batch_and_pool_provenance_audit_legacy_compat_and_cli_validati
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--out",
         str(tmp_path / "cli_unused"),
     ]
@@ -1776,21 +1743,11 @@ def test_gpu_batch_tiers_b8_and_b16_optimizer_graph_summary_reload_and_audit(tmp
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--width",
         "32",
         "--depth",
         "1",
-        "--n-vecs",
-        "6",
-        "--no-two-hop",
-        "--local-scale-mode",
-        "damped",
-        "--local-scale-cap",
-        "2.5",
-        "--dir-cap",
-        "1.0",
         "--lr",
         "1e-4",
         "--min-lr",
@@ -1858,7 +1815,7 @@ def test_gpu_batch_tiers_b8_and_b16_optimizer_graph_summary_reload_and_audit(tmp
     ):
         aud = audit_domain_run(
             folder,
-            expected_arch="equiv_v5_feedback_response_level",
+            expected_arch="equiv_minimal",
             expected_seed=72161,
             expected_steps=steps,
             expected_batch_size=bs,
@@ -1888,8 +1845,8 @@ def test_gpu_batch_tiers_b8_and_b16_optimizer_graph_summary_reload_and_audit(tmp
             spec = resolve_checkpoint_spec(w_final, aud["weights_sha256"], kind, steps)
             state, ckpt_meta = load_verified_checkpoint(spec)
             assert all(bool(torch.isfinite(t).all().item()) for t in state.values())
-            assert ckpt_meta["arch"] == "equiv_v5_feedback_response_level"
-            assert ckpt_meta["n_params"] == 12770
+            assert ckpt_meta["arch"] == "equiv_minimal"
+            assert ckpt_meta["n_params"] == 11667
             assert math.isclose(float(ckpt_meta["ema_decay"]), ema, rel_tol=0.0, abs_tol=0.0)
             assert ckpt_meta["provenance"]["batch_size"] == bs
             assert ckpt_meta["provenance"]["cloth_pool_size"] == cps
@@ -2222,7 +2179,7 @@ def _build_minimal_v4_run(
     folder.mkdir(parents=True, exist_ok=True)
     tag = "domain-study-v2-recovery-tet"
     torch.manual_seed(seed)
-    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    net = build_model("equiv_minimal", **_model_kwargs()).train()
     pool = stet.SyntheticTetPool(
         synthetic_pool_size,
         seed,
@@ -2277,7 +2234,7 @@ def _build_minimal_v4_run(
         "batch_size": batch_size,
         "pool_size": cloth_pool_size,
         "start_resets": 0,
-        "arch": "equiv_v5_feedback_response_level",
+        "arch": "equiv_minimal",
         "model_config": _model_kwargs(),
         "parameters": count_params(net),
         "step": 0,
@@ -2421,8 +2378,7 @@ def test_topology_v4_audit_tamper_detection_pairing_and_cli(tmp_path: Path) -> N
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--out",
         str(tmp_path / "cli_v4"),
     ]
@@ -2456,21 +2412,11 @@ def test_gpu_topology_v4_paired_runs_static_grads_and_audit(tmp_path: Path) -> N
         "-m",
         "research.domain_study.train_domain",
         "--arch",
-        "equiv_v5_feedback_response_level",
-        "--post-rms",
+        "equiv_minimal",
         "--width",
         "32",
         "--depth",
         "1",
-        "--n-vecs",
-        "6",
-        "--no-two-hop",
-        "--local-scale-mode",
-        "damped",
-        "--local-scale-cap",
-        "2.5",
-        "--dir-cap",
-        "1.0",
         "--lr",
         "1e-4",
         "--min-lr",
@@ -2509,7 +2455,7 @@ def test_gpu_topology_v4_paired_runs_static_grads_and_audit(tmp_path: Path) -> N
         subprocess.run([*common, "--synthetic-topology-policy", pol, "--out", str(folder)], check=True, env=env)
         aud = audit_domain_run(
             folder,
-            expected_arch="equiv_v5_feedback_response_level",
+            expected_arch="equiv_minimal",
             expected_seed=72161,
             expected_steps=steps,
             expected_batch_size=8,

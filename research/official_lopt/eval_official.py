@@ -106,11 +106,7 @@ def _clone_history(hist: Any) -> Any:
     return hist
 
 
-def _diagnostic_backend(network, meta, *, use_fused: bool, compile_model: bool) -> str:
-    if use_fused:
-        if meta["arch"] != "equiv_v4" or not network.enable_fused_inference():
-            raise ValueError(f"unsupported FusedEquivV4 request: {meta['arch']} {meta['model_config']}")
-        return "FusedEquivV4"
+def _diagnostic_backend(network, meta, *, compile_model: bool) -> str:
     if meta["arch"] == "official":
         return "official"
     if compile_model:
@@ -230,7 +226,6 @@ def evaluate_scene(
     max_probes: int = 8,
     use_cuda_graph: bool = True,
     compile_model: bool = False,
-    use_fused: bool = False,
 ) -> dict[str, Any]:
     """Run one official NeDO scene and return structured rollout + convergence metrics."""
     _ensure_official_import()
@@ -252,7 +247,7 @@ def evaluate_scene(
         config = replace(config, solver=replace(config.solver, cuda_graph=False))
 
     network, model_meta = _load_model(weights_path, device, weights_kind)
-    backend = _diagnostic_backend(network, model_meta, use_fused=use_fused, compile_model=compile_model)
+    backend = _diagnostic_backend(network, model_meta, compile_model=compile_model)
     is_tet = scene.tets is not None
     reorder_scene(scene)
     collision_faces = (
@@ -479,7 +474,6 @@ def evaluate_scene(
         "total_steps": full_steps,
         "protocol": "development-native-history",
         "compile_requested": compile_model,
-        "fused_requested": use_fused,
         "rollout_seconds": round(rollout_sec, 4),
         "ms_per_step": round(1000.0 * rollout_sec / max(done_steps, 1), 3),
         "steady_ms_per_step": round(
@@ -508,10 +502,7 @@ def main() -> None:
     p.add_argument("--max-probes", type=int, default=8)
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--compile", action="store_true")
-    p.add_argument("--fused", action="store_true", help="Opt-in FP16 FusedEquivV4 Triton kernel (never auto-enabled).")
     args = p.parse_args()
-    if args.fused and args.compile:
-        p.error("choose one diagnostic backend")
 
     device = torch.device("cuda")
     probe_ks = tuple(int(x) for x in args.probe_ks.split(",") if x.strip())
@@ -531,7 +522,6 @@ def main() -> None:
             max_probes=args.max_probes,
             use_cuda_graph=not args.no_cuda_graph,
             compile_model=args.compile,
-            use_fused=args.fused,
         )
         results.append(res)
         (args.out / f"{name}.json").write_text(diagnostic_json(res))

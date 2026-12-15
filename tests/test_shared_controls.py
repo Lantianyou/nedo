@@ -36,7 +36,7 @@ def test_example_expands_to_one_control_per_seed(tmp_path):
                 args = points[p[key]]["args"]
                 assert args[:2] == ["--seed", str(seed)] and args.count("--seed") == 1
                 assert "--out" not in args and points[p[key]]["out_flag"] == "--out"
-                assert "--no-two-hop" in args and "--post-rms" in args
+                assert args[args.index("--arch") + 1] == "equiv_minimal" and "--post-rms" not in args
                 config = spec["control"] | (spec["candidates"][p["arm"]] if key == "candidate" else {})
                 for field in ("steps", "save-every", "lr", "ema-decay"):
                     assert args[args.index("--" + field) + 1] == str(config[field])
