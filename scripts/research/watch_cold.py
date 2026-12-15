@@ -99,10 +99,10 @@ sys.exit(3)
 """
 
 
-def wait_for_release(seconds):
+def wait_for_release(seconds, pool, budget):
     slots = {}
-    for slot in batch_run.submit.DEFAULT_EVAL_SLOTS:
-        host, dev = slot.split(":")
+    for lane, dev in batch_run.sweep.slots({"pool": pool, "max_gpus": budget}, budget):
+        host = batch_run.submit.ALL_LANES[lane][0]
         slots.setdefault(host, []).append(str(batch_run.gpu_lease_path(dev)))
     with ExitStack() as stack, selectors.DefaultSelector() as done:
         for host, locks in slots.items():
@@ -245,14 +245,14 @@ def scores(folder, reg, events, manifest):
     return result
 
 
-def _dispatch(path, revision, mirror, max_gpus, task, wait):
+def _dispatch(path, revision, mirror, max_gpus, task, wait, pool="eval"):
     deadline = time.monotonic() + wait
     while True:
         report = batch_run.dispatch(
             path,
             ref=revision,
             sync=False,
-            pool="eval",
+            pool=pool,
             max_gpus=max_gpus,
             task_parent=task,
             collect_dir=mirror,
@@ -276,12 +276,12 @@ def _dispatch(path, revision, mirror, max_gpus, task, wait):
             and report["missing"]
             and not report["failed"]
             and not report.get("transport_errors")
-            and wait_for_release(left)
+            and wait_for_release(left, pool, min(max_gpus, len(report["missing"])))
         ):
             raise experiment.Pending(f"{path}: {reason}")
 
 
-def execute(out, lock, *, audit=False, wait=14400, max_gpus=6, task=None):
+def execute(out, lock, *, audit=False, wait=14400, max_gpus=6, task=None, pool="eval"):
     reg = experiment.read(out / "plan.json")
     if digest(reg) != lock:
         raise ValueError("cold plan lock mismatch")
@@ -316,7 +316,7 @@ def execute(out, lock, *, audit=False, wait=14400, max_gpus=6, task=None):
         if not mirror.exists():
             if audit:
                 raise experiment.Pending(f"missing mirror: {mirror}")
-            _dispatch(path, reg["revision"], mirror, max_gpus, task, wait)
+            _dispatch(path, reg["revision"], mirror, max_gpus, task, wait, pool)
         rows = scores(mirror, reg, events, manifest)
         reports.update(rows)
         for key in events:
@@ -347,6 +347,12 @@ def main():
         if action == "run":
             sub.add_argument("--wait", type=int, default=14400, help="seconds to wait per checkpoint event")
             sub.add_argument("--max-gpus", type=int, default=6)
+            sub.add_argument(
+                "--pool",
+                choices=("eval", "auto", "ddp"),
+                default="eval",
+                help="use batch-run lane policy, defaulting to evaluation cards",
+            )
             sub.add_argument("--task")
     a = cli.parse_args()
     try:
@@ -362,11 +368,11 @@ def main():
         if a.action == "audit":
             result = execute(a.out, a.lock, audit=True)
         else:
-            if a.wait < 0 or not 1 <= a.max_gpus <= 6:
-                cli.error("expected --wait >= 0 and 1..6 evaluation GPUs")
+            if a.wait < 0 or not 1 <= a.max_gpus <= 22:
+                cli.error("expected --wait >= 0 and 1..22 GPUs")
             with (a.out / "plan.json").open() as plan_file:
                 fcntl.flock(plan_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                result = execute(a.out, a.lock, wait=a.wait, max_gpus=a.max_gpus, task=a.task)
+                result = execute(a.out, a.lock, wait=a.wait, max_gpus=a.max_gpus, task=a.task, pool=a.pool)
                 if not (a.out / "report.json").exists():
                     with tempfile.TemporaryDirectory(dir=a.out) as temp:
                         staged = Path(temp) / "report.json"

@@ -218,7 +218,7 @@ def test_lease_release_resumes_same_manifest(tmp_path, monkeypatch):
         return dict(status="pending", missing=["one"], failed=[])
 
     monkeypatch.setattr(wc.batch_run, "dispatch", dispatch)
-    monkeypatch.setattr(wc, "wait_for_release", lambda seconds: len(calls) == 1)
+    monkeypatch.setattr(wc, "wait_for_release", lambda seconds, pool, budget: len(calls) == 1)
     wc._dispatch(tmp_path / "cold.json", REV, tmp_path / "mirror", 2, None, 60)
     assert calls == [tmp_path / "cold.json"] * 2
 
@@ -266,6 +266,18 @@ def test_other_eval_host_wakes_waiter_and_cancels_first_listener(monkeypatch):
         return popen([sys.executable, "-c", code], **kw)
 
     monkeypatch.setattr(wc.subprocess, "Popen", local_listener)
-    monkeypatch.setattr(wc.batch_run.submit, "DEFAULT_EVAL_SLOTS", ("one:1", "one:2", "two:1"))
-    assert wc.wait_for_release(30)
-    assert hosts == ["one", "two"]
+    assert wc.wait_for_release(30, "eval", 2)
+    assert hosts == sorted({s.split(":")[0] for s in wc.batch_run.submit.DEFAULT_EVAL_SLOTS})
+
+
+@pytest.mark.parametrize("pool", ["eval", "ddp", "auto"])
+def test_explicit_pool_preserves_batch_identity_and_lease_policy(tmp_path, monkeypatch, pool):
+    def dispatch(path, **kwargs):
+        assert kwargs["pool"] == pool and kwargs["max_gpus"] == 12
+        assert kwargs["ref"] == REV and kwargs["refill_on_completion"]
+        assert "replicate" not in kwargs and "name_override" not in kwargs
+        kwargs["collect_dir"].mkdir()
+        return dict(status="complete")
+
+    monkeypatch.setattr(wc.batch_run, "dispatch", dispatch)
+    wc._dispatch(tmp_path / "batch.json", REV, tmp_path / "mirror", 12, None, 30, pool)
