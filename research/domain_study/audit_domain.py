@@ -47,10 +47,13 @@ def audit_domain_run(
     expected_arch: str | None = None,
     expected_seed: int | None = None,
     expected_steps: int | None = None,
+    expected_batch_size: int | None = None,
+    expected_cloth_pool_size: int | None = None,
     expected_synthetic_every: int | None = None,
+    expected_synthetic_pool_size: int | None = None,
     expected_overshoot_multiplier: float | None = None,
     expected_budget_policy: str | None = None,
-    expected_ema_decay: float = 0.998,
+    expected_ema_decay: float | None = None,
     verify_physical_hashes: bool = True,
     episode_sig_cache: dict[tuple[int, str, int, int], tuple[str, int, str]] | None = None,
 ) -> dict[str, Any]:
@@ -74,14 +77,58 @@ def audit_domain_run(
     if int(prov.get("synthetic_every", 0)) > 0 and prov.get("unseen_tet_claim_allowed") is not False:
         raise ValueError("mixed-domain run must explicitly declare unseen_tet_claim_allowed=False")
 
+    batch_size = meta.get("batch_size")
+    pool_size = meta.get("pool_size")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError(f"invalid meta batch_size: {batch_size!r}")
+    if type(pool_size) is not int or pool_size < batch_size:
+        raise ValueError(f"invalid meta pool_size: {pool_size!r} for batch_size={batch_size}")
+    synth_every = prov.get("synthetic_every", 0)
+    synth_pool_size = prov.get("synthetic_pool_size", 0)
+    if type(synth_every) is not int or synth_every < 0:
+        raise ValueError(f"invalid provenance synthetic_every: {synth_every!r}")
+    if type(synth_pool_size) is not int or synth_pool_size < 0:
+        raise ValueError(f"invalid provenance synthetic_pool_size: {synth_pool_size!r}")
+    if synth_every > 0 and synth_pool_size < batch_size:
+        raise ValueError(f"synthetic_pool_size ({synth_pool_size}) must be >= batch_size ({batch_size})")
+    if synth_every == 0 and synth_pool_size != 0:
+        raise ValueError(f"all-cloth run must have synthetic_pool_size=0, got {synth_pool_size}")
+
+    # Provenance batch_size / cloth_pool_size strict check with legacy B8/P12 compatibility
+    if "batch_size" in prov:
+        if type(prov["batch_size"]) is not int or prov["batch_size"] != batch_size:
+            raise ValueError(f"provenance batch_size mismatch: {prov['batch_size']!r} != {batch_size}")
+    elif batch_size != 8:
+        raise ValueError(f"non-default batch_size={batch_size} must be explicitly recorded in provenance")
+    if "cloth_pool_size" in prov:
+        if type(prov["cloth_pool_size"]) is not int or prov["cloth_pool_size"] != pool_size:
+            raise ValueError(f"provenance cloth_pool_size mismatch: {prov['cloth_pool_size']!r} != {pool_size}")
+    elif pool_size != 12:
+        raise ValueError(f"non-default cloth_pool_size={pool_size} must be explicitly recorded in provenance")
+
+    cfg_train = meta.get("config", {}).get("train") if isinstance(meta.get("config"), dict) else None
+    if isinstance(cfg_train, dict):
+        if cfg_train.get("batch_size") != batch_size:
+            raise ValueError(f"config.train.batch_size mismatch: {cfg_train.get('batch_size')!r} != {batch_size}")
+        if cfg_train.get("pool_size") != pool_size:
+            raise ValueError(f"config.train.pool_size mismatch: {cfg_train.get('pool_size')!r} != {pool_size}")
+        if cfg_train.get("steps") != meta["total_steps"]:
+            raise ValueError(f"config.train.steps mismatch: {cfg_train.get('steps')!r} != {meta['total_steps']}")
+
     if expected_arch is not None and meta["arch"] != expected_arch:
         raise ValueError(f"arch mismatch: {meta['arch']} != {expected_arch}")
     if expected_seed is not None and meta["seed"] != expected_seed:
         raise ValueError(f"seed mismatch: {meta['seed']} != {expected_seed}")
     if expected_steps is not None and meta["total_steps"] != expected_steps:
         raise ValueError(f"steps mismatch: {meta['total_steps']} != {expected_steps}")
-    if expected_synthetic_every is not None and prov["synthetic_every"] != expected_synthetic_every:
-        raise ValueError(f"synthetic_every mismatch: {prov['synthetic_every']} != {expected_synthetic_every}")
+    if expected_batch_size is not None and batch_size != expected_batch_size:
+        raise ValueError(f"batch_size mismatch: {batch_size} != {expected_batch_size}")
+    if expected_cloth_pool_size is not None and pool_size != expected_cloth_pool_size:
+        raise ValueError(f"cloth_pool_size mismatch: {pool_size} != {expected_cloth_pool_size}")
+    if expected_synthetic_every is not None and synth_every != expected_synthetic_every:
+        raise ValueError(f"synthetic_every mismatch: {synth_every} != {expected_synthetic_every}")
+    if expected_synthetic_pool_size is not None and synth_pool_size != expected_synthetic_pool_size:
+        raise ValueError(f"synthetic_pool_size mismatch: {synth_pool_size} != {expected_synthetic_pool_size}")
     if expected_overshoot_multiplier is not None:
         if schema != RECOVERY_TRAINING_SCHEMA:
             raise ValueError(f"expected {RECOVERY_TRAINING_SCHEMA} for overshoot multiplier check, got {schema!r}")
@@ -101,10 +148,23 @@ def audit_domain_run(
         actual_policy = prov.get("synthetic_budget_policy")
         if actual_policy != expected_budget_policy:
             raise ValueError(f"budget_policy mismatch: {actual_policy!r} != {expected_budget_policy!r}")
-    if not math.isclose(float(meta["ema_decay"]), expected_ema_decay, rel_tol=0, abs_tol=0):
+    ema_val = float(meta["ema_decay"])
+    if not (math.isfinite(ema_val) and 0.0 <= ema_val < 1.0):
+        raise ValueError(f"invalid meta ema_decay: {meta['ema_decay']!r}")
+    if expected_ema_decay is not None and not math.isclose(ema_val, expected_ema_decay, rel_tol=0.0, abs_tol=0.0):
         raise ValueError(f"ema_decay mismatch: {meta['ema_decay']} != {expected_ema_decay}")
 
     summary = parse((folder / "summary.json").read_text())
+    if summary.get("provenance") != prov:
+        raise ValueError("summary provenance disagrees with meta.json")
+    for s_key, exp_val in (
+        ("batch_size", batch_size),
+        ("pool_size", pool_size),
+        ("cloth_pool_size", pool_size),
+        ("synthetic_pool_size", synth_pool_size),
+    ):
+        if s_key in summary and (type(summary[s_key]) is not int or summary[s_key] != exp_val):
+            raise ValueError(f"summary {s_key} mismatch: {summary[s_key]!r} != {exp_val}")
     book = DomainAccounting(meta)
 
     with (folder / "attempts.jsonl").open() as raw, (folder / "train.jsonl").open() as windows:
@@ -166,6 +226,10 @@ def audit_domain_run(
     expected["seed"] = meta["seed"]
     expected["model_config"] = meta["model_config"]
     expected["parameters"] = meta["parameters"]
+    expected["batch_size"] = batch_size
+    expected["pool_size"] = pool_size
+    expected["cloth_pool_size"] = pool_size
+    expected["synthetic_pool_size"] = synth_pool_size
     expected["ema_decay"] = meta["ema_decay"]
     expected["provenance"] = prov
     expected["weights_sha256"] = weights_sha
@@ -401,8 +465,18 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
     p.add_argument("--pair", type=Path, default=None, help="optional candidate dir to compare against baseline folder")
+    p.add_argument("--expected-batch-size", type=int, default=None)
+    p.add_argument("--expected-cloth-pool-size", type=int, default=None)
+    p.add_argument("--expected-synthetic-pool-size", type=int, default=None)
+    p.add_argument("--expected-ema-decay", type=float, default=None)
     args = p.parse_args()
-    out = audit_domain_run(args.folder)
+    out = audit_domain_run(
+        args.folder,
+        expected_batch_size=args.expected_batch_size,
+        expected_cloth_pool_size=args.expected_cloth_pool_size,
+        expected_synthetic_pool_size=args.expected_synthetic_pool_size,
+        expected_ema_decay=args.expected_ema_decay,
+    )
     if args.pair is not None:
         out["pair_audit"] = audit_domain_run(args.pair)
         out["trajectory_comparison"] = compare_pair_trajectories(args.folder, args.pair)

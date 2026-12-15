@@ -1476,3 +1476,445 @@ def test_gpu_budget_allocation_end_to_end_audit_weights_and_static_grads(tmp_pat
         official_audit(ctrl_dir)
     with pytest.raises(ValueError):
         official_audit(cand_dir)
+
+
+def _build_minimal_v3_run_custom(
+    folder: Path,
+    *,
+    policy: str = stet.BUDGET_POLICY_SEVERE_30,
+    seed: int = 72161,
+    batch_size: int = 16,
+    cloth_pool_size: int = 24,
+    synthetic_pool_size: int = 32,
+    ema_decay: float = 0.998 ** (40000 / 24512),
+    steps: int = 4,
+    include_provenance_batch_pool: bool = True,
+    include_summary_batch_pool: bool = True,
+    include_config: bool = True,
+) -> None:
+    """Create a complete self-consistent minimal v3 run on CPU with explicit batch_size and pool sizes."""
+    from research.official_lopt import recipe
+    from research.official_lopt.protocol import PINS, sha
+
+    folder.mkdir(parents=True, exist_ok=True)
+    tag = "domain-study-v2-recovery-tet"
+    torch.manual_seed(seed)
+    net = build_model("equiv_v5_feedback_response_level", **_model_kwargs()).train()
+    pool = stet.SyntheticTetPool(synthetic_pool_size, seed, torch.device("cpu"), tag=tag, budget_policy=policy)
+
+    cfg_dict = recipe.config(seed, steps)
+    cfg_dict["train"]["batch_size"] = batch_size
+    cfg_dict["train"]["pool_size"] = cloth_pool_size
+    train_cfg = cfg_dict["train"]
+    start_lr, end_lr = train_cfg["lr_schedule"]
+    provenance: dict = {
+        "protocol": BUDGET_PROTOCOL,
+        "official_registered_recipe": False,
+        "training_domain": f"cloth_plus_synthetic_tet_1of1_budget_{policy}",
+        "unseen_tet_claim_allowed": False,
+        "synthetic_every": 1,
+        "synthetic_pool_size": synthetic_pool_size,
+        "synthetic_tag": tag,
+        "synthetic_budget_policy": policy,
+        "synthetic_severe_regimes": list(stet.SEVERE_REGIMES),
+        "synthetic_severe_budget_k": 30 if policy == stet.BUDGET_POLICY_SEVERE_30 else None,
+        "synthetic_rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+        "synthetic_raw_budget_draw_preserved": True,
+        "synthetic_overshoot_multiplier": None,
+        "synthetic_inversion_penalty": False,
+        "source_sha256": PINS["source_sha256"],
+    }
+    if include_provenance_batch_pool:
+        provenance["batch_size"] = batch_size
+        provenance["cloth_pool_size"] = cloth_pool_size
+
+    meta: dict = {
+        "event": "start",
+        "schema": BUDGET_TRAINING_SCHEMA,
+        "protocol": BUDGET_PROTOCOL,
+        "provenance": provenance,
+        "source_sha256": PINS["source_sha256"],
+        "sampling": "split-v1",
+        "seed": seed,
+        "ema_decay": ema_decay,
+        "log_every": 2,
+        "save_every": steps,
+        "batch_size": batch_size,
+        "pool_size": cloth_pool_size,
+        "start_resets": 0,
+        "arch": "equiv_v5_feedback_response_level",
+        "model_config": _model_kwargs(),
+        "parameters": count_params(net),
+        "step": 0,
+        "total_steps": steps,
+    }
+    if include_config:
+        meta["config"] = cfg_dict
+    (folder / "meta.json").write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n")
+
+    from research.domain_study.train_domain import _synthetic_step_record
+
+    book = DomainAccounting(meta)
+    attempts_lines = []
+    train_lines = []
+    for step in range(1, steps + 1):
+        selected = pool.select(batch_size)
+        before_meta = {
+            s: (pool.episodes[s].episode_id, pool.episodes[s].regime, pool.episodes[s].iteration, pool.episodes[s].budget_k)
+            for s in selected
+        }
+        budget_meta = {
+            s: (pool.episodes[s].slot_ep_seq, pool.episodes[s].raw_budget_k, pool.episodes[s].initial_physics_sha256)
+            for s in selected
+        }
+        n_verts = sum(pool.episodes[s].candidate.shape[0] for s in selected)
+        n_tets = sum(pool.episodes[s].tets.shape[0] for s in selected)
+        exp_sha = pool.fingerprint(selected)
+        res, _, fin = stet.synthetic_iterate_and_backward(net, pool, selected)
+        reasons = stet.accept_synthetic_results(pool, selected, res, fin)
+        ev = _synthetic_step_record(
+            step, selected, before_meta, res, fin, reasons, exp_sha, 1.0, n_verts, n_tets, budget_meta=budget_meta
+        )
+        attempts_lines.append(json.dumps(ev, separators=(",", ":"), allow_nan=False))
+        book.add(ev)
+        if step == 1 or step % meta["log_every"] == 0 or step == steps:
+            frac = 0.5 * (1.0 - math.cos(math.pi * (step / steps)))
+            rate = start_lr["rate"] + frac * (end_lr["rate"] - start_lr["rate"])
+            scale = train_cfg["contact_scale_start"] + min(1.0, step / train_cfg["contact_ramp_steps"]) * (
+                1.0 - train_cfg["contact_scale_start"]
+            )
+            row = {**book.close_window(0, pool.resets), "lr": rate, "contact_scale": round(scale, 5)}
+            train_lines.append(json.dumps(row, allow_nan=False))
+
+    (folder / "attempts.jsonl").write_text("\n".join(attempts_lines) + "\n")
+    (folder / "train.jsonl").write_text("\n".join(train_lines) + "\n")
+    w_path = folder / f"weights_{steps:06d}.pt"
+    torch.save({"network": net.state_dict(), "ema_state_dict": net.state_dict()}, w_path)
+    summary: dict = {
+        "arch": meta["arch"],
+        "model_config": meta["model_config"],
+        "parameters": meta["parameters"],
+        "provenance": meta["provenance"],
+        **book.summary(pool),
+        "sha256": {n: sha(folder / n) for n in ("meta.json", "attempts.jsonl", "train.jsonl", w_path.name)},
+        "seconds": 1.0,
+    }
+    if include_summary_batch_pool:
+        summary["batch_size"] = batch_size
+        summary["pool_size"] = cloth_pool_size
+        summary["cloth_pool_size"] = cloth_pool_size
+        summary["synthetic_pool_size"] = synthetic_pool_size
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+
+
+def test_explicit_batch_and_pool_provenance_audit_legacy_compat_and_cli_validation(tmp_path: Path) -> None:
+    """Verify explicit B16/P24/S32 audit, legacy B8/P12 audit compatibility, tamper rejections, and CLI validation."""
+    import shutil
+
+    # 1. Legacy B8/P12 run (without provenance batch_size/cloth_pool_size or summary batch_size) stays audit-compatible
+    legacy_dir = tmp_path / "legacy_b8"
+    _build_minimal_v3_run_custom(
+        legacy_dir,
+        policy=stet.BUDGET_POLICY_RANDOM,
+        seed=44089,
+        batch_size=8,
+        cloth_pool_size=12,
+        synthetic_pool_size=16,
+        ema_decay=0.998,
+        include_provenance_batch_pool=False,
+        include_summary_batch_pool=False,
+        include_config=False,
+    )
+    leg_aud = audit_domain_run(
+        legacy_dir,
+        expected_batch_size=8,
+        expected_cloth_pool_size=12,
+        expected_synthetic_pool_size=16,
+        expected_ema_decay=0.998,
+    )
+    assert (leg_aud["batch_size"], leg_aud["cloth_pool_size"], leg_aud["synthetic_pool_size"]) == (8, 12, 16)
+
+    # 2. Explicit B16/P24/S32 with normalized EMA passes audit & physical hash verification
+    ema16 = 0.998 ** (40000 / 24512)
+    b16_dir = tmp_path / "clean_b16"
+    _build_minimal_v3_run_custom(
+        b16_dir,
+        policy=stet.BUDGET_POLICY_SEVERE_30,
+        seed=72161,
+        batch_size=16,
+        cloth_pool_size=24,
+        synthetic_pool_size=32,
+        ema_decay=ema16,
+    )
+    aud16 = audit_domain_run(
+        b16_dir,
+        expected_arch="equiv_v5_feedback_response_level",
+        expected_seed=72161,
+        expected_steps=4,
+        expected_batch_size=16,
+        expected_cloth_pool_size=24,
+        expected_synthetic_every=1,
+        expected_synthetic_pool_size=32,
+        expected_budget_policy=stet.BUDGET_POLICY_SEVERE_30,
+        expected_ema_decay=ema16,
+        verify_physical_hashes=True,
+    )
+    assert aud16["batch_size"] == 16 and aud16["cloth_pool_size"] == 24 and aud16["synthetic_pool_size"] == 32
+    assert aud16["selected_total"] == 64 and aud16["physical_hashes_all_matched"] is True
+
+    # Expected mismatch rejections
+    with pytest.raises(ValueError, match="batch_size mismatch"):
+        audit_domain_run(b16_dir, expected_batch_size=8)
+    with pytest.raises(ValueError, match="cloth_pool_size mismatch"):
+        audit_domain_run(b16_dir, expected_cloth_pool_size=12)
+    with pytest.raises(ValueError, match="synthetic_pool_size mismatch"):
+        audit_domain_run(b16_dir, expected_synthetic_pool_size=16)
+    with pytest.raises(ValueError, match="ema_decay mismatch"):
+        audit_domain_run(b16_dir, expected_ema_decay=0.998)
+
+    def _clone_b16(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(b16_dir, dst)
+        return dst
+
+    # 3. Tamper: provenance.batch_size mismatch vs meta.batch_size
+    t1 = _clone_b16("t_prov_bs")
+    m1 = json.loads((t1 / "meta.json").read_text())
+    m1["provenance"]["batch_size"] = 8
+    (t1 / "meta.json").write_text(json.dumps(m1, indent=2) + "\n")
+    s1 = json.loads((t1 / "summary.json").read_text())
+    s1["provenance"]["batch_size"] = 8
+    (t1 / "summary.json").write_text(json.dumps(s1, indent=2) + "\n")
+    _rehash_run(t1)
+    with pytest.raises(ValueError, match="provenance batch_size mismatch"):
+        audit_domain_run(t1)
+
+    # 4. Tamper: non-default B16 omits provenance.batch_size
+    t2 = _clone_b16("t_missing_prov_bs")
+    m2 = json.loads((t2 / "meta.json").read_text())
+    del m2["provenance"]["batch_size"]
+    (t2 / "meta.json").write_text(json.dumps(m2, indent=2) + "\n")
+    s2 = json.loads((t2 / "summary.json").read_text())
+    del s2["provenance"]["batch_size"]
+    (t2 / "summary.json").write_text(json.dumps(s2, indent=2) + "\n")
+    _rehash_run(t2)
+    with pytest.raises(ValueError, match="non-default batch_size"):
+        audit_domain_run(t2)
+
+    # 5. Tamper: config.train.pool_size disagrees with meta.pool_size
+    t3 = _clone_b16("t_cfg_pool")
+    m3 = json.loads((t3 / "meta.json").read_text())
+    m3["config"]["train"]["pool_size"] = 12
+    (t3 / "meta.json").write_text(json.dumps(m3, indent=2) + "\n")
+    _rehash_run(t3)
+    with pytest.raises(ValueError, match="config.train.pool_size mismatch"):
+        audit_domain_run(t3)
+
+    # 6. Tamper: summary.cloth_pool_size disagrees with meta.pool_size
+    t4 = _clone_b16("t_summary_pool")
+    s4 = json.loads((t4 / "summary.json").read_text())
+    s4["cloth_pool_size"] = 12
+    (t4 / "summary.json").write_text(json.dumps(s4, indent=2) + "\n")
+    with pytest.raises(ValueError, match="summary cloth_pool_size mismatch"):
+        audit_domain_run(t4)
+
+    # 7. Tamper: summary.provenance disagrees with meta.provenance
+    t5 = _clone_b16("t_summary_prov")
+    s5 = json.loads((t5 / "summary.json").read_text())
+    s5["provenance"]["cloth_pool_size"] = 12
+    (t5 / "summary.json").write_text(json.dumps(s5, indent=2) + "\n")
+    with pytest.raises(ValueError, match="summary provenance disagrees"):
+        audit_domain_run(t5)
+
+    # 8. Tamper: event.batch_size in attempts.jsonl disagrees with meta.batch_size
+    t6 = _clone_b16("t_event_bs")
+    rows6 = [json.loads(line) for line in (t6 / "attempts.jsonl").read_text().splitlines()]
+    rows6[0]["batch_size"] = 8
+    (t6 / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows6) + "\n")
+    _rehash_run(t6)
+    with pytest.raises(ValueError, match="event batch_size mismatch"):
+        audit_domain_run(t6)
+
+    # 9. CLI strict validation rejects invalid batch/pool combinations
+    base_cmd = [
+        sys.executable,
+        "-m",
+        "research.domain_study.train_domain",
+        "--arch",
+        "equiv_v5_feedback_response_level",
+        "--post-rms",
+        "--out",
+        str(tmp_path / "cli_unused"),
+    ]
+    for bad_args in (
+        ["--batch-size", "0"],
+        ["--batch-size", "16", "--cloth-pool-size", "12"],
+        ["--batch-size", "16", "--cloth-pool-size", "24", "--synthetic-every", "8", "--synthetic-pool-size", "12"],
+    ):
+        proc = subprocess.run([*base_cmd, *bad_args], capture_output=True, text=True, check=False)
+        assert proc.returncode != 0, f"expected CLI rejection for {bad_args}"
+
+
+@pytest.mark.cuda
+def test_gpu_batch_tiers_b8_and_b16_optimizer_graph_summary_reload_and_audit(tmp_path: Path) -> None:
+    """Run B8 (pool 12/16, ema 0.998) & B16 (pool 24/32, normalized ema) on GPU; verify graph, summary, reload & tamper rejection."""
+    if not OFFICIAL_ROOT.is_dir():
+        pytest.skip("requires official NeDO asset directory")
+
+    import shutil
+
+    from research.official_lopt.protocol import sha
+    from research.official_lopt.training_log import audit as official_audit
+
+    ema8 = 0.998
+    ema16 = 0.998 ** (40000 / 24512)
+    steps = 32
+    common = [
+        sys.executable,
+        "-m",
+        "research.domain_study.train_domain",
+        "--arch",
+        "equiv_v5_feedback_response_level",
+        "--post-rms",
+        "--width",
+        "32",
+        "--depth",
+        "1",
+        "--n-vecs",
+        "6",
+        "--no-two-hop",
+        "--local-scale-mode",
+        "damped",
+        "--local-scale-cap",
+        "2.5",
+        "--dir-cap",
+        "1.0",
+        "--lr",
+        "1e-4",
+        "--min-lr",
+        "1e-7",
+        "--seed",
+        "72161",
+        "--steps",
+        str(steps),
+        "--log-every",
+        "16",
+        "--save-every",
+        str(steps),
+        "--synthetic-every",
+        "8",
+        "--synthetic-tag",
+        "domain-study-v2-recovery-tet",
+    ]
+    env = {**os.environ, "OMP_NUM_THREADS": "2"}
+    b8_dir = tmp_path / "b8_random"
+    b16_dir = tmp_path / "b16_severe"
+
+    subprocess.run(
+        [
+            *common,
+            "--batch-size",
+            "8",
+            "--cloth-pool-size",
+            "12",
+            "--synthetic-pool-size",
+            "16",
+            "--ema-decay",
+            repr(ema8),
+            "--synthetic-budget-policy",
+            stet.BUDGET_POLICY_RANDOM,
+            "--out",
+            str(b8_dir),
+        ],
+        check=True,
+        env=env,
+    )
+    subprocess.run(
+        [
+            *common,
+            "--batch-size",
+            "16",
+            "--cloth-pool-size",
+            "24",
+            "--synthetic-pool-size",
+            "32",
+            "--ema-decay",
+            repr(ema16),
+            "--synthetic-budget-policy",
+            stet.BUDGET_POLICY_SEVERE_30,
+            "--out",
+            str(b16_dir),
+        ],
+        check=True,
+        env=env,
+    )
+
+    sig_cache: dict[tuple[int, str, int, int], tuple[str, int, str]] = {}
+    for folder, bs, cps, sps, ema, policy in (
+        (b8_dir, 8, 12, 16, ema8, stet.BUDGET_POLICY_RANDOM),
+        (b16_dir, 16, 24, 32, ema16, stet.BUDGET_POLICY_SEVERE_30),
+    ):
+        aud = audit_domain_run(
+            folder,
+            expected_arch="equiv_v5_feedback_response_level",
+            expected_seed=72161,
+            expected_steps=steps,
+            expected_batch_size=bs,
+            expected_cloth_pool_size=cps,
+            expected_synthetic_every=8,
+            expected_synthetic_pool_size=sps,
+            expected_budget_policy=policy,
+            expected_ema_decay=ema,
+            verify_physical_hashes=True,
+            episode_sig_cache=sig_cache,
+        )
+        assert aud["schema"] == BUDGET_TRAINING_SCHEMA and aud["protocol"] == BUDGET_PROTOCOL
+        assert aud["opt_graph_captures"] == 1
+        assert aud["skipped_steps"] == 0 and aud["nonfinite_steps"] == 0
+        assert aud["selected_total"] == steps * bs
+        assert aud["cloth"]["selected_total"] == 28 * bs
+        assert aud["synthetic_tet"]["selected_total"] == 4 * bs
+        assert aud["physical_hashes_all_matched"] is True
+        assert aud["provenance"]["batch_size"] == bs
+        assert aud["provenance"]["cloth_pool_size"] == cps
+        assert aud["provenance"]["synthetic_pool_size"] == sps
+
+        w_final = folder / f"weights_{steps:06d}.pt"
+        assert sha(w_final) == aud["weights_sha256"]
+        assert sha(folder / "weights_latest.pt") == aud["weights_sha256"]
+        for kind in ("ema", "online"):
+            spec = resolve_checkpoint_spec(w_final, aud["weights_sha256"], kind, steps)
+            state, ckpt_meta = load_verified_checkpoint(spec)
+            assert all(bool(torch.isfinite(t).all().item()) for t in state.values())
+            assert ckpt_meta["arch"] == "equiv_v5_feedback_response_level"
+            assert ckpt_meta["n_params"] == 12770
+            assert math.isclose(float(ckpt_meta["ema_decay"]), ema, rel_tol=0.0, abs_tol=0.0)
+            assert ckpt_meta["provenance"]["batch_size"] == bs
+            assert ckpt_meta["provenance"]["cloth_pool_size"] == cps
+            assert ckpt_meta["provenance"]["synthetic_pool_size"] == sps
+            assert ckpt_meta["provenance"]["official_registered_recipe"] is False
+            assert ckpt_meta["provenance"]["unseen_tet_claim_allowed"] is False
+
+        with pytest.raises(ValueError):
+            official_audit(folder)
+
+    # Tamper rejection on real GPU B16 run
+    tampered = tmp_path / "b16_tampered"
+    shutil.copytree(b16_dir, tampered)
+    s_tam = json.loads((tampered / "summary.json").read_text())
+    s_tam["batch_size"] = 8
+    (tampered / "summary.json").write_text(json.dumps(s_tam, indent=2) + "\n")
+    with pytest.raises(ValueError, match="summary batch_size mismatch"):
+        audit_domain_run(tampered)
+
+    tampered2 = tmp_path / "b16_tampered_phys"
+    shutil.copytree(b16_dir, tampered2)
+    rows = [json.loads(line) for line in (tampered2 / "attempts.jsonl").read_text().splitlines()]
+    for r in rows:
+        if r["domain"] == "synthetic_tet":
+            r["synthetic_stats"]["budget_ks"][0] = 15
+            break
+    (tampered2 / "attempts.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    _rehash_run(tampered2, steps=steps)
+    with pytest.raises(ValueError, match="effective budget mismatch"):
+        audit_domain_run(tampered2)
