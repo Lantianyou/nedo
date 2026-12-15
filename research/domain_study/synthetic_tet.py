@@ -35,6 +35,11 @@ _KUHN_TETS: tuple[tuple[int, int, int, int], ...] = (
 
 REGIMES: tuple[str, ...] = ("near_stationary", "moderate", "strong_distortion", "tangled")
 REGIME_PROBS: tuple[float, ...] = (0.25, 0.35, 0.25, 0.15)
+SEVERE_REGIMES: tuple[str, ...] = ("strong_distortion", "tangled")
+BUDGET_POLICY_RANDOM = "random_10_20_30"
+BUDGET_POLICY_SEVERE_30 = "severe_fixed_30"
+BUDGET_POLICIES: tuple[str, ...] = (BUDGET_POLICY_RANDOM, BUDGET_POLICY_SEVERE_30)
+SEVERE_FIXED_BUDGET_K: int = 30
 BC_MODES: tuple[str, ...] = ("free", "one_side", "two_side_or_subset")
 BC_PROBS: tuple[float, ...] = (0.35, 0.40, 0.25)
 
@@ -63,9 +68,44 @@ GENERATOR_SPEC: dict[str, Any] = {
 }
 
 
-def generator_spec(overshoot_multiplier: float | None = None) -> dict[str, Any]:
-    """Return immutable generator specification for v1 or v2 overshoot-recovery mode."""
+def resolve_effective_budget(regime: str, raw_budget_k: int, budget_policy: str | None) -> int:
+    """Resolve effective episode iteration budget from (regime, raw_budget_k, budget_policy)."""
+    if budget_policy is None or budget_policy == BUDGET_POLICY_RANDOM:
+        return int(raw_budget_k)
+    if budget_policy == BUDGET_POLICY_SEVERE_30:
+        if regime in SEVERE_REGIMES:
+            return SEVERE_FIXED_BUDGET_K
+        return int(raw_budget_k)
+    raise ValueError(f"unknown synthetic budget_policy: {budget_policy!r}")
+
+
+def generator_spec(
+    overshoot_multiplier: float | None = None,
+    *,
+    budget_policy: str | None = None,
+) -> dict[str, Any]:
+    """Return immutable generator specification for v1, v2 overshoot-recovery, or v3 budget-allocation mode."""
+    if overshoot_multiplier is not None and budget_policy is not None:
+        raise ValueError("overshoot_multiplier and budget_policy are mutually exclusive")
     spec = dict(GENERATOR_SPEC)
+    if budget_policy is not None:
+        if budget_policy not in BUDGET_POLICIES:
+            raise ValueError(f"unknown budget_policy: {budget_policy!r}")
+        spec.update(
+            {
+                "version": "procedural-tet-snh-distortion-budget-v3",
+                "rng_isolation": "separated_schedule_and_per_slot_episode_v1",
+                "budget_policy": budget_policy,
+                "raw_budget_draw_preserved": True,
+                "severe_regimes": list(SEVERE_REGIMES),
+                "severe_effective_budget_k": SEVERE_FIXED_BUDGET_K
+                if budget_policy == BUDGET_POLICY_SEVERE_30
+                else None,
+                "overshoot_multiplier": None,
+                "inversion_penalty": False,
+            }
+        )
+        return spec
     if overshoot_multiplier is None:
         return spec
     spec.update(
@@ -395,6 +435,8 @@ class SyntheticTetEpisode:
     slot_ep_seq: int = 0
     overshoot_target_iter: int | None = None
     overshoot_applied: bool = False
+    raw_budget_k: int = 0
+    initial_physics_sha256: str = ""
 
     def exposure_digest(self) -> str:
         h = hashlib.sha256()
@@ -729,9 +771,32 @@ def generate_synthetic_tet_episode(
             continue
         init_edge_max = tet_max_edge_ratio(candidate_64, edges, rest_edge_len)
         budgets = GENERATOR_SPEC["iteration_budgets"]
-        budget_k = int(budgets[int(torch.randint(0, len(budgets), (1,), generator=gen).item())])
+        raw_budget_k = int(budgets[int(torch.randint(0, len(budgets), (1,), generator=gen).item())])
 
-        cand_dev = candidate_64.to(device=device, dtype=torch.float32)
+        cand_f32_cpu = candidate_64.to(dtype=torch.float32)
+        pin_targets_f32_cpu = pin_targets_64.to(dtype=torch.float32)
+        phys_sha = episode_physical_input_sha256(
+            rest=rest,
+            tets=tets,
+            mu=mu,
+            lam=lam,
+            vertex_mass=vertex_mass,
+            inv_dt2=inv_dt2,
+            gravity_vec=gravity_vec,
+            pinned=pinned,
+            pin_targets=pin_targets_f32_cpu,
+            inertial=inertial_64,
+            initial_candidate=cand_f32_cpu,
+            regime=regime,
+            bc_mode=bc_mode,
+            grid_shape=(nx, ny, nz),
+            raw_budget_k=raw_budget_k,
+            young_modulus=young,
+            poisson_ratio=nu,
+            density=density,
+            dt=dt,
+        )
+        cand_dev = cand_f32_cpu.to(device=device)
         return SyntheticTetEpisode(
             episode_id=episode_id,
             regime=regime,
@@ -749,20 +814,94 @@ def generate_synthetic_tet_episode(
             inv_dt2=inv_dt2.to(device=device),
             gravity_vec=gravity_vec.to(device=device),
             pinned=pinned.to(device=device),
-            pin_targets=pin_targets_64.to(device=device, dtype=torch.float32),
+            pin_targets=pin_targets_f32_cpu.to(device=device),
             inertial=inertial_64.to(device=device),
             candidate=cand_dev,
             history=make_initial_history(cand_dev, initial_scale),
             graph=SimpleMeshGraph(graph.neighbors.to(device=device), graph.row_ptr.to(device=device)),
-            budget_k=budget_k,
+            budget_k=raw_budget_k,
             iteration=0,
             initial_max_edge_ratio=init_edge_max,
             young_modulus=young,
             poisson_ratio=nu,
             density=density,
             dt=dt,
+            raw_budget_k=raw_budget_k,
+            initial_physics_sha256=phys_sha,
         )
     raise RuntimeError("failed to sample a numerically valid synthetic tet episode after 32 attempts")
+
+
+def episode_physical_input_sha256(
+    *,
+    rest: torch.Tensor,
+    tets: torch.Tensor,
+    mu: torch.Tensor,
+    lam: torch.Tensor,
+    vertex_mass: torch.Tensor,
+    inv_dt2: torch.Tensor,
+    gravity_vec: torch.Tensor,
+    pinned: torch.Tensor,
+    pin_targets: torch.Tensor,
+    inertial: torch.Tensor,
+    initial_candidate: torch.Tensor,
+    regime: str,
+    bc_mode: str,
+    grid_shape: tuple[int, int, int],
+    raw_budget_k: int,
+    young_modulus: float,
+    poisson_ratio: float,
+    density: float,
+    dt: float,
+) -> str:
+    """Deterministic SHA-256 of an episode's immutable physical initial state and raw K draw.
+
+    Independent of effective budget_policy, episode_id, device, or subsequent optimization steps.
+    """
+    h = hashlib.sha256()
+    header = (
+        f"phys-v1|{regime}|{bc_mode}|{grid_shape[0]}x{grid_shape[1]}x{grid_shape[2]}|"
+        f"raw_k={int(raw_budget_k)}|E={young_modulus:.17g}|nu={poisson_ratio:.17g}|"
+        f"rho={density:.17g}|dt={dt:.17g}\n"
+    )
+    h.update(header.encode())
+    for tensor in (
+        rest,
+        tets,
+        mu,
+        lam,
+        vertex_mass,
+        inv_dt2,
+        gravity_vec,
+        pinned,
+        pin_targets,
+        inertial,
+        initial_candidate,
+    ):
+        arr = tensor.detach().cpu().contiguous().numpy()
+        h.update(f"{arr.dtype.str}:{arr.shape}:".encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def physical_batch_sha256(items: list[tuple[int, int, str]]) -> str:
+    """Deterministic batch-level hash combining (slot, slot_ep_seq, initial_physics_sha256) in slot order."""
+    h = hashlib.sha256()
+    for slot, seq, phys_sha in items:
+        h.update(f"{int(slot)}:{int(seq)}:{phys_sha}\n".encode())
+    return h.hexdigest()
+
+
+def regenerate_episode_signature(
+    seed: int,
+    slot: int,
+    slot_ep_seq: int,
+    tag: str,
+) -> tuple[str, int, str]:
+    """Independently regenerate (regime, raw_budget_k, initial_physics_sha256) on CPU from (seed, slot, seq, tag)."""
+    gen = make_slot_episode_generator(seed, slot, slot_ep_seq, tag=tag)
+    ep = generate_synthetic_tet_episode(gen, 0, torch.device("cpu"))
+    return ep.regime, ep.raw_budget_k, ep.initial_physics_sha256
 
 
 def _seed63(key: str) -> int:
@@ -824,19 +963,25 @@ class SyntheticTetPool:
         tag: str = "domain-study-v1-tet",
         separated_rng: bool = False,
         overshoot_multiplier: float | None = None,
+        budget_policy: str | None = None,
     ) -> None:
+        if overshoot_multiplier is not None and budget_policy is not None:
+            raise ValueError("overshoot_multiplier and budget_policy are mutually exclusive")
         if overshoot_multiplier is not None:
             mult = float(overshoot_multiplier)
             if not (math.isfinite(mult) and mult >= 1.0):
                 raise ValueError(f"overshoot_multiplier must be finite and >= 1.0, got {overshoot_multiplier!r}")
             overshoot_multiplier = mult
+        if budget_policy is not None and budget_policy not in BUDGET_POLICIES:
+            raise ValueError(f"unknown budget_policy: {budget_policy!r}")
         self.pool_size = int(pool_size)
         self.seed = int(seed)
         self.device = device
         self.initial_scale = float(initial_scale)
         self.tag = str(tag)
         self.overshoot_multiplier = overshoot_multiplier
-        self.separated_rng = bool(separated_rng or overshoot_multiplier is not None)
+        self.budget_policy = budget_policy
+        self.separated_rng = bool(separated_rng or overshoot_multiplier is not None or budget_policy is not None)
         self.generator = make_synthetic_generator(seed, tag=self.tag)
         self.synth_step_idx = 0
         self.slot_episode_seq: list[int] = [0] * self.pool_size
@@ -860,6 +1005,8 @@ class SyntheticTetPool:
             )
             ep.slot = slot
             ep.slot_ep_seq = seq
+            if self.budget_policy is not None:
+                ep.budget_k = resolve_effective_budget(ep.regime, ep.raw_budget_k, self.budget_policy)
             if self.overshoot_multiplier is not None:
                 ep.overshoot_target_iter = scheduled_overshoot_iter(
                     self.seed, slot, seq, ep.budget_k, tag=self.tag

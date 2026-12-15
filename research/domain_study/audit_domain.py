@@ -10,11 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from research.domain_study import (
+    BUDGET_PROTOCOL,
+    BUDGET_TRAINING_SCHEMA,
     PROTOCOL,
     RECOVERY_PROTOCOL,
     RECOVERY_TRAINING_SCHEMA,
     TRAINING_SCHEMA,
 )
+from research.domain_study import synthetic_tet as stet
 from research.domain_study.train_domain import DomainAccounting
 from research.official_lopt import recipe
 from research.official_lopt.protocol import PINS, parse, sha
@@ -46,7 +49,10 @@ def audit_domain_run(
     expected_steps: int | None = None,
     expected_synthetic_every: int | None = None,
     expected_overshoot_multiplier: float | None = None,
+    expected_budget_policy: str | None = None,
     expected_ema_decay: float = 0.998,
+    verify_physical_hashes: bool = True,
+    episode_sig_cache: dict[tuple[int, str, int, int], tuple[str, int, str]] | None = None,
 ) -> dict[str, Any]:
     """Replay every attempt line, reconcile train.jsonl/summary.json, and verify hashes & schedules."""
     check_job(folder)
@@ -56,6 +62,7 @@ def audit_domain_run(
     valid_pairs = {
         (TRAINING_SCHEMA, PROTOCOL),
         (RECOVERY_TRAINING_SCHEMA, RECOVERY_PROTOCOL),
+        (BUDGET_TRAINING_SCHEMA, BUDGET_PROTOCOL),
     }
     if (schema, protocol) not in valid_pairs:
         raise ValueError(f"unexpected schema/protocol in {folder}: {schema!r}/{protocol!r}")
@@ -81,6 +88,19 @@ def audit_domain_run(
         actual_mult = prov.get("synthetic_overshoot_multiplier")
         if actual_mult is None or not math.isclose(float(actual_mult), expected_overshoot_multiplier, rel_tol=0.0, abs_tol=0.0):
             raise ValueError(f"overshoot_multiplier mismatch: {actual_mult!r} != {expected_overshoot_multiplier!r}")
+    if schema == BUDGET_TRAINING_SCHEMA:
+        if prov.get("synthetic_overshoot_multiplier") is not None:
+            raise ValueError("v3 budget-allocation run must not set synthetic_overshoot_multiplier")
+        if prov.get("synthetic_inversion_penalty") is not False:
+            raise ValueError("v3 budget-allocation run must explicitly declare synthetic_inversion_penalty=False")
+        if prov.get("synthetic_raw_budget_draw_preserved") is not True:
+            raise ValueError("v3 budget-allocation run must preserve raw_budget_k draw")
+    if expected_budget_policy is not None:
+        if schema != BUDGET_TRAINING_SCHEMA:
+            raise ValueError(f"expected {BUDGET_TRAINING_SCHEMA} for budget_policy check, got {schema!r}")
+        actual_policy = prov.get("synthetic_budget_policy")
+        if actual_policy != expected_budget_policy:
+            raise ValueError(f"budget_policy mismatch: {actual_policy!r} != {expected_budget_policy!r}")
     if not math.isclose(float(meta["ema_decay"]), expected_ema_decay, rel_tol=0, abs_tol=0):
         raise ValueError(f"ema_decay mismatch: {meta['ema_decay']} != {expected_ema_decay}")
 
@@ -156,6 +176,26 @@ def audit_domain_run(
     if "episodes_created" in summary["synthetic_tet"]:
         expected["synthetic_tet"]["episodes_created"] = summary["synthetic_tet"]["episodes_created"]
         expected["synthetic_tet"]["regime_counts"] = summary["synthetic_tet"]["regime_counts"]
+    expected["physical_hashes_verified_episodes"] = 0
+    expected["physical_hashes_all_matched"] = None
+    if schema == BUDGET_TRAINING_SCHEMA and verify_physical_hashes:
+        seed_int = int(meta["seed"])
+        tag_str = str(prov["synthetic_tag"])
+        cache = episode_sig_cache if episode_sig_cache is not None else {}
+        for (slot, seq), (regime, raw_bk, _eff_bk, phys_sha) in sorted(book.budget_episodes.items()):
+            ckey = (seed_int, tag_str, slot, seq)
+            sig = cache.get(ckey)
+            if sig is None:
+                sig = stet.regenerate_episode_signature(seed_int, slot, seq, tag_str)
+                cache[ckey] = sig
+            exp_regime, exp_raw_bk, exp_phys_sha = sig
+            if (regime, raw_bk, phys_sha) != (exp_regime, exp_raw_bk, exp_phys_sha):
+                raise ValueError(
+                    f"regenerated physical episode mismatch for (seed={seed_int}, slot={slot}, seq={seq}): "
+                    f"logged=({regime}, {raw_bk}, {phys_sha[:12]}) vs expected=({exp_regime}, {exp_raw_bk}, {exp_phys_sha[:12]})"
+                )
+        expected["physical_hashes_verified_episodes"] = len(book.budget_episodes)
+        expected["physical_hashes_all_matched"] = True
     return expected
 
 
@@ -170,14 +210,22 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
     shared_synth_steps = 0
     same_synth_selected = 0
     same_synth_exposure = 0
+    same_synth_physical_input = 0
     same_synth_draws_pre_overshoot = True
     first_synth_step_input_match = None
+    first_synth_step_physical_input_match = None
     first_synth_exposure_diff = None
+    first_synth_physical_input_diff = None
     first_overshoot_step = None
+    first_budget_divergence_step = None
     synth_steps_in_candidate = 0
     pre_first_synth_identical = True
     pre_first_overshoot_schedule_match = True
     pre_first_overshoot_max_energy_rel_diff = 0.0
+    pre_first_budget_div_schedule_match = True
+    pre_first_budget_div_max_energy_rel_diff = 0.0
+    base_episodes: dict[tuple[int, int], tuple[str, int, str]] = {}
+    cand_episodes: dict[tuple[int, int], tuple[str, int, str]] = {}
 
     with (baseline_dir / "attempts.jsonl").open() as lb, (candidate_dir / "attempts.jsonl").open() as lc:
         for line_b, line_c in zip(lb, lc, strict=True):
@@ -192,14 +240,50 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
                     shared_synth_steps += 1
                     if eb["selected"] == ec["selected"]:
                         same_synth_selected += 1
-                    elif first_overshoot_step is None:
-                        pre_first_overshoot_schedule_match = False
+                    else:
+                        if first_overshoot_step is None:
+                            pre_first_overshoot_schedule_match = False
+                        if first_budget_divergence_step is None:
+                            pre_first_budget_div_schedule_match = False
                     sb = eb.get("synthetic_stats") or {}
                     sc = ec.get("synthetic_stats") or {}
                     ev_c = sc.get("overshoot_events") or []
                     has_exposed_now = any(bool(ev.get("exposed")) for ev in ev_c)
                     if has_exposed_now and first_overshoot_step is None:
                         first_overshoot_step = step
+                    pb = sb.get("physical_input_sha256")
+                    pc = sc.get("physical_input_sha256")
+                    if pb is not None and pc is not None:
+                        if shared_synth_steps == 1:
+                            first_synth_step_physical_input_match = pb == pc
+                        if pb == pc:
+                            same_synth_physical_input += 1
+                        elif first_synth_physical_input_diff is None:
+                            first_synth_physical_input_diff = step
+                        for slot, seq, reg, rbk, psha in zip(
+                            eb["selected"],
+                            sb["slot_episode_seqs"],
+                            sb["regimes"],
+                            sb["raw_budget_ks"],
+                            sb["initial_physics_sha256s"],
+                            strict=True,
+                        ):
+                            base_episodes.setdefault((int(slot), int(seq)), (str(reg), int(rbk), str(psha)))
+                        for slot, seq, reg, rbk, psha in zip(
+                            ec["selected"],
+                            sc["slot_episode_seqs"],
+                            sc["regimes"],
+                            sc["raw_budget_ks"],
+                            sc["initial_physics_sha256s"],
+                            strict=True,
+                        ):
+                            cand_episodes.setdefault((int(slot), int(seq)), (str(reg), int(rbk), str(psha)))
+                        if first_budget_divergence_step is None and (
+                            sb.get("slot_episode_seqs") != sc.get("slot_episode_seqs")
+                            or sb.get("iterations") != sc.get("iterations")
+                            or pb != pc
+                        ):
+                            first_budget_divergence_step = step
                     if shared_synth_steps == 1:
                         first_synth_step_input_match = eb["exposure_sha256"] == ec["exposure_sha256"]
                     if eb["exposure_sha256"] == ec["exposure_sha256"]:
@@ -216,13 +300,27 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
                             if vb is not None and vc is not None:
                                 rel = abs(vb - vc) / max(abs(vb), abs(vc), 1e-12)
                                 pre_first_overshoot_max_energy_rel_diff = max(pre_first_overshoot_max_energy_rel_diff, rel)
+                    if pb is not None and pc is not None and first_budget_divergence_step is None:
+                        for vb, vc in zip(eb["proposal_energy"], ec["proposal_energy"], strict=True):
+                            if vb is not None and vc is not None:
+                                rel = abs(vb - vc) / max(abs(vb), abs(vc), 1e-12)
+                                pre_first_budget_div_max_energy_rel_diff = max(
+                                    pre_first_budget_div_max_energy_rel_diff, rel
+                                )
+                        # If resets differ on this step (e.g., control hits raw horizon while candidate continues to 30),
+                        # the NEXT step is where inputs diverge; record this step if reset already differed.
+                        if eb["reset"] != ec["reset"]:
+                            first_budget_divergence_step = step
                 continue
 
             shared_cloth_steps += 1
             if eb["selected"] == ec["selected"]:
                 same_cloth_selected += 1
-            elif first_overshoot_step is None:
-                pre_first_overshoot_schedule_match = False
+            else:
+                if first_overshoot_step is None:
+                    pre_first_overshoot_schedule_match = False
+                if first_budget_divergence_step is None:
+                    pre_first_budget_div_schedule_match = False
             if eb["exposure_sha256"] == ec["exposure_sha256"]:
                 same_cloth_exposure += 1
             else:
@@ -232,6 +330,8 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
                     pre_first_synth_identical = False
                 if first_overshoot_step is None:
                     pre_first_overshoot_schedule_match = False
+                if first_budget_divergence_step is None:
+                    pre_first_budget_div_schedule_match = False
             if first_overshoot_step is None:
                 if eb["reset"] != ec["reset"]:
                     pre_first_overshoot_schedule_match = False
@@ -239,10 +339,24 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
                     if vb is not None and vc is not None:
                         rel = abs(vb - vc) / max(abs(vb), abs(vc), 1e-12)
                         pre_first_overshoot_max_energy_rel_diff = max(pre_first_overshoot_max_energy_rel_diff, rel)
+            if first_budget_divergence_step is None:
+                if eb["reset"] != ec["reset"]:
+                    pre_first_budget_div_schedule_match = False
+                for vb, vc in zip(eb["proposal_energy"], ec["proposal_energy"], strict=True):
+                    if vb is not None and vc is not None:
+                        rel = abs(vb - vc) / max(abs(vb), abs(vc), 1e-12)
+                        pre_first_budget_div_max_energy_rel_diff = max(
+                            pre_first_budget_div_max_energy_rel_diff, rel
+                        )
             if eb["reset"] != ec["reset"]:
                 diff_cloth_resets += 1
                 if first_cloth_reset_diff is None:
                     first_cloth_reset_diff = step
+
+    shared_ep_keys = sorted(set(base_episodes) & set(cand_episodes))
+    shared_ep_identical = (
+        all(base_episodes[k] == cand_episodes[k] for k in shared_ep_keys) if shared_ep_keys else None
+    )
 
     return {
         "shared_cloth_steps": shared_cloth_steps,
@@ -254,9 +368,13 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
         "different_cloth_exposure_steps": shared_cloth_steps - same_cloth_exposure,
         "same_synth_exposure_steps": same_synth_exposure,
         "different_synth_exposure_steps": shared_synth_steps - same_synth_exposure,
+        "same_synth_physical_input_steps": same_synth_physical_input,
         "first_synthetic_step_input_fingerprint_match": first_synth_step_input_match,
+        "first_synthetic_step_physical_input_match": first_synth_step_physical_input_match,
         "first_overshoot_step": first_overshoot_step,
+        "first_budget_divergence_step": first_budget_divergence_step,
         "first_synth_exposure_diff_step": first_synth_exposure_diff,
+        "first_synth_physical_input_diff_step": first_synth_physical_input_diff,
         "first_cloth_exposure_diff_step": first_cloth_exposure_diff,
         "different_cloth_reset_steps": diff_cloth_resets,
         "first_cloth_reset_diff_step": first_cloth_reset_diff,
@@ -265,7 +383,15 @@ def compare_pair_trajectories(baseline_dir: Path, candidate_dir: Path) -> dict[s
             pre_first_overshoot_schedule_match and same_synth_draws_pre_overshoot
         ),
         "pre_first_overshoot_max_energy_rel_diff": pre_first_overshoot_max_energy_rel_diff,
-        "input_fingerprint_note": "cloth exposure_sha256 hashes immutable inputs; synthetic exposure_sha256 includes GPU-evolved candidate/history state (subject to 1-ULP CUDA float drift)",
+        "pre_first_budget_divergence_schedule_and_physics_match": bool(pre_first_budget_div_schedule_match)
+        if shared_ep_keys
+        else None,
+        "pre_first_budget_divergence_max_energy_rel_diff": pre_first_budget_div_max_energy_rel_diff
+        if shared_ep_keys
+        else None,
+        "shared_episodes_count": len(shared_ep_keys),
+        "shared_episodes_all_physics_and_raw_budget_identical": shared_ep_identical,
+        "input_fingerprint_note": "cloth exposure_sha256 hashes immutable inputs; synthetic physical_input_sha256 hashes immutable per-(seed,slot,seq) initial physics + raw K draw independent of effective budget_k",
         "baseline_meta_digest": digest(parse((baseline_dir / "meta.json").read_text())),
         "candidate_meta_digest": digest(parse((candidate_dir / "meta.json").read_text())),
     }
